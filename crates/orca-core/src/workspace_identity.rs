@@ -147,7 +147,19 @@ pub(crate) fn attach_stable_cwd(command: &mut Command, cwd: &Path) -> io::Result
                 format!("cwd must not be a reparse point: {}", cwd.display()),
             ));
         }
-        command.current_dir(cwd);
+        let cwd = cwd.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "child cwd is not valid Unicode",
+            )
+        })?;
+        let ordinary = orca_platform::fs::ordinary_windows_path(cwd).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("child cwd requires an ordinary Windows path: {error}"),
+            )
+        })?;
+        command.current_dir(ordinary.as_ref());
         return Ok(());
     }
 

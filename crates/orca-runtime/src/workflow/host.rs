@@ -317,6 +317,10 @@ impl WorkflowHost {
             .prefix("orca-workflow-replies-")
             .tempdir()?;
         let task_list_reply = node_entry_path(replies.path().to_path_buf()).join("task-list.json");
+        let mailbox_path = ipc_paths.map(|paths| paths.mailbox_path.as_path());
+        let node_ipc = NodeIpcPaths::new(mailbox_path, Some(&task_list_reply), node_path)?;
+        let node_script_path = node_path(script_path)?;
+        let cwd = node_cwd()?;
         let workflow_ipc = match policy.workflow_ipc {
             Some(ipc) => ipc.clone(),
             None => match ipc_paths {
@@ -346,24 +350,17 @@ impl WorkflowHost {
         let read_paths = preload.as_deref().into_iter().collect::<Vec<_>>();
         #[cfg(not(test))]
         let read_paths = [];
-        command.args(node_confinement_args(
-            &node,
-            &read_paths,
-            ipc_paths,
-            Some(&task_list_reply),
-        ));
+        command.args(node_confinement_args(&node, &read_paths, &node_ipc));
         orca_platform::process::remove_credential_env(&mut command);
         workflow_host_bootstrap(&mut command);
-        command.arg(script_path).arg(args_json);
-        let mailbox_path = ipc_paths.map(|paths| paths.mailbox_path.as_path());
+        command.arg(node_script_path).arg(args_json);
         if let Some(path) = mailbox_path {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
         }
+        node_ipc.append_host_args(&mut command);
         command
-            .arg(mailbox_path.unwrap_or_else(|| Path::new("")))
-            .arg(&task_list_reply)
             .arg(MAX_WORKFLOW_HOST_FRAME_BYTES.to_string())
             .arg(digest)
             .arg(WORKFLOW_HOST_MODULE.len().to_string())
@@ -376,7 +373,6 @@ impl WorkflowHost {
         #[cfg(unix)]
         command.process_group(0);
 
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let broker = ExecutionBroker::with_backend(
             orca_core::capability::EnforcementState::Advisory,
             "workflow-user-trusted",
@@ -1123,6 +1119,86 @@ fn node_entry_path(path: PathBuf) -> PathBuf {
     }
 }
 
+fn node_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        node_windows_path(&std::path::absolute(path)?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+fn node_windows_path(path: &Path) -> io::Result<PathBuf> {
+    let text = path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "workflow host cannot use this Windows path: {}",
+                path.display()
+            ),
+        )
+    })?;
+    orca_platform::fs::ordinary_windows_path(text)
+        .map(|ordinary| PathBuf::from(ordinary.as_ref()))
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("workflow host requires ordinary Windows paths: {error}"),
+            )
+        })
+}
+
+fn node_cwd() -> io::Result<PathBuf> {
+    let cwd = env::current_dir()?;
+    #[cfg(windows)]
+    {
+        let cwd = cwd.canonicalize()?;
+        node_path(&cwd)?;
+        Ok(cwd)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(cwd)
+    }
+}
+
+/// The same paths supply the Node grants and the host's IPC arguments.
+#[derive(Debug, Default)]
+struct NodeIpcPaths {
+    mailbox: Option<PathBuf>,
+    mailbox_replacement: Option<PathBuf>,
+    task_list_reply: Option<PathBuf>,
+}
+
+impl NodeIpcPaths {
+    fn new(
+        mailbox: Option<&Path>,
+        task_list_reply: Option<&Path>,
+        node_path: impl Fn(&Path) -> io::Result<PathBuf>,
+    ) -> io::Result<Self> {
+        let mailbox = mailbox.map(&node_path).transpose()?;
+        let mailbox_replacement = mailbox
+            .as_deref()
+            .map(|path| node_path(&host_replacement_path(path)))
+            .transpose()?;
+        let task_list_reply = task_list_reply.map(node_path).transpose()?;
+        Ok(Self {
+            mailbox,
+            mailbox_replacement,
+            task_list_reply,
+        })
+    }
+
+    fn append_host_args(&self, command: &mut Command) {
+        for path in [&self.mailbox, &self.task_list_reply] {
+            command.arg(path.as_deref().unwrap_or_else(|| Path::new("")));
+        }
+    }
+}
+
 /// The Node flags the workflow host is started with. A workflow script runs in
 /// a realm of its own inside the host and is given nothing of the host's; these
 /// flags are for the script that gets something anyway.
@@ -1136,26 +1212,17 @@ fn node_entry_path(path: PathBuf) -> PathBuf {
 fn node_confinement_args(
     node: &Path,
     read_paths: &[&Path],
-    ipc_paths: Option<&WorkflowHostIpcPaths>,
-    task_list_reply: Option<&Path>,
+    ipc_paths: &NodeIpcPaths,
 ) -> Vec<OsString> {
     let mut args = vec![OsString::from("--disallow-code-generation-from-strings")];
     if node_has_permission_model(node) {
-        args.extend(permission_model_args(
-            read_paths,
-            ipc_paths,
-            task_list_reply,
-        ));
+        args.extend(permission_model_args(read_paths, ipc_paths));
     }
     args
 }
 
 /// Allow the host to read its IPC files and replace its mailbox.
-fn permission_model_args(
-    read_paths: &[&Path],
-    ipc_paths: Option<&WorkflowHostIpcPaths>,
-    task_list_reply: Option<&Path>,
-) -> Vec<OsString> {
+fn permission_model_args(read_paths: &[&Path], ipc_paths: &NodeIpcPaths) -> Vec<OsString> {
     let allow = |access: &str, path: &Path| {
         let mut flag = OsString::from(format!("--allow-fs-{access}="));
         flag.push(path);
@@ -1163,17 +1230,15 @@ fn permission_model_args(
     };
     let mut args = vec![OsString::from("--permission")];
     args.extend(read_paths.iter().map(|path| allow("read", path)));
-    if let Some(ipc_paths) = ipc_paths {
-        // Node asks for read access to a file it renames.
-        for path in [
-            ipc_paths.mailbox_path.clone(),
-            host_replacement_path(&ipc_paths.mailbox_path),
-        ] {
-            args.push(allow("read", &path));
-            args.push(allow("write", &path));
-        }
+    // Node asks for read access to a file it renames.
+    for path in [&ipc_paths.mailbox, &ipc_paths.mailbox_replacement]
+        .into_iter()
+        .flatten()
+    {
+        args.push(allow("read", path));
+        args.push(allow("write", path));
     }
-    if let Some(path) = task_list_reply {
+    if let Some(path) = &ipc_paths.task_list_reply {
         args.push(allow("read", path));
     }
     args
@@ -1225,14 +1290,11 @@ process.stdout.write(String(process.permission.has("child")));
         .tempdir()
         .ok()?;
     let root = node_entry_path(directory.path().to_path_buf());
-    let ipc_paths = WorkflowHostIpcPaths {
-        mailbox_path: root.join("mailbox"),
-        task_lists_path: root.join("task-lists"),
-    };
+    let ipc_paths = NodeIpcPaths::new(Some(&root.join("mailbox")), None, node_path).ok()?;
 
     let mut command = Command::new(node);
     command
-        .args(permission_model_args(&[], Some(&ipc_paths), None))
+        .args(permission_model_args(&[], &ipc_paths))
         .args([
             "--input-type=module",
             "--eval",
@@ -1240,13 +1302,13 @@ process.stdout.write(String(process.permission.has("child")));
             "--",
             "orca-workflow-permission-probe",
         ])
-        .arg(&ipc_paths.mailbox_path)
+        .arg(ipc_paths.mailbox.as_deref()?)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
     command.process_group(0);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = node_cwd().ok()?;
     let broker = ExecutionBroker::with_backend(
         orca_core::capability::EnforcementState::Advisory,
         "workflow-node-probe",
@@ -1547,7 +1609,9 @@ process.exit(7);
         let preload = directory.join("preload.cjs");
         fs::write(&preload, source).unwrap();
         let mut command = Command::new(WorkflowHost::node_executable());
-        command.arg("--require").arg(node_entry_path(preload));
+        command
+            .arg("--require")
+            .arg(node_path(&node_entry_path(preload)).unwrap());
         command
     }
 
@@ -2060,6 +2124,46 @@ printf '{"type":"workflow_completed","result":{"ok":true}}\n'
     }
 
     #[test]
+    #[cfg(windows)]
+    fn workflow_mailbox_and_reply_arguments_match_their_windows_grants() {
+        let ipc = NodeIpcPaths::new(
+            Some(Path::new(r"\\?\C:\session\mailbox.json")),
+            Some(Path::new(r"\\?\UNC\server\share\task-list.json")),
+            node_windows_path,
+        )
+        .unwrap();
+        let grants = permission_model_args(&[], &ipc);
+        assert!(grants.contains(&OsString::from(r"--allow-fs-read=C:\session\mailbox.json")));
+        assert!(grants.contains(&OsString::from(r"--allow-fs-write=C:\session\mailbox.json")));
+        assert!(grants.contains(&OsString::from(
+            r"--allow-fs-write=C:\session\mailbox.json.host-tmp"
+        )));
+        assert!(grants.contains(&OsString::from(
+            r"--allow-fs-read=\\server\share\task-list.json"
+        )));
+        let mut command = Command::new("node");
+        ipc.append_host_args(&mut command);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [r"C:\session\mailbox.json", r"\\server\share\task-list.json"]
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn workflow_refuses_a_mailbox_whose_replacement_exceeds_max_path() {
+        let mailbox = format!(
+            r"\\?\C:\{}\{}\mailbox.json",
+            "a".repeat(120),
+            "b".repeat(120)
+        );
+        assert!(node_windows_path(Path::new(&mailbox)).is_ok());
+        let error =
+            NodeIpcPaths::new(Some(Path::new(&mailbox)), None, node_windows_path).unwrap_err();
+        assert!(error.to_string().contains("MAX_PATH"), "{error}");
+    }
+
+    #[test]
     #[cfg(unix)]
     fn a_node_without_the_permission_model_is_not_given_its_flags() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2068,8 +2172,7 @@ printf '{"type":"workflow_completed","result":{"ok":true}}\n'
         let args = node_confinement_args(
             &node,
             &[Path::new("/host.mjs"), Path::new("/workflow.js")],
-            None,
-            None,
+            &NodeIpcPaths::default(),
         );
 
         assert_eq!(args, ["--disallow-code-generation-from-strings"]);
@@ -2084,9 +2187,6 @@ printf '{"type":"workflow_completed","result":{"ok":true}}\n'
         Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
     }
 
-    // Unix only: whether a Windows temp directory's path suits Node's
-    // permission model has not been checked, and there the host falls back
-    // to running without it.
     #[test]
     #[cfg(unix)]
     fn a_node_that_has_the_permission_model_is_started_with_it() {
@@ -2122,12 +2222,15 @@ printf '{"type":"workflow_completed","result":{"ok":true}}\n'
         let temp = tempfile::tempdir().expect("tempdir");
         let entry = temp.path().join("entry.mjs");
         fs::write(&entry, module).expect("write entry module");
-        let entry = node_entry_path(entry);
+        let entry = node_path(&node_entry_path(entry)).unwrap();
+        let readable = node_path(readable).unwrap();
+        let ipc =
+            NodeIpcPaths::new(ipc.map(|ipc| ipc.mailbox_path.as_path()), None, node_path).unwrap();
         let node = WorkflowHost::node_executable();
         let output = Command::new(&node)
-            .args(node_confinement_args(&node, &[&entry, readable], ipc, None))
+            .args(node_confinement_args(&node, &[&entry, &readable], &ipc))
             .arg(&entry)
-            .arg(readable)
+            .arg(&readable)
             .output()
             .expect("run node");
         assert!(
@@ -2208,7 +2311,9 @@ syncBuiltinESMExports();
         .unwrap();
 
         let mut command = Command::new(WorkflowHost::node_executable());
-        command.arg("--require").arg(node_entry_path(preload));
+        command
+            .arg("--require")
+            .arg(node_path(&node_entry_path(preload)).unwrap());
         let events = WorkflowHost::run_collecting_events_with_agent_and_event_callback_inner(
             command,
             &script,

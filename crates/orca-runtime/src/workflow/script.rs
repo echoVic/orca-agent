@@ -157,10 +157,9 @@ fn resolve_workflow_script_with_dirs_to_path(
     } else {
         None
     };
-    let uses_user_directory = input
-        .script_path
-        .as_deref()
-        .is_some_and(|script_path| resolve_path(cwd, script_path).starts_with(user_workflow_dir));
+    let uses_user_directory = input.script_path.as_deref().is_some_and(|script_path| {
+        orca_platform::fs::path_starts_with(&resolve_path(cwd, script_path), user_workflow_dir)
+    });
     let user = if workspace.is_some() || input.name.is_some() || uses_user_directory {
         match orca_tools::open_workspace_root(user_workflow_dir) {
             Ok(_) => Some(user_workflow_dir),
@@ -171,7 +170,9 @@ fn resolve_workflow_script_with_dirs_to_path(
         None
     };
     let read_script = |path: &Path, label: &str| match access {
-        ScriptPathAccess::User if path.starts_with(user_workflow_dir) && user.is_some() => {
+        ScriptPathAccess::User
+            if user.is_some() && orca_platform::fs::path_starts_with(path, user_workflow_dir) =>
+        {
             let root = user.expect("checked workflow root");
             read_resolved_workflow_script(root, &path.canonicalize()?)
         }
