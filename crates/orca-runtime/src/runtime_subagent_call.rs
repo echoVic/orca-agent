@@ -1,7 +1,7 @@
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use orca_core::cancel::CancelToken;
@@ -9,7 +9,7 @@ use orca_core::config::{DelegationSnapshot, RunConfig};
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventEnvelope, EventFactory, EventType, RunStatus};
 use orca_core::event_sink::{EventObserver, EventSink};
-use orca_core::subagent_types::SubagentType;
+use orca_core::subagent_types::{RoleContextPolicy, SubagentType};
 use orca_core::thread_identity::TurnId;
 use orca_core::tool_types::{ToolRequest, ToolResult};
 use orca_mcp::McpRegistry;
@@ -52,7 +52,8 @@ use crate::runtime_surface::{
 use crate::runtime_tool_call::RuntimeToolCallRuntime;
 use crate::schema_validation::validate_json_schema_subset;
 use crate::subagent::{SubagentIsolation, SubagentRequest};
-use crate::tasks::TaskRegistry;
+use crate::subagent_async_worker::SubagentLeaseHeartbeat;
+use crate::tasks::{SUBAGENT_STOPPED_BY_PERSON, TaskRegistry};
 use crate::workflow::ipc::WorkflowIpcContext;
 use crate::worktree::{WorktreeGuard, WorktreeOutcome};
 
@@ -361,7 +362,15 @@ fn enqueue_accepted_subagent(
             let mut lifecycle = RuntimeSessionLifecycle::new(format!("subagent-{worker_id}"));
             let started = lifecycle.start_task(RuntimeTaskKind::Subagent).clone();
             let output = run_subagent_worker(invocation, lifecycle, started, cancel);
-            if let Some(error) = output.event_error {
+            // A child that was asked to stop and settled as stopped stays
+            // stopped: the reason it gives, or a parent turn that has ended
+            // before it could be told, does not make the stop a failure.
+            let stopped = worker_registry
+                .get(&worker_id)
+                .is_some_and(|task| task.status == orca_core::task_types::TaskStatus::Stopped);
+            if let Some(error) = output.event_error
+                && !stopped
+            {
                 let _ = worker_registry.fail(&worker_id, error);
             }
         })
@@ -472,6 +481,9 @@ impl RuntimeToolCallRuntime {
             batch_id: invocation.batch_id.clone(),
             batch_size: invocation.batch_size,
         };
+        // The queue runs it without the controller when it is a resume,
+        // which `gets_a_thread_of_its_own` already answers no for.
+        let gets_a_thread_of_its_own = gets_a_thread_of_its_own(&invocation);
         let submission = registry
             .execution_scope(&limits)
             .submit_subagent_with_intent(
@@ -480,6 +492,7 @@ impl RuntimeToolCallRuntime {
                 invocation.root_task_id.clone(),
                 now_unix_ms(),
                 Some(launch_intent),
+                gets_a_thread_of_its_own,
             );
         let result = match submission {
             Err(error) => ToolResult::failed_before_start(&tool_request, error.message(), None),
@@ -642,6 +655,7 @@ impl RuntimeSubagentBatch {
             parent,
             now_unix_ms(),
             Some(launch_intent),
+            gets_a_thread_of_its_own(&invocation),
         ) {
             Ok(submission) => submission,
             Err(refusal) => {
@@ -758,10 +772,25 @@ impl RuntimeSubagentBatch {
         let panic_request = tool_request.clone();
         let panic_description = description.clone();
         let panic_task = started_task.clone();
-        let worker_cancel = if invocation.agent_controller.is_some() {
-            let worker_cancel = CancelToken::new();
+        let hosted = invocation.agent_controller.is_some();
+        let threaded = gets_a_thread_of_its_own(&invocation);
+        if invocation.request.resume_from.is_some() {
+            invocation.agent_controller = None;
+        }
+        let threaded_cancel = threaded.then(CancelToken::new);
+        let (worker_cancel, parent_watcher_stop) = if hosted {
+            // The threaded route attaches the task token after marking it running.
+            // A continuation worker uses the admitted child's token directly.
+            let worker_cancel = threaded_cancel.clone().unwrap_or_else(|| {
+                self.registry
+                    .get(&task_id)
+                    .expect("admitted subagent task exists")
+                    .control
+                    .cancel
+            });
             let parent_cancel = self.cancel.clone();
             let worker_cancel_bridge = worker_cancel.clone();
+            let (stop, worker_done) = mpsc::channel::<()>();
             let watcher = thread::Builder::new()
                 .name(format!("orca-subagent-parent-cancel-{}", tool_request.id))
                 .spawn(move || {
@@ -770,7 +799,12 @@ impl RuntimeSubagentBatch {
                             worker_cancel_bridge.cancel();
                             break;
                         }
-                        thread::sleep(std::time::Duration::from_millis(10));
+                        if !matches!(
+                            worker_done.recv_timeout(std::time::Duration::from_millis(10)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
                     }
                 });
             if let Err(error) = watcher {
@@ -791,16 +825,10 @@ impl RuntimeSubagentBatch {
                     event_error: None,
                 };
             }
-            worker_cancel
+            (worker_cancel, Some(stop))
         } else {
-            self.cancel.clone()
+            (self.cancel.clone(), None)
         };
-        let worker_cancel_for_thread = worker_cancel.clone();
-        let watcher_cancel = worker_cancel.clone();
-        let worker_cleanup = invocation
-            .agent_controller
-            .as_ref()
-            .map(|_| worker_cancel.clone());
         // The worker adopts the record this batch submitted instead of
         // creating its own, so capacity accounting and the model's view of the
         // task describe the same task.
@@ -808,20 +836,20 @@ impl RuntimeSubagentBatch {
         let join = match thread::Builder::new()
             .name(format!("orca-subagent-{}", tool_request.id))
             .spawn(move || {
-                let output = run_subagent_worker(
-                    invocation,
-                    lifecycle,
-                    started_task,
-                    worker_cancel_for_thread.clone(),
-                );
-                if let Some(worker_cleanup) = worker_cleanup {
-                    worker_cleanup.cancel();
+                // Disconnect the parent watcher when the worker exits.
+                let _parent_watcher_stop = parent_watcher_stop;
+                let output =
+                    run_subagent_worker(invocation, lifecycle, started_task, worker_cancel);
+                if let Some(cancel) = threaded_cancel {
+                    cancel.cancel();
                 }
                 output
             }) {
             Ok(join) => join,
             Err(error) => {
-                watcher_cancel.cancel();
+                if !hosted {
+                    self.cancel.cancel();
+                }
                 let message = format!("failed to start subagent worker: {error}");
                 let _ = self.registry.fail(&task_id, message.clone());
                 return SpawnOutcome {
@@ -1138,6 +1166,37 @@ fn cancelled_task_output(
     }
 }
 
+/// Marks, when dropped, that a child whose turn ran on a thread of its own
+/// is done saying how it ended; see `TaskControl::end_reported`.
+struct EndReportedWhenDone(crate::tasks::TaskControl);
+
+impl Drop for EndReportedWhenDone {
+    fn drop(&mut self) {
+        self.0.mark_end_reported();
+    }
+}
+
+fn relay_threaded_agent_cancellation(
+    registry: &TaskRegistry,
+    task_id: &str,
+    parent_cancel: &CancelToken,
+    task_cancel: &CancelToken,
+) {
+    loop {
+        if parent_cancel.is_cancelled() {
+            task_cancel.cancel();
+            break;
+        }
+        let terminal = registry
+            .get(task_id)
+            .is_none_or(|task| !task.status.is_active() && !task.status.requires_attention());
+        if terminal {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn run_threaded_agent_worker(
     invocation: RuntimeSubagentInvocation,
     _lifecycle: RuntimeSessionLifecycle,
@@ -1160,11 +1219,15 @@ fn run_threaded_agent_worker(
         ..
     } = invocation;
     let controller = agent_controller.expect("threaded agent branch requires controller");
+    let kept_in_process = controller.keeps_subagents_in_process();
     let description = request.description.clone();
     let mode = match request.mode {
         crate::subagent::SubagentMode::Sync => AgentRunMode::Sync,
         crate::subagent::SubagentMode::Async => AgentRunMode::Async,
     };
+    // Held until this worker is done, whichever way it ends: until then the
+    // child's row may still show it running after its record has ended.
+    let mut _end_reported = None;
     let (surface_activity, permission_handler, registry_task_id, launch_cancel) = if mode
         == AgentRunMode::Sync
         && activity_ingress.is_some()
@@ -1223,11 +1286,16 @@ fn run_threaded_agent_worker(
         // Execute against the canonical task's own cancel token. `task_stop`
         // flips this exact token, so there is no polling race between marking
         // the task running and installing a cancellation watcher.
-        let task_cancel = task_registry
+        let task_control = task_registry
             .get(&registry_task_id)
             .expect("threaded subagent task exists after mark_running")
-            .control
-            .cancel;
+            .control;
+        // Said before the launch shows the child's row, which names the
+        // child's thread only once it has started: a person's stop of that
+        // row reaches the turn through this token from the start.
+        task_control.mark_runs_on_its_own_thread();
+        _end_reported = Some(EndReportedWhenDone(task_control.clone()));
+        let task_cancel = task_control.cancel;
         // Parent cancellation remains a separate one-way edge. Stopping this
         // child must never cancel its parent or a sibling.
         let registry_for_cancel = task_registry.clone();
@@ -1237,22 +1305,12 @@ fn run_threaded_agent_worker(
         let watcher = std::thread::Builder::new()
             .name(format!("orca-agent-cancel-{}", task_id_for_cancel))
             .spawn(move || {
-                loop {
-                    if parent_cancel.is_cancelled() {
-                        watcher_task_cancel.cancel();
-                        break;
-                    }
-                    let terminal =
-                        registry_for_cancel
-                            .get(&task_id_for_cancel)
-                            .is_none_or(|task| {
-                                !task.status.is_active() && !task.status.requires_attention()
-                            });
-                    if terminal {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+                relay_threaded_agent_cancellation(
+                    &registry_for_cancel,
+                    &task_id_for_cancel,
+                    &parent_cancel,
+                    &watcher_task_cancel,
+                );
             });
         if let Err(error) = watcher {
             let message = format!("failed to watch child cancellation: {error}");
@@ -1272,11 +1330,11 @@ fn run_threaded_agent_worker(
         match threaded_sync_surface_activity(
             &registry_task_id,
             &registry_task_id,
-            crate::agent_continuation::AgentAttemptId::new(),
             &description,
             &batch_id,
             batch_size,
             activity_ingress.as_ref().cloned(),
+            kept_in_process,
         ) {
             Ok(activity) => {
                 let permission_handler = permission_handler.map(|parent| {
@@ -1319,6 +1377,26 @@ fn run_threaded_agent_worker(
         });
         (None, permission_handler, registry_task_id, cancel.clone())
     };
+    // A child the host keeps in its process asks nobody: there is no one
+    // it could ask from here, so what would need an approval or a grant is
+    // refused, and the child says in its reply what it could not do.
+    //
+    // Any other child never inherits an interactive approval handler. The
+    // parent's `RuntimeApprovalHandler` exists only as a non-'static borrow
+    // scoped to the parent turn, so it cannot cross this worker boundary; the
+    // legacy sync child path is identical. Such a child resolves per-tool
+    // approvals from its own RunConfig (RuntimeConfigApprovalHandler), while
+    // user-facing escalations flow through the scoped permission handler.
+    let approval_handler = kept_in_process.then(|| {
+        Arc::new(crate::child_refusal::RefusingApprovalHandler)
+            as Arc<dyn crate::lifecycle::RuntimeApprovalHandler + Send + Sync>
+    });
+    let permission_handler = if kept_in_process {
+        Some(Arc::new(crate::child_refusal::RefusingPermissionHandler)
+            as Arc<dyn RuntimePermissionRequestHandler + Send + Sync>)
+    } else {
+        permission_handler
+    };
     let launch_surface_activity = surface_activity.clone();
     let registry_agent_id = registry_task_id
         .clone()
@@ -1333,13 +1411,8 @@ fn run_threaded_agent_worker(
         mode,
         config: config.clone(),
         cancel: launch_cancel,
-        // Subagents never inherit an interactive approval handler. The parent's
-        // `RuntimeApprovalHandler` exists only as a non-'static borrow scoped to
-        // the parent turn, so it cannot cross this worker boundary; the legacy
-        // sync child path is identical. A child resolves per-tool approvals from
-        // its own RunConfig (RuntimeConfigApprovalHandler), while user-facing
-        // escalations flow through the scoped permission_handler below.
-        approval_handler: None,
+        // Refusing for a child the host keeps, `None` for any other (see above).
+        approval_handler,
         permission_handler,
         surface_activity,
         batch_id: batch_id.clone(),
@@ -1352,6 +1425,21 @@ fn run_threaded_agent_worker(
                 let _ = task_registry.bind_subagent_thread(id, &launch.thread_id);
             }
             let mut status = launch.status;
+            // Only a person's stop of this one child marks its record, and
+            // only in a host that keeps its children here. An interrupt, a
+            // quit, a `deadline_ms` expiry and the `task_stop` tool do not:
+            // their child ends cancelled, as it always has.
+            let stopped_by_person = kept_in_process
+                && !launch.running
+                && status == RunStatus::Cancelled
+                && registry_task_id
+                    .as_deref()
+                    .and_then(|task_id| task_registry.get(task_id))
+                    .is_some_and(|record| record.control.stopped_by_person());
+            // A person's stop ends the child and not the turn waiting on it:
+            // the turn is told it was stopped and goes on. A stop that came
+            // with the parent's own cancel is the turn's, and still ends it.
+            let stopped_alone = stopped_by_person && !cancel.is_cancelled();
             let mut output = if launch.running {
                 let agent_id = registry_task_id
                     .as_deref()
@@ -1426,10 +1514,14 @@ fn run_threaded_agent_worker(
                     }
                     (RunStatus::Cancelled, Some(task_id)) => task_registry.stop_with_usage(
                         task_id,
-                        launch
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "subagent cancelled".to_string()),
+                        if stopped_by_person {
+                            SUBAGENT_STOPPED_BY_PERSON.to_string()
+                        } else {
+                            launch
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "subagent cancelled".to_string())
+                        },
                         Some(usage),
                     ),
                     (RunStatus::Blocked { blocker }, Some(task_id)) => task_registry
@@ -1482,6 +1574,16 @@ fn run_threaded_agent_worker(
                 }
             };
             let task = Some(started_task.with_status(task_status));
+            // Its record and its row end as stopped above, and its task as
+            // cancelled; only what the turn reads of it says it may go on.
+            if stopped_alone && status == RunStatus::Cancelled {
+                status = RunStatus::Success;
+                result = ToolResult::completed(
+                    &tool_request,
+                    SUBAGENT_STOPPED_BY_PERSON.to_string(),
+                    false,
+                );
+            }
             RuntimeSubagentCallOutput {
                 tool_request,
                 description,
@@ -1522,11 +1624,11 @@ struct ThreadedSyncSurfaceActivity {
 fn threaded_sync_surface_activity(
     task_id: &str,
     subagent_id: &str,
-    attempt_id: crate::agent_continuation::AgentAttemptId,
     description: &str,
     batch_id: &str,
     batch_size: u32,
     activity_ingress: Option<Arc<dyn RuntimeSubagentActivityIngress>>,
+    kept_in_process: bool,
 ) -> io::Result<ThreadedSyncSurfaceActivity> {
     let Some(activity_ingress) = activity_ingress else {
         return Err(io::Error::new(
@@ -1547,18 +1649,26 @@ fn threaded_sync_surface_activity(
         )
     })?;
     let turn_id = TurnId::new();
-    let emitter = Arc::new(ChildAgentActivityEmitter::new(
+    let emitter = ChildAgentActivityEmitter::new(
         SubagentActivityIdentity {
             task_id: task_id.clone(),
             subagent_id: subagent_id.clone(),
-            attempt_id,
+            attempt_id: crate::agent_continuation::AgentAttemptId::new(),
             turn_id: turn_id.clone(),
             owner: activity_ingress.owner(),
         },
         Arc::new(RuntimeSubagentActivitySink {
             ingress: activity_ingress,
         }),
-    ));
+    );
+    // A kept child's end is taken after its parent's turn is over, when
+    // anything else it reports is refused; see the emitter's
+    // `end_takes_a_refused_reports_place`.
+    let emitter = Arc::new(if kept_in_process {
+        emitter.end_takes_a_refused_reports_place()
+    } else {
+        emitter
+    });
     Ok(ThreadedSyncSurfaceActivity {
         permission_identity: ChildPermissionIdentity::new(
             task_id,
@@ -1575,12 +1685,35 @@ fn threaded_sync_surface_activity(
     })
 }
 
-fn run_subagent_worker(
-    invocation: RuntimeSubagentInvocation,
-    lifecycle: RuntimeSessionLifecycle,
-    started_task: RuntimeTaskLifecycle,
-    cancel: CancelToken,
-) -> RuntimeSubagentCallOutput {
+/// A child runs on a hosted thread of its own when there is a controller to
+/// host it, it has no isolation, is not a custom agent, is not continued from
+/// a checkpoint (the hosted path refuses `resume_from`), and has no finite
+/// budget (a budgeted child is run without the controller).
+///
+/// This rule must stay at least as strict as `request_for_controller`,
+/// the test by which a worker runs a child on a thread: every child it lets
+/// through must be one that test also runs on a thread, or a child placed
+/// here for a thread of its own would run without one.
+pub(crate) fn child_qualifies_for_thread(
+    request: &SubagentRequest,
+    has_controller: bool,
+    budget_unlimited: bool,
+) -> bool {
+    has_controller
+        && budget_unlimited
+        && request.isolation == SubagentIsolation::None
+        && !matches!(request.subagent_type, SubagentType::Custom(_))
+        && request.resume_from.is_none()
+        && !has_accepted_fork(request)
+}
+
+fn has_accepted_fork(request: &SubagentRequest) -> bool {
+    request.captured_fork_prefix.is_some() || request.fork_prefix_ref.is_some()
+}
+
+/// The request to run on a hosted thread, including the fresh-start note
+/// when a fork cannot inherit its saved history.
+fn request_for_controller(invocation: &RuntimeSubagentInvocation) -> Option<SubagentRequest> {
     let resumes_custom = invocation
         .request
         .resume_from
@@ -1590,11 +1723,84 @@ fn run_subagent_worker(
                 .and_then(|coordinator| coordinator.prepared(selector))
                 .is_ok_and(|source| source.compatibility.frozen_agent.is_some())
         });
-    if invocation.agent_controller.is_some()
-        && invocation.request.isolation == SubagentIsolation::None
-        && !matches!(invocation.request.subagent_type, SubagentType::Custom(_))
+    let mut request = invocation.request.clone();
+    let fallback = if request.context == RoleContextPolicy::Fork {
+        match validate_saved_fork_prefix(invocation) {
+            Ok(()) => return None,
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+    request.captured_fork_prefix = None;
+    request.fork_prefix_ref = None;
+    if !request_runs_through_the_controller(
+        &request,
+        invocation.agent_controller.is_some(),
+        resumes_custom,
+    ) {
+        return None;
+    }
+    if let Some(reason) = fallback {
+        request.prompt = crate::subagent::fresh_fork_prompt(&request.prompt, &reason);
+        request.context = RoleContextPolicy::Fresh;
+    }
+    Some(request)
+}
+
+fn validate_saved_fork_prefix(invocation: &RuntimeSubagentInvocation) -> Result<(), String> {
+    let prefix = match &invocation.request.captured_fork_prefix {
+        Some(prefix) => Arc::clone(prefix),
+        None => {
+            let reference = invocation
+                .request
+                .fork_prefix_ref
+                .ok_or_else(|| "no parent history was saved for this child".to_string())?;
+            invocation
+                .task_registry
+                .continuation_store()?
+                .load_fork_prefix(reference)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    crate::subagent::validate_fork_prefix(&invocation.config, &prefix)
+}
+
+fn request_runs_through_the_controller(
+    request: &SubagentRequest,
+    has_controller: bool,
+    resumes_custom: bool,
+) -> bool {
+    has_controller
+        && request.isolation == SubagentIsolation::None
+        && !matches!(request.subagent_type, SubagentType::Custom(_))
+        && request.resume_from.is_none()
         && !resumes_custom
-    {
+        && !has_accepted_fork(request)
+}
+
+/// Whether the worker that runs `invocation` gives the child's turn a
+/// thread of its own that its record's stop ends, which
+/// `run_threaded_agent_worker` marks once that thread starts: the child
+/// runs through the controller, reports to a surface, and is not a
+/// resume, which that path refuses before it starts (a worker runs every
+/// child in sync mode). It is asked when the child is accepted, of the
+/// invocation its worker will run, so the child's record says so before
+/// any thread exists, a child queued for capacity included.
+fn gets_a_thread_of_its_own(invocation: &RuntimeSubagentInvocation) -> bool {
+    invocation.request.resume_from.is_none()
+        && invocation.activity_ingress.is_some()
+        && request_for_controller(invocation).is_some()
+}
+
+fn run_subagent_worker(
+    mut invocation: RuntimeSubagentInvocation,
+    lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+    cancel: CancelToken,
+) -> RuntimeSubagentCallOutput {
+    if let Some(request) = request_for_controller(&invocation) {
+        invocation.request = request;
         return run_threaded_agent_worker(invocation, lifecycle, started_task, cancel);
     }
     let RuntimeSubagentInvocation {
@@ -1622,11 +1828,11 @@ fn run_subagent_worker(
     let SubagentRequest {
         budget_reservation,
         description,
-        prompt,
+        mut prompt,
         subagent_type: requested_subagent_type,
         model: requested_model,
-        context: _,
-        fork_prefix_ref,
+        mut context,
+        mut fork_prefix_ref,
         captured_fork_prefix,
         mode: _,
         isolation: requested_isolation,
@@ -1851,9 +2057,28 @@ fn run_subagent_worker(
                 prompt_id,
                 compatibility,
             };
-            coordinator
-                .create_with_fork(input.clone(), fork_prefix_ref)
-                .or_else(|_| coordinator.create_with_fork(input, fork_prefix_ref))
+            let mut create = |input| {
+                coordinator.create_with_fork_policy(input, fork_prefix_ref, |loaded| {
+                    if context == RoleContextPolicy::Fresh {
+                        return loaded;
+                    }
+                    let reason = match loaded {
+                        Ok(Some(prefix)) => {
+                            match crate::subagent::validate_fork_prefix(&child_config, &prefix) {
+                                Ok(()) => return Ok(Some(prefix)),
+                                Err(reason) => reason,
+                            }
+                        }
+                        Ok(None) => "no parent history was saved for this child".to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    prompt = crate::subagent::fresh_fork_prompt(&prompt, &reason);
+                    context = RoleContextPolicy::Fresh;
+                    fork_prefix_ref = None;
+                    Ok(None)
+                })
+            };
+            create(input.clone()).or_else(|_| create(input))
         }
     };
     let mut prepared = match prepared {
@@ -1873,7 +2098,9 @@ fn run_subagent_worker(
             );
         }
     };
-    if let Some(prefix) = captured_fork_prefix {
+    if prepared.fork_prefix.is_some()
+        && let Some(prefix) = captured_fork_prefix
+    {
         prepared.fork_prefix = Some(prefix);
     }
     let lease = match coordinator
@@ -1998,6 +2225,31 @@ fn execute_acquired_sync_subagent(
     output_format: orca_core::config::OutputFormat,
     durable_reservation: Option<crate::child_budget_ledger::ChildBudgetReservation>,
 ) -> RuntimeSubagentCallOutput {
+    match coordinator.validate_live_lease(&lease) {
+        Ok(()) => {}
+        Err(error) => {
+            let worktree = worktree_execution.finish();
+            let _ = coordinator.fail_before_execution(
+                &lease,
+                continuation_error("failed to validate child continuation lease", &error),
+            );
+            return sync_setup_failure_with_worktree(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &child_config,
+                &task_registry,
+                &registry_task_id,
+                continuation_error("failed to validate child continuation lease", &error),
+                worktree,
+            );
+        }
+    }
+    let child_cancel = task_registry
+        .get(&registry_task_id)
+        .map(|task| task.control.cancel)
+        .unwrap_or_else(CancelToken::new);
     let continuation_start = if is_resume {
         let Some(checkpoint) = prepared.checkpoint.clone() else {
             let output = continuation_started_failure(
@@ -2190,6 +2442,31 @@ fn execute_acquired_sync_subagent(
             emitter: Arc::clone(&activity),
         }),
     );
+    let (cancel_watch_stop, cancel_watch_receiver) = mpsc::channel();
+    let parent_cancel = cancel;
+    let child_cancel_watch = child_cancel.clone();
+    let cancel_watcher = thread::spawn(move || {
+        loop {
+            match cancel_watch_receiver.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if parent_cancel.is_cancelled() {
+                child_cancel_watch.cancel();
+                return;
+            }
+            if child_cancel_watch.is_cancelled() {
+                return;
+            }
+        }
+    });
+    let heartbeat = SubagentLeaseHeartbeat::start(
+        None,
+        coordinator.clone(),
+        lease.clone(),
+        Arc::clone(&shared_revision),
+        Some(child_cancel.clone()),
+    );
     let child = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
             cwd: &child_cwd,
@@ -2199,7 +2476,7 @@ fn execute_acquired_sync_subagent(
             memory: &memory,
             mcp_registry: &mcp_registry,
             hooks: &hooks,
-            cancel: &cancel,
+            cancel: &child_cancel,
             lifecycle: Some(&mut lifecycle),
             task_registry: Some(&task_registry),
             root_task_id: root_task_id.as_deref(),
@@ -2211,6 +2488,8 @@ fn execute_acquired_sync_subagent(
         });
         run_child_agent(&child_config, &child_request, &mut runtime)
     }));
+    let _ = cancel_watch_stop.send(());
+    let _ = cancel_watcher.join();
     let claim_cleanup_error = child_request
         .workflow_ipc
         .as_ref()
@@ -2273,6 +2552,7 @@ fn execute_acquired_sync_subagent(
             )
         }
     };
+    drop(heartbeat);
     let mut output = finalize_started_sync_subagent_with_revision(
         output,
         &coordinator,
@@ -3206,6 +3486,116 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn ui_continuation_survives_sync_worker_cleanup_after_completion() {
+        use crate::agent_controller::{AgentThreadPolicy, AgentTurnAdmission};
+        use orca_core::task_types::TaskStatus;
+
+        let registry = TaskRegistry::new("sync-worker-cleanup".into());
+        let limits = orca_core::subagent_config::SubagentLimits::default();
+        let original = registry
+            .execution_scope(&limits)
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        let task_id = original.task_id;
+        let task_cancel = registry.get(&task_id).unwrap().control.cancel;
+        let worker_cancel = CancelToken::new();
+        registry
+            .complete_with_usage(&task_id, "done".into(), None)
+            .unwrap();
+        assert!(!task_cancel.is_cancelled());
+        worker_cancel.cancel();
+        relay_threaded_agent_cancellation(&registry, &task_id, &worker_cancel, &task_cancel);
+        let completed = registry.get(&task_id).unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert!(!completed.stop_requested);
+        assert!(completed.control.cancel.is_cancelled());
+
+        let policy = AgentThreadPolicy {
+            subagent_type: SubagentType::General,
+            depth: 1,
+            task_id: Some(task_id.clone()),
+            continued_task: Default::default(),
+        };
+        let admitted = AgentTurnAdmission::acquire(
+            &policy,
+            &registry,
+            limits,
+            "continue",
+            None,
+            &CancelToken::new(),
+        )
+        .expect("the finished worker's cleanup must not veto the next attempt");
+        assert_ne!(admitted.task_id, task_id);
+    }
+
+    fn plain_request() -> SubagentRequest {
+        SubagentRequest {
+            budget_reservation: None,
+            description: "d".to_string(),
+            prompt: "p".to_string(),
+            subagent_type: SubagentType::Explorer,
+            model: None,
+            context: orca_core::subagent_types::RoleContextPolicy::Fresh,
+            fork_prefix_ref: None,
+            captured_fork_prefix: None,
+            mode: crate::subagent::SubagentMode::Async,
+            isolation: SubagentIsolation::None,
+            schema: None,
+            resume_from: None,
+            deadline_ms: None,
+            delegation: None,
+            frozen_agent: None,
+        }
+    }
+
+    #[test]
+    fn a_plain_child_with_a_controller_qualifies_for_a_thread() {
+        assert!(child_qualifies_for_thread(&plain_request(), true, true));
+    }
+
+    #[test]
+    fn isolation_a_custom_type_or_a_resume_do_not_qualify() {
+        let isolated = SubagentRequest {
+            isolation: SubagentIsolation::Worktree,
+            ..plain_request()
+        };
+        let custom = SubagentRequest {
+            subagent_type: SubagentType::Custom("mine".to_string()),
+            ..plain_request()
+        };
+        let resumed = SubagentRequest {
+            resume_from: Some("checkpoint".to_string()),
+            ..plain_request()
+        };
+        for request in [isolated, custom, resumed] {
+            assert!(
+                !child_qualifies_for_thread(&request, true, true),
+                "{request:?}"
+            );
+        }
+        assert!(!child_qualifies_for_thread(&plain_request(), false, true));
+    }
+
+    #[test]
+    fn an_immediate_resume_and_a_queued_resume_take_the_same_route() {
+        let request = SubagentRequest {
+            resume_from: Some("checkpoint".to_string()),
+            ..plain_request()
+        };
+
+        let immediate_route = request_runs_through_the_controller(&request, true, false);
+        let queued_route = request_runs_through_the_controller(&request, false, false);
+
+        assert_eq!(immediate_route, queued_route);
+        assert!(!immediate_route);
+    }
+
+    #[test]
+    fn a_child_with_a_finite_budget_does_not_qualify() {
+        assert!(!child_qualifies_for_thread(&plain_request(), true, false));
+    }
+
+    #[test]
     fn report_blocker_subagent_output_includes_optional_question() {
         for question in [None, Some("Use port 8080?")] {
             let blocker = serde_json::from_value(serde_json::json!({
@@ -3224,11 +3614,242 @@ mod tests {
     }
 
     use super::*;
+    use crate::agent_child::ChildAgentResult;
     use crate::agent_continuation::{AgentAttemptId, ToolBoundary};
     use crate::runtime_surface::RuntimeSubagentActivityIngress;
     use crate::runtime_surface::TaskRevision;
     use orca_core::approval_types::ActionKind;
     use orca_core::tool_types::ToolName;
+
+    fn run_sync_child_for_lease_test(
+        cwd: &Path,
+        registry: &TaskRegistry,
+        cancel: &CancelToken,
+        resume_from: Option<&str>,
+        executor: ChildAgentExecutor<io::Sink>,
+    ) -> RuntimeSubagentCallOutput {
+        let tool_request = ToolRequest {
+            id: "sync-lease".into(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({
+                    "description": "Inspect", "prompt": "Inspect", "mode": "sync",
+                    "resume_from": resume_from,
+                })
+                .to_string(),
+            ),
+        };
+        let request = crate::subagent::create_subagent_request(&tool_request);
+        let config = crate::runtime_tool_call::tests::test_config();
+        let invocation = RuntimeSubagentInvocation::snapshot(
+            tool_request,
+            request,
+            &config,
+            cwd,
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+            &McpRegistry::default(),
+            &HookRunner::default(),
+            None,
+            1,
+            executor,
+            None,
+            None,
+            registry,
+            None,
+            None,
+            "sync-lease".into(),
+            1,
+        );
+        RuntimeToolCallRuntime::for_normal_execution()
+            .execute_subagent(invocation, cancel, |_| Ok(()))
+            .output
+    }
+
+    #[test]
+    fn a_synchronous_child_does_not_start_on_an_expired_lease() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut registry = TaskRegistry::new("sync-expired-lease".into());
+        registry.continuation_lease_duration_ms = Some(0);
+        let output = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &CancelToken::new(),
+            None,
+            |_, _, runtime, _| {
+                std::fs::write(runtime.cwd.join("child-started"), [])?;
+                Err(io::Error::other("child started on an expired lease"))
+            },
+        );
+
+        assert!(!cwd.path().join("child-started").exists());
+        assert_eq!(output.status, RunStatus::Failed);
+        assert!(
+            output
+                .result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("lease has expired")
+        );
+    }
+
+    #[test]
+    fn a_child_refused_before_start_can_be_resumed() {
+        use crate::child_agent_types::ChildAgentCheckpointObservation;
+        use orca_core::conversation::Conversation;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut registry = TaskRegistry::new("sync-resume-after-refusal".into());
+        let cancel = CancelToken::new();
+        let original = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &cancel,
+            None,
+            |_, _, runtime, _| {
+                let mut conversation = Conversation::new();
+                conversation.add_user("Inspect the workspace.".into());
+                conversation.add_assistant(Some("Inspection complete.".into()), None, vec![]);
+                runtime
+                    .checkpoint_observer
+                    .unwrap()
+                    .checkpoint(ChildAgentCheckpointObservation {
+                        conversation: &conversation,
+                        turn: 1,
+                        usage: Default::default(),
+                        last_tool_boundary: None,
+                    })
+                    .unwrap();
+                Ok(ChildAgentResult {
+                    status: RunStatus::Success,
+                    final_message: Some("Inspection complete.".into()),
+                    error: None,
+                    budget_usage: None,
+                })
+            },
+        );
+        assert_eq!(
+            original.status,
+            RunStatus::Success,
+            "{:?}",
+            original.event_error
+        );
+        let task = &registry.list()[0];
+        let source = registry.continuation_projection(&task.id).unwrap().unwrap();
+        let selector = source.continuation_id.as_str();
+        let checkpoint_id = source.checkpoint_id.unwrap();
+
+        registry.continuation_lease_duration_ms = Some(0);
+        let refused = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &cancel,
+            Some(selector),
+            |_, _, runtime, _| {
+                std::fs::write(runtime.cwd.join("child-started"), [])?;
+                Err(io::Error::other("child started on an expired lease"))
+            },
+        );
+        assert_eq!(refused.status, RunStatus::Failed);
+        assert!(refused.event_error.unwrap().contains("lease has expired"));
+        assert!(!cwd.path().join("child-started").exists());
+
+        registry.continuation_lease_duration_ms = None;
+        let resumed = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &cancel,
+            Some(selector),
+            |_, request, _, _| {
+                assert_eq!(request.continuation.as_ref().unwrap().checkpoint().turn, 1);
+                Ok(ChildAgentResult {
+                    status: RunStatus::Success,
+                    final_message: Some("Inspection resumed.".into()),
+                    error: None,
+                    budget_usage: None,
+                })
+            },
+        );
+        assert_eq!(
+            resumed.status,
+            RunStatus::Success,
+            "{:?}",
+            resumed.event_error
+        );
+        let projection = ChildAgentCoordinator::new(registry)
+            .unwrap()
+            .projection(selector)
+            .unwrap();
+        assert_eq!(projection.checkpoint_id, Some(checkpoint_id));
+    }
+
+    #[test]
+    fn a_synchronous_child_stops_when_it_loses_its_lease() {
+        use std::time::{Duration, Instant};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("sync-lost-lease".into());
+        let parent_cancel = CancelToken::new();
+        run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &parent_cancel,
+            None,
+            |_, _, runtime, _| {
+                let registry = runtime.task_registry.unwrap();
+                let task_id = runtime.child_task_id.unwrap();
+                let store = registry.continuation_store().unwrap();
+                let id = registry
+                    .continuation_projection(task_id)
+                    .unwrap()
+                    .unwrap()
+                    .continuation_id;
+                assert!(!runtime.cancel.is_cancelled());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let record = store.load_record(&id).unwrap().unwrap();
+                    match store.mutate_record(&id, record.revision, |record| {
+                        record.current_attempt.lease_expires_at_ms = Some(0);
+                        Ok(())
+                    }) {
+                        Ok(_) => break,
+                        Err(AgentContinuationError::RevisionConflict { .. }) => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "could not expire the child's lease"
+                            );
+                        }
+                        Err(error) => panic!("could not expire the child's lease: {error}"),
+                    }
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !runtime.cancel.is_cancelled() {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other(
+                            "child did not stop after losing its lease",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                std::fs::write(runtime.cwd.join("child-stopped"), [])?;
+                Ok(ChildAgentResult {
+                    status: RunStatus::Cancelled,
+                    final_message: None,
+                    error: None,
+                    budget_usage: None,
+                })
+            },
+        );
+
+        assert!(
+            cwd.path().join("child-stopped").exists(),
+            "child did not stop after losing its lease"
+        );
+        assert!(!parent_cancel.is_cancelled());
+    }
 
     #[derive(Debug, Default)]
     struct RecordingActivityIngress {
@@ -3325,11 +3946,11 @@ mod tests {
         let activity = threaded_sync_surface_activity(
             &task.id,
             &task.id,
-            AgentAttemptId::new(),
             "inspect identity",
             "batch-identity",
             1,
             Some(ingress.clone()),
+            false,
         )
         .expect("threaded activity");
         activity
