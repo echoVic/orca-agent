@@ -178,7 +178,7 @@ pub(crate) fn handle_slash_menu_key(
             {
                 Some(format!("{selected_cmd} "))
             } else if key.code == KeyCode::Tab {
-                Some(selected_cmd.clone())
+                Some(format!("{selected_cmd} "))
             } else {
                 None
             };
@@ -217,7 +217,7 @@ fn command_takes_arguments(
     command: &str,
     prompts: &[crate::surface_projection::McpPromptView],
 ) -> bool {
-    matches!(command, "/goal" | "/remember" | "/side" | "/rename")
+    matches!(command, "/remember" | "/rename")
         || command.starts_with("/workflow:")
         || command.strip_prefix('/').is_some_and(|word| {
             commands::find_mcp_prompt(prompts, word)
@@ -552,9 +552,34 @@ mod tests {
     }
 
     #[test]
+    fn bare_goal_runs_when_enter_is_pressed() {
+        let (state, _, actions) = choose_slash_completion("/goal", KeyCode::Enter);
+        assert!(state.slash_menu.is_none());
+        assert!(matches!(actions.try_recv(), Ok(UserAction::GoalShow)));
+    }
+
+    #[test]
+    fn bare_side_runs_when_enter_is_pressed() {
+        let (state, _, actions) = choose_slash_completion("/side", KeyCode::Enter);
+        assert!(state.slash_menu.is_none());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::StartSideConversation { prompt: None })
+        ));
+    }
+
+    #[test]
+    fn remember_prefills_when_it_needs_an_argument() {
+        let (state, draft, actions) = choose_slash_completion("/remember", KeyCode::Enter);
+        assert!(state.slash_menu.is_none());
+        assert_eq!(draft, "/remember ");
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
     fn slash_tab_completes_a_command_without_running_it() {
         let (state, draft, actions) = choose_slash_completion("/ne", KeyCode::Tab);
-        assert_eq!(draft, "/new");
+        assert_eq!(draft, "/new ");
         assert_eq!(state.status, crate::types::AppStatus::Idle);
         assert!(actions.try_recv().is_err());
     }
