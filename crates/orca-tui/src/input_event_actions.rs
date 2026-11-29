@@ -345,11 +345,13 @@ pub(crate) fn handle_scroll_lines(state: &mut AppState, lines: i32, now: Instant
             }
         }
         Some(_) => {}
-        None => scroll_conversation(state, lines, steps, upward, now),
+        None => scroll_conversation(state, lines, now),
     }
 }
 
-fn scroll_conversation(state: &mut AppState, lines: i32, steps: usize, upward: bool, now: Instant) {
+pub(crate) fn scroll_conversation(state: &mut AppState, lines: i32, now: Instant) {
+    let steps = ((lines.unsigned_abs() as usize) / 3).max(1);
+    let upward = lines < 0;
     if let Some(menu) = state.slash_menu.as_mut() {
         for _ in 0..steps {
             match menu.sub_menu.as_mut() {
@@ -442,9 +444,14 @@ pub(crate) fn handle_paste_event(
                 .as_mut()
                 .is_some_and(|dialog| dialog.insert_paste(pasted));
         }
-        Some(BlockingLayer::Help) => {}
-        Some(_) => return true,
-        None => {}
+        Some(
+            BlockingLayer::Config
+            | BlockingLayer::Mcp
+            | BlockingLayer::FullAccess
+            | BlockingLayer::Rewind
+            | BlockingLayer::Confirm,
+        ) => return true,
+        _ => {}
     }
     if state.transcript.search.open {
         state.transcript.search.insert_paste(pasted);
@@ -544,7 +551,8 @@ pub(crate) fn handle_mouse_event(
                     BlockingLayer::PlanApproval
                         | BlockingLayer::Approval
                         | BlockingLayer::SessionPicker
-                ) => {}
+                        | BlockingLayer::Recovery
+                ) || layer == BlockingLayer::Help && state.plan_approval_dialog.is_none() => {}
             _ => return MouseFlow::Handled,
         }
     }

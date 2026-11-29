@@ -88,24 +88,30 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
             }
             BatchedInputEvent::ScrollAt { lines, column, row } => {
                 let layer = self.state.blocking_layer();
-                let over_transcript = layer == Some(BlockingLayer::ImageViewer)
-                    || layer == Some(BlockingLayer::CommandSurface)
-                        && self
-                            .state
-                            .surface_geometry
-                            .as_ref()
-                            .is_some_and(|geometry| {
-                                !geometry
-                                    .area
-                                    .contains(ratatui::layout::Position::new(column, row))
-                            });
+                let over_transcript = matches!(
+                    layer,
+                    Some(
+                        BlockingLayer::ImageViewer
+                            | BlockingLayer::Setup
+                            | BlockingLayer::FullAccess
+                            | BlockingLayer::Approval
+                            | BlockingLayer::Recovery
+                            | BlockingLayer::Config
+                            | BlockingLayer::Mcp
+                            | BlockingLayer::Questionnaire
+                    )
+                ) || layer == Some(BlockingLayer::CommandSurface)
+                    && self
+                        .state
+                        .surface_geometry
+                        .as_ref()
+                        .is_some_and(|geometry| {
+                            !geometry
+                                .area
+                                .contains(ratatui::layout::Position::new(column, row))
+                        });
                 if over_transcript {
-                    let steps = ((lines.unsigned_abs() as usize) / 3).max(1);
-                    if lines < 0 {
-                        self.state.scroll_up(steps);
-                    } else {
-                        self.state.scroll_down(steps);
-                    }
+                    crate::input_event_actions::scroll_conversation(self.state, lines, now);
                 } else {
                     handle_scroll_lines(self.state, lines, now);
                 }

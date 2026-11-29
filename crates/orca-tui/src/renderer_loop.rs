@@ -136,6 +136,11 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
             {
                 frame.mark_dirty();
             }
+            if runtime
+                .replay_deferred_image_paste(state, config, action_tx, textarea, vim_state, theme)
+            {
+                frame.mark_dirty();
+            }
             if crate::idle_submit_actions::release_stale_turn_hold(now, state, action_tx) {
                 frame.mark_dirty();
             }
@@ -536,6 +541,7 @@ mod tests {
         fixture.queue_key(KeyCode::Esc, KeyModifiers::NONE);
         fixture.state.last_ctrl_c = Some(Instant::now());
         let actions = fixture.action_rx.clone();
+        let runtime_tx = fixture.runtime_tx.clone();
         let mut iteration = 0;
         fixture
             .run(
@@ -549,7 +555,13 @@ mod tests {
                             actions.is_empty(),
                             "the closing frame must restore the composer first"
                         );
-                    } else if !actions.is_empty() || iteration == 4 {
+                    } else if iteration == 3 {
+                        runtime_tx
+                            .send(TuiEvent::SessionCompleted {
+                                status: "success".into(),
+                            })
+                            .unwrap();
+                    } else if iteration == 4 {
                         input.send(cancel()).unwrap();
                     }
                 },

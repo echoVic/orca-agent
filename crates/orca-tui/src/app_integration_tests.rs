@@ -9412,11 +9412,13 @@ fn escaping_a_pending_mode_preview_abandons_it() {
 }
 
 #[test]
-fn every_blocking_layer_keeps_paste_mouse_and_wheel_from_the_composer_and_transcript() {
+fn rewind_keeps_direct_paste_mouse_and_wheel_from_the_composer_and_transcript() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
 
-    for (name, mut state) in crate::test_support::blocking_layer_states() {
+    for (name, mut state) in
+        crate::test_support::blocking_layer_states().filter(|(name, _)| *name == "rewind")
+    {
         let mut textarea = TextArea::default();
         textarea.insert_str("hello");
         state.viewport.input_area = Some(Rect::new(0, 15, 80, 3));
@@ -9448,15 +9450,8 @@ fn every_blocking_layer_keeps_paste_mouse_and_wheel_from_the_composer_and_transc
             );
         }
         crate::input_event_actions::handle_scroll_lines(&mut state, -3, Instant::now());
-        let expected_text = if name == "help" {
-            "hello pasted"
-        } else {
-            "hello"
-        };
-        assert_eq!(textarea_text(&textarea), expected_text, "{name}");
-        assert_eq!(textarea.cursor().1, expected_text.len(), "{name}");
-        // Plan approval owns the wheel so the plan can be reviewed before deciding.
-        let expected_scroll = if name == "plan approval" { 38 } else { 40 };
-        assert_eq!(state.viewport.scroll_offset, expected_scroll, "{name}");
+        assert_eq!(textarea_text(&textarea), "hello", "{name}");
+        assert_eq!(textarea.cursor().1, 5, "{name}");
+        assert_eq!(state.viewport.scroll_offset, 40, "{name}");
     }
 }

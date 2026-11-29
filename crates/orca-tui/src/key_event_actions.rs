@@ -2091,7 +2091,12 @@ where
         };
     }
 
-    if let Some(layer) = layer {
+    if let Some(layer) = layer.filter(|layer| {
+        !matches!(
+            layer,
+            BlockingLayer::Setup | BlockingLayer::SessionPicker | BlockingLayer::Recovery
+        )
+    }) {
         vim_state.cancel_pending_command();
         if layer == BlockingLayer::Approval && key.code == KeyCode::BackTab {
             if state.approval_mode != orca_core::approval_types::ApprovalMode::FullAuto {
@@ -2106,6 +2111,19 @@ where
             return Ok(KeyEventFlow::Continue);
         }
         if layer == BlockingLayer::Help {
+            if state.status == AppStatus::Idle
+                && state.plan_approval_dialog.is_none()
+                && key.code == KeyCode::Enter
+            {
+                return Ok(KeyEventFlow::Unhandled);
+            }
+            if state.plan_approval_dialog.is_none()
+                && resolve_shortcut(ShortcutContext::Global, key)
+                    == Some(ShortcutAction::Global(GlobalShortcut::OpenTranscriptSearch))
+            {
+                state.open_transcript_search();
+                return Ok(KeyEventFlow::Continue);
+            }
             if key.code == KeyCode::Esc {
                 state.show_shortcuts = false;
                 vim_state.cancel_pending_command();
@@ -2131,7 +2149,9 @@ where
             }
             return Ok(KeyEventFlow::Continue);
         }
-        return Ok(KeyEventFlow::Unhandled);
+        if layer != BlockingLayer::Approval {
+            return Ok(KeyEventFlow::Unhandled);
+        }
     }
 
     if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled {
@@ -2146,6 +2166,12 @@ where
 
     if let Some(ShortcutAction::Global(shortcut)) = resolve_shortcut(ShortcutContext::Global, key) {
         if composer_editor_shortcut_is_active(key, composer_has_text, vim_state) {
+            return Ok(KeyEventFlow::Unhandled);
+        }
+        if layer == Some(BlockingLayer::SessionPicker)
+            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char(_))
+        {
             return Ok(KeyEventFlow::Unhandled);
         }
         vim_state.cancel_pending_command();

@@ -82,17 +82,6 @@ impl RendererRuntimeEventOwner {
         theme: &Theme,
         presentation: &mut TerminalPresentation,
     ) {
-        if !matches!(
-            state.blocking_layer(),
-            Some(
-                crate::types::BlockingLayer::CommandSurface | crate::types::BlockingLayer::Confirm
-            )
-        ) && let Some((request_id, result)) = self.deferred_image_paste.take()
-        {
-            self.handle_clipboard_image_paste(
-                request_id, result, state, config, action_tx, textarea, vim_state, theme,
-            );
-        }
         if let TuiEvent::ClipboardImagePasteCompleted { request_id, result } = tui_event {
             if matches!(
                 state.blocking_layer(),
@@ -245,6 +234,28 @@ impl RendererRuntimeEventOwner {
         {
             self.mention_search.rediscover_catalog();
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replay_deferred_image_paste(
+        &mut self,
+        state: &mut AppState,
+        config: &mut RunConfig,
+        action_tx: &mpsc::Sender<UserAction>,
+        textarea: &mut TextArea,
+        vim_state: &mut VimState,
+        theme: &Theme,
+    ) -> bool {
+        if state.blocking_layer().is_some() {
+            return false;
+        }
+        let Some((request_id, result)) = self.deferred_image_paste.take() else {
+            return false;
+        };
+        self.handle_clipboard_image_paste(
+            request_id, result, state, config, action_tx, textarea, vim_state, theme,
+        );
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -442,17 +453,14 @@ pub(crate) mod tests {
         assert!(state.composer_images.is_empty());
 
         state.command_surface = None;
-        owner.handle(
-            TuiEvent::Error("resume composer".into()),
+        assert!(owner.replay_deferred_image_paste(
             &mut state,
             &mut config,
             &action_tx,
-            &pending,
             &mut textarea,
             &mut vim_state,
             &theme,
-            &mut terminal,
-        );
+        ));
 
         assert_eq!(
             crate::composer_textarea::textarea_text(&textarea),
