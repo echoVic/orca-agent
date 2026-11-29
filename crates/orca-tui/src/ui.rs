@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, HorizontalAlignment, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui_textarea::{DataCursor, TextArea};
 use std::ops::Range;
@@ -186,7 +186,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     }
     match state.panel_mode {
         PanelMode::Conversation => render_live_messages(frame, chunks[1], state, theme),
-        PanelMode::Workflows => render_workflows_panel(frame, chunks[1], state, theme),
         PanelMode::Agents => render_agents_panel(frame, chunks[1], state, theme),
     }
     if plan_height > 0 {
@@ -1516,187 +1515,6 @@ fn render_empty_tasks_notice(frame: &mut Frame, area: Rect, theme: &Theme, title
     );
 }
 
-fn render_workflows_panel(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
-    let selected_index = state.workflow_selected_index();
-    let task_rows = state.workflow_visible_tasks();
-
-    if task_rows.is_empty() {
-        render_empty_tasks_notice(frame, area, theme, "Tasks");
-        return;
-    }
-
-    let block = crate::chrome::panel_block(theme, "Tasks", theme.border);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    // One hint row + one header row + task rows. The selected workflow expands into
-    // phase and per-agent rows so the panel can act as a lightweight dashboard.
-    let hint_h: u16 = 1;
-    let header_h: u16 = 1;
-    let row_h: u16 = 2;
-    let mut constraints = vec![Constraint::Length(hint_h), Constraint::Length(header_h)];
-    constraints.extend(task_rows.iter().enumerate().map(|(index, row)| {
-        let task = row.task;
-        let detail_rows = if index == selected_index {
-            workflow_metadata_row_count(task)
-                + workflow_phase_detail_rows(task).len() as u16
-                + workflow_agent_row_count(task)
-        } else {
-            0
-        };
-        Constraint::Length(row_h.saturating_add(detail_rows))
-    }));
-    constraints.push(Constraint::Min(0));
-    let rows = Layout::vertical(constraints).split(inner);
-
-    let selected_task = state.selected_workflow_task();
-    frame.render_widget(
-        Paragraph::new(workflow_panel_action_hint(selected_task, theme)),
-        rows[0],
-    );
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(" Name", Style::default().fg(theme.muted)),
-        Span::styled("   Type", Style::default().fg(theme.muted)),
-        Span::styled("       Status", Style::default().fg(theme.muted)),
-        Span::styled("      Detail", Style::default().fg(theme.muted)),
-    ]));
-    frame.render_widget(header, rows[1]);
-
-    for (index, row) in task_rows.iter().enumerate() {
-        let task = row.task;
-        let row_area = rows[index + 2];
-        let selected = index == selected_index;
-        let marker = if selected { ">" } else { " " };
-        let tree_indent = "  ".repeat(row.depth);
-        let tree_marker = match (row.has_children, row.expanded) {
-            (true, true) => "v ",
-            (true, false) => "> ",
-            (false, _) => "  ",
-        };
-        let name = task.name.as_deref().unwrap_or(task.description.as_str());
-        let task_type = task_type_label(task);
-        let status = task_status_label(task.status);
-        let status_color = task_status_color(task.status, theme);
-        let detail = task_detail_label(task);
-        let name_style = if selected {
-            Style::default()
-                .fg(theme.border)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.text)
-        };
-
-        // Split the row into a label line, a gauge line, and optional agent rows.
-        let mut row_constraints = vec![Constraint::Length(1), Constraint::Length(1)];
-        let metadata_rows = if selected {
-            workflow_metadata_rows(task, theme)
-        } else {
-            Vec::new()
-        };
-        if selected {
-            row_constraints.extend(metadata_rows.iter().map(|_| Constraint::Length(1)));
-            row_constraints.extend(
-                workflow_phase_detail_rows(task)
-                    .iter()
-                    .map(|_| Constraint::Length(1)),
-            );
-            for _agent in &task.workflow_agents {
-                row_constraints.push(Constraint::Length(1));
-            }
-        }
-        let parts = Layout::vertical(row_constraints).split(row_area);
-
-        let label = Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("{marker} {tree_indent}{tree_marker}{name}"),
-                name_style,
-            ),
-            Span::styled("  ", Style::default()),
-            Span::styled(task_type, Style::default().fg(theme.muted)),
-            Span::styled("  ", Style::default()),
-            Span::styled(status.to_string(), Style::default().fg(status_color)),
-            Span::styled(format!("  {detail}"), Style::default().fg(theme.muted)),
-        ]));
-        frame.render_widget(label, parts[0]);
-
-        // Gauge ratio reflects lifecycle, not fabricated progress: terminal
-        // states fill the bar, queued/paused stay empty, and a running task
-        // shows a tick-driven activity pulse. The status word stays in the
-        // label so a moving bar can't be misread as a real percentage.
-        let ratio = workflow_gauge_ratio(task.status, state.tick);
-        let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(status_color).bg(theme.muted))
-            .ratio(ratio)
-            .label(Span::styled(
-                workflow_gauge_label(task.status),
-                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(gauge, parts[1]);
-
-        if selected {
-            let phase_rows = workflow_phase_detail_rows(task);
-            for (metadata_index, line) in metadata_rows.iter().enumerate() {
-                frame.render_widget(Paragraph::new(line.clone()), parts[metadata_index + 2]);
-            }
-            let detail_offset = metadata_rows.len() + 2;
-            for (phase_index, phase) in phase_rows.iter().enumerate() {
-                let line = Paragraph::new(workflow_phase_row_label(phase, theme));
-                frame.render_widget(line, parts[detail_offset + phase_index]);
-            }
-            let mut agent_row_index = detail_offset + phase_rows.len();
-            for agent in &task.workflow_agents {
-                let line = Paragraph::new(agent_row_label(agent, theme));
-                frame.render_widget(line, parts[agent_row_index]);
-                agent_row_index += 1;
-            }
-        }
-    }
-}
-
-fn workflow_panel_action_hint<'a>(
-    selected_task: Option<&BackgroundTaskSummary>,
-    theme: &Theme,
-) -> Line<'a> {
-    let mut spans = vec![Span::styled(
-        " ↑↓ select · ← collapse · → expand",
-        Style::default().fg(theme.muted),
-    )];
-    if selected_task.is_some_and(is_approval_actionable_task) {
-        spans.push(Span::styled(
-            " · Enter approve",
-            Style::default().fg(theme.muted),
-        ));
-    } else if selected_task.is_some_and(is_transcript_readable_task) {
-        spans.push(Span::styled(
-            " · Enter transcript",
-            Style::default().fg(theme.muted),
-        ));
-    }
-    if selected_task.is_some_and(is_stoppable_task) {
-        spans.push(Span::styled(" · s stop", Style::default().fg(theme.muted)));
-    }
-    if selected_task.is_some_and(is_foregroundable_task) {
-        spans.push(Span::styled(
-            " · f foreground",
-            Style::default().fg(theme.muted),
-        ));
-    }
-    spans.push(Span::styled(
-        " · Esc close",
-        Style::default().fg(theme.muted),
-    ));
-    Line::from(spans)
-}
-
-fn is_approval_actionable_task(task: &BackgroundTaskSummary) -> bool {
-    task.status == TaskStatus::ApprovalRequired && task.pending_tool_call.is_some()
-}
-
-fn is_transcript_readable_task(task: &BackgroundTaskSummary) -> bool {
-    task.task_type == TaskType::Subagent && task.publication_revision.is_some()
-}
-
 fn is_stoppable_task(task: &BackgroundTaskSummary) -> bool {
     !matches!(
         task.status,
@@ -1706,12 +1524,6 @@ fn is_stoppable_task(task: &BackgroundTaskSummary) -> bool {
             | TaskStatus::Cancelled
             | TaskStatus::Stopped
     )
-}
-
-fn is_foregroundable_task(task: &BackgroundTaskSummary) -> bool {
-    task.task_type == TaskType::MainSession
-        && task.status == TaskStatus::Running
-        && task.is_backgrounded
 }
 
 fn render_agents_panel(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
@@ -2275,85 +2087,42 @@ fn workflow_phase_detail_rows(
 const TASK_DETAIL_MAX_LINES: usize = 3;
 const TASK_DETAIL_MAX_CHARS: usize = 120;
 
-fn workflow_metadata_row_count(task: &BackgroundTaskSummary) -> u16 {
-    u16::from(task.workflow_run_id.is_some())
-        + u16::from(task.workflow_script_path.is_some())
-        + u16::from(task.workflow_launch_input.is_some())
-        + u16::from(task.workflow_failure_count > 0)
-        + u16::from(task.workflow_final_summary.is_some())
-        + task
-            .result
-            .as_deref()
-            .map(task_detail_line_count)
-            .unwrap_or_default() as u16
-        + visible_task_error(task)
-            .map(task_detail_line_count)
-            .unwrap_or_default() as u16
-}
-
-fn workflow_agent_row_count(task: &BackgroundTaskSummary) -> u16 {
-    task.workflow_agents.len().min(u16::MAX as usize) as u16
-}
-
-fn workflow_metadata_rows<'a>(task: &BackgroundTaskSummary, theme: &Theme) -> Vec<Line<'a>> {
-    let mut rows = Vec::new();
-    if let Some(run_id) = &task.workflow_run_id {
-        rows.push(Line::from(vec![
-            Span::styled("    run ", Style::default().fg(theme.muted)),
-            Span::styled(run_id.clone(), Style::default().fg(theme.text)),
-        ]));
+pub(crate) fn workflow_surface_detail(task: &BackgroundTaskSummary) -> Vec<Line<'static>> {
+    let mut rows = vec![Line::from(task_detail_label(task))];
+    for (label, value) in [
+        ("run", task.workflow_run_id.clone()),
+        ("script", task.workflow_script_path.clone()),
+        (
+            "launch",
+            task.workflow_launch_input
+                .as_ref()
+                .map(workflow_launch_input_label),
+        ),
+        (
+            "failures",
+            (task.workflow_failure_count > 0).then(|| task.workflow_failure_count.to_string()),
+        ),
+        ("final", task.workflow_final_summary.clone()),
+    ] {
+        if let Some(value) = value {
+            rows.push(Line::from(format!("{label} {value}")));
+        }
     }
-    if let Some(script_path) = &task.workflow_script_path {
-        rows.push(Line::from(vec![
-            Span::styled("    script ", Style::default().fg(theme.muted)),
-            Span::styled(script_path.clone(), Style::default().fg(theme.text)),
-        ]));
+    for (label, text) in [
+        ("result", task.result.as_deref()),
+        ("error", visible_task_error(task)),
+    ] {
+        if let Some(text) = text {
+            rows.extend(task_detail_text_rows(label, text));
+        }
     }
-    if let Some(launch_input) = &task.workflow_launch_input {
-        rows.push(Line::from(vec![
-            Span::styled("    launch ", Style::default().fg(theme.muted)),
-            Span::styled(
-                workflow_launch_input_label(launch_input),
-                Style::default().fg(theme.text),
-            ),
-        ]));
-    }
-    if task.workflow_failure_count > 0 {
-        rows.push(Line::from(vec![
-            Span::styled("    failures ", Style::default().fg(theme.muted)),
-            Span::styled(
-                task.workflow_failure_count.to_string(),
-                Style::default().fg(theme.error),
-            ),
-        ]));
-    }
-    if let Some(summary) = &task.workflow_final_summary {
-        rows.push(Line::from(vec![
-            Span::styled("    final ", Style::default().fg(theme.muted)),
-            Span::styled(summary.clone(), Style::default().fg(theme.text)),
-        ]));
-    }
-    if let Some(result) = &task.result {
-        rows.extend(task_detail_text_rows(
-            "result",
-            result,
-            Style::default().fg(theme.success),
-            Style::default().fg(theme.text),
-        ));
-    }
-    if let Some(error) = visible_task_error(task) {
-        rows.extend(task_detail_text_rows(
-            "error",
-            error,
-            Style::default().fg(theme.error),
-            Style::default().fg(theme.error),
-        ));
-    }
+    rows.extend(
+        workflow_phase_detail_rows(task)
+            .into_iter()
+            .map(workflow_phase_row_label),
+    );
+    rows.extend(task.workflow_agents.iter().map(agent_row_label));
     rows
-}
-
-fn task_detail_line_count(text: &str) -> usize {
-    text.lines().count().max(1).min(TASK_DETAIL_MAX_LINES)
 }
 
 fn visible_task_error(task: &BackgroundTaskSummary) -> Option<&str> {
@@ -2362,40 +2131,21 @@ fn visible_task_error(task: &BackgroundTaskSummary) -> Option<&str> {
         .filter(|_| task.task_type != TaskType::Subagent || task.status != TaskStatus::Cancelled)
 }
 
-fn task_detail_text_rows<'a>(
-    label: &str,
-    text: &str,
-    label_style: Style,
-    text_style: Style,
-) -> Vec<Line<'a>> {
-    let mut lines = text.lines().collect::<Vec<_>>();
-    if lines.is_empty() {
-        lines.push("");
-    }
-    let truncated = lines.len() > TASK_DETAIL_MAX_LINES;
-    lines.truncate(TASK_DETAIL_MAX_LINES);
-
-    let prefix = format!("    {label} ");
-    let continuation_prefix = " ".repeat(prefix.chars().count());
-    let last_index = lines.len().saturating_sub(1);
-
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let prefix_text = if index == 0 {
-                prefix.clone()
-            } else {
-                continuation_prefix.clone()
-            };
-            let mut detail = clamp_label(line, TASK_DETAIL_MAX_CHARS);
-            if truncated && index == last_index && !detail.ends_with('…') {
+fn task_detail_text_rows(label: &str, text: &str) -> Vec<Line<'static>> {
+    let mut lines = text.lines().peekable();
+    let prefix = format!("{label} ");
+    let indent = " ".repeat(prefix.len());
+    (0..TASK_DETAIL_MAX_LINES)
+        .map_while(|index| {
+            let mut detail = clamp_label(lines.next()?, TASK_DETAIL_MAX_CHARS);
+            if index + 1 == TASK_DETAIL_MAX_LINES
+                && lines.peek().is_some()
+                && !detail.ends_with('…')
+            {
                 detail.push('…');
             }
-            Line::from(vec![
-                Span::styled(prefix_text, label_style),
-                Span::styled(detail, text_style),
-            ])
+            let lead = if index == 0 { &prefix } else { &indent };
+            Some(Line::from(format!("{lead}{detail}")))
         })
         .collect()
 }
@@ -2424,49 +2174,7 @@ fn workflow_launch_input_label(input: &orca_core::workflow_types::WorkflowInput)
     }
 }
 
-/// Truthful gauge fill for a workflow lifecycle state.
-///
-/// We don't have a completed-phase count in the task model, so we never
-/// invent a percentage. Terminal states fill the bar; queued/paused are
-/// empty; running animates a bounded pulse from the UI tick.
-fn workflow_gauge_ratio(status: TaskStatus, tick: u64) -> f64 {
-    match status {
-        TaskStatus::Completed => 1.0,
-        TaskStatus::Failed | TaskStatus::Blocked | TaskStatus::Cancelled => 1.0,
-        TaskStatus::Queued
-        | TaskStatus::Paused
-        | TaskStatus::Stopped
-        | TaskStatus::ApprovalRequired => 0.0,
-        TaskStatus::Running | TaskStatus::Stopping => {
-            // Triangle wave in [0.15, 0.85] so the bar visibly breathes.
-            let period = 20u64;
-            let phase = (tick % period) as f64 / period as f64;
-            let tri = if phase < 0.5 {
-                phase * 2.0
-            } else {
-                2.0 - phase * 2.0
-            };
-            0.15 + tri * 0.7
-        }
-    }
-}
-
-fn workflow_gauge_label(status: TaskStatus) -> String {
-    match status {
-        TaskStatus::Completed => "done".to_string(),
-        TaskStatus::Blocked => "blocked".to_string(),
-        TaskStatus::Failed => "failed".to_string(),
-        TaskStatus::ApprovalRequired => "approval required".to_string(),
-        TaskStatus::Cancelled => "cancelled".to_string(),
-        TaskStatus::Queued => "queued".to_string(),
-        TaskStatus::Paused => "paused".to_string(),
-        TaskStatus::Stopped => "stopped".to_string(),
-        TaskStatus::Running => "running…".to_string(),
-        TaskStatus::Stopping => "stopping…".to_string(),
-    }
-}
-
-fn task_type_label(task: &BackgroundTaskSummary) -> &'static str {
+pub(crate) fn task_type_label(task: &BackgroundTaskSummary) -> &'static str {
     match task.task_type {
         TaskType::MainSession => "session",
         TaskType::Workflow => "workflow",
@@ -2476,7 +2184,7 @@ fn task_type_label(task: &BackgroundTaskSummary) -> &'static str {
     }
 }
 
-fn task_detail_label(task: &BackgroundTaskSummary) -> String {
+pub(crate) fn task_detail_label(task: &BackgroundTaskSummary) -> String {
     let detail = match task.task_type {
         TaskType::Workflow => workflow_progress_label(task),
         TaskType::Subagent => subagent_progress_label(task),
@@ -2543,9 +2251,8 @@ fn workflow_progress_label(task: &BackgroundTaskSummary) -> String {
     parts.join(", ")
 }
 
-fn agent_row_label<'a>(agent: &WorkflowAgentTaskSummary, theme: &Theme) -> Line<'a> {
+fn agent_row_label(agent: &WorkflowAgentTaskSummary) -> Line<'static> {
     let status = workflow_agent_status_label(agent.status);
-    let status_color = workflow_agent_status_color(agent.status, theme);
     let attempt = format!("attempt {}/{}", agent.attempt, agent.max_attempts);
     let retry = if agent.previous_errors.is_empty() {
         "retry errors 0".to_string()
@@ -2576,26 +2283,16 @@ fn agent_row_label<'a>(agent: &WorkflowAgentTaskSummary, theme: &Theme) -> Line<
         .or_else(|| agent.previous_errors.last().map(String::as_str));
     let detail = error.map(|error| format!("  {error}")).unwrap_or_default();
 
-    Line::from(vec![
-        Span::styled("    ", Style::default()),
-        Span::styled(agent.call_path.clone(), Style::default().fg(theme.text)),
-        Span::styled("  ", Style::default()),
-        Span::styled(status, Style::default().fg(status_color)),
-        Span::styled(team, Style::default().fg(theme.muted)),
-        Span::styled(format!("  {attempt}"), Style::default().fg(theme.muted)),
-        Span::styled(format!("  {retry}"), Style::default().fg(theme.muted)),
-        Span::styled(elapsed, Style::default().fg(theme.muted)),
-        Span::styled(usage, Style::default().fg(theme.muted)),
-        Span::styled(detail, Style::default().fg(theme.error)),
-    ])
+    Line::from(format!(
+        "{}  {status}{team}  {attempt}  {retry}{elapsed}{usage}{detail}",
+        agent.call_path
+    ))
 }
 
-fn workflow_phase_row_label<'a>(
+fn workflow_phase_row_label(
     phase: &orca_core::task_types::WorkflowPhaseTaskSummary,
-    theme: &Theme,
-) -> Line<'a> {
-    let status = task_status_from_workflow_status(phase.status);
-    let status_color = task_status_color(status, theme);
+) -> Line<'static> {
+    let status = workflow_run_status_label(phase.status);
     let fallback = phase
         .fallback
         .as_deref()
@@ -2606,22 +2303,10 @@ fn workflow_phase_row_label<'a>(
         .as_deref()
         .map(|error| format!("  {error}"))
         .unwrap_or_default();
-
-    Line::from(vec![
-        Span::styled("    phase ", Style::default().fg(theme.muted)),
-        Span::styled(phase.name.clone(), Style::default().fg(theme.text)),
-        Span::styled("  ", Style::default()),
-        Span::styled(
-            workflow_run_status_label(phase.status),
-            Style::default().fg(status_color),
-        ),
-        Span::styled(
-            format!("  agents {}", phase.agent_count),
-            Style::default().fg(theme.muted),
-        ),
-        Span::styled(fallback, Style::default().fg(theme.muted)),
-        Span::styled(error, Style::default().fg(theme.error)),
-    ])
+    Line::from(format!(
+        "phase {}  {status}  agents {}{fallback}{error}",
+        phase.name, phase.agent_count
+    ))
 }
 
 fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
@@ -2635,19 +2320,6 @@ fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
         WorkflowRunStatus::Completed => "completed",
         WorkflowRunStatus::Failed => "failed",
         WorkflowRunStatus::Cancelled => "cancelled",
-    }
-}
-
-fn task_status_from_workflow_status(status: WorkflowRunStatus) -> TaskStatus {
-    match status {
-        WorkflowRunStatus::Queued => TaskStatus::Queued,
-        WorkflowRunStatus::Running | WorkflowRunStatus::AsyncLaunched => TaskStatus::Running,
-        WorkflowRunStatus::Paused => TaskStatus::Paused,
-        WorkflowRunStatus::Stopping => TaskStatus::Stopping,
-        WorkflowRunStatus::Stopped => TaskStatus::Stopped,
-        WorkflowRunStatus::Completed => TaskStatus::Completed,
-        WorkflowRunStatus::Failed => TaskStatus::Failed,
-        WorkflowRunStatus::Cancelled => TaskStatus::Cancelled,
     }
 }
 
@@ -3952,7 +3624,7 @@ fn spinner_frame(tick: u64) -> &'static str {
     SPINNER_FRAMES[((tick / 2) as usize) % SPINNER_FRAMES.len()]
 }
 
-fn task_status_label(status: TaskStatus) -> &'static str {
+pub(crate) fn task_status_label(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Queued => "queued",
         TaskStatus::Running => "running",
@@ -7672,7 +7344,6 @@ mod tests {
             (AppStatus::WaitingUserInput, PanelMode::Conversation, false),
             (AppStatus::WaitingApproval, PanelMode::Conversation, false),
             (AppStatus::Compacting, PanelMode::Conversation, false),
-            (AppStatus::Idle, PanelMode::Workflows, false),
             (AppStatus::Idle, PanelMode::Agents, false),
         ] {
             state.status = status;
@@ -13259,18 +12930,18 @@ mod tests {
         let failed = kept(TaskStatus::Failed);
         let cancelled = kept(TaskStatus::Cancelled);
         assert!(
-            workflow_metadata_rows(&failed, &theme)
+            workflow_surface_detail(&failed)
                 .iter()
                 .any(|row| row.to_string().contains("error agent cancelled"))
         );
         assert!(
-            !workflow_metadata_rows(&cancelled, &theme)
+            !workflow_surface_detail(&cancelled)
                 .iter()
                 .any(|row| row.to_string().contains("agent cancelled"))
         );
         assert_eq!(
-            workflow_metadata_row_count(&failed),
-            workflow_metadata_row_count(&cancelled) + 1
+            workflow_surface_detail(&failed).len(),
+            workflow_surface_detail(&cancelled).len() + 1
         );
         assert!(ended_panel.contains("1 task · 0 active"));
         assert!(ended_panel.contains("kept agent · cancelled"));
@@ -13516,7 +13187,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_async_subagent_tasks() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-subagent".to_string(),
             parent_task_id: None,
@@ -13599,7 +13270,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_selected_workflow_agent_rows() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-workflow".to_string(),
             parent_task_id: None,
@@ -14230,7 +13901,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_selected_task_error_detail() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -14290,7 +13961,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_selected_task_multiline_error_detail() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -14351,7 +14022,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_metadata_row_count_counts_bounded_task_detail_rows() {
+    fn workflow_metadata_bounds_task_detail_rows() {
         let task = BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -14395,13 +14066,16 @@ mod tests {
             publication_revision: None,
         };
 
-        assert_eq!(workflow_metadata_row_count(&task), 3);
+        assert_eq!(
+            task_detail_text_rows("result", task.result.as_deref().unwrap()).len(),
+            3
+        );
     }
 
     #[test]
     fn workflows_panel_renders_selected_task_result_detail() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -14461,7 +14135,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_expanded_child_tasks_with_tree_indentation() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         let mut parent = workflow_task_for_agent_dashboard(
             "parent",
             "parent-agent",
@@ -14482,7 +14156,7 @@ mod tests {
 
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let textarea = TextArea::default();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 14))
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
             .expect("test backend");
 
         terminal
@@ -14490,24 +14164,35 @@ mod tests {
             .expect("draw collapsed tree");
         let collapsed = format!("{:?}", terminal.backend().buffer());
         assert!(collapsed.contains("Parent task"));
-        assert!(!collapsed.contains("Child task"));
+        let view = crate::surfaces::view(&state, state.command_surface.as_ref().unwrap(), 120);
+        assert!(
+            !view
+                .items
+                .iter()
+                .any(|item| item.title.contains("Child task"))
+        );
 
-        assert!(matches!(
-            state.handle_workflow_tree_key(crossterm::event::KeyCode::Right),
-            crate::workflow_panel::TaskTreeKeyResult::Handled
-        ));
+        let tx = state.event_tx.clone();
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::CONTROL,
+            ),
+            &tx,
+        );
         terminal
             .draw(|frame| render(frame, &mut state, &textarea, &theme))
             .expect("draw expanded tree");
         let expanded = format!("{:?}", terminal.backend().buffer());
-        assert!(expanded.contains("v Parent task"));
-        assert!(expanded.contains("  Child task"));
+        assert!(expanded.contains("▾ Parent task"));
+        assert!(expanded.contains("Child task"));
     }
 
     #[test]
     fn workflows_panel_renders_contextual_action_hints_for_selected_task() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -14560,9 +14245,9 @@ mod tests {
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("↑↓ select"));
-        assert!(rendered.contains("s stop"));
-        assert!(rendered.contains("Esc close"));
+        assert!(rendered.contains("Tab to switch tabs"));
+        assert!(rendered.contains("Ctrl+S to stop the run"));
+        assert!(rendered.contains("Esc to close"));
 
         let mut completed_task = state.workflow_tasks()[0].clone();
         completed_task.status = TaskStatus::Completed;
@@ -14572,39 +14257,32 @@ mod tests {
             .expect("draw terminal task");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("↑↓ select"));
-        assert!(!rendered.contains("s stop"));
-        assert!(rendered.contains("Esc close"));
+        assert!(rendered.contains("Tab to switch tabs"));
+        assert!(!rendered.contains("Ctrl+S to stop the run"));
+        assert!(rendered.contains("Esc to close"));
     }
 
     #[test]
-    fn workflows_panel_shows_transcript_hint_only_for_a_revisioned_child() {
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+    fn workflows_surface_shows_transcript_hint_only_for_a_revisioned_child() {
+        let mut state = test_state();
         let mut child = workflow_task_for_agent_dashboard(
             "child",
             "child-agent",
             orca_core::workflow_types::WorkflowAgentStatus::Running,
         );
         child.task_type = TaskType::Subagent;
-
-        assert!(
-            !workflow_panel_action_hint(Some(&child), &theme)
-                .to_string()
-                .contains("Enter transcript")
-        );
-
+        state.replace_workflow_tasks_for_test(vec![child.clone()]);
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        assert!(!frame_string(&mut state, 120, 34).contains("Ctrl+R to read the transcript"));
         child.publication_revision = Some(7);
-        assert!(
-            workflow_panel_action_hint(Some(&child), &theme)
-                .to_string()
-                .contains("Enter transcript")
-        );
+        state.replace_workflow_tasks_for_test(vec![child]);
+        assert!(frame_string(&mut state, 120, 34).contains("Ctrl+R to read the transcript"));
     }
 
     #[test]
     fn workflows_panel_renders_foreground_action_hint_for_backgrounded_main_session() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -14657,13 +14335,13 @@ mod tests {
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("f foreground"));
+        assert!(rendered.contains("Ctrl+F to bring the run to the foreground"));
     }
 
     #[test]
     fn workflows_panel_renders_approval_action_hint_for_selected_background_approval() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-approval".to_string(),
             parent_task_id: None,
@@ -14722,8 +14400,8 @@ mod tests {
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("Enter approve"));
-        assert!(rendered.contains("s stop"));
+        assert!(rendered.contains("Ctrl+A to review approval"));
+        assert!(rendered.contains("Ctrl+S to stop the run"));
     }
 
     fn dock_agent(id: &str, status: TaskStatus) -> BackgroundTaskSummary {
@@ -16941,6 +16619,10 @@ mod tests {
             ("surfaces/sessions.rs", include_str!("surfaces/sessions.rs")),
             ("surfaces/skills.rs", include_str!("surfaces/skills.rs")),
             ("surfaces/rewind.rs", include_str!("surfaces/rewind.rs")),
+            (
+                "surfaces/goals_workflows.rs",
+                include_str!("surfaces/goals_workflows.rs"),
+            ),
             (
                 "surfaces/usage_status.rs",
                 include_str!("surfaces/usage_status.rs"),

@@ -372,15 +372,6 @@ pub(crate) fn scroll_conversation(state: &mut AppState, lines: i32, now: Instant
         return;
     }
     match state.panel_mode {
-        PanelMode::Workflows => {
-            for _ in 0..steps {
-                if upward {
-                    state.select_previous_workflow_task();
-                } else {
-                    state.select_next_workflow_task();
-                }
-            }
-        }
         PanelMode::Agents => {
             for _ in 0..steps {
                 if upward {
@@ -2001,8 +1992,8 @@ mod tests {
         let mut state = state_with_transcript();
         let now = Instant::now();
 
-        // Workflows panel: wheel moves the task selection.
-        state.panel_mode = crate::types::PanelMode::Workflows;
+        // The Workflows surface owns the wheel while it is open.
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![
             test_workflow_task("a"),
             test_workflow_task("b"),
@@ -2010,9 +2001,11 @@ mod tests {
         ]);
         state.select_workflow_index_for_test(0);
         handle_scroll_lines(&mut state, 3, now);
-        assert_eq!(state.workflow_selected_index(), 1);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
         handle_scroll_lines(&mut state, -3, now);
-        assert_eq!(state.workflow_selected_index(), 0);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+
+        state.clear_command_surface();
 
         // Agents panel: wheel moves the stable agent selection.
         let mut first_agent = test_workflow_task("agent-a");

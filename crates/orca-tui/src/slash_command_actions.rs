@@ -314,9 +314,13 @@ fn dispatch_slash_command(
                 "unsupported plan command. Use /plan or /plan off.".to_string(),
             )),
         },
+        SlashCommand::Goal(GoalSlashCommand::Show) => {
+            use crate::surfaces::goals_workflows::{GOAL, open};
+            open(state, config, &cwd, GOAL);
+        }
         SlashCommand::Goal(goal_command) => {
             let action = match goal_command {
-                GoalSlashCommand::Show => UserAction::GoalShow,
+                GoalSlashCommand::Show => unreachable!("bare /goal opens the surface"),
                 GoalSlashCommand::Set(objective) => {
                     UserAction::GoalSet(goal_draft.unwrap_or_else(|| GoalDraft {
                         objective,
@@ -369,7 +373,8 @@ fn dispatch_slash_command(
             );
         }
         SlashCommand::WorkflowList => {
-            state.show_workflows();
+            use crate::surfaces::goals_workflows::{WORKFLOWS, open};
+            open(state, config, &cwd, WORKFLOWS);
         }
         SlashCommand::SkillList => crate::surfaces::skills::open(state, config),
         SlashCommand::WorkflowRun { name, args } => {
@@ -447,11 +452,8 @@ fn dispatch_slash_command(
         }
         SlashCommand::Status => crate::surfaces::usage_status::open(state, config, 1),
         SlashCommand::Scripts => {
-            // Asked for on purpose, like `/status`: show all of it.
-            state.push_message(ChatMessage::System {
-                text: crate::script_prompt::format_scripts(config),
-                expanded: true,
-            });
+            use crate::surfaces::goals_workflows::{SCRIPTS, open};
+            open(state, config, &cwd, SCRIPTS);
         }
         SlashCommand::Copy(argument) => {
             let position = match argument.as_deref() {

@@ -81,6 +81,7 @@ impl CommandSurface {
 }
 
 pub(crate) enum SurfaceData {
+    GoalsWorkflows(crate::surfaces::goals_workflows::GoalsWorkflowsState),
     Rewind(crate::surfaces::rewind::RewindSurfaceState),
     UsageStatus(crate::surfaces::usage_status::UsageStatusState),
     Skills(crate::surfaces::skills::SkillsSurfaceState),

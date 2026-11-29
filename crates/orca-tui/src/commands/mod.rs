@@ -439,7 +439,7 @@ fn builtin_command_names() -> std::collections::BTreeSet<&'static str> {
     names
 }
 
-fn discover_saved_workflows(cwd: &Path) -> Vec<(String, &'static str)> {
+pub(crate) fn discover_saved_workflows(cwd: &Path) -> Vec<(String, &'static str)> {
     let mut workflows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for ancestor in cwd.ancestors() {

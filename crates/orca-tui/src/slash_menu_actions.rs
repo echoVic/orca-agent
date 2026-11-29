@@ -381,10 +381,19 @@ mod tests {
     }
 
     #[test]
-    fn bare_goal_runs_when_enter_is_pressed() {
+    fn goal_workflows_surface_opens_from_the_command_list() {
         let (state, _, actions) = choose_slash_completion("/goal", KeyCode::Enter);
         assert!(state.slash_menu.is_none());
-        assert!(matches!(actions.try_recv(), Ok(UserAction::GoalShow)));
+        let surface = state
+            .command_surface
+            .as_ref()
+            .expect("Goals & workflows surface");
+        assert_eq!(
+            surface.kind,
+            crate::command_surface::SurfaceKind::GoalsWorkflows
+        );
+        assert_eq!(surface.tab, 0);
+        assert!(actions.try_recv().is_err());
     }
 
     #[test]

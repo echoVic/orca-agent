@@ -1,3 +1,4 @@
+pub(crate) mod goals_workflows;
 pub(crate) mod mcp;
 pub(crate) mod model_mode;
 pub(crate) mod rewind;
@@ -23,6 +24,7 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
         SurfaceKind::Skills => skills::SHORTCUTS,
         SurfaceKind::Mcp => mcp::SHORTCUTS,
         SurfaceKind::Sessions => sessions::SHORTCUTS,
+        SurfaceKind::GoalsWorkflows => goals_workflows::SHORTCUTS,
         SurfaceKind::Rewind => rewind::SHORTCUTS,
         _ => &[],
     }
@@ -35,6 +37,7 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
         SurfaceData::Skills(data) => skills::view(surface, data),
         SurfaceData::Mcp(data) => mcp::view(state, surface, data),
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
+        SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
         SurfaceData::Rewind(data) => rewind::view(surface, data),
         SurfaceData::Pending => SurfaceView {
             title: surface.kind.title().into(),
@@ -54,7 +57,12 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
     let fixture = matches!(surface.data, SurfaceData::Fixture(_));
     #[cfg(not(test))]
     let fixture = false;
-    if !fixture && !matches!(surface.kind, SurfaceKind::Mcp | SurfaceKind::Sessions) {
+    if !fixture
+        && !matches!(
+            surface.kind,
+            SurfaceKind::Mcp | SurfaceKind::Sessions | SurfaceKind::GoalsWorkflows
+        )
+    {
         view.hints.extend(
             shortcuts(surface.kind)
                 .iter()
@@ -97,6 +105,7 @@ pub(crate) fn on_command(
         SurfaceData::Skills(data) => skills::on_command(surface, data, command),
         SurfaceData::Mcp(_) => mcp::on_command(state, surface, command),
         SurfaceData::Sessions(_) => sessions::on_command(state, surface, command),
+        SurfaceData::GoalsWorkflows(_) => goals_workflows::on_command(state, surface, command),
         SurfaceData::Rewind(_) => rewind::on_command(state, surface, command),
         SurfaceData::Pending => SurfaceOutcome::Stay,
         #[cfg(test)]

@@ -272,9 +272,10 @@ mod tests {
     #[test]
     fn focused_child_esc_closes_workspace_and_settings_layers() {
         use crate::types::{FullAccessConfirmation, PlanApprovalDialog, RewindState};
-        dismiss_child_layer(AppState::show_workflows, |state| {
-            state.panel_mode == PanelMode::Conversation
-        });
+        dismiss_child_layer(
+            crate::surfaces::goals_workflows::open_workflows_for_test,
+            |state| state.command_surface.is_none(),
+        );
         dismiss_child_layer(
             |state| {
                 state.full_access_confirmation = Some(FullAccessConfirmation {
@@ -788,42 +789,19 @@ mod tests {
     }
 
     #[test]
-    fn esc_closes_workflows_in_one_press_when_the_dock_is_toggled_but_covered() {
-        // Reproduces the review finding: `/workflows` covers the dock
-        // without clearing `tasks_dock_expanded` (activity_lines only
-        // renders the dock under Conversation/Agents), so the flag alone
-        // used to make the first Esc collapse an invisible dock and swallow
-        // the keypress, leaving the Workflows panel open until a second
-        // Esc. `tasks_dock_visible()` must resolve this in one press.
+    fn esc_closes_workflows_before_the_dock() {
         let (action_tx, action_rx) = mpsc::unbounded();
         let mut state = state_with_search_matches();
         state.close_transcript_search();
         state.toggle_tasks_dock();
-        state.show_workflows();
-        assert!(
-            state.tasks_dock_expanded,
-            "the flag stays on; only visibility changes"
-        );
-        let config = test_run_config();
-        let mut vim = crate::vim::VimState::new(false);
-
-        let flow = handle_key_event_preflight(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        crate::command_surface_actions::handle_command_surface_key(
             &mut state,
-            &config,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &action_tx,
-            &mut vim,
-            false,
-            || Ok(()),
-        )
-        .unwrap();
-
-        assert!(matches!(flow, KeyEventFlow::Continue));
-        assert_eq!(
-            state.panel_mode,
-            PanelMode::Conversation,
-            "one Esc closes the Workflows panel; the covered dock must not swallow it"
         );
+        assert!(state.command_surface.is_none());
+        assert!(state.tasks_dock_expanded);
         assert!(action_rx.try_recv().is_err());
     }
 
@@ -1852,9 +1830,7 @@ fn dismiss_conversation_layer(state: &mut AppState) -> bool {
         state.clear_task_transcript();
     } else if state.tasks_dock_visible() {
         state.collapse_tasks_dock();
-    } else if panel_can_close
-        && matches!(state.panel_mode, PanelMode::Workflows | PanelMode::Agents)
-    {
+    } else if panel_can_close && state.panel_mode == PanelMode::Agents {
         state.show_conversation();
     } else {
         return false;

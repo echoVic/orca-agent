@@ -70,7 +70,6 @@ use crate::workflow_notifications::{
     is_workflow_notification_turn_boundary, queue_workflow_terminal_notification,
     remove_pending_workflow_notification_by_id, submit_pending_workflow_notification,
 };
-use crate::workflow_panel_actions::handle_workflows_panel_key;
 use orca_core::config::{
     ModelRuntimeConfig, OutputFormat, ProviderKind, ThemeName, ToolConfig, VimInsertEscapeSequence,
     WorkflowConfig,
@@ -2076,158 +2075,157 @@ fn routed_rotation_replays_hidden_parent_interaction_after_side_return() {
 }
 
 #[test]
-fn workflows_panel_keys_move_selected_task() {
-    let (mut state, _rx) = test_state();
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![
-        workflow_task("task-1", "audit"),
-        workflow_task("task-2", "repair"),
-    ]);
-
-    let action_tx = state.event_tx.clone();
-
-    assert!(handle_workflows_panel_key(
-        KeyCode::Down,
-        &mut state,
-        &action_tx
-    ));
-    assert_eq!(state.workflow_selected_index(), 1);
-
-    assert!(handle_workflows_panel_key(
-        KeyCode::Up,
-        &mut state,
-        &action_tx
-    ));
-    assert_eq!(state.workflow_selected_index(), 0);
+fn goal_workflows_and_scripts_open_tabs_of_one_surface() {
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    for (command, tab) in [("/goal", 0), ("/workflows", 1), ("/scripts", 2)] {
+        handle_slash_command(command, &mut config, &shared, &mut state, &tx);
+        let surface = state
+            .command_surface
+            .as_ref()
+            .expect("Goals & workflows surface");
+        assert_eq!(
+            surface.kind,
+            crate::command_surface::SurfaceKind::GoalsWorkflows
+        );
+        assert_eq!(surface.tab, tab);
+    }
+    assert!(actions.try_recv().is_err());
 }
 
 #[test]
-fn workflows_panel_enter_opens_selected_background_approval() {
-    let (mut state, _rx) = test_state();
-    let mut task = workflow_task("task-approval", "approval");
-    task.task_type = orca_core::task_types::TaskType::MainSession;
-    task.status = orca_core::task_types::TaskStatus::ApprovalRequired;
-    task.is_backgrounded = true;
-    task.pending_tool_call = Some(orca_core::task_types::PendingToolCallSummary {
-        id: "mock-tool-1".to_string(),
-        name: "task_list".to_string(),
+fn saved_workflow_enter_prefills_its_command() {
+    let cwd = tempfile::tempdir().unwrap();
+    let workflows = cwd.path().join(".orca/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("audit.js"), "").unwrap();
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    handle_slash_command("/workflows", &mut config, &shared, &mut state, &tx);
+    let prefill = crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(prefill.as_deref(), Some("/workflow:audit "));
+    assert!(state.command_surface.is_none());
+    assert!(actions.try_recv().is_err());
+}
+
+#[test]
+fn every_workflow_panel_action_is_reachable_from_the_surface() {
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let cwd = tempfile::tempdir().unwrap();
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    let mut parent = workflow_task("run", "audit run");
+    parent.task_type = orca_core::task_types::TaskType::MainSession;
+    parent.status = orca_core::task_types::TaskStatus::Running;
+    parent.is_backgrounded = true;
+    let mut child = workflow_task("child", "audit step");
+    child.task_type = orca_core::task_types::TaskType::Subagent;
+    child.parent_task_id = Some("run".into());
+    child.publication_revision = Some(42);
+    state.replace_workflow_tasks_for_test(vec![parent.clone(), child.clone()]);
+    let open = |state: &mut AppState, config: &mut RunConfig| {
+        handle_slash_command("/workflows", config, &shared, state, &tx);
+        crate::command_surface_actions::paste_into_command_surface(state, "audit");
+    };
+    let press = |state: &mut AppState, code, modifiers| {
+        crate::command_surface_actions::handle_command_surface_key(
+            state,
+            KeyEvent::new(code, modifiers),
+            &tx,
+        );
+    };
+    let shortcut =
+        |state: &mut AppState, key| press(state, KeyCode::Char(key), KeyModifiers::CONTROL);
+    open(&mut state, &mut config);
+    assert!(state.command_surface.is_some());
+    shortcut(&mut state, 's');
+    assert!(matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "run"));
+    shortcut(&mut state, 'x');
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+    press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+    press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+    shortcut(&mut state, 'b');
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+    shortcut(&mut state, 'b');
+    let view = crate::surfaces::view(&state, state.command_surface.as_ref().unwrap(), 120);
+    assert!(
+        !view
+            .items
+            .iter()
+            .any(|item| item.title.contains("audit step"))
+    );
+    shortcut(&mut state, 'x');
+    shortcut(&mut state, 'r');
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::ReadTaskTranscript(TaskTranscriptRequest { task_id, expected_revision: 42 })) if task_id == "child")
+    );
+    assert!(state.task_transcript().is_some());
+    open(&mut state, &mut config);
+    shortcut(&mut state, 'f');
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::ForegroundTask { task_id }) if task_id == "run")
+    );
+    child.status = orca_core::task_types::TaskStatus::ApprovalRequired;
+    child.pending_tool_call = Some(orca_core::task_types::PendingToolCallSummary {
+        id: "awaiting".into(),
+        name: "task_list".into(),
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
-        arguments: "{}".to_string(),
+        arguments: "{}".into(),
     });
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Enter,
-        &mut state,
-        &action_tx
-    ));
-
-    let dialog = state.approval_dialog.as_ref().expect("approval dialog");
-    assert_eq!(dialog.background_task_id.as_deref(), Some("task-approval"));
-    assert_eq!(state.status, AppStatus::WaitingApproval);
-}
-
-#[test]
-fn workflows_panel_enter_requests_child_transcript_by_task_and_revision() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-child", "child agent");
-    task.task_type = orca_core::task_types::TaskType::Subagent;
-    task.publication_revision = Some(42);
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Enter,
-        &mut state,
-        &action_tx
-    ));
-
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(UserAction::ReadTaskTranscript(TaskTranscriptRequest {
-            task_id,
-            expected_revision: 42,
-        })) if task_id == "task-child"
-    ));
-}
-
-#[test]
-fn workflows_panel_enter_prioritizes_child_approval_over_transcript() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-child", "child agent");
-    task.task_type = orca_core::task_types::TaskType::Subagent;
-    task.publication_revision = Some(42);
-    task.status = orca_core::task_types::TaskStatus::ApprovalRequired;
-    task.pending_tool_call = Some(orca_core::task_types::PendingToolCallSummary {
-        id: "child-tool-1".to_string(),
-        name: "bash".to_string(),
-        action: orca_core::approval_types::ActionKind::Shell,
-        target: None,
-        arguments: "cargo test".to_string(),
-    });
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Enter,
-        &mut state,
-        &action_tx
-    ));
-
-    let dialog = state.approval_dialog.as_ref().expect("approval dialog");
-    assert_eq!(dialog.background_task_id.as_deref(), Some("task-child"));
-    assert_eq!(state.status, AppStatus::WaitingApproval);
-    assert!(
-        rx.try_recv().is_err(),
-        "approval must win over transcript read"
+    state.replace_workflow_tasks_for_test(vec![parent, child]);
+    open(&mut state, &mut config);
+    press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    shortcut(&mut state, 'r');
+    assert!(actions.try_recv().is_err());
+    shortcut(&mut state, 'a');
+    assert_eq!(
+        state
+            .approval_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.background_task_id.as_deref()),
+        Some("child")
     );
 }
 
 #[test]
-fn workflows_panel_s_key_handles_selected_running_task() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-running", "running");
-    task.status = orca_core::task_types::TaskStatus::Running;
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Char('s'),
-        &mut state,
-        &action_tx
-    ));
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(UserAction::StopTask { task_id }) if task_id == "task-running"
-    ));
-}
-
-#[test]
-fn workflows_panel_f_key_handles_selected_backgrounded_main_session() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-main", "backgrounded");
-    task.task_type = orca_core::task_types::TaskType::MainSession;
-    task.status = orca_core::task_types::TaskStatus::Running;
-    task.is_backgrounded = true;
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Char('f'),
-        &mut state,
-        &action_tx
-    ));
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(UserAction::ForegroundTask { task_id }) if task_id == "task-main"
-    ));
+fn golden_goals_surface() {
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let (mut state, _) = test_state();
+            state.replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+                session_id: "test".into(),
+                objective: "Add a parser regression test".into(),
+                status: orca_core::goal_types::ThreadGoalStatus::Active,
+                token_budget: None,
+                tokens_used: 0,
+                time_used_seconds: 0,
+                created_at: 0,
+                updated_at: 0,
+            }));
+            let mut config = test_config(HistoryMode::Record);
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let tx = state.event_tx.clone();
+            handle_slash_command("/goal", &mut config, &shared, &mut state, &tx);
+            crate::test_support::assert_golden(
+                &format!("surface-goals-{width}x{height}"),
+                &crate::test_support::frame_string(&mut state, width, height),
+            );
+        }
+    }
 }
 
 #[test]

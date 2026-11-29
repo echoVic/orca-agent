@@ -22,7 +22,6 @@ use crate::slash_menu_actions::handle_slash_menu_key;
 use crate::theme::Theme;
 use crate::types::AppState;
 use crate::vim::VimState;
-use crate::workflow_panel_actions::handle_workflows_panel_key;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_idle_key(
@@ -63,9 +62,7 @@ pub(crate) fn handle_idle_key(
         return;
     }
 
-    if handle_agent_workspace_key(key.code, state, action_tx)
-        || handle_workflows_panel_key(key.code, state, action_tx)
-    {
+    if handle_agent_workspace_key(key.code, state, action_tx) {
         vim_state.cancel_pending_command();
         return;
     }

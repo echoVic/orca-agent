@@ -87,6 +87,7 @@ impl WorkflowPanelState {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn selected(&self) -> usize {
         self.selected
     }
@@ -149,7 +150,7 @@ impl WorkflowPanelState {
         self.selected = selected.min(self.task_tree().rows.len().saturating_sub(1));
     }
 
-    fn select_task_id(&mut self, task_id: &str) {
+    pub(crate) fn select_task_id(&mut self, task_id: &str) {
         if let Some(index) = self
             .task_tree()
             .rows
@@ -334,11 +335,6 @@ fn valid_parent_index(
 }
 
 impl AppState {
-    pub fn show_workflows(&mut self) {
-        self.panel_mode = PanelMode::Workflows;
-        self.workflow_panel.clamp_selected();
-    }
-
     pub fn show_agents(&mut self) {
         self.panel_mode = PanelMode::Agents;
         self.agent_workspace.reconcile(self.workflow_panel.tasks());
@@ -448,6 +444,7 @@ impl AppState {
         self.workflow_panel.command_tasks()
     }
 
+    #[cfg(test)]
     pub(crate) fn workflow_selected_index(&self) -> usize {
         self.workflow_panel.selected()
     }
@@ -491,7 +488,7 @@ impl AppState {
         self.open_background_approval_dialog(&task)
     }
 
-    fn open_background_approval_dialog(&mut self, task: &BackgroundTaskSummary) -> bool {
+    pub(crate) fn open_background_approval_dialog(&mut self, task: &BackgroundTaskSummary) -> bool {
         if task.status != orca_core::task_types::TaskStatus::ApprovalRequired {
             return false;
         }
@@ -536,7 +533,7 @@ impl AppState {
     }
 
     /// Flip the tasks dock between collapsed and expanded. Unlike
-    /// `show_agents`/`show_workflows`, this never touches `panel_mode`: the
+    /// `show_agents`, this never touches `panel_mode`: the
     /// dock lives in the activity area above the composer and layers over
     /// the transcript instead of replacing it.
     pub fn toggle_tasks_dock(&mut self) {

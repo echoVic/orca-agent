@@ -689,3 +689,6 @@ mod tests {
         assert!(text(&focused).ends_with("五 "));
     }
 }
+
+pub(crate) const TREE_EXPANDED: &str = "▾ ";
+pub(crate) const TREE_COLLAPSED: &str = "▸ ";

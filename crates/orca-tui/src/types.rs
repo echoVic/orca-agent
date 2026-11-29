@@ -525,7 +525,6 @@ impl ApprovalDialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelMode {
     Conversation,
-    Workflows,
     Agents,
 }
 

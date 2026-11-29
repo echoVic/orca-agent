@@ -607,10 +607,11 @@ mod tests {
         assert!(!MentionSearchManager::is_enabled(&state));
         state.user_input_dialog = None;
         state.status = AppStatus::Running;
-        for panel in [PanelMode::Workflows, PanelMode::Agents] {
-            state.panel_mode = panel;
-            assert!(!MentionSearchManager::is_enabled(&state), "{panel:?}");
-        }
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        assert!(!MentionSearchManager::is_enabled(&state));
+        state.clear_command_surface();
+        state.panel_mode = PanelMode::Agents;
+        assert!(!MentionSearchManager::is_enabled(&state));
     }
 
     fn snapshot(generation: SessionGeneration, query: &str, paths: &[&str]) -> SearchSnapshot {

@@ -5630,9 +5630,9 @@ fn show_workflows_preserves_available_selection() {
     ]);
     state.select_workflow_index_for_test(1);
 
-    state.show_workflows();
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
 
-    assert_eq!(state.panel_mode, PanelMode::Workflows);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
     assert_eq!(state.workflow_selected_index(), 1);
 }
 
@@ -6111,7 +6111,7 @@ fn workflow_task_update_preserves_owner_selection() {
     completed.completed_at_ms = Some(9_000);
     completed.last_activity_at_ms = Some(9_000);
     state.apply_workflow_tasks_for_test(vec![running.clone(), completed.clone()]);
-    state.show_workflows();
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
     state.select_next_workflow_task();
     assert_eq!(
         state.selected_workflow_task().map(|task| task.id.as_str()),
@@ -6311,7 +6311,7 @@ fn foregrounded_main_session_task_update_clears_output_suppression() {
 #[test]
 fn background_output_attach_clears_suppression_before_replayed_delta() {
     let mut state = state();
-    state.panel_mode = PanelMode::Workflows;
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
     state.suppress_background_main_session_output = true;
 
     state.update(TuiEvent::BackgroundTaskOutputAttached {
