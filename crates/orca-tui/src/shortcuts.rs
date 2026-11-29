@@ -1222,22 +1222,26 @@ mod tests {
             protocol::UserAction,
             types::{AppState, ApprovalDialog, ApprovalOption},
         };
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut state = AppState::new(
-            tx.clone(),
-            "test".into(),
-            orca_core::model::VISION_MODEL.into(),
-            "/tmp".into(),
-        );
+        // Each paste key starts from an idle composer: a second paste while
+        // the first is still in flight is refused on purpose.
         for event in [ctrl(Char('v')), alt(Char('v'))]
             .into_iter()
             .take(if cfg!(windows) { 2 } else { 1 })
         {
+            let (paste_tx, paste_rx) = crossbeam_channel::unbounded();
+            let mut paste_state = AppState::new(
+                paste_tx.clone(),
+                "test".into(),
+                orca_core::model::VISION_MODEL.into(),
+                "/tmp".into(),
+            );
             assert!(crate::composer_image_actions::handle_image_paste_shortcut(
-                event, &mut state, &tx
+                event,
+                &mut paste_state,
+                &paste_tx
             ));
             assert!(matches!(
-                rx.try_recv(),
+                paste_rx.try_recv(),
                 Ok(UserAction::PasteImages {
                     request: ImagePasteRequest::Clipboard,
                     ..
