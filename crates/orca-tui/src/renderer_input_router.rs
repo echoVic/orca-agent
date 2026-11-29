@@ -1045,6 +1045,24 @@ mod tests {
     }
 
     #[test]
+    fn filter_then_click_in_one_batch_ignores_stale_rows() {
+        let mut fixture = surface_fixture(4);
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        let row = frame
+            .lines()
+            .position(|line| line.contains("Session 01"))
+            .unwrap() as u16;
+
+        surface_key(&mut fixture, KeyCode::Char('0'), KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('3'), KeyModifiers::NONE);
+        route_surface_event(&mut fixture, mouse_down(5, row));
+
+        assert!(fixture.state.command_surface.is_some());
+        assert!(fixture.action_rx.try_recv().is_err());
+        assert!(fixture.state.surface_geometry.is_none());
+    }
+
+    #[test]
     fn wheel_over_a_surface_scrolls_its_list_not_the_transcript() {
         let mut fixture = surface_fixture(40);
         let frame = draw_surface_fixture(&mut fixture, 80, 24);

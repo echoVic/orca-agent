@@ -63,6 +63,7 @@ pub(crate) fn handle_command_surface_key(
         SurfaceOutcome::Notice(notice) => surface.notice = Some(notice),
     }
     state.command_surface = Some(surface);
+    state.surface_geometry = None;
     None
 }
 
@@ -203,6 +204,7 @@ fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceComma
 }
 
 pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
+    state.surface_geometry = None;
     if let Some(surface) = &mut state.command_surface {
         let pasted = single_line(pasted);
         if let Some(form) = &mut surface.form {
