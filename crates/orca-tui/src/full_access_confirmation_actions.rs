@@ -20,6 +20,7 @@ pub(crate) fn request_settings_change(
     if approval_mode == Some(ApprovalMode::FullAuto)
         && state.approval_mode != ApprovalMode::FullAuto
     {
+        state.clear_command_surface();
         state.full_access_confirmation = Some(FullAccessConfirmation {
             selected: 1,
             model,

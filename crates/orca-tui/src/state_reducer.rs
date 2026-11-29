@@ -143,6 +143,7 @@ impl AppState {
     }
 
     fn clear_terminal_interactions(&mut self) {
+        self.clear_command_surface();
         self.approval_dialog = None;
         self.interaction.pending_input = None;
         self.interaction.pending_mcp_elicitation_mode = None;
@@ -321,6 +322,7 @@ impl AppState {
                 }
             }
             TuiEvent::NewSessionStarted => {
+                self.clear_command_surface();
                 self.main_behind_child = None;
                 self.pending_tool_image_call_id = None;
                 self.invalidate_recap();
@@ -882,7 +884,7 @@ impl AppState {
                 target,
                 preview,
             } => {
-                self.command_surface = None;
+                self.clear_command_surface();
                 self.user_input_dialog = None;
                 self.slash_menu = None;
                 self.mention.clear_projection();
@@ -910,7 +912,7 @@ impl AppState {
                 preview,
                 permission_kind,
             } => {
-                self.command_surface = None;
+                self.clear_command_surface();
                 self.user_input_dialog = None;
                 self.slash_menu = None;
                 self.mention.clear_projection();
@@ -932,7 +934,7 @@ impl AppState {
                 });
             }
             TuiEvent::UserInputRequested { key, questionnaire } => {
-                self.command_surface = None;
+                self.clear_command_surface();
                 self.set_status(AppStatus::WaitingUserInput);
                 self.interaction.pending_input = Some(PendingTuiInput::UserInput(key));
                 self.interaction.pending_mcp_elicitation_mode = None;
@@ -965,6 +967,7 @@ impl AppState {
                 url,
                 requested_schema_json,
             } => {
+                self.clear_command_surface();
                 self.user_input_dialog = None;
                 self.set_status(AppStatus::WaitingUserInput);
                 self.interaction.pending_input = Some(PendingTuiInput::McpElicitation(key));
@@ -1344,7 +1347,7 @@ impl AppState {
                 self.finalize_turn();
                 self.set_status(AppStatus::Idle);
                 if let Some(plan) = proposed_plan {
-                    self.command_surface = None;
+                    self.clear_command_surface();
                     self.plan_approval_dialog = Some(PlanApprovalDialog { plan, selected: 0 });
                     self.request_runtime_queue_pause();
                     self.suspend_queued_follow_up_autosend();
@@ -1629,6 +1632,7 @@ impl AppState {
             Some(task_id.clone())
         };
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
+        self.clear_command_surface();
         self.reset_session_projection();
         if let Some(status) = main_status {
             self.main_behind_child = Some(status);
@@ -1698,6 +1702,7 @@ impl AppState {
             SurfaceOperationProjectionApply::Rejected => unreachable!("projection was rejected"),
             SurfaceOperationProjectionApply::Accepted(operation_effect) => match operation_effect {
                 Some(SurfaceOperationProjectionEffect::RecoveryPromptShown) => {
+                    self.clear_command_surface();
                     self.recovery_prompt_visible = true;
                     self.recovery_prompt_selected = 0;
                     self.push_message(ChatMessage::System {

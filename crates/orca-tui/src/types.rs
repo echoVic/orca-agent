@@ -929,6 +929,12 @@ impl AppState {
         .find_map(|(open, layer)| open.then_some(layer))
     }
 
+    pub(crate) fn clear_command_surface(&mut self) {
+        self.command_surface = None;
+        self.confirm = None;
+        self.surface_geometry = None;
+    }
+
     /// Focus return is only an opportunity for automatic recap.  Keep the
     /// renderer-side gate conservative; the hosted controller still checks
     /// the runtime evidence count and content marker before starting a worker.
@@ -1608,6 +1614,7 @@ impl AppState {
     }
 
     pub(crate) fn reset_session_projection(&mut self) {
+        self.clear_command_surface();
         self.pending_tool_image_call_id = None;
         // Queue revisions and queued turn identities belong to the thread
         // being projected, and start afresh when its session is replaced.

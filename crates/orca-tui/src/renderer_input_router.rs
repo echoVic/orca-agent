@@ -972,6 +972,14 @@ mod tests {
             },
         ] {
             let mut fixture = surface_fixture(2);
+            draw_surface_fixture(&mut fixture, 80, 24);
+            fixture.state.confirm = Some(ConfirmRequest {
+                title: "Old action?".into(),
+                body: vec![],
+                confirm_label: "Run".into(),
+                action: UserAction::Submit("old".into()),
+            });
+            assert!(fixture.state.surface_geometry.is_some());
             let expected = match &event {
                 TuiEvent::ApprovalNeeded { .. } => "Approve · bash",
                 TuiEvent::PermissionApprovalNeeded { .. } => "Network Permission Required",
@@ -987,6 +995,8 @@ mod tests {
             };
             fixture.state.update(event);
             assert!(fixture.state.command_surface.is_none(), "{expected}");
+            assert!(fixture.state.confirm.is_none(), "{expected}");
+            assert!(fixture.state.surface_geometry.is_none(), "{expected}");
             let frame = draw_surface_fixture(&mut fixture, 100, 24);
             assert!(frame.contains(expected), "{expected} missing from\n{frame}");
             assert_eq!(textarea_text(&fixture.textarea), "hello");
@@ -1098,6 +1108,24 @@ mod tests {
         assert!(
             matches!(fixture.action_rx.try_recv(), Ok(UserAction::Submit(text)) if text == "confirmed")
         );
+    }
+
+    #[test]
+    fn session_reset_clears_the_surface_confirmation_and_geometry() {
+        let mut fixture = surface_fixture(2);
+        draw_surface_fixture(&mut fixture, 80, 24);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Old action?".into(),
+            body: vec![],
+            confirm_label: "Run".into(),
+            action: UserAction::Submit("old".into()),
+        });
+
+        fixture.state.update(TuiEvent::NewSessionStarted);
+
+        assert!(fixture.state.command_surface.is_none());
+        assert!(fixture.state.confirm.is_none());
+        assert!(fixture.state.surface_geometry.is_none());
     }
 
     #[test]
