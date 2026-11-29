@@ -1927,6 +1927,26 @@ mod tests {
     }
 
     #[test]
+    fn sessions_stay_open_and_resume_becomes_available_when_the_turn_ends() {
+        let mut fixture = saved_sessions_fixture();
+        fixture.state.enter_running();
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        assert!(
+            fixture.state.command_surface.is_some(),
+            "ordinary completion should leave sessions open"
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ResumeSavedSession { .. })
+        ));
+    }
+
+    #[test]
     fn launch_time_picker_opens_the_sessions_surface_over_the_welcome_screen() {
         let mut fixture = saved_sessions_fixture();
         let frame = draw_surface_fixture(&mut fixture, 120, 34);

@@ -142,7 +142,6 @@ impl AppState {
     }
 
     fn clear_terminal_interactions(&mut self) {
-        self.clear_command_surface();
         self.approval_dialog = None;
         self.interaction.pending_input = None;
         self.interaction.pending_mcp_elicitation_mode = None;
@@ -250,6 +249,7 @@ impl AppState {
                 }
             }
             TuiEvent::TerminalRecoveryNeeded(message) => {
+                self.clear_command_surface();
                 self.clear_terminal_interactions();
                 self.update(TuiEvent::Error(message));
                 self.set_status(AppStatus::Idle);
@@ -1319,6 +1319,7 @@ impl AppState {
                     };
                 self.suppress_background_main_session_output = false;
                 self.clear_terminal_interactions();
+                self.surface_geometry = None;
                 self.clear_receiving_tool_progress();
                 self.flush_proposed_plan_parser();
                 self.finish_assistant_stream();
