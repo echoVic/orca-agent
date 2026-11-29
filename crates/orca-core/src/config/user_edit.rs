@@ -10,7 +10,9 @@ use crate::approval_rules::{PermissionRules, canonical_rule_tool};
 use crate::config::error_text::{data_error_text, syntax_error_text};
 use crate::config::file::USER_CONFIG_FILE;
 use crate::config::toml_text::crlf_to_lf;
-use crate::mcp_types::{McpServerConfig, McpToolLoading, McpTransportKind, canonical_mcp_name};
+use crate::mcp_types::{McpServerConfig, canonical_mcp_name};
+#[cfg(test)]
+use crate::mcp_types::{McpToolLoading, McpTransportKind};
 
 /// Parse the user-owned config file under `dir`, hand the document to `edit`
 /// for in-place mutation, and atomically write the result back, preserving
@@ -153,7 +155,7 @@ pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Resul
                 path.display(),
             )));
         }
-        servers.push(server_to_table(server));
+        servers.push(server_to_table(server)?);
         Ok(())
     })
 }
@@ -766,50 +768,29 @@ fn table_name(table: &dyn TableLike) -> Option<&str> {
     table.get("name").and_then(Item::as_str)
 }
 
-fn server_to_table(server: &McpServerConfig) -> Table {
-    let mut table = Table::new();
-    table.insert("name", toml_edit::value(server.name.as_str()));
-    table.insert(
-        "transport",
-        toml_edit::value(transport_str(&server.transport)),
-    );
-    if server.disabled {
-        table.insert("disabled", toml_edit::value(true));
+fn server_to_table(server: &McpServerConfig) -> io::Result<Table> {
+    let invalid = || io::Error::other("MCP server settings cannot be written as TOML");
+    let serialized = toml::to_string(server).map_err(|_| invalid())?;
+    let mut table = serialized
+        .parse::<DocumentMut>()
+        .map_err(|_| invalid())?
+        .into_table();
+    if !server.disabled {
+        table.remove("disabled");
     }
-    if server.tool_loading == McpToolLoading::OnDemand {
-        table.insert("tool_loading", toml_edit::value("on-demand"));
+    if server.args.is_empty() {
+        table.remove("args");
     }
-    if let Some(command) = &server.command {
-        table.insert("command", toml_edit::value(command.as_str()));
+    if server.capabilities == Default::default() {
+        table.remove("capabilities");
     }
-    if !server.args.is_empty() {
-        table.insert(
-            "args",
-            toml_edit::value(server.args.iter().collect::<toml_edit::Array>()),
-        );
+    for (key, values) in [("env", &server.env), ("headers", &server.headers)] {
+        table.remove(key);
+        if !values.is_empty() {
+            table.insert(key, toml_edit::value(map_to_inline_table(values)));
+        }
     }
-    if let Some(url) = &server.url {
-        table.insert("url", toml_edit::value(url.as_str()));
-    }
-    if !server.env.is_empty() {
-        table.insert("env", toml_edit::value(map_to_inline_table(&server.env)));
-    }
-    if !server.headers.is_empty() {
-        table.insert(
-            "headers",
-            toml_edit::value(map_to_inline_table(&server.headers)),
-        );
-    }
-    if let Some(value) = &server.bearer_token_env_var {
-        table.insert("bearer_token_env_var", toml_edit::value(value.as_str()));
-    }
-    if let Some(value) = &server.oauth_client_id {
-        table.insert("oauth_client_id", toml_edit::value(value.as_str()));
-    }
-    if let Some(value) = server.oauth_callback_port {
-        table.insert("oauth_callback_port", toml_edit::value(i64::from(value)));
-    }
-    table
+    Ok(table)
 }
 
 fn map_to_inline_table(map: &HashMap<String, String>) -> InlineTable {
@@ -822,19 +803,46 @@ fn map_to_inline_table(map: &HashMap<String, String>) -> InlineTable {
     inline
 }
 
-fn transport_str(transport: &McpTransportKind) -> &'static str {
-    match transport {
-        McpTransportKind::Stdio => "stdio",
-        McpTransportKind::Sse => "sse",
-        McpTransportKind::Http => "http",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::approval_rules::PermissionRule;
     use crate::approval_types::Decision;
+
+    #[test]
+    fn adding_an_mcp_server_preserves_all_fields_in_both_layouts() {
+        let fixture = McpServerConfig {
+            name: "docs".into(),
+            transport: McpTransportKind::Http,
+            command: Some("notes-mcp".into()),
+            args: vec!["--read-only".into()],
+            url: Some("https://example.invalid/mcp".into()),
+            env: HashMap::from([("FIXTURE".into(), "value".into())]),
+            headers: HashMap::from([("X-Fixture".into(), "value".into())]),
+            disabled: true,
+            capabilities: crate::capability::CapabilitySet {
+                network: true,
+                ..Default::default()
+            },
+            startup_timeout_ms: Some(1_500),
+            tool_timeout_ms: Some(2_500),
+            tool_loading: McpToolLoading::OnDemand,
+            bearer_token_env_var: Some("NOTES_TOKEN".into()),
+            oauth_client_id: Some("notes-client".into()),
+            oauth_callback_port: Some(12345),
+            enabled_tools: Some(vec![]),
+            disabled_tools: Some(vec!["write".into()]),
+        };
+        for initial in ["", "mcp_servers = []\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(user_config_path_in(dir.path()), initial).unwrap();
+            add_user_mcp_server_in(dir.path(), &fixture).unwrap();
+            assert_eq!(
+                list_user_mcp_servers_in(dir.path()).unwrap().servers,
+                [fixture.clone()]
+            );
+        }
+    }
 
     #[test]
     fn disabled_servers_round_trip_through_the_user_config() {
