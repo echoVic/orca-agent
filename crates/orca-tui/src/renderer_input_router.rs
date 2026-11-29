@@ -1506,6 +1506,402 @@ mod tests {
     }
 
     #[test]
+    fn a_late_plan_proposal_waits_behind_help() {
+        let mut fixture = Fixture::new();
+        fixture.state.approval_mode = ApprovalMode::Plan;
+        fixture.state.enter_running();
+        surface_key(&mut fixture, KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(fixture.state.show_shortcuts);
+        fixture
+            .state
+            .update(TuiEvent::ProposedPlanDelta("Inspect the workspace".into()));
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        while fixture.action_rx.try_recv().is_ok() {}
+        let frame = draw_surface_fixture(&mut fixture, 100, 24);
+        assert!(frame.contains("╭ Help"), "{frame}");
+        let row = (0..24)
+            .find(|&row| {
+                crate::ui::plan_approval_option_hit_index(&fixture.state, 50, row) == Some(0)
+            })
+            .unwrap();
+
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, mouse_down(50, row));
+        for input in crate::input_event_actions::coalesce_input_events(
+            [Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 50,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })],
+            3,
+        ) {
+            fixture.route(input, Instant::now(), || Ok(())).unwrap();
+        }
+        assert!(fixture.state.shortcuts_scroll > 0);
+        assert_eq!(
+            fixture
+                .state
+                .plan_approval_dialog
+                .as_ref()
+                .unwrap()
+                .selected,
+            0
+        );
+        assert!(fixture.action_rx.try_recv().is_err());
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ImplementApprovedPlan { .. })
+        ));
+    }
+
+    #[test]
+    fn blocking_layer_input_matrix() {
+        use crate::command_surface::ConfirmRequest;
+        use crate::types::{
+            BlockingLayer as Layer, ConfigDialog, FullAccessConfirmation, McpDialog, RewindState,
+        };
+        use Layer::*;
+        #[derive(Debug, PartialEq, Eq)]
+        enum Effect {
+            Inert,
+            Close,
+            Exit,
+            OpenHelp,
+            Find,
+            DraftPaste,
+            ComposerClick,
+            TranscriptWheel,
+            PlanWheel,
+            HelpWheel,
+            PickerFilter,
+            SurfaceQuestion,
+            SurfacePaste,
+            McpDetail,
+            Answer,
+            Implement,
+            Settings,
+            Submit,
+            QuestionnaireEdit,
+        }
+        use Effect::*;
+        // Columns: Enter, Esc, ?, Ctrl+F, paste, composer click, coalesced wheel.
+        let expected = [
+            (
+                Setup,
+                [Exit, Exit, OpenHelp, Inert, Inert, Inert, TranscriptWheel],
+            ),
+            (
+                SessionPicker,
+                [Inert, Close, PickerFilter, Inert, Inert, Inert, Inert],
+            ),
+            (
+                FullAccess,
+                [Settings, Close, Inert, Inert, Inert, Inert, TranscriptWheel],
+            ),
+            (
+                Approval,
+                [
+                    Answer,
+                    Answer,
+                    OpenHelp,
+                    Inert,
+                    Inert,
+                    Inert,
+                    TranscriptWheel,
+                ],
+            ),
+            (
+                PlanApproval,
+                [Implement, Close, Inert, Inert, DraftPaste, Inert, PlanWheel],
+            ),
+            (
+                Recovery,
+                [
+                    Close,
+                    Close,
+                    OpenHelp,
+                    Find,
+                    DraftPaste,
+                    ComposerClick,
+                    TranscriptWheel,
+                ],
+            ),
+            (
+                Config,
+                [Close, Close, Inert, Inert, Inert, Inert, TranscriptWheel],
+            ),
+            (
+                Mcp,
+                [
+                    McpDetail,
+                    Close,
+                    Inert,
+                    Inert,
+                    Inert,
+                    Inert,
+                    TranscriptWheel,
+                ],
+            ),
+            (Rewind, [Inert, Close, Inert, Inert, Inert, Inert, Inert]),
+            (
+                Questionnaire,
+                [
+                    Answer,
+                    Answer,
+                    QuestionnaireEdit,
+                    Inert,
+                    QuestionnaireEdit,
+                    Inert,
+                    TranscriptWheel,
+                ],
+            ),
+            (
+                ImageViewer,
+                [
+                    Inert,
+                    Close,
+                    Inert,
+                    Inert,
+                    DraftPaste,
+                    Inert,
+                    TranscriptWheel,
+                ],
+            ),
+            (
+                Help,
+                [
+                    Submit,
+                    Close,
+                    Close,
+                    Find,
+                    DraftPaste,
+                    ComposerClick,
+                    HelpWheel,
+                ],
+            ),
+            (Confirm, [Submit, Close, Inert, Inert, Inert, Inert, Inert]),
+            (
+                CommandSurface,
+                [
+                    Submit,
+                    Close,
+                    SurfaceQuestion,
+                    Inert,
+                    SurfacePaste,
+                    Inert,
+                    TranscriptWheel,
+                ],
+            ),
+        ];
+        let events = [
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            Event::Paste("pasted".into()),
+            mouse_down(3, 20),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 3,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ];
+        let mut mismatches = Vec::new();
+        for (layer, effects) in expected {
+            for (column, (event, expected)) in events.iter().zip(effects).enumerate() {
+                let mut fixture = if matches!(layer, Confirm | CommandSurface) {
+                    surface_fixture(2)
+                } else {
+                    Fixture::new()
+                };
+                fixture.textarea = TextArea::default();
+                if matches!(column, 0 | 5) {
+                    fixture.textarea.insert_str("draft");
+                }
+                let state = &mut fixture.state;
+                let key = |kind| {
+                    TuiInteractionKey::new(
+                        orca_core::cancel::OperationIdAllocator::new().allocate(),
+                        "request",
+                        kind,
+                    )
+                };
+                match layer {
+                    Setup => {
+                        state.status = AppStatus::Setup;
+                        state.setup_selection = crate::setup_actions::SETUP_EXIT_SELECTION;
+                    }
+                    SessionPicker => state.status = AppStatus::SessionPicker,
+                    FullAccess => {
+                        state.full_access_confirmation = Some(FullAccessConfirmation {
+                            selected: 0,
+                            model: None,
+                            reasoning_effort: None,
+                        })
+                    }
+                    Approval => state.update(TuiEvent::ApprovalNeeded {
+                        key: key(TuiInteractionKind::Approval),
+                        tool: "bash".into(),
+                        target: None,
+                        preview: None,
+                    }),
+                    PlanApproval => {
+                        state.plan_approval_dialog = Some(PlanApprovalDialog {
+                            plan: "A plan".into(),
+                            selected: 0,
+                        })
+                    }
+                    Recovery => state.recovery_prompt_visible = true,
+                    Config => {
+                        state.config_dialog = Some(ConfigDialog {
+                            selected: 0,
+                            model: state.model_name.clone(),
+                            reasoning_effort: state.reasoning_effort,
+                            approval_mode: state.approval_mode,
+                        })
+                    }
+                    Mcp => {
+                        state.mcp_dialog = Some(McpDialog {
+                            selected: 0,
+                            showing_details: false,
+                        })
+                    }
+                    Rewind => state.rewind = Some(RewindState::new(vec![])),
+                    Questionnaire => state.update(TuiEvent::UserInputRequested {
+                        key: key(TuiInteractionKind::UserInput),
+                        questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                            "Pick one",
+                            vec!["Yes".into()],
+                        ),
+                    }),
+                    ImageViewer => {
+                        let mut png = std::io::Cursor::new(Vec::new());
+                        image::DynamicImage::new_rgba8(1, 1)
+                            .write_to(&mut png, image::ImageFormat::Png)
+                            .unwrap();
+                        state.image_viewer = Some(
+                            crate::image_preview::ImageViewerState::open(
+                                crate::composer_images::TuiImage {
+                                    label: "Preview".into(),
+                                    media_type: "image/png".into(),
+                                    encoded: Some(png.into_inner().into()),
+                                    width: 1,
+                                    height: 1,
+                                    source_name: None,
+                                },
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    Help => state.show_shortcuts = true,
+                    Confirm => {
+                        state.confirm = Some(ConfirmRequest {
+                            title: "Run?".into(),
+                            body: vec![],
+                            confirm_label: "Run".into(),
+                            action: UserAction::Submit("confirmed".into()),
+                        })
+                    }
+                    CommandSurface => {}
+                }
+                assert_eq!(state.blocking_layer(), Some(layer));
+                draw_surface_fixture(&mut fixture, 100, 24);
+                let state = &mut fixture.state;
+                if matches!(layer, Recovery | Help) {
+                    state.viewport.input_area = Some(Rect::new(0, 19, 100, 4));
+                }
+                state.viewport.total_lines = 100;
+                state.viewport.visible_height = 12;
+                state.viewport.scroll_offset = 20;
+                while fixture.action_rx.try_recv().is_ok() {}
+                let cursor = fixture.textarea.cursor();
+                let text = textarea_text(&fixture.textarea);
+                let before_question = format!("{:?}", fixture.state.user_input_dialog);
+                let mut exit = None;
+                for event in crate::input_event_actions::coalesce_input_events([event.clone()], 3) {
+                    exit = fixture.route(event, Instant::now(), || Ok(())).unwrap();
+                }
+                let state = &fixture.state;
+                let effects = match fixture.action_rx.try_recv().ok() {
+                    Some(UserAction::RespondToInteraction { .. }) => Answer,
+                    Some(UserAction::ImplementApprovedPlan { .. }) => Implement,
+                    Some(UserAction::SetModel(_)) => Settings,
+                    Some(UserAction::Submit(_) | UserAction::SubmitWithMentions { .. }) => Submit,
+                    Some(action) => panic!("{layer:?} column {column}: unexpected {action:?}"),
+                    None if exit.is_some() => Exit,
+                    None if state.show_shortcuts && layer != Help => OpenHelp,
+                    None if state.transcript.search.open => Find,
+                    None if state.blocking_layer() != Some(layer) => Close,
+                    None if textarea_text(&fixture.textarea) == "pasted" => DraftPaste,
+                    None if state.viewport.composer_mouse_selecting
+                        && fixture.textarea.cursor() != cursor =>
+                    {
+                        ComposerClick
+                    }
+                    None if state.shortcuts_scroll > 0 => HelpWheel,
+                    None if state.viewport.scroll_offset == 21 && layer == PlanApproval => {
+                        PlanWheel
+                    }
+                    None if state.viewport.scroll_offset == 23 => TranscriptWheel,
+                    None if state.session_picker_query == "?" => PickerFilter,
+                    None if state
+                        .command_surface
+                        .as_ref()
+                        .is_some_and(|surface| surface.query == "?") =>
+                    {
+                        SurfaceQuestion
+                    }
+                    None if state
+                        .command_surface
+                        .as_ref()
+                        .is_some_and(|surface| surface.query == "pasted") =>
+                    {
+                        SurfacePaste
+                    }
+                    None if state
+                        .mcp_dialog
+                        .is_some_and(|dialog| dialog.showing_details) =>
+                    {
+                        McpDetail
+                    }
+                    None if format!("{:?}", state.user_input_dialog) != before_question => {
+                        QuestionnaireEdit
+                    }
+                    None => {
+                        assert_eq!(
+                            textarea_text(&fixture.textarea),
+                            text,
+                            "{layer:?} column {column}"
+                        );
+                        assert_eq!(
+                            fixture.textarea.cursor(),
+                            cursor,
+                            "{layer:?} column {column}"
+                        );
+                        assert_eq!(
+                            state.viewport.scroll_offset, 20,
+                            "{layer:?} column {column}"
+                        );
+                        Inert
+                    }
+                };
+                if effects != expected {
+                    mismatches.push(format!(
+                        "{layer:?} column {column}: expected {expected:?}, got {effects:?}"
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
     fn golden_command_surface() {
         let mut fixture = surface_fixture(5);
         let mut state = crate::test_support::golden_state();

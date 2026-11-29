@@ -430,40 +430,151 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_submit_waits_until_the_surface_closes() {
+    fn hidden_draft_and_deferred_edits_survive_the_renderer_loop() {
+        use crate::clipboard_image::ClipboardImagePayload;
+        use crate::command_surface::{SurfaceKind, open_surface};
+        use crate::composer_images::DeferredImageSubmit;
+        use crate::composer_textarea::textarea_text;
+        use orca_runtime::mentions::{
+            MentionBinding, MentionBindings, MentionFileKind, MentionTarget,
+        };
+        use ratatui_textarea::{CursorMove, Input, Key};
+
         let mut fixture = Fixture::new();
-        fixture.textarea.insert_str("hidden draft");
-        fixture.state.set_status(crate::types::AppStatus::Running);
+        fixture.state.model_name = orca_core::model::VISION_MODEL.into();
+        fixture.config.vim_mode = true;
+        fixture.config.vim_insert_escape =
+            Some(orca_core::config::VimInsertEscapeSequence::parse("jj").unwrap());
+        fixture.vim = VimState::with_insert_escape(true, fixture.config.vim_insert_escape.clone());
+        fixture.vim.mode = crate::vim::VimMode::Insert;
+        let payload = || ClipboardImagePayload {
+            media_type: "image/png".into(),
+            data: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+            width: 2,
+            height: 1,
+            source_name: None,
+        };
+        let first = fixture.state.composer_images.begin_paste().unwrap();
+        let (image, _, _) = fixture
+            .state
+            .composer_images
+            .complete_paste(first, "", 0, vec![payload()])
+            .unwrap();
+        let draft = format!("See @notes {image}today");
+        fixture.textarea.insert_str(&draft);
+        fixture.textarea.move_cursor(CursorMove::Jump(0, 11));
+        let cursor = fixture.textarea.cursor();
+        assert_eq!(cursor, (0, 11));
+        let target = MentionTarget::File {
+            root: fixture.workspace_root.clone(),
+            path: "notes".into(),
+            kind: MentionFileKind::File,
+        };
+        let bindings = MentionBindings::from_bindings(
+            &draft,
+            vec![MentionBinding {
+                start: 4,
+                end: 10,
+                visible: "@notes".into(),
+                target: target.clone(),
+            }],
+        );
+        fixture.state.mention_bindings = bindings.clone();
+        let images = fixture.state.composer_images.attachments_for_text(&draft);
+        fixture.vim.handle_at(
+            Input {
+                key: Key::Char('j'),
+                ..Input::default()
+            },
+            &mut fixture.textarea,
+            &fixture.theme,
+            Instant::now() - Duration::from_secs(1),
+        );
+        assert!(fixture.vim.has_pending_insert_escape_for_test());
+        open_surface(&mut fixture.state, SurfaceKind::Sessions, 0, "");
+        let request_id = fixture.state.composer_images.begin_paste().unwrap();
         fixture
             .state
-            .enqueue_user_message(
-                crate::queued_input::QueuedUserMessage::from_composer(
-                    "queued draft".into(),
-                    Vec::new(),
-                    orca_runtime::mentions::MentionBindings::default(),
-                )
-                .unwrap(),
+            .composer_images
+            .defer_submit(DeferredImageSubmit::Submit);
+        fixture
+            .runtime_tx
+            .send(TuiEvent::ClipboardImagePasteCompleted {
+                request_id,
+                result: Ok(vec![payload()]),
+            })
+            .unwrap();
+
+        // Stop after processing the completion to inspect the draft while hidden.
+        let input = fixture.input_tx.clone();
+        let cancel = || Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        let mut terminal = terminal();
+        fixture
+            .run(
+                &mut terminal,
+                |_| Ok(()),
+                |_| {},
+                |_, _, _| input.send(cancel()).unwrap(),
             )
             .unwrap();
-        fixture.state.command_surface = Some(crate::command_surface::CommandSurface {
-            kind: crate::command_surface::SurfaceKind::Sessions,
-            tab: 0,
-            query: String::new(),
-            query_cursor: 0,
-            selected: 0,
-            scroll: 0,
-            detail_open: false,
-            detail_scroll: 0,
-            form: None,
-            notice: None,
-            data: crate::command_surface::SurfaceData::Pending,
-        });
-
-        assert!(!fixture.state.queued_submission_in_flight());
+        assert!(fixture.state.command_surface.is_some());
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+        assert_eq!(fixture.textarea.cursor(), cursor);
         assert_eq!(
-            crate::composer_textarea::textarea_text(&fixture.textarea),
-            "hidden draft"
+            fixture.state.composer_images.attachments_for_text(&draft),
+            images
         );
+        assert_eq!(fixture.state.mention_bindings, bindings);
+        assert!(fixture.vim.has_pending_insert_escape_for_test());
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::Cancel)
+        ));
+        assert!(fixture.action_rx.is_empty());
+
+        fixture.queue_key(KeyCode::Esc, KeyModifiers::NONE);
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        let actions = fixture.action_rx.clone();
+        let mut iteration = 0;
+        fixture
+            .run(
+                &mut terminal,
+                |_| Ok(()),
+                |_| {},
+                |_, _, _| {
+                    iteration += 1;
+                    if iteration == 1 {
+                        assert!(
+                            actions.is_empty(),
+                            "the closing frame must restore the composer first"
+                        );
+                    } else if !actions.is_empty() || iteration == 4 {
+                        input.send(cancel()).unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        assert!(fixture.state.command_surface.is_none());
+        let Ok(UserAction::SubmitWithMentions {
+            prompt,
+            images: submitted,
+            bindings: submitted_bindings,
+            ..
+        }) = fixture.action_rx.try_recv()
+        else {
+            panic!("the deferred submit did not dispatch after closing the surface");
+        };
+        assert_eq!(prompt, "See @notes j [Image #2] [Image #1] today");
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(submitted[0], images[0]);
+        assert_eq!(submitted_bindings.bindings(), bindings.bindings());
+        assert!(!fixture.vim.has_pending_insert_escape_for_test());
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::Cancel)
+        ));
+        assert!(fixture.action_rx.is_empty());
     }
 
     #[test]
