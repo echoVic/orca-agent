@@ -23,7 +23,6 @@ use orca_core::rewind::{RewindCheckpointView, RewindMode, RewindReport};
 use orca_core::task_types::BackgroundTaskSummary;
 use orca_file_search::{SearchPhase, SearchProgress};
 use orca_mcp::oauth::McpLoginCancel;
-use orca_runtime::history::SessionSummary;
 use orca_runtime::mentions::{MentionBindings, MentionCandidate};
 use orca_runtime::onboarding::FirstRunState;
 use orca_runtime::runtime_permission::RuntimePermissionRequestKind;
@@ -165,7 +164,6 @@ impl PendingWorkflowNotificationQueue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppStatus {
     Setup,
-    SessionPicker,
     Idle,
     Running,
     Compacting,
@@ -205,29 +203,6 @@ pub struct SideConversationUiState {
     pub(crate) parent_thread_id: String,
     pub(crate) parent_title: String,
     pub(crate) parent_status: SideParentStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionPickerPhase {
-    Browsing,
-    Actions {
-        session_id: String,
-        selected: usize,
-    },
-    Renaming {
-        session_id: String,
-        value: String,
-    },
-    ConfirmArchive {
-        session_id: String,
-        title: String,
-        selected: usize,
-    },
-    ConfirmDelete {
-        session_id: String,
-        title: String,
-        selected: usize,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,17 +727,6 @@ pub struct AppState {
     pub draft_before_history: Option<String>,
     pub last_ctrl_c: Option<Instant>,
     pub last_completed_at: Option<Instant>,
-    pub session_picker_sessions: Vec<SessionSummary>,
-    pub session_picker_selected: usize,
-    pub session_picker_query: String,
-    pub session_picker_phase: SessionPickerPhase,
-    pub session_picker_error: Option<String>,
-    pub session_picker_next_offset: Option<usize>,
-    pub session_picker_backfill_complete: bool,
-    /// When false (the default), sessions written by the test suite
-    /// (`provider == "mock"`) are hidden from the picker. Toggled with
-    /// Ctrl+T while browsing.
-    pub session_picker_show_tests: bool,
     pub(crate) surface_metrics: SurfaceMetricsState,
     pub(crate) provider_retry: Option<orca_core::provider_types::ProviderRetry>,
     pub(crate) workflow_provider_retries:
@@ -861,7 +825,6 @@ impl ScrollAmount for i32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockingLayer {
     Setup,
-    SessionPicker,
     FullAccess,
     Approval,
     PlanApproval,
@@ -907,7 +870,6 @@ impl AppState {
         [
             (self.image_viewer.is_some(), ImageViewer),
             (self.status == AppStatus::Setup, Setup),
-            (self.status == AppStatus::SessionPicker, SessionPicker),
             (self.show_shortcuts, Help),
             (self.full_access_confirmation.is_some(), FullAccess),
             (self.status == AppStatus::WaitingApproval, Approval),
@@ -1239,14 +1201,6 @@ impl AppState {
             draft_before_history: None,
             last_ctrl_c: None,
             last_completed_at: None,
-            session_picker_sessions: Vec::new(),
-            session_picker_selected: 0,
-            session_picker_query: String::new(),
-            session_picker_phase: SessionPickerPhase::Browsing,
-            session_picker_error: None,
-            session_picker_next_offset: None,
-            session_picker_backfill_complete: true,
-            session_picker_show_tests: false,
             surface_metrics: SurfaceMetricsState::default(),
             provider_retry: None,
             workflow_provider_retries: BTreeMap::new(),
@@ -1642,11 +1596,6 @@ impl AppState {
         self.interaction.pending_mcp_elicitation_mode = None;
         self.interaction.pending_submission = None;
         self.approval_allowlist.clear();
-        self.session_picker_sessions.clear();
-        self.session_picker_selected = 0;
-        self.session_picker_query.clear();
-        self.session_picker_phase = SessionPickerPhase::Browsing;
-        self.session_picker_error = None;
         self.slash_menu = None;
         self.mention = MentionPopupState::default();
         self.mention_bindings.clear();

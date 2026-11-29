@@ -295,7 +295,10 @@ impl AppState {
         }
         let command = mcp_prompt_command(server, prompt);
         if attachment != self.active_session_attachment
-            || matches!(self.status, AppStatus::SessionPicker | AppStatus::Setup)
+            || self.status == AppStatus::Setup
+            || self.command_surface.as_ref().is_some_and(|surface| {
+                surface.kind == crate::command_surface::SurfaceKind::Sessions
+            })
         {
             return self.say_mcp_prompt_not_sent(ChatMessage::System {
                 text: format!("MCP prompt {command} was not sent: the conversation changed"),
@@ -692,12 +695,26 @@ mod tests {
 
     #[test]
     fn an_expansion_is_not_sent_while_the_session_picker_or_setup_is_open() {
-        for status in [AppStatus::SessionPicker, AppStatus::Setup] {
+        for sessions_open in [true, false] {
             let (mut state, action_rx) = prompt_state();
-            state.set_status(status);
+            if sessions_open {
+                crate::command_surface::open_surface(
+                    &mut state,
+                    crate::command_surface::SurfaceKind::Sessions,
+                    0,
+                    "",
+                );
+            } else {
+                state.set_status(AppStatus::Setup);
+            }
 
             state.update(expanded("Review pull request 123.", Vec::new()));
 
+            let status = if sessions_open {
+                AppStatus::Idle
+            } else {
+                AppStatus::Setup
+            };
             assert!(action_rx.try_recv().is_err(), "{status:?}");
             assert_eq!(state.status, status);
             assert!(

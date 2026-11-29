@@ -97,7 +97,6 @@ mod script_prompt;
 mod script_run;
 mod scrollback;
 mod selection;
-mod session_picker;
 mod session_picker_actions;
 mod setup_actions;
 pub mod shortcuts;
@@ -169,10 +168,9 @@ pub(crate) mod test_support {
         use image::ImageEncoder as _;
 
         type LayerFixture = (&'static str, fn(&mut AppState));
-        let layers: [LayerFixture; 12] = [
+        let layers: [LayerFixture; 11] = [
             ("rewind", |s| s.rewind = Some(RewindState::new(vec![]))),
             ("setup", |s| s.status = AppStatus::Setup),
-            ("session picker", |s| s.status = AppStatus::SessionPicker),
             ("full access", |s| {
                 s.full_access_confirmation = Some(FullAccessConfirmation {
                     selected: 0,

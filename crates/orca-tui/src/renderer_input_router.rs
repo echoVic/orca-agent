@@ -1295,7 +1295,10 @@ mod tests {
             let mut seen = std::collections::HashSet::new();
             for &(key, _) in crate::surfaces::shortcuts(kind) {
                 let key = key.to_ascii_lowercase();
-                assert!(!"cpnuo".contains(key), "{kind:?} uses {key}");
+                assert!(
+                    !"cpuo".contains(key) && (key != 'n' || kind == SurfaceKind::Sessions),
+                    "{kind:?} uses {key}"
+                );
                 assert!(seen.insert(key), "{kind:?} repeats {key}");
             }
         }
@@ -1584,7 +1587,6 @@ mod tests {
             TranscriptWheel,
             PlanWheel,
             HelpWheel,
-            PickerFilter,
             SurfaceQuestion,
             SurfacePaste,
             McpDetail,
@@ -1600,10 +1602,6 @@ mod tests {
             (
                 Setup,
                 [Exit, Exit, OpenHelp, Inert, Inert, Inert, TranscriptWheel],
-            ),
-            (
-                SessionPicker,
-                [Inert, Close, PickerFilter, Inert, Inert, Inert, Inert],
             ),
             (
                 FullAccess,
@@ -1743,7 +1741,6 @@ mod tests {
                         state.status = AppStatus::Setup;
                         state.setup_selection = crate::setup_actions::SETUP_EXIT_SELECTION;
                     }
-                    SessionPicker => state.status = AppStatus::SessionPicker,
                     FullAccess => {
                         state.full_access_confirmation = Some(FullAccessConfirmation {
                             selected: 0,
@@ -1855,7 +1852,6 @@ mod tests {
                         PlanWheel
                     }
                     None if state.viewport.scroll_offset == 23 => TranscriptWheel,
-                    None if state.session_picker_query == "?" => PickerFilter,
                     None if state
                         .command_surface
                         .as_ref()
@@ -1905,6 +1901,137 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    fn saved_sessions_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        let sessions = [
+            ("other", "Other thread", "/work/tools"),
+            ("first", "Fix auth refresh", "/work/demo-app"),
+            ("second", "Review the release checklist", "/work/demo-app"),
+        ]
+        .map(|(id, title, cwd)| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": id, "storage_identity": id, "title": title, "cwd": cwd,
+                "provider": "deepseek", "model": "deepseek-flash", "created_at": chrono::Utc::now(),
+                "updated_at": chrono::Utc::now(), "path": format!("{id}.jsonl"), "archived": false,
+                "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+                "additional_working_directories": [], "network_domain_permissions": {},
+            }))
+            .unwrap()
+        })
+        .to_vec();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            orca_runtime::history::SessionSummaryPage {
+                sessions,
+                next_offset: None,
+                backfill_complete: true,
+            },
+        );
+        fixture
+    }
+
+    #[test]
+    fn resume_opens_the_sessions_surface_with_its_query() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/resume todo");
+        let surface = fixture
+            .state
+            .command_surface
+            .as_ref()
+            .expect("sessions surface");
+        assert_eq!(surface.kind, crate::command_surface::SurfaceKind::Sessions);
+        assert_eq!(surface.query, "todo");
+    }
+
+    #[test]
+    fn sessions_group_by_project_and_show_two_line_items() {
+        let mut fixture = saved_sessions_fixture();
+        surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        let project = frame.find("demo-app").unwrap();
+        let title = frame.find("Fix auth refresh").unwrap();
+        let metadata = frame[title..].find("just now · deepseek-flash").unwrap();
+        assert!(project < title && title + metadata < frame.find("Other thread").unwrap());
+    }
+
+    #[test]
+    fn ctrl_d_asks_before_deleting_a_session() {
+        let mut fixture = saved_sessions_fixture();
+        surface_key(&mut fixture, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(fixture.state.confirm.is_some());
+        assert!(fixture.action_rx.is_empty());
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Delete saved conversation?"));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::DeleteSavedSession { session_id }) if session_id == "second" || session_id == "first")
+        );
+    }
+
+    #[test]
+    fn a_surface_opened_while_running_refuses_idle_only_actions_with_a_notice() {
+        let mut fixture = saved_sessions_fixture();
+        fixture.state.enter_running();
+        for (code, modifiers) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+            (KeyCode::Char('n'), KeyModifiers::CONTROL),
+        ] {
+            surface_key(&mut fixture, code, modifiers);
+            let frame = draw_surface_fixture(&mut fixture, 80, 12);
+            assert!(
+                frame.contains("Finish or stop the current turn first."),
+                "{frame}"
+            );
+            assert_eq!(fixture.state.status, AppStatus::Running);
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn launch_time_picker_opens_the_sessions_surface_over_the_welcome_screen() {
+        let mut fixture = saved_sessions_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("Sessions")
+                && frame.contains("/resume to continue a saved conversation"),
+            "{frame}"
+        );
+        assert_eq!(fixture.state.status, AppStatus::Idle);
+        assert!(fixture.state.viewport.transcript_area.is_some());
+    }
+
+    fn submit_slash(fixture: &mut Fixture, command: &str) {
+        crate::slash_command_actions::handle_slash_command(
+            command,
+            &mut fixture.config,
+            &fixture.shared_config,
+            &mut fixture.state,
+            &fixture.action_tx,
+        );
+    }
+
+    fn assert_surface_goldens(fixture: &mut Fixture, name: &str) {
+        for width in [80, 120, 160] {
+            for height in [24, 34] {
+                let frame = draw_surface_fixture(fixture, width, height);
+                crate::test_support::assert_golden(
+                    &format!("surface-{name}-{width}x{height}"),
+                    &frame,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn golden_sessions_surface() {
+        let mut fixture = saved_sessions_fixture();
+        surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_surface_goldens(&mut fixture, "sessions");
     }
 
     #[test]

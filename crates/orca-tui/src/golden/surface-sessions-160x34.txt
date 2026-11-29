@@ -1,0 +1,34 @@
+
+               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶
+             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋                    ___
+                   ⣿⣿                       / _ \ _ __ ___ __ _
+                 ⢀⣀⣿⣿⡀    ⢠⡄               | | | | '__/ __/ _` |
+      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦     | |_| | | | (_| (_| |
+    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇      \___/|_|  \___\__,_|  vtest
+  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀ ⠙⠻⣿⣿⣿⣿⣿⠿⠟⠁
+  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠻⢿⣿⣿⣷⣦⣼⣿⣿⣿          model   mock · max · auto-edit
+  ⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿⣹⡆ ⠙⢿⣿⣿⣿⣿⣿⠏          cwd     /tmp
+  ⢸⣿⣿⣆          ⠈⠻⣿⣿⣿⣿⣿⣦⣤⣴⣿⣿⣿⣿⡟
+   ⠻⣿⣿⣧⡀          ⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋            › /resume to continue a saved conversation
+    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙⢿⣿⣿⣿⣿⣿⣟⠁             › ? keys · / commands · @ files · $ skills
+      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤⣤⣬⣿⠿⠿⣿⣿⣿⡷⠆
+         ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Sessions · all projects
+⌕ Search saved conversations
+/work/demo-app                                                                          Review the release checklist
+› Review the release checklist                                                          /work/demo-app
+  just now · deepseek-flash                                                             Session ID second
+                                                                                        Provider deepseek
+  Fix auth refresh                                                                      Model deepseek-flash
+  just now · deepseek-flash                                                             Updated just now
+                                                                                        Mode Default
+/work/tools                                                                             Permission rules 0
+  Other thread                                                                          History Healthy
+  just now · deepseek-flash
+Enter to resume · Ctrl+F to fork · Ctrl+R to rename · Ctrl+E to archive · Ctrl+D to delete · Ctrl+Y to copy the ID · Ctrl+A to show all projects
+Ctrl+T to show test sessions · Ctrl+N to start a new session · Esc to close
+ auto-edit                                                                    /tmp                                                                    mock · max

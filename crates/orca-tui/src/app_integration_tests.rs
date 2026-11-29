@@ -5152,8 +5152,8 @@ fn resume_slash_command_never_implicitly_resumes_a_recoverable_operation() {
         assert!(action_rx.try_recv().is_err());
         assert_eq!(state.status, AppStatus::Idle);
         assert!(matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::System { text: message, .. }) if message == "No saved conversations."
+            state.command_surface.as_ref(),
+            Some(surface) if surface.kind == crate::command_surface::SurfaceKind::Sessions
         ));
     });
 }
@@ -7980,8 +7980,11 @@ fn slash_menu_tab_opens_resume_picker_like_enter() {
             &theme,
         ));
 
-        assert_eq!(state.status, AppStatus::SessionPicker);
-        assert!(!state.session_picker_sessions.is_empty());
+        assert!(
+            state.command_surface.as_ref().is_some_and(
+                |surface| surface.kind == crate::command_surface::SurfaceKind::Sessions
+            )
+        );
         assert!(state.slash_menu.is_none());
         assert!(state.queued_pending_visible_text().is_empty());
         assert!(!state.queued_submission_in_flight());

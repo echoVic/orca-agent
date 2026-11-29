@@ -589,7 +589,6 @@ mod tests {
             (AppStatus::Compacting, false),
             (AppStatus::WaitingApproval, false),
             (AppStatus::Setup, false),
-            (AppStatus::SessionPicker, false),
         ] {
             state.status = status;
             state.panel_mode = PanelMode::Conversation;

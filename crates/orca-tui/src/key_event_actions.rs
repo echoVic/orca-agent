@@ -321,10 +321,6 @@ mod tests {
             |state| !state.recovery_prompt_visible,
         );
         dismiss_child_layer(
-            |state| state.status = AppStatus::SessionPicker,
-            |state| state.status == AppStatus::Idle,
-        );
-        dismiss_child_layer(
             |state| state.rewind = Some(RewindState::new(Vec::new())),
             |state| state.rewind.is_none(),
         );
@@ -1074,26 +1070,6 @@ mod tests {
         );
         assert_eq!(state.shortcuts_scroll, max - 1);
         assert!(state.show_shortcuts);
-    }
-
-    #[test]
-    fn a_question_mark_in_the_session_picker_filter_is_text() {
-        // `?` opened help underneath the picker instead of reaching its
-        // filter, and "a?b" filtered for "ab".
-        let (action_tx, _action_rx) = mpsc::unbounded();
-        let mut state = state_with_search_matches();
-        state.close_transcript_search();
-        state.status = AppStatus::SessionPicker;
-
-        let flow = press(
-            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
-            &mut state,
-            &action_tx,
-            false,
-        );
-
-        assert!(matches!(flow, KeyEventFlow::Unhandled));
-        assert!(!state.show_shortcuts);
     }
 
     #[test]
@@ -1939,12 +1915,7 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
     let mention_open = !state.mention.candidates.is_empty() || state.mention.phase.is_some();
     matches!(
         state.blocking_layer(),
-        Some(
-            BlockingLayer::Setup
-                | BlockingLayer::SessionPicker
-                | BlockingLayer::Approval
-                | BlockingLayer::Recovery
-        )
+        Some(BlockingLayer::Setup | BlockingLayer::Approval | BlockingLayer::Recovery)
     ) || match state.status {
         AppStatus::Idle | AppStatus::WaitingUserInput => {
             state.slash_menu.is_some() || mention_open || state.recap_detail_open()
@@ -1964,14 +1935,13 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// same keypress. **A new Esc meaning is a new row in the stack below, not
 /// a new branch dropped in wherever seems convenient.**
 ///
-/// The six cases for bare Esc are:
+/// The five cases for bare Esc are:
 ///
 /// 1. Something is open over the conversation: dismiss only its top layer.
 /// 2. The turn is Running or Compacting: interrupt it.
 /// 3. Idle with a draft: clear the draft.
 /// 4. Idle with an empty composer: backtrack.
-/// 5. In the session picker: back out to the conversation, one level at a time.
-/// 6. Idle with an MCP prompt still expanding: cancel the latest expansion
+/// 5. Idle with an MCP prompt still expanding: cancel the latest expansion
 ///    before clearing the draft or backtracking.
 ///
 /// The same layers apply in an agent's view. A clean Esc there returns to
@@ -1999,7 +1969,7 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 ///
 /// Status, only when preflight yields the key:
 ///
-/// 11. Setup handles its current step; the session picker backs out one level.
+/// 11. Setup handles its current step.
 /// 12. Dismiss full-access confirmation.
 /// 13. Deny the pending approval (`focused_child_esc_denies_approval_then_returns_without_interrupting`).
 /// 14. Dismiss idle plan approval, staying in plan mode.
@@ -2014,7 +1984,7 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 ///     handles the mention popup before the editor in Conversation
 ///     (`focused_child_esc_dismisses_composer_popups_but_keeps_the_draft_and_vim_mode`).
 /// 20. On main, the editor keeps its bindings. In Idle, cancel an expanding
-///     MCP prompt first, otherwise clear a draft or backtrack (cases 6, 3, 4;
+///     MCP prompt first, otherwise clear a draft or backtrack (cases 5, 3, 4;
 ///     `esc_cancels_a_running_prompt_before_it_clears_the_draft`).
 /// 21. Interrupt a running or compacting turn (case 2;
 ///     `esc_precedence_interrupts_a_running_turn`). An expanding MCP prompt
@@ -2091,12 +2061,9 @@ where
         };
     }
 
-    if let Some(layer) = layer.filter(|layer| {
-        !matches!(
-            layer,
-            BlockingLayer::Setup | BlockingLayer::SessionPicker | BlockingLayer::Recovery
-        )
-    }) {
+    if let Some(layer) =
+        layer.filter(|layer| !matches!(layer, BlockingLayer::Setup | BlockingLayer::Recovery))
+    {
         vim_state.cancel_pending_command();
         if layer == BlockingLayer::Approval && key.code == KeyCode::BackTab {
             if state.approval_mode != orca_core::approval_types::ApprovalMode::FullAuto {
@@ -2166,12 +2133,6 @@ where
 
     if let Some(ShortcutAction::Global(shortcut)) = resolve_shortcut(ShortcutContext::Global, key) {
         if composer_editor_shortcut_is_active(key, composer_has_text, vim_state) {
-            return Ok(KeyEventFlow::Unhandled);
-        }
-        if layer == Some(BlockingLayer::SessionPicker)
-            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
-            && matches!(key.code, KeyCode::Char(_))
-        {
             return Ok(KeyEventFlow::Unhandled);
         }
         vim_state.cancel_pending_command();

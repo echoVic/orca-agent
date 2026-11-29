@@ -80,6 +80,7 @@ impl CommandSurface {
 }
 
 pub(crate) enum SurfaceData {
+    Sessions(crate::surfaces::sessions::SessionsSurfaceState),
     #[allow(
         dead_code,
         reason = "commands supply their own data as they adopt the surface"

@@ -721,33 +721,6 @@ fn surface_session_projection_updates_current_identity() {
     assert_eq!(state.current_session_title(), Some("Auth investigation"));
 }
 
-fn session(id: &str, title: &str) -> SessionSummary {
-    use chrono::Utc;
-    SessionSummary {
-        session_id: id.to_string(),
-        title: title.to_string(),
-        cwd: "/tmp".to_string(),
-        provider: "deepseek".to_string(),
-        model: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        path: std::env::temp_dir(),
-        archived: false,
-        parent_id: None,
-        forked: false,
-        approval_mode: None,
-        active_permission_profile: None,
-        runtime_workspace_roots: Vec::new(),
-        permission_rule_count: 0,
-        additional_working_directories: Vec::new(),
-        network_domain_permissions: Default::default(),
-        health: orca_runtime::history::StoredSessionHealth::Healthy,
-        health_issue: None,
-        source_fingerprint: None,
-        storage_identity: id.to_string(),
-    }
-}
-
 fn workflow_task_summary(id: &str, name: &str) -> BackgroundTaskSummary {
     BackgroundTaskSummary {
         id: id.to_string(),
@@ -2006,44 +1979,6 @@ fn surface_projection_announces_group_once_without_inline_child_messages() {
             .all(|message| matches!(message, ChatMessage::System { .. }))
     );
     assert_eq!(state.workflow_tasks().len(), 4);
-}
-
-#[test]
-fn session_search_filters_by_title_and_keeps_selection_valid() {
-    let mut state = state();
-    state.session_picker_sessions = vec![
-        session("a", "fix the failing auth test"),
-        session("b", "add JWT auth middleware"),
-        session("c", "refactor parser entrypoint"),
-    ];
-    // Pages arrive newest first, which is also the order the picker draws.
-    let newest = state.session_picker_sessions[0].updated_at;
-    for (age, session) in state.session_picker_sessions.iter_mut().enumerate() {
-        session.updated_at = newest - chrono::Duration::minutes(age as i64);
-    }
-    state.session_picker_selected = 0;
-
-    // No query → all match.
-    assert_eq!(state.filtered_session_indices(), vec![0, 1, 2]);
-
-    // Typing "auth" keeps only the two auth sessions and snaps selection
-    // to the first match.
-    for ch in "auth".chars() {
-        state.session_query_push(ch);
-    }
-    assert_eq!(state.filtered_session_indices(), vec![0, 1]);
-    assert_eq!(state.session_picker_selected, 0);
-
-    // Down moves within the filtered set, not the raw list.
-    state.select_next_session();
-    assert_eq!(state.session_picker_selected, 1);
-    state.select_next_session();
-    assert_eq!(state.session_picker_selected, 1); // clamped to last match
-
-    // Backspace widens the filter again.
-    state.session_query_pop();
-    assert_eq!(state.session_picker_query, "aut");
-    assert_eq!(state.filtered_session_indices(), vec![0, 1]);
 }
 
 #[test]
@@ -9151,13 +9086,6 @@ fn an_agent_that_finishes_on_screen_becomes_read_only() {
 #[test]
 fn a_finished_agent_returns_to_running_main_with_only_its_own_reader() {
     crate::hosted_child::tests::check_finished_return();
-}
-
-#[test]
-fn every_blocking_layer_suppresses_global_shortcuts() {
-    for (name, state) in crate::test_support::blocking_layer_states() {
-        assert_layer_suppresses_global_shortcuts(name, state);
-    }
 }
 
 #[test]

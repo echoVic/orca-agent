@@ -1,3 +1,5 @@
+pub(crate) mod sessions;
+
 use crate::command_surface::{
     CommandSurface, SurfaceData, SurfaceKind, SurfaceOutcome, SurfaceView,
 };
@@ -9,12 +11,16 @@ pub(crate) enum SurfaceCommand {
     SubmitForm,
 }
 
-pub(crate) fn shortcuts(_kind: SurfaceKind) -> &'static [(char, &'static str)] {
-    &[]
+pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
+    match kind {
+        SurfaceKind::Sessions => sessions::SHORTCUTS,
+        _ => &[],
+    }
 }
 
-pub(crate) fn view(_state: &AppState, surface: &CommandSurface, width: u16) -> SurfaceView {
+pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> SurfaceView {
     let mut view = match &surface.data {
+        SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::Pending => SurfaceView {
             title: surface.kind.title().into(),
             tabs: Vec::new(),
@@ -27,11 +33,17 @@ pub(crate) fn view(_state: &AppState, surface: &CommandSurface, width: u16) -> S
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::view(surface, items),
     };
-    view.hints.extend(
-        shortcuts(surface.kind)
-            .iter()
-            .map(|(key, verb)| format!("Ctrl+{} to {verb}", key.to_ascii_uppercase())),
-    );
+    #[cfg(test)]
+    let fixture = matches!(surface.data, SurfaceData::Fixture(_));
+    #[cfg(not(test))]
+    let fixture = false;
+    if !fixture {
+        view.hints.extend(
+            shortcuts(surface.kind)
+                .iter()
+                .map(|(key, verb)| format!("Ctrl+{} to {verb}", key.to_ascii_uppercase())),
+        );
+    }
     if width < crate::surface_view::DETAIL_MIN_WIDTH
         && !view.detail.is_empty()
         && surface.query.is_empty()
@@ -50,7 +62,7 @@ pub(crate) fn view(_state: &AppState, surface: &CommandSurface, width: u16) -> S
 }
 
 pub(crate) fn on_command(
-    _state: &mut AppState,
+    state: &mut AppState,
     surface: &mut CommandSurface,
     command: SurfaceCommand,
 ) -> SurfaceOutcome {
@@ -62,6 +74,7 @@ pub(crate) fn on_command(
         return SurfaceOutcome::Stay;
     }
     match &surface.data {
+        SurfaceData::Sessions(_) => sessions::on_command(state, surface, command),
         SurfaceData::Pending => SurfaceOutcome::Stay,
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::on_command(surface, items, command),

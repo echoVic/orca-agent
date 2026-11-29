@@ -131,10 +131,7 @@ impl TerminalPresentation {
                 "[!] Orca".to_string()
             }
             AppStatus::WaitingUserInput => "[?] Orca".to_string(),
-            AppStatus::Setup
-            | AppStatus::SessionPicker
-            | AppStatus::Idle
-            | AppStatus::WaitingApproval => "Orca".to_string(),
+            AppStatus::Setup | AppStatus::Idle | AppStatus::WaitingApproval => "Orca".to_string(),
         }
     }
 
@@ -349,7 +346,7 @@ mod tests {
     fn terminal_presentation_title_matrix_and_animation_are_stable() {
         let mut presentation = presentation(direct_profile());
 
-        for status in [AppStatus::Setup, AppStatus::SessionPicker, AppStatus::Idle] {
+        for status in [AppStatus::Setup, AppStatus::Idle] {
             assert_eq!(presentation.title(status), "Orca");
         }
         assert_eq!(presentation.title(AppStatus::Running), "⠋ Orca");

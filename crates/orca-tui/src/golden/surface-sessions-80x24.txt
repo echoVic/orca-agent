@@ -1,0 +1,24 @@
+
+  Orca  vtest
+
+  model   mock · max · auto-edit
+  cwd     /tmp
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+────────────────────────────────────────────────────────────────────────────────
+Sessions · all projects
+⌕ Search saved conversations
+/work/demo-app
+› Review the release checklist
+  just now · deepseek-flash
+
+  Fix auth refresh
+  just now · deepseek-flash
+
+Enter to resume · Ctrl+F to fork · Ctrl+R to rename · Ctrl+E to archive
+Ctrl+D to delete · Ctrl+Y to copy the ID · Ctrl+A to show all projects
+Ctrl+T to show test sessions · Ctrl+N to start a new session · Space to preview
+Esc to close
+ auto-edit                            /tmp                            mock · max

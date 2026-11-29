@@ -415,7 +415,7 @@ const TUI_ENTRYPOINT_ANCHORS = new Map([
   ],
   ["recovered_background_scan", /notify_recovered_background_approvals_for_tui/],
   ["startup_session_mcp", /needs_setup|startup_preloaded_transcript|initialize_registry/],
-  ["session_picker_transition", /fn handle_session_picker_key|Session picker/],
+  ["session_picker_transition", /fn on_command|CommandSurface/],
   [
     "goal_callbacks",
     /fn update_goal_status_for_session|fn show_hosted_goal|fn resume_latest_active_goal_hosted|\bhandle_hosted_goal_action\s*\(/,
@@ -1205,9 +1205,6 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/running_actions.rs:handle_running_shortcut:user_action.route", 2],
   ["crates/orca-tui/src/runtime_event_actions.rs:handle_runtime_event:user_action.route", 1],
   ["crates/orca-tui/src/runtime_event_actions.rs:handle_runtime_event:workflow.continue", 2],
-  ["crates/orca-tui/src/session_picker_actions.rs:handle_session_picker_key:user_action.route", 3],
-  ["crates/orca-tui/src/session_picker_actions.rs:activate_action:user_action.route", 2],
-  ["crates/orca-tui/src/session_picker_actions.rs:dispatch_selected_resume:user_action.route", 1],
   ["crates/orca-tui/src/setup_actions.rs:handle_setup_key:credentials.update", 2],
   // Ending first-run setup starts the MCP servers held back for it
   // (SetupFinished), and then sends the initial prompt.
@@ -1404,10 +1401,6 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     "crates/orca-tui/src/workflow_panel.rs:emit_subagent_terminal_notices:self.announced_subagent_terminals.insert",
     1,
   ],
-  ["crates/orca-tui/src/session_picker_actions.rs:close_picker:state.session_picker_query.clear", 1],
-  ["crates/orca-tui/src/session_picker_actions.rs:close_picker:state.session_picker_sessions.clear", 1],
-  ["crates/orca-tui/src/session_picker_actions.rs:show_session_page:state.session_picker_query.clear", 1],
-  ["crates/orca-tui/src/session_picker_actions.rs:load_next_session_page:seen.insert", 1],
   ["crates/orca-tui/src/shortcuts.rs:normalize_key_parts:modifiers.insert", 1],
   ["crates/orca-tui/src/streaming_markdown.rs:finish:self.current_block.clear", 1],
   ["crates/orca-tui/src/streaming_markdown.rs:finish:self.partial_line.clear", 1],
@@ -1450,8 +1443,6 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.mention_bindings.clear", 1],
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.pending_pastes.clear", 1],
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.pending_workflow_notifications.clear", 1],
-  ["crates/orca-tui/src/types.rs:reset_session_projection:self.session_picker_query.clear", 1],
-  ["crates/orca-tui/src/types.rs:reset_session_projection:self.session_picker_sessions.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.atomic_skill_tokens.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.mention_bindings.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.announced_subagent_batches.clear", 1],

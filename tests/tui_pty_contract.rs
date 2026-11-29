@@ -3403,6 +3403,22 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
         "TUI did not complete the seed turn before /rewind",
     );
 
+    process
+        .write(b"/resume\r")
+        .expect("open the sessions surface");
+    assert_screen_shows(&process, &mut output, "Sessions", "sessions surface title");
+    process.write(&[0x1b]).expect("close the sessions surface");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while screen_contains(&output, "Search saved conversations") {
+        assert!(
+            Instant::now() < deadline,
+            "Esc did not close the sessions surface"
+        );
+        if let Some(chunk) = process.receive_output(Duration::from_millis(250)) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+
     // `/rewind` lists the conversation's checkpoints in their own dialog.
     process.write(b"/rewind\r").expect("open the rewind picker");
     receive_until(

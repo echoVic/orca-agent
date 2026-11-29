@@ -12,9 +12,8 @@ use crate::composer_image_actions::begin_image_paste;
 use crate::composer_input_actions::refresh_input_menus;
 use crate::composer_textarea::{insert_composer_paste, insert_pasted_text};
 use crate::selection::{SelectionGranularity, TranscriptSelection};
-use crate::session_picker_actions::load_next_session_page;
 use crate::terminal_presentation::TerminalPresentation;
-use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode, SessionPickerPhase};
+use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum BatchedInputEvent {
@@ -327,23 +326,6 @@ pub(crate) fn handle_scroll_lines(state: &mut AppState, lines: i32, now: Instant
                 state.scroll_down(steps);
             }
         }
-        Some(BlockingLayer::SessionPicker) => {
-            if state.session_picker_phase == SessionPickerPhase::Browsing {
-                if !upward
-                    && state.visible_session_order().last().copied()
-                        == Some(state.session_picker_selected)
-                {
-                    load_next_session_page(state);
-                }
-                for _ in 0..steps {
-                    if upward {
-                        state.select_previous_session();
-                    } else {
-                        state.select_next_session();
-                    }
-                }
-            }
-        }
         Some(_) => {}
         None => scroll_conversation(state, lines, now),
     }
@@ -548,10 +530,7 @@ pub(crate) fn handle_mouse_event(
             MouseEventKind::Down(MouseButton::Left)
                 if matches!(
                     layer,
-                    BlockingLayer::PlanApproval
-                        | BlockingLayer::Approval
-                        | BlockingLayer::SessionPicker
-                        | BlockingLayer::Recovery
+                    BlockingLayer::PlanApproval | BlockingLayer::Approval | BlockingLayer::Recovery
                 ) || layer == BlockingLayer::Help && state.plan_approval_dialog.is_none() => {}
             _ => return MouseFlow::Handled,
         }
@@ -629,20 +608,6 @@ pub(crate) fn handle_mouse_event(
                         return MouseFlow::SyntheticEnter;
                     }
                     dialog.selected = index;
-                }
-                return MouseFlow::Handled;
-            }
-
-            // Session picker: click selects, click on the selection resumes.
-            if layer == Some(BlockingLayer::SessionPicker) {
-                if state.session_picker_phase != SessionPickerPhase::Browsing {
-                    return MouseFlow::Handled;
-                }
-                if let Some(index) = crate::ui::session_picker_hit_index(state, mouse.row) {
-                    if state.session_picker_selected == index {
-                        return MouseFlow::SyntheticEnter;
-                    }
-                    state.session_picker_selected = index;
                 }
                 return MouseFlow::Handled;
             }
@@ -2033,6 +1998,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wheel_routes_to_the_focused_list() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        // Workflows panel: wheel moves the task selection.
+        state.panel_mode = crate::types::PanelMode::Workflows;
+        state.replace_workflow_tasks_for_test(vec![
+            test_workflow_task("a"),
+            test_workflow_task("b"),
+            test_workflow_task("c"),
+        ]);
+        state.select_workflow_index_for_test(0);
+        handle_scroll_lines(&mut state, 3, now);
+        assert_eq!(state.workflow_selected_index(), 1);
+        handle_scroll_lines(&mut state, -3, now);
+        assert_eq!(state.workflow_selected_index(), 0);
+
+        // Agents panel: wheel moves the stable agent selection.
+        let mut first_agent = test_workflow_task("agent-a");
+        first_agent.task_type = orca_core::task_types::TaskType::Subagent;
+        first_agent.created_at_ms = 1_000;
+        let mut second_agent = test_workflow_task("agent-b");
+        second_agent.task_type = orca_core::task_types::TaskType::Subagent;
+        second_agent.created_at_ms = 2_000;
+        state.replace_workflow_tasks_for_test(vec![first_agent, second_agent]);
+        state.show_agents();
+        handle_scroll_lines(&mut state, 3, now);
+        assert_eq!(state.agent_selected_index(), 1);
+        handle_scroll_lines(&mut state, -3, now);
+        assert_eq!(state.agent_selected_index(), 0);
+    }
+
     fn test_workflow_task(id: &str) -> orca_core::task_types::BackgroundTaskSummary {
         orca_core::task_types::BackgroundTaskSummary {
             id: id.to_string(),
@@ -2076,116 +2074,6 @@ mod tests {
             output_truncated: false,
             publication_revision: None,
         }
-    }
-
-    #[test]
-    fn wheel_routes_to_the_focused_list() {
-        let mut state = state_with_transcript();
-        let now = Instant::now();
-
-        // Workflows panel: wheel moves the task selection.
-        state.panel_mode = crate::types::PanelMode::Workflows;
-        state.replace_workflow_tasks_for_test(vec![
-            test_workflow_task("a"),
-            test_workflow_task("b"),
-            test_workflow_task("c"),
-        ]);
-        state.select_workflow_index_for_test(0);
-        handle_scroll_lines(&mut state, 3, now);
-        assert_eq!(state.workflow_selected_index(), 1);
-        handle_scroll_lines(&mut state, -3, now);
-        assert_eq!(state.workflow_selected_index(), 0);
-
-        // Agents panel: wheel moves the stable agent selection.
-        let mut first_agent = test_workflow_task("agent-a");
-        first_agent.task_type = orca_core::task_types::TaskType::Subagent;
-        first_agent.created_at_ms = 1_000;
-        let mut second_agent = test_workflow_task("agent-b");
-        second_agent.task_type = orca_core::task_types::TaskType::Subagent;
-        second_agent.created_at_ms = 2_000;
-        state.replace_workflow_tasks_for_test(vec![first_agent, second_agent]);
-        state.show_agents();
-        handle_scroll_lines(&mut state, 3, now);
-        assert_eq!(state.agent_selected_index(), 1);
-        handle_scroll_lines(&mut state, -3, now);
-        assert_eq!(state.agent_selected_index(), 0);
-
-        // Session picker: wheel moves the session selection.
-        state.panel_mode = crate::types::PanelMode::Conversation;
-        state.status = AppStatus::SessionPicker;
-        // Pages arrive newest first, which is also the order the picker draws.
-        let a = test_session_summary("a");
-        let mut b = test_session_summary("b");
-        b.updated_at = a.updated_at - chrono::Duration::minutes(1);
-        state.session_picker_sessions = vec![a, b];
-        state.session_picker_selected = 0;
-        handle_scroll_lines(&mut state, 3, now);
-        assert_eq!(state.session_picker_selected, 1);
-    }
-
-    fn test_session_summary(title: &str) -> orca_runtime::history::SessionSummary {
-        orca_runtime::history::SessionSummary {
-            session_id: title.to_string(),
-            title: title.to_string(),
-            cwd: ".".to_string(),
-            provider: "deepseek".to_string(),
-            model: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            path: std::path::PathBuf::new(),
-            archived: false,
-            parent_id: None,
-            forked: false,
-            approval_mode: None,
-            active_permission_profile: None,
-            runtime_workspace_roots: Vec::new(),
-            permission_rule_count: 0,
-            additional_working_directories: Vec::new(),
-            network_domain_permissions: Default::default(),
-            health: orca_runtime::history::StoredSessionHealth::Healthy,
-            health_issue: None,
-            source_fingerprint: None,
-            storage_identity: title.to_string(),
-        }
-    }
-
-    #[test]
-    fn session_picker_click_selects_then_resumes() {
-        let mut state = state_with_transcript();
-        state.status = AppStatus::SessionPicker;
-        state.viewport.frame_area = Some(Rect::new(0, 0, 80, 24));
-        // Same cwd, so both land in one picker group; pin distinct
-        // `updated_at` values (rather than relying on two back-to-back
-        // `Utc::now()` calls to land in call order) so "beta" deterministically
-        // sorts newest-first ahead of "alpha".
-        let mut alpha = test_session_summary("alpha");
-        let mut beta = test_session_summary("beta");
-        let reference_time = chrono::Utc::now();
-        alpha.updated_at = reference_time - chrono::Duration::minutes(10);
-        beta.updated_at = reference_time;
-        state.session_picker_sessions = vec![alpha, beta];
-        state.session_picker_selected = 0;
-        let now = Instant::now();
-
-        // Rows: border(0), query(1), hints(2), blank(3), group header(4),
-        // beta [newest] (5), alpha (6).
-        assert_eq!(
-            handle_mouse_event(
-                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 5),
-                &mut state,
-                now,
-            ),
-            MouseFlow::Handled
-        );
-        assert_eq!(state.session_picker_selected, 1);
-        assert_eq!(
-            handle_mouse_event(
-                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 5),
-                &mut state,
-                now,
-            ),
-            MouseFlow::SyntheticEnter
-        );
     }
 
     #[test]

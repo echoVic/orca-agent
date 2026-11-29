@@ -19,7 +19,6 @@ use crate::protocol::UserAction;
 use crate::queued_input_actions::handle_running_key;
 use crate::rewind_actions::handle_rewind_key;
 use crate::running_actions::handle_running_shortcut;
-use crate::session_picker_actions::handle_session_picker_key;
 use crate::setup_actions::{SetupFlow, handle_setup_key};
 use crate::shortcuts::{RunningShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
 use crate::theme::Theme;
@@ -45,7 +44,7 @@ pub(crate) fn handle_status_key<F>(
     vim_state: &mut VimState,
     theme: &Theme,
     initial_prompt: Option<String>,
-    clear_terminal: F,
+    _clear_terminal: F,
 ) -> io::Result<StatusKeyFlow>
 where
     F: FnOnce() -> io::Result<()>,
@@ -67,12 +66,6 @@ where
             SetupFlow::Continue => Ok(StatusKeyFlow::Continue),
             SetupFlow::Exit(code) => Ok(StatusKeyFlow::Exit(code)),
         };
-    }
-
-    if state.status == AppStatus::SessionPicker {
-        vim_state.cancel_pending_command();
-        handle_session_picker_key(key, state, action_tx, clear_terminal)?;
-        return Ok(StatusKeyFlow::Continue);
     }
 
     if state.full_access_confirmation.is_some() {

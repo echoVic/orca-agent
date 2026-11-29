@@ -22,8 +22,7 @@ use crate::surface_projection::{
 use crate::transcript_state::ChatMessage;
 use crate::types::{
     AppState, AppStatus, ApprovalDialog, PanelMode, PlanApprovalDialog, RecapState, RewindPhase,
-    RewindState, SessionPickerPhase, SideConversationUiState, SideParentStatus,
-    TaskTranscriptViewState,
+    RewindState, SideConversationUiState, SideParentStatus, TaskTranscriptViewState,
 };
 use crate::user_input_dialog::UserInputDialog;
 
@@ -379,22 +378,16 @@ impl AppState {
                 backfill_complete,
                 notice,
             } => {
-                self.session_picker_sessions = sessions;
-                self.session_picker_next_offset = next_offset;
-                self.session_picker_backfill_complete = backfill_complete;
-                self.reset_session_selection_to_first_match();
-                self.session_picker_phase = SessionPickerPhase::Browsing;
-                self.session_picker_error = None;
-                self.push_message(ChatMessage::System {
-                    text: notice,
-                    expanded: false,
-                });
-                self.set_status(AppStatus::SessionPicker);
+                crate::surfaces::sessions::refresh(
+                    self,
+                    sessions,
+                    next_offset,
+                    backfill_complete,
+                    notice,
+                );
             }
             TuiEvent::SavedSessionActionFailed(message) => {
-                self.session_picker_error = Some(message);
-                self.session_picker_phase = SessionPickerPhase::Browsing;
-                self.set_status(AppStatus::SessionPicker);
+                crate::surfaces::sessions::report(self, message);
             }
             TuiEvent::AcpTranscriptSynced { messages } => {
                 self.replace_messages(messages);

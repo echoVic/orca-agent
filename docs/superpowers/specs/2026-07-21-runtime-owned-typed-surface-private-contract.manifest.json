@@ -4168,7 +4168,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:337",
-        "crates/orca-tui/src/session_picker_actions.rs:215",
+        "crates/orca-tui/src/surfaces/sessions.rs:365",
         "crates/orca-tui/src/hosted_controller.rs:234"
       ],
       "host_session_lifecycle_mutation",
@@ -4191,7 +4191,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:340",
-        "crates/orca-tui/src/session_picker_actions.rs:244",
+        "crates/orca-tui/src/surfaces/sessions.rs:368",
         "crates/orca-tui/src/hosted_controller.rs:248"
       ],
       "host_session_lifecycle_mutation",
@@ -4214,7 +4214,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:343",
-        "crates/orca-tui/src/session_picker_actions.rs:119",
+        "crates/orca-tui/src/surfaces/sessions.rs:323",
         "crates/orca-tui/src/hosted_controller.rs:262"
       ],
       "host_store_mutation",
@@ -4236,7 +4236,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:347",
-        "crates/orca-tui/src/session_picker_actions.rs:155",
+        "crates/orca-tui/src/surfaces/sessions.rs:391",
         "crates/orca-tui/src/hosted_controller.rs:276"
       ],
       "host_store_mutation",
@@ -4258,7 +4258,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:350",
-        "crates/orca-tui/src/session_picker_actions.rs:188",
+        "crates/orca-tui/src/surfaces/sessions.rs:396",
         "crates/orca-tui/src/hosted_controller.rs:290"
       ],
       "host_store_mutation",
@@ -5684,7 +5684,7 @@
     [
       "session_picker_transition",
       [
-        "crates/orca-tui/src/session_picker_actions.rs:48",
+        "crates/orca-tui/src/surfaces/sessions.rs:281",
         "crates/orca-tui/src/input_event_actions.rs:232",
         "crates/orca-tui/src/hosted_session_lifecycle.rs:321",
         "crates/orca-tui/src/hosted_controller.rs:191",

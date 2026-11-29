@@ -7,7 +7,6 @@ use crate::display_text::path_for_display;
 use crate::full_access_confirmation_actions::request_settings_change;
 use crate::protocol::TuiMemoryScope;
 use crate::protocol::{GoalDraft, UserAction};
-use crate::session_picker_actions::open_session_picker;
 use crate::surface_actions::TuiHostActions;
 use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, AppStatus, ConfigDialog, McpDialog, RecapState};
@@ -488,16 +487,7 @@ fn dispatch_slash_command(
                 let _ = action_tx.send(UserAction::ListRewindCheckpoints);
             }
         }
-        SlashCommand::Resume => match open_session_picker(state) {
-            Ok(true) => {}
-            Ok(false) => state.push_message(ChatMessage::System {
-                text: "No saved conversations.".to_string(),
-                expanded: false,
-            }),
-            Err(error) => state.push_message(ChatMessage::Error(format!(
-                "failed to list saved conversations: {error}"
-            ))),
-        },
+        SlashCommand::Resume(query) => crate::surfaces::sessions::open(state, &query),
         SlashCommand::Fork(title) => {
             if state.status == AppStatus::Idle {
                 state.enter_running();
@@ -516,7 +506,7 @@ fn dispatch_slash_command(
                 state.push_message(ChatMessage::Error(
                     "already in a side conversation; use Ctrl+C to close it".to_string(),
                 ));
-            } else if matches!(state.status, AppStatus::Setup | AppStatus::SessionPicker) {
+            } else if matches!(state.status, AppStatus::Setup) {
                 state.push_message(ChatMessage::Error(
                     "start the main conversation before opening a side conversation".to_string(),
                 ));

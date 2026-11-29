@@ -1,0 +1,404 @@
+/// Human-friendly age of `updated_at` relative to `now`: `just now` under a
+/// minute, minutes and hours out to a day, `yesterday` for the next day, and
+/// whole days after that. `now` is a parameter so the mapping stays
+/// deterministic under test; the renderer always passes `Utc::now()`.
+fn relative_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let seconds = (now - updated_at).num_seconds();
+    if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 60 * 60 {
+        format!("{} min ago", seconds / 60)
+    } else if seconds < 24 * 60 * 60 {
+        format!("{} h ago", seconds / 3600)
+    } else if seconds < 48 * 60 * 60 {
+        "yesterday".to_string()
+    } else {
+        format!("{} d ago", seconds / 86_400)
+    }
+}
+
+use chrono::{DateTime, Utc};
+use orca_runtime::history::{SessionSummary, SessionSummaryPage, StoredSessionHealth};
+use orca_runtime::surface::RuntimeSurfaceHostHandle;
+use ratatui::text::Line;
+
+use super::SurfaceCommand;
+use crate::chrome::MetaField;
+use crate::command_surface::{
+    CommandSurface, ConfirmRequest, FormField, FormFieldKind, SurfaceData, SurfaceForm,
+    SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
+};
+use crate::protocol::UserAction;
+use crate::session_picker_actions::{
+    SESSION_PICKER_PAGE_SIZE, SessionPickerAction, available_session_actions_with_health,
+    blocked_storage_message, recoverable_storage_message, session_catalog_identity,
+    session_selector,
+};
+use crate::transcript_state::ChatMessage;
+use crate::types::{AppState, AppStatus};
+
+pub(super) const SHORTCUTS: &[(char, &str)] = &[
+    ('f', "fork"),
+    ('r', "rename"),
+    ('e', "archive"),
+    ('d', "delete"),
+    ('y', "copy the ID"),
+    ('a', "show all projects"),
+    ('t', "show test sessions"),
+    ('n', "start a new session"),
+];
+
+pub(crate) struct SessionsSurfaceState {
+    all_projects: bool,
+    show_test_sessions: bool,
+    page: SessionSummaryPage,
+    rename_target: Option<String>,
+}
+
+pub(crate) fn show_session_page(state: &mut AppState, page: SessionSummaryPage) {
+    open_surface(state, SurfaceKind::Sessions, 0, "");
+    state.command_surface.as_mut().unwrap().data = SurfaceData::Sessions(SessionsSurfaceState {
+        all_projects: false,
+        show_test_sessions: false,
+        page,
+        rename_target: None,
+    });
+}
+
+pub(crate) fn open(state: &mut AppState, query: &str) {
+    let empty = SessionSummaryPage {
+        sessions: Vec::new(),
+        next_offset: None,
+        backfill_complete: true,
+    };
+    show_session_page(state, empty);
+    let mut surface = state.command_surface.take().unwrap();
+    surface.insert_query(&crate::command_surface::single_line(query));
+    reload(&mut surface);
+    state.command_surface = Some(surface);
+}
+
+pub(crate) fn reload(surface: &mut CommandSurface) {
+    let SurfaceData::Sessions(data) = &mut surface.data else {
+        return;
+    };
+    let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
+    match RuntimeSurfaceHostHandle::list_saved_session_page(0, SESSION_PICKER_PAGE_SIZE, query) {
+        Ok(page) => data.page = page,
+        Err(error) => surface.notice = Some(format!("Could not load saved conversations: {error}")),
+    }
+}
+
+pub(crate) fn load_more(state: &AppState, surface: &mut CommandSurface, step: isize) {
+    if step <= 0 || !matches!(surface.data, SurfaceData::Sessions(_)) {
+        return;
+    }
+    let wanted = surface.selected.saturating_add_signed(step);
+    while let SurfaceData::Sessions(data) = &mut surface.data {
+        if wanted < matching(state, data, &surface.query).len() {
+            break;
+        }
+        let Some(offset) = data.page.next_offset else {
+            break;
+        };
+        let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
+        match RuntimeSurfaceHostHandle::list_saved_session_page(
+            offset,
+            SESSION_PICKER_PAGE_SIZE,
+            query,
+        ) {
+            Ok(page) => {
+                data.page.sessions.extend(page.sessions);
+                data.page.next_offset = page.next_offset.filter(|next| *next > offset);
+                data.page.backfill_complete = page.backfill_complete;
+            }
+            Err(error) => {
+                surface.notice = Some(format!("Could not load more conversations: {error}"));
+                break;
+            }
+        }
+        if step == isize::MAX {
+            break;
+        }
+    }
+}
+
+pub(crate) fn refresh(
+    state: &mut AppState,
+    sessions: Vec<SessionSummary>,
+    next_offset: Option<usize>,
+    backfill_complete: bool,
+    notice: String,
+) {
+    if let Some(surface) = &mut state.command_surface
+        && let SurfaceData::Sessions(data) = &mut surface.data
+    {
+        if surface.query.is_empty() {
+            data.page = SessionSummaryPage {
+                sessions,
+                next_offset,
+                backfill_complete,
+            };
+        } else {
+            reload(surface);
+        }
+        surface.reset_selection();
+        surface.notice = Some(notice);
+        state.surface_geometry = None;
+    } else {
+        report(state, notice);
+    }
+}
+
+pub(crate) fn report(state: &mut AppState, message: String) {
+    if let Some(surface) = &mut state.command_surface
+        && surface.kind == SurfaceKind::Sessions
+    {
+        surface.notice = Some(message);
+    } else {
+        state.push_message(ChatMessage::System {
+            text: message,
+            expanded: false,
+        });
+    }
+}
+
+fn matching<'a>(
+    state: &AppState,
+    data: &'a SessionsSurfaceState,
+    query: &str,
+) -> Vec<&'a SessionSummary> {
+    let needle = query.to_lowercase();
+    let mut rows = data
+        .page
+        .sessions
+        .iter()
+        .filter(|session| !session.is_child_thread())
+        .filter(|session| data.show_test_sessions || session.provider != "mock")
+        .filter(|session| data.all_projects || session.cwd == state.workspace_path)
+        .filter(|session| needle.is_empty() || session.title.to_lowercase().contains(&needle))
+        .collect::<Vec<_>>();
+    let mut projects = std::collections::HashMap::new();
+    for session in &rows {
+        projects
+            .entry(&session.cwd)
+            .and_modify(|time: &mut DateTime<Utc>| *time = (*time).max(session.updated_at))
+            .or_insert(session.updated_at);
+    }
+    rows.sort_by_key(|session| {
+        (
+            session.cwd != state.workspace_path,
+            std::cmp::Reverse(projects[&session.cwd]),
+            &session.cwd,
+            std::cmp::Reverse(session.updated_at),
+            &session.session_id,
+        )
+    });
+    rows
+}
+
+pub(super) fn view(
+    state: &AppState,
+    surface: &CommandSurface,
+    data: &SessionsSurfaceState,
+) -> SurfaceView {
+    let rows = matching(state, data, &surface.query);
+    let now = Utc::now();
+    let items = rows
+        .iter()
+        .map(|session| {
+            let mut meta = vec![MetaField {
+                text: relative_time(session.updated_at, now),
+                priority: 5,
+            }];
+            if let Some(model) = &session.model {
+                meta.push(MetaField {
+                    text: model.clone(),
+                    priority: 2,
+                });
+            }
+            if session.health != StoredSessionHealth::Healthy {
+                meta.push(MetaField {
+                    text: format!("{:?}", session.health),
+                    priority: 4,
+                });
+            }
+            SurfaceItem {
+                id: session_catalog_identity(session).into(),
+                title: session.title.clone(),
+                meta,
+                marker: None,
+                group: Some(session.cwd.clone()),
+            }
+        })
+        .collect();
+    let detail = rows.get(surface.selected).map_or_else(Vec::new, |session| {
+        [
+            session.title.clone(),
+            session.cwd.clone(),
+            format!("Session ID  {}", session.session_id),
+            format!("Provider  {}", session.provider),
+            format!("Model  {}", session.model.as_deref().unwrap_or("Default")),
+            format!("Updated  {}", relative_time(session.updated_at, now)),
+            format!(
+                "Mode  {}",
+                session
+                    .approval_mode
+                    .map_or("Default".to_string(), |mode| mode.as_str().to_string())
+            ),
+            format!("Permission rules  {}", session.permission_rule_count),
+            format!("History  {:?}", session.health),
+        ]
+        .into_iter()
+        .map(Line::from)
+        .collect()
+    });
+    SurfaceView {
+        title: if data.all_projects {
+            "Sessions · all projects"
+        } else {
+            "Sessions · this project"
+        }
+        .into(),
+        tabs: vec![],
+        search_placeholder: "Search saved conversations".into(),
+        items,
+        empty_text: if !data.page.backfill_complete {
+            "Saved conversations are still being indexed."
+        } else {
+            "No saved conversations match."
+        }
+        .into(),
+        detail,
+        hints: vec!["Enter to resume".into()],
+    }
+}
+
+pub(super) fn on_command(
+    state: &mut AppState,
+    surface: &mut CommandSurface,
+    command: SurfaceCommand,
+) -> SurfaceOutcome {
+    use SessionPickerAction::*;
+    let SurfaceData::Sessions(data) = &mut surface.data else {
+        return SurfaceOutcome::Stay;
+    };
+    let idle_only = matches!(
+        command,
+        SurfaceCommand::Primary | SurfaceCommand::Shortcut('f' | 'n')
+    );
+    if idle_only && state.status != AppStatus::Idle {
+        return SurfaceOutcome::Notice("Finish or stop the current turn first.".into());
+    }
+    if matches!(command, SurfaceCommand::Shortcut('n')) {
+        state.enter_running();
+        return SurfaceOutcome::CloseAndDispatch(UserAction::NewSession);
+    }
+    match command {
+        SurfaceCommand::Shortcut('a') => {
+            data.all_projects = !data.all_projects;
+        }
+        SurfaceCommand::Shortcut('t') => {
+            data.show_test_sessions = !data.show_test_sessions;
+        }
+        SurfaceCommand::SubmitForm => {
+            let Some(session_id) = data.rename_target.clone() else {
+                return SurfaceOutcome::Stay;
+            };
+            let Some(FormFieldKind::Text { value, .. }) = surface
+                .form
+                .as_ref()
+                .and_then(|form| form.fields.first())
+                .map(|field| &field.kind)
+            else {
+                return SurfaceOutcome::Stay;
+            };
+            let title = value.trim().to_string();
+            if title.is_empty() {
+                return SurfaceOutcome::Notice("Enter a conversation title.".into());
+            }
+            surface.form = None;
+            data.rename_target = None;
+            return SurfaceOutcome::Dispatch(UserAction::RenameSavedSession { session_id, title });
+        }
+        _ => {
+            let rows = matching(state, data, &surface.query);
+            let Some(session) = rows.get(surface.selected).copied() else {
+                return SurfaceOutcome::Stay;
+            };
+            let action = match command {
+                SurfaceCommand::Primary => Resume,
+                SurfaceCommand::Shortcut('f') => Fork,
+                SurfaceCommand::Shortcut('r') => Rename,
+                SurfaceCommand::Shortcut('e') => Archive,
+                SurfaceCommand::Shortcut('d') => Delete,
+                SurfaceCommand::Shortcut('y') => CopySessionId,
+                _ => return SurfaceOutcome::Stay,
+            };
+            if !available_session_actions_with_health(
+                state.current_session_id(),
+                &session.session_id,
+                session.health,
+            )
+            .contains(&action)
+            {
+                let notice = if matches!(action, Archive | Delete) {
+                    "This is the current conversation.".into()
+                } else {
+                    blocked_storage_message(session)
+                };
+                return SurfaceOutcome::Notice(notice);
+            }
+            let session_id = session_selector(session);
+            return match action {
+                Resume | Fork => {
+                    if session.health == StoredSessionHealth::RecoverableTail {
+                        state.push_message(ChatMessage::System {
+                            text: recoverable_storage_message(
+                                session,
+                                if action == Resume { "Resume" } else { "Fork" },
+                            ),
+                            expanded: false,
+                        });
+                    }
+                    state.enter_running();
+                    SurfaceOutcome::CloseAndDispatch(if action == Resume {
+                        UserAction::ResumeSavedSession { session_id }
+                    } else {
+                        UserAction::ForkSavedSession { session_id }
+                    })
+                }
+                Rename => {
+                    let placeholder = session.title.clone();
+                    data.rename_target = Some(session_id);
+                    surface.form = Some(SurfaceForm {
+                        title: "Rename conversation".into(),
+                        fields: vec![FormField {
+                            label: "Title".into(),
+                            kind: FormFieldKind::Text {
+                                value: String::new(),
+                                placeholder,
+                            },
+                        }],
+                        focus: 0,
+                    });
+                    SurfaceOutcome::Stay
+                }
+                Archive => SurfaceOutcome::Dispatch(UserAction::ArchiveSavedSession { session_id }),
+                Delete => SurfaceOutcome::Confirm(ConfirmRequest {
+                    title: "Delete saved conversation?".into(),
+                    body: vec![session.title.clone()],
+                    confirm_label: "Delete".into(),
+                    action: UserAction::DeleteSavedSession { session_id },
+                }),
+                CopySessionId => {
+                    state.stage_clipboard_copy(session_id, std::time::Instant::now());
+                    SurfaceOutcome::Stay
+                }
+            };
+        }
+    }
+    surface.reset_selection();
+    load_more(state, surface, 1);
+    SurfaceOutcome::Stay
+}

@@ -252,7 +252,7 @@ fn run_tui_inner(
     state.first_run = first_run;
     state.first_run_error = first_run_error;
     if let Some(page) = picker_page {
-        crate::session_picker_actions::show_session_page(&mut state, page);
+        crate::surfaces::sessions::show_session_page(&mut state, page);
     }
 
     if needs_setup {

@@ -18,6 +18,7 @@ pub(crate) fn handle_command_surface_key(
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let mut surface = state.command_surface.take()?;
     let width = state.viewport.frame_area.map_or(0, |area| area.width);
+    let previous_query = surface.query.clone();
     let command = if key.code == KeyCode::Esc {
         if surface.form.take().is_some() {
             None
@@ -49,6 +50,10 @@ pub(crate) fn handle_command_surface_key(
     } else {
         handle_list_key(state, &mut surface, key, width)
     };
+    if previous_query != surface.query {
+        surfaces::sessions::reload(&mut surface);
+        surfaces::sessions::load_more(state, &mut surface, 1);
+    }
     let outcome = command.map_or(SurfaceOutcome::Stay, |command| {
         surfaces::on_command(state, &mut surface, command)
     });
@@ -88,6 +93,15 @@ fn handle_list_key(
     width: u16,
 ) -> Option<SurfaceCommand> {
     let ctrl = key.modifiers == KeyModifiers::CONTROL;
+    if ctrl
+        && key.code == KeyCode::Char('n')
+        && matches!(
+            surface.data,
+            crate::command_surface::SurfaceData::Sessions(_)
+        )
+    {
+        return Some(SurfaceCommand::Shortcut('n'));
+    }
     let page = state
         .surface_geometry
         .as_ref()
@@ -102,6 +116,7 @@ fn handle_list_key(
         _ => None,
     };
     if let Some(step) = step {
+        surfaces::sessions::load_more(state, surface, step);
         let view = surfaces::view(state, surface, width);
         surface.selected = surface
             .selected
@@ -229,6 +244,7 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
             }
         } else {
             surface.insert_query(&pasted);
+            surfaces::sessions::reload(surface);
         }
     }
 }
