@@ -140,8 +140,10 @@ pub(super) fn view(
                     priority: 5,
                 });
             }
+            let file_count = view.files_changed;
+            let unit = if file_count == 1 { "file" } else { "files" };
             meta.push(MetaField {
-                text: format!("{} files changed", view.files_changed),
+                text: format!("{file_count} {unit} changed"),
                 priority: 4,
             });
             SurfaceItem {

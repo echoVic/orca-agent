@@ -2404,6 +2404,29 @@ fn goal_detail_shows_exact_token_budget_and_elapsed_time() {
 }
 
 #[test]
+fn goal_detail_uses_the_singular_for_one_token() {
+    let (mut state, _) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    handle_slash_command("/goal", &mut config, &shared, &mut state, &action_tx);
+    for (token_budget, expected) in [(None, "1 token ·"), (Some(1), "1 / 1 token ·")] {
+        state.replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+            session_id: "test".into(),
+            objective: "Check the count label".into(),
+            status: orca_core::goal_types::ThreadGoalStatus::Active,
+            token_budget,
+            tokens_used: 1,
+            time_used_seconds: 0,
+            created_at: 0,
+            updated_at: 0,
+        }));
+        let frame = crate::test_support::frame_string(&mut state, 120, 34);
+        assert!(frame.contains(expected), "{frame}");
+    }
+}
+
+#[test]
 fn golden_workflow_and_scripts_tabs() {
     let cwd = tempfile::tempdir().unwrap();
     let (mut state, _) = test_state();
@@ -9037,6 +9060,16 @@ fn rewind_lists_checkpoints_with_a_diff_preview() {
 }
 
 #[test]
+fn rewind_uses_the_singular_for_one_changed_file() {
+    let (mut state, _) = test_state();
+    let mut checkpoint = rewind_checkpoint_view(0, true);
+    checkpoint.files_changed = 1;
+    state.update(TuiEvent::RewindCheckpoints(vec![checkpoint]));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("1 file changed"), "{frame}");
+}
+
+#[test]
 fn rewind_surface_preserves_indentation_and_diff_flags() {
     let (mut state, _) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
@@ -9232,9 +9265,11 @@ fn golden_rewind_surface() {
     for width in [80, 120, 160] {
         for height in [24, 34] {
             let (mut state, _) = test_state();
+            let mut single_file = rewind_checkpoint_view(1, false);
+            single_file.files_changed = 1;
             state.update(TuiEvent::RewindCheckpoints(vec![
                 rewind_checkpoint_view(0, true),
-                rewind_checkpoint_view(1, false),
+                single_file,
             ]));
             state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
             crate::test_support::assert_golden(

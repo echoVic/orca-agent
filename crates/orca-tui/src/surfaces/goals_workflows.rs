@@ -180,9 +180,14 @@ fn goal_view(state: &AppState, surface: &CommandSurface, view: &mut SurfaceView)
             .map(|line| Line::from(line.to_owned())),
     );
     let used = grouped_tokens(goal.tokens_used);
+    let unit = if goal.token_budget.unwrap_or(goal.tokens_used) == 1 {
+        "token"
+    } else {
+        "tokens"
+    };
     let tokens = match goal.token_budget {
-        Some(budget) => format!("{used} / {} tokens", grouped_tokens(budget)),
-        None => format!("{used} tokens"),
+        Some(budget) => format!("{used} / {} {unit}", grouped_tokens(budget)),
+        None => format!("{used} {unit}"),
     };
     let elapsed = match goal.time_used_seconds {
         seconds @ 60..=3599 => format!("{} min", seconds / 60),

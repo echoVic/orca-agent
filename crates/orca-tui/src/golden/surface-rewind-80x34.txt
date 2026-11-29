@@ -29,6 +29,6 @@ Rewind
   2 files changed
 
   prompt 1
-  2 files changed
+  1 file changed
 Enter to choose a restore action · Space to preview · Esc to close
  auto-edit                       /tmp                       deepseek-flash · max

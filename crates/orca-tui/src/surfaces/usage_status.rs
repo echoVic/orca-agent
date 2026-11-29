@@ -116,8 +116,9 @@ fn remaining_context(state: &AppState) -> String {
         return "Unknown".into();
     }
     let remaining = limit.saturating_sub(state.context_used_tokens());
+    let unit = if remaining == 1 { "token" } else { "tokens" };
     format!(
-        "{} tokens left before compaction (compacts at {})",
+        "{} {unit} left before compaction (compacts at {})",
         count(remaining as u64),
         count(limit as u64)
     )
@@ -323,9 +324,11 @@ pub(super) fn view(
     let title_note = if surface.tab == 0 {
         format!("DeepSeek · {period}")
     } else {
+        let total_tokens = usage.total_tokens();
+        let unit = if total_tokens == 1 { "token" } else { "tokens" };
         format!(
-            "{} tokens · {} cost · {} fees",
-            count(usage.total_tokens()),
+            "{} {unit} · {} cost · {} fees",
+            count(total_tokens),
             money(usage.estimated_cost_usd),
             money(usage.service.cost_usd)
         )

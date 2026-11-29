@@ -3075,6 +3075,32 @@ mod tests {
     }
 
     #[test]
+    fn status_uses_the_singular_for_one_token() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = usage_fixture();
+        fixture.state.update(TuiEvent::AcpMetricsUpdated(
+            crate::protocol::AcpMetricsSnapshot {
+                usage: orca_core::cost_types::UsageTotals {
+                    input_tokens: 1,
+                    ..Default::default()
+                },
+                context_used_tokens: 1,
+                context_limit_tokens: 2,
+            },
+        ));
+        submit_slash(&mut fixture, "/status");
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("1 token ·"), "{frame}");
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        assert!(
+            view.items.iter().any(|item| {
+                item.meta[0].text == "1 token left before compaction (compacts at 2)"
+            })
+        );
+    }
+
+    #[test]
     fn golden_usage_status_surface() {
         let _home = crate::test_support::isolate_orca_home();
         let mut fixture = usage_fixture();
