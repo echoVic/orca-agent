@@ -430,6 +430,43 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_submit_waits_until_the_surface_closes() {
+        let mut fixture = Fixture::new();
+        fixture.textarea.insert_str("hidden draft");
+        fixture.state.set_status(crate::types::AppStatus::Running);
+        fixture
+            .state
+            .enqueue_user_message(
+                crate::queued_input::QueuedUserMessage::from_composer(
+                    "queued draft".into(),
+                    Vec::new(),
+                    orca_runtime::mentions::MentionBindings::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        fixture.state.command_surface = Some(crate::command_surface::CommandSurface {
+            kind: crate::command_surface::SurfaceKind::Sessions,
+            tab: 0,
+            query: String::new(),
+            query_cursor: 0,
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+            detail_scroll: 0,
+            form: None,
+            notice: None,
+            data: crate::command_surface::SurfaceData::Pending,
+        });
+
+        assert!(!fixture.state.queued_submission_in_flight());
+        assert_eq!(
+            crate::composer_textarea::textarea_text(&fixture.textarea),
+            "hidden draft"
+        );
+    }
+
+    #[test]
     fn runtime_event_presents_once_before_the_next_input_exit() {
         let mut fixture = Fixture::new();
         fixture.state.last_ctrl_c = Some(Instant::now());
