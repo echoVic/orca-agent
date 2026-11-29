@@ -238,7 +238,7 @@ fn confirm_lines(
 
 /// The per-file unified diffs of a dry-run, each under its path with its line
 /// stats; binary files and capped diffs are marked instead of rendered.
-fn diff_preview_lines(report: &RewindReport, theme: &Theme) -> Vec<Line<'static>> {
+pub(crate) fn diff_preview_lines(report: &RewindReport, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for preview in report.previews.iter().take(REWIND_PREVIEW_FILES) {
         let mut header = vec![Span::styled(

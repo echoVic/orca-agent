@@ -74,7 +74,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         .then(|| composer_visual_layout(frame.area().width, textarea, theme));
     let surface_view = (input_region == InputRegion::Surface).then(|| {
         let surface = state.command_surface.as_ref().expect("surface is open");
-        crate::surfaces::view(state, surface, frame.area().width)
+        crate::surfaces::view_with_theme(state, surface, frame.area().width, Some(theme))
     });
     let mut input_height = match input_region {
         InputRegion::Hidden => 0,

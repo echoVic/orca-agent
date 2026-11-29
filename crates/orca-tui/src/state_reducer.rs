@@ -1402,14 +1402,12 @@ impl AppState {
                 self.set_status(AppStatus::Idle);
             }
             TuiEvent::RewindCheckpoints(checkpoints) => {
-                if self.blocking_layer().is_none() {
-                    crate::surfaces::rewind::open(self, checkpoints, false);
-                }
+                use crate::surfaces::rewind::{CheckpointList, receive_list};
+                receive_list(self, CheckpointList::Loaded(checkpoints));
             }
             TuiEvent::RewindDisabled => {
-                if self.blocking_layer().is_none() {
-                    crate::surfaces::rewind::open(self, Vec::new(), true);
-                }
+                use crate::surfaces::rewind::{CheckpointList, receive_list};
+                receive_list(self, CheckpointList::Disabled);
             }
             TuiEvent::RewindPreviewed(outcome) => {
                 let report = outcome.report;

@@ -8676,10 +8676,10 @@ fn rewind_outcome(
 
 #[test]
 fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
-    let (mut state, _rx) = test_state();
+    let (mut state, action_rx) = test_state();
     let mut config = test_config(HistoryMode::Record);
     let shared_config = Arc::new(Mutex::new(config.clone()));
-    let (action_tx, action_rx) = mpsc::unbounded();
+    let action_tx = state.event_tx.clone();
 
     state.enter_running();
     handle_slash_command(
@@ -8692,7 +8692,7 @@ fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
     assert!(action_rx.try_recv().is_err());
     let frame = crate::test_support::frame_string(&mut state, 120, 34);
     assert!(
-        frame.contains("Stop the current turn before rewinding."),
+        frame.contains("Rewind is available when the turn finishes."),
         "{frame}"
     );
     assert!(
@@ -8701,9 +8701,23 @@ fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
     );
     assert!(state.transcript.messages.is_empty());
     assert!(state.command_surface.is_some());
+    state.set_status(AppStatus::Idle);
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::ListRewindCheckpoints)
+    ));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("Loading checkpoints") && !frame.contains("No checkpoints yet"),
+        "{frame}"
+    );
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, false,
+    )]));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("prompt 0"), "{frame}");
     state.clear_command_surface();
 
-    state.set_status(AppStatus::Idle);
     handle_slash_command(
         "/rewind",
         &mut config,
@@ -8797,6 +8811,34 @@ fn rewind_lists_checkpoints_with_a_diff_preview() {
         "old();",
         "new();",
     ] {
+        assert!(frame.contains(text), "missing {text} in {frame}");
+    }
+}
+
+#[test]
+fn rewind_surface_preserves_indentation_and_diff_flags() {
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let mut outcome = rewind_surface_preview();
+    outcome.report.previews[0].diff =
+        "@@ -1,3 +1,3 @@\n-    run()\n+        run()\n     \n     done()\n".into();
+    outcome.report.previews[0].truncated = true;
+    outcome
+        .report
+        .previews
+        .push(orca_core::rewind::RewindFilePreview {
+            path: "assets/logo.png".into(),
+            diff: String::new(),
+            truncated: false,
+            binary: true,
+            insertions: 0,
+            deletions: 0,
+        });
+    state.update(TuiEvent::RewindPreviewed(outcome));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for text in ["-     run()", "+         run()", "truncated", "binary file"] {
         assert!(frame.contains(text), "missing {text} in {frame}");
     }
 }

@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::chrome;
 use crate::command_surface::{
     CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceForm, SurfaceItem,
-    SurfaceView,
+    SurfaceKind, SurfaceView,
 };
 use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
 use crate::theme::Theme;
@@ -143,6 +143,17 @@ fn minimum_body_rows(width: u16, view: &SurfaceView, surface: &CommandSurface) -
     }
 }
 
+fn detail_row_count(view: &SurfaceView, surface: &CommandSurface, width: u16) -> usize {
+    if surface.kind == SurfaceKind::Rewind {
+        view.detail.len()
+    } else {
+        view.detail
+            .iter()
+            .map(|line| wrap_to_display_width(&line.to_string(), usize::from(width)).len())
+            .sum()
+    }
+}
+
 pub(crate) fn surface_height(
     frame_height: u16,
     view: &SurfaceView,
@@ -156,11 +167,7 @@ pub(crate) fn surface_height(
     } else {
         width.saturating_sub(4)
     };
-    let detail_rows = view
-        .detail
-        .iter()
-        .map(|line| wrap_to_display_width(&line.to_string(), usize::from(detail_width)).len())
-        .sum::<usize>();
+    let detail_rows = detail_row_count(view, surface, detail_width);
     let body_height = if let Some(form) = &surface.form {
         form.fields.len()
             + usize::from(view.form_error.is_some())
@@ -282,13 +289,7 @@ pub(crate) fn render_command_surface(
     let mut geometry = surface_geometry(area, view, surface);
     let tabs: Vec<_> = view.tabs.iter().map(String::as_str).collect();
     geometry.tabs = tab_hit_areas(area, view, surface.tab);
-    geometry.detail_rows = view
-        .detail
-        .iter()
-        .map(|line| {
-            wrap_to_display_width(&line.to_string(), usize::from(geometry.detail.width)).len()
-        })
-        .sum();
+    geometry.detail_rows = detail_row_count(view, surface, geometry.detail.width);
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
         match &view.title_note {
@@ -366,7 +367,12 @@ pub(crate) fn render_command_surface(
                 }
             }
         }
-        if !geometry.detail.is_empty() {
+        if !geometry.detail.is_empty() && surface.kind == SurfaceKind::Rewind {
+            frame.render_widget(
+                Paragraph::new(view.detail.clone()).scroll((surface.detail_scroll, 0)),
+                geometry.detail,
+            );
+        } else if !geometry.detail.is_empty() {
             let mut detail_lines: Vec<_> = view
                 .detail
                 .iter()

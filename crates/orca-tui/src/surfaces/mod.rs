@@ -32,6 +32,15 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
 }
 
 pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> SurfaceView {
+    view_with_theme(state, surface, width, None)
+}
+
+pub(crate) fn view_with_theme(
+    state: &AppState,
+    surface: &CommandSurface,
+    width: u16,
+    theme: Option<&crate::theme::Theme>,
+) -> SurfaceView {
     let mut view = match &surface.data {
         SurfaceData::ModelMode(data) => model_mode::view(surface, data),
         SurfaceData::UsageStatus(data) => usage_status::view(state, surface, data),
@@ -40,7 +49,14 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
         SurfaceData::Help => help::view(state, surface),
-        SurfaceData::Rewind(data) => rewind::view(state, surface, data),
+        SurfaceData::Rewind(data) => rewind::view(
+            state,
+            surface,
+            data,
+            &theme
+                .copied()
+                .unwrap_or_else(|| crate::theme::Theme::named(orca_core::config::ThemeName::Dark)),
+        ),
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::view(surface, items),
     };

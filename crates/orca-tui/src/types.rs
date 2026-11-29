@@ -1761,6 +1761,7 @@ impl AppState {
     }
 
     pub fn set_status(&mut self, status: AppStatus) {
+        let became_idle = self.status != AppStatus::Idle && status == AppStatus::Idle;
         if status == AppStatus::Running {
             self.enter_running();
         } else if matches!(
@@ -1772,6 +1773,9 @@ impl AppState {
             self.status = status;
             self.running_started_at = None;
             self.turn_diagnostic_seen = false;
+        }
+        if became_idle {
+            crate::surfaces::rewind::request_list_when_idle(self);
         }
     }
 

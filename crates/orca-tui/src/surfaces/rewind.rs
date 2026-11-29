@@ -11,29 +11,44 @@ use crate::command_surface::{
 };
 use crate::protocol::UserAction;
 use crate::rewind_actions::{rewind_mode_label, rewind_mode_unavailable_reason};
-use crate::rewind_panel::{preview_text, relative_time};
+use crate::rewind_panel::{diff_preview_lines, preview_text, relative_time};
+use crate::theme::Theme;
 use crate::types::{AppState, AppStatus, RewindState};
 
-const BUSY: &str = "Stop the current turn before rewinding.";
+const BUSY: &str = "Rewind is available when the turn finishes.";
 
 pub(super) const SHORTCUTS: &[(char, &str)] = &[];
 
 pub(crate) struct RewindSurfaceState {
-    checkpoints: Vec<RewindCheckpointView>,
-    disabled: bool,
+    list: CheckpointList,
     previews: HashMap<String, Option<Result<RewindReport, String>>>,
     confirm: Option<(String, RewindMode)>,
 }
 
-pub(crate) fn open(state: &mut AppState, checkpoints: Vec<RewindCheckpointView>, disabled: bool) {
+pub(crate) enum CheckpointList {
+    WaitingForTurn,
+    Loading,
+    Disabled,
+    Loaded(Vec<RewindCheckpointView>),
+}
+
+impl CheckpointList {
+    fn rows(&self) -> &[RewindCheckpointView] {
+        match self {
+            Self::Loaded(rows) => rows,
+            _ => &[],
+        }
+    }
+}
+
+pub(crate) fn open(state: &mut AppState, list: CheckpointList) {
     open_surface(
         state,
         SurfaceKind::Rewind,
         0,
         "",
         SurfaceData::Rewind(RewindSurfaceState {
-            checkpoints,
-            disabled,
+            list,
             previews: HashMap::new(),
             confirm: None,
         }),
@@ -41,12 +56,36 @@ pub(crate) fn open(state: &mut AppState, checkpoints: Vec<RewindCheckpointView>,
     request_preview(state);
 }
 
+pub(crate) fn request_list_when_idle(state: &mut AppState) {
+    if let Some(surface) = &mut state.command_surface
+        && let SurfaceData::Rewind(data) = &mut surface.data
+        && matches!(data.list, CheckpointList::WaitingForTurn)
+    {
+        data.list = CheckpointList::Loading;
+        let _ = state.event_tx.send(UserAction::ListRewindCheckpoints);
+    }
+}
+
+pub(crate) fn receive_list(state: &mut AppState, list: CheckpointList) {
+    if state.blocking_layer().is_none() {
+        open(state, list);
+    } else if let Some(surface) = &mut state.command_surface
+        && let SurfaceData::Rewind(data) = &mut surface.data
+        && matches!(data.list, CheckpointList::Loading)
+    {
+        data.list = list;
+        surface.reset_selection();
+        request_preview(state);
+    }
+}
+
 fn matching<'a>(
     data: &'a RewindSurfaceState,
     query: &str,
 ) -> impl Iterator<Item = &'a RewindCheckpointView> {
     let query = query.to_lowercase();
-    data.checkpoints
+    data.list
+        .rows()
         .iter()
         .filter(move |view| view.prompt_preview.to_lowercase().contains(&query))
 }
@@ -87,6 +126,7 @@ pub(super) fn view(
     state: &AppState,
     surface: &CommandSurface,
     data: &RewindSurfaceState,
+    theme: &Theme,
 ) -> SurfaceView {
     let rows = matching(data, &surface.query).collect::<Vec<_>>();
     let items = rows
@@ -118,10 +158,7 @@ pub(super) fn view(
         detail.push(Line::from("Diff preview"));
         match data.previews.get(&view.message_id).and_then(Option::as_ref) {
             Some(Ok(report)) if !report.previews.is_empty() => {
-                detail.extend(report.previews.iter().flat_map(|preview| {
-                    std::iter::once(Line::from(preview.path.clone()))
-                        .chain(preview.diff.lines().map(|line| Line::from(line.to_owned())))
-                }))
+                detail.extend(diff_preview_lines(report, theme));
             }
             Some(Ok(_)) => detail.push(Line::from("There are no file changes to preview.")),
             Some(Err(error)) => detail.push(Line::from(error.clone())),
@@ -131,14 +168,17 @@ pub(super) fn view(
             )),
         }
     }
-    let empty_text = if data.disabled {
-        "Rewind is off in this session's settings."
-    } else if state.status != AppStatus::Idle {
+    let empty_text = if state.status != AppStatus::Idle {
         BUSY
-    } else if data.checkpoints.is_empty() {
-        "No checkpoints yet. They appear after Orca edits files."
     } else {
-        "No checkpoints match your search."
+        match &data.list {
+            CheckpointList::WaitingForTurn | CheckpointList::Loading => "Loading checkpoints…",
+            CheckpointList::Disabled => "Rewind is off in this session's settings.",
+            CheckpointList::Loaded(rows) if rows.is_empty() => {
+                "No checkpoints yet. They appear after Orca edits files."
+            }
+            CheckpointList::Loaded(_) => "No checkpoints match your search.",
+        }
     };
     let hints = if surface.form.is_some() {
         vec!["↑↓ to choose an action".into(), "Enter to continue".into()]
@@ -268,7 +308,8 @@ pub(crate) fn receive_preview(
         match result {
             Ok(report) if can_confirm => {
                 let Some(checkpoint) = data
-                    .checkpoints
+                    .list
+                    .rows()
                     .iter()
                     .find(|view| view.message_id == target)
                 else {
