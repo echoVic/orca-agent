@@ -10,8 +10,9 @@ use crate::command_surface::{
     CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind,
     SurfaceOutcome, SurfaceView, open_surface,
 };
-use crate::full_access_confirmation_actions::{next_settings_reply_id, send_settings_change};
-use crate::transcript_state::ChatMessage;
+use crate::full_access_confirmation_actions::{
+    SettingsReceipt, next_settings_reply_id, send_settings_change,
+};
 use crate::types::AppState;
 
 pub(super) const SHORTCUTS: &[(char, &str)] = &[];
@@ -240,52 +241,47 @@ pub(super) fn on_command(
     };
     let effort = EFFORTS[effort];
     let mode = MODES[mode];
-    let model = (model != state.model_name).then_some(model);
-    let effort = (effort != state.reasoning_effort).then_some(effort);
-    let mode = (mode != state.approval_mode).then_some(mode);
-    if model.is_none() && effort.is_none() && mode.is_none() {
+    let changed_model = (model != state.model_name).then(|| model.clone());
+    let changed_effort = (effort != state.reasoning_effort).then_some(effort);
+    let changed_mode = (mode != state.approval_mode).then_some(mode);
+    if changed_model.is_none() && changed_effort.is_none() && changed_mode.is_none() {
         return SurfaceOutcome::Close;
     }
     let id = next_settings_reply_id();
+    state.settings_receipts.insert(
+        id,
+        SettingsReceipt::Form {
+            model,
+            effort,
+            mode,
+        },
+    );
     data.pending = Some(id);
     surface.notice = None;
-    send_settings_change(
+    let sent = send_settings_change(
         state,
         &state.event_tx.clone(),
-        model,
-        effort,
-        mode,
+        changed_model,
+        changed_effort,
+        changed_mode,
         Some(id),
     );
-    SurfaceOutcome::Stay
+    if sent {
+        SurfaceOutcome::Stay
+    } else {
+        SurfaceOutcome::Close
+    }
 }
 
-pub(crate) fn settings_reply(state: &mut AppState, id: u64, result: Result<(), String>) {
-    let surface = state.command_surface.as_mut().filter(
-        |surface| matches!(&surface.data, SurfaceData::ModelMode(data) if data.pending == Some(id)),
-    );
-    match result {
-        Ok(()) => {
-            if surface.is_some() {
-                state.clear_command_surface();
-            }
-            state.push_message(ChatMessage::System {
-                text: format!(
-                    "Model: {} · {} · {}",
-                    state.model_name,
-                    state.reasoning_effort.as_str(),
-                    state.approval_mode.as_str()
-                ),
-                expanded: false,
-            });
-        }
-        Err(message) => {
-            if let Some(surface) = surface {
-                if let SurfaceData::ModelMode(data) = &mut surface.data {
-                    data.pending = None;
-                }
-                surface.notice = Some(message);
-            }
-        }
+pub(crate) fn settle_form(state: &mut AppState, id: u64, error: Option<&str>) -> bool {
+    if let Some(surface) = &mut state.command_surface
+        && let SurfaceData::ModelMode(data) = &mut surface.data
+        && data.pending == Some(id)
+    {
+        data.pending = None;
+        surface.notice = error.map(str::to_owned);
+        true
+    } else {
+        false
     }
 }

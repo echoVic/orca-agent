@@ -1112,25 +1112,35 @@ async fn control_request(
     tokio::time::timeout(CONTROL_TIMEOUT, async {
         match action {
             UserAction::SetModel(value) => {
-                let (model, effort) = match crate::slash_command_actions::decode_settings_intent(
-                    &value,
-                ) {
-                    Some(intent) if intent.approval_mode.is_none() => {
-                        (intent.model, intent.reasoning_effort)
-                    }
-                    Some(_) => return Err(
-                        "Approval mode and plan changes are not available on this ACP attachment"
-                            .into(),
-                    ),
-                    None => {
-                        orca_core::model::validate_model(&value)
-                            .map_err(|error| error.to_string())?;
-                        (
-                            Some(orca_core::model::canonical_model_name(&value).to_string()),
-                            None,
-                        )
-                    }
-                };
+                let (model, effort, mode) =
+                    match crate::slash_command_actions::decode_settings_intent(&value) {
+                        Some(intent)
+                            if intent.approval_mode != Some(ApprovalMode::FullAuto)
+                                || intent.full_access_confirmed =>
+                        {
+                            (intent.model, intent.reasoning_effort, intent.approval_mode)
+                        }
+                        Some(_) => return Err("Full Access requires confirmation.".into()),
+                        None => {
+                            orca_core::model::validate_model(&value)
+                                .map_err(|error| error.to_string())?;
+                            (
+                                Some(orca_core::model::canonical_model_name(&value).to_string()),
+                                None,
+                                None,
+                            )
+                        }
+                    };
+                if let Some(mode) = mode {
+                    agent
+                        .set_session_config_option(SetSessionConfigOptionRequest::new(
+                            session.clone(),
+                            "mode",
+                            mode.as_str(),
+                        ))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
                 let model_changed = model.is_some();
                 if let Some(model) = model {
                     agent
@@ -2702,12 +2712,33 @@ mod tests {
                 peer.send(json!({"jsonrpc": "2.0", "id": denied["id"],
                     "error": agent_client_protocol::Error::invalid_request().data("settings lease denied")
                 })).await;
+                let mode = peer.recv().await;
+                assert_eq!(mode["method"], "session/set_config_option");
+                assert_eq!(mode["params"]["configId"], "mode");
+                assert_eq!(mode["params"]["value"], "full-auto");
+                peer.send(json!({"jsonrpc": "2.0", "id": mode["id"],
+                    "error": agent_client_protocol::Error::invalid_request().data("mode denied by the peer")
+                })).await;
             });
             let (client, events, _) = client();
             let connection = Connection::connect(&path, client.clone(), ClientCapabilities::new()).await.unwrap();
-            let intent = crate::slash_command_actions::encode_settings_intent(
-                Some("deepseek-v4-pro"), Some(ReasoningEffort::High), None,
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let reply_id = |action: &UserAction| match action {
+                UserAction::SetModel(encoded) => crate::hosted_settings::QueuedSettings::reply_id(encoded).unwrap(),
+                _ => panic!("expected a settings request"),
+            };
+            let mut state = crate::types::AppState::new(tx.clone(), "test".into(), orca_core::model::FLASH_MODEL.into(), "/tmp".into());
+            crate::full_access_confirmation_actions::request_settings_receipt(
+                &mut state, &tx, crate::full_access_confirmation_actions::SettingsReceipt::Model("deepseek-v4-pro".into()),
             );
+            let action = rx.try_recv().unwrap();
+            let id = reply_id(&action);
+            let result = control_request(&connection.agent, SessionId::new(SESSION), action).await;
+            state.update(TuiEvent::SettingsReply { id, result });
+            let model_receipt = matches!(&state.transcript.messages[..], [crate::transcript_state::ChatMessage::System { text, .. }] if text == "Model set to deepseek-v4-pro.");
+            assert_eq!(state.model_name, orca_core::model::FLASH_MODEL);
+            state.clear_messages();
+            let intent = crate::slash_command_actions::encode_settings_intent(None, Some(ReasoningEffort::High), None);
             control_request(&connection.agent, SessionId::new(SESSION),
                 UserAction::SetModel(intent)).await.unwrap();
             let effort = crate::slash_command_actions::encode_settings_intent(None, Some(ReasoningEffort::Low), None);
@@ -2721,9 +2752,22 @@ mod tests {
             renderer.drain(&events);
             assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
             assert_eq!(renderer.state.model_name, "mock", "denial must not publish optimistic settings");
-            let mode = crate::slash_command_actions::encode_settings_intent(None, None, Some(ApprovalMode::Plan));
-            assert!(control_request(&connection.agent, SessionId::new(SESSION),
-                UserAction::SetModel(mode)).await.unwrap_err().contains("not available"));
+            state.approval_mode = ApprovalMode::AutoEdit;
+            crate::surfaces::model_mode::open(&mut state, 2);
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            for code in [KeyCode::Right, KeyCode::Enter] {
+                crate::command_surface_actions::handle_command_surface_key(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx);
+            }
+            for code in [KeyCode::Up, KeyCode::Enter] {
+                crate::full_access_confirmation_actions::handle_full_access_confirmation_key(&KeyEvent::new(code, KeyModifiers::NONE), &mut state, &tx);
+            }
+            state.clear_command_surface();
+            let action = rx.try_recv().unwrap();
+            let id = reply_id(&action);
+            let result = control_request(&connection.agent, SessionId::new(SESSION), action).await;
+            state.update(TuiEvent::SettingsReply { id, result });
+            assert!(matches!(&state.transcript.messages[..], [crate::transcript_state::ChatMessage::Error(text)] if text.contains("mode denied by the peer")), "{:?}", state.transcript.messages);
+            assert!(model_receipt, "receipt used the previous model before the settings update");
             peer.await.unwrap();
         }).await;
     }

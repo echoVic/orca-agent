@@ -14,6 +14,11 @@ use crate::types::{AppState, FullAccessConfirmation};
 pub(crate) enum SettingsReceipt {
     Model(String),
     Mode(ApprovalMode),
+    Form {
+        model: String,
+        effort: ReasoningEffort,
+        mode: ApprovalMode,
+    },
 }
 
 pub(crate) fn next_settings_reply_id() -> u64 {
@@ -30,6 +35,7 @@ pub(crate) fn request_settings_receipt(
     let (model, mode) = match &receipt {
         SettingsReceipt::Model(model) => (Some(model.clone()), None),
         SettingsReceipt::Mode(mode) => (None, Some(*mode)),
+        SettingsReceipt::Form { .. } => unreachable!("forms send their changed fields"),
     };
     state.settings_receipts.insert(id, receipt);
     send_settings_change(state, tx, model, None, mode, Some(id));
@@ -37,26 +43,45 @@ pub(crate) fn request_settings_receipt(
 
 pub(crate) fn settings_reply(state: &mut AppState, id: u64, result: Result<(), String>) {
     let Some(receipt) = state.settings_receipts.remove(&id) else {
-        crate::surfaces::model_mode::settings_reply(state, id, result);
         return;
     };
     match result {
         Ok(()) => {
             let text = match receipt {
-                SettingsReceipt::Model(_) => format!("Model set to {}.", state.model_name),
-                SettingsReceipt::Mode(_) => {
-                    format!("Approval mode set to {}.", state.approval_mode.as_str())
+                SettingsReceipt::Model(model) => format!("Model set to {model}."),
+                SettingsReceipt::Mode(mode) => {
+                    format!("Approval mode set to {}.", mode.as_str())
+                }
+                SettingsReceipt::Form {
+                    model,
+                    effort,
+                    mode,
+                } => {
+                    if crate::surfaces::model_mode::settle_form(state, id, None) {
+                        state.clear_command_surface();
+                    }
+                    format!("Model: {model} · {} · {}", effort.as_str(), mode.as_str())
                 }
             };
             state.push_action_receipt(&text);
         }
-        Err(message) => state.push_message(ChatMessage::Error(message)),
+        Err(message) => {
+            if matches!(receipt, SettingsReceipt::Form { .. })
+                && crate::surfaces::model_mode::settle_form(state, id, Some(&message))
+            {
+                return;
+            }
+            state.push_message(ChatMessage::Error(message));
+        }
     }
 }
 
 fn cancel_settings_reply(state: &mut AppState, id: u64) {
-    if state.settings_receipts.remove(&id).is_none() {
-        crate::surfaces::model_mode::settings_reply(state, id, Err("Change cancelled.".into()));
+    if matches!(
+        state.settings_receipts.remove(&id),
+        Some(SettingsReceipt::Form { .. })
+    ) {
+        crate::surfaces::model_mode::settle_form(state, id, Some("Change cancelled."));
     }
 }
 
