@@ -90,7 +90,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         let surface = state.command_surface.as_ref().expect("surface is open");
         crate::surfaces::view(state, surface, frame.area().width)
     });
-    let input_height = match input_region {
+    let mut input_height = match input_region {
         InputRegion::Hidden => 0,
         InputRegion::Surface => surface_view::surface_height(
             frame.area().height,
@@ -134,6 +134,24 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
             .unzip();
     let queue_preview_lines = queued_preview_lines(state, frame.area().width, theme);
     let queue_preview_height = queue_preview_lines.len().min(3) as u16;
+    if input_region == InputRegion::Surface {
+        let surface = state.command_surface.as_ref().expect("surface is open");
+        let view = surface_view.as_ref().expect("surface view is ready");
+        let budget = frame
+            .area()
+            .height
+            .saturating_sub(goal_height)
+            .saturating_sub(plan_height)
+            .saturating_sub(queue_preview_height)
+            .saturating_sub(search_height)
+            .saturating_sub(2); // transcript + status
+        input_height = surface_view::surface_height(
+            budget.saturating_add(2),
+            view,
+            surface,
+            frame.area().width,
+        );
+    }
     let available_activity_height = frame
         .area()
         .height
@@ -11387,6 +11405,55 @@ mod tests {
             created_at: 1,
             updated_at: 2,
         }
+    }
+
+    #[test]
+    fn surface_layout_keeps_goal_queue_status_and_a_transcript_row_at_eighty_by_twelve() {
+        let mut state = test_state();
+        state.replace_current_goal_for_test(Some(goal_with_elapsed(ThreadGoalStatus::Active, 1)));
+        state
+            .enqueue_user_message(
+                crate::queued_input::QueuedUserMessage::from_composer(
+                    "queued preview".into(),
+                    Vec::new(),
+                    orca_runtime::mentions::MentionBindings::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.push_message(ChatMessage::System {
+            text: "Transcript remains visible".into(),
+            expanded: false,
+        });
+        crate::command_surface::open_surface(
+            &mut state,
+            crate::command_surface::SurfaceKind::Sessions,
+            0,
+            "",
+        );
+        state.command_surface.as_mut().unwrap().data =
+            crate::command_surface::SurfaceData::Fixture(vec![
+                crate::command_surface::SurfaceItem {
+                    id: "one".into(),
+                    title: "First thread".into(),
+                    meta: Vec::new(),
+                    marker: None,
+                    group: None,
+                },
+            ]);
+
+        let frame = frame_string(&mut state, 80, 12);
+
+        assert!(frame.contains("finish the migration"), "{frame}");
+        assert!(frame.contains("queued preview"), "{frame}");
+        assert!(frame.contains("First thread"), "{frame}");
+        assert!(frame.contains("Transcript remains visible"), "{frame}");
+        assert!(
+            frame
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains("auto-edit"))
+        );
     }
 
     #[test]

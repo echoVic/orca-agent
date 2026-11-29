@@ -173,7 +173,7 @@ pub(crate) fn surface_height(
     };
     let desired =
         usize::from(HEADER_ROWS) + body_height + usize::from(surface.notice.is_some()) + hints;
-    let minimum = HEADER_ROWS + minimum_body_rows(width, view, surface) + u16::from(hints > 0);
+    let minimum = HEADER_ROWS + minimum_body_rows(width, view, surface);
     let maximum = ((u32::from(frame_height) * 3 / 5) as u16)
         .max(minimum)
         .min(frame_height.saturating_sub(2));
