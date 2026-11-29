@@ -63,11 +63,7 @@ pub(crate) fn update_slash_menu(textarea: &TextArea, state: &mut AppState, confi
                 })
                 .unwrap_or(0);
             state.slash_menu_filter = text;
-            state.slash_menu = Some(SlashMenu {
-                items,
-                selected,
-                sub_menu: None,
-            });
+            state.slash_menu = Some(SlashMenu { items, selected });
         }
     } else {
         state.slash_menu = None;

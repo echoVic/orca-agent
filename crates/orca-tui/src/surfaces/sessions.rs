@@ -79,13 +79,18 @@ pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPa
     let mut seen = HashSet::new();
     page.sessions
         .retain(|session| seen.insert(session_key(session).to_owned()));
-    open_surface(state, SurfaceKind::Sessions, 0, "");
-    state.command_surface.as_mut().unwrap().data = SurfaceData::Sessions(SessionsSurfaceState {
-        all_projects: false,
-        show_test_sessions: false,
-        page,
-        rename_target: None,
-    });
+    open_surface(
+        state,
+        SurfaceKind::Sessions,
+        0,
+        "",
+        SurfaceData::Sessions(SessionsSurfaceState {
+            all_projects: false,
+            show_test_sessions: false,
+            page,
+            rename_target: None,
+        }),
+    );
 }
 
 pub(crate) fn open(state: &mut AppState, query: &str) {

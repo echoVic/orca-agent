@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crossbeam_channel as mpsc;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
@@ -6,7 +8,57 @@ use orca_core::config::ReasoningEffort;
 
 use crate::protocol::UserAction;
 use crate::slash_command_actions::{encode_confirmed_full_access_intent, encode_settings_intent};
+use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, FullAccessConfirmation};
+
+pub(crate) enum SettingsReceipt {
+    Model(String),
+    Mode(ApprovalMode),
+}
+
+pub(crate) fn next_settings_reply_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn request_settings_receipt(
+    state: &mut AppState,
+    tx: &mpsc::Sender<UserAction>,
+    receipt: SettingsReceipt,
+) {
+    let id = next_settings_reply_id();
+    let (model, mode) = match &receipt {
+        SettingsReceipt::Model(model) => (Some(model.clone()), None),
+        SettingsReceipt::Mode(mode) => (None, Some(*mode)),
+    };
+    state.settings_receipts.insert(id, receipt);
+    send_settings_change(state, tx, model, None, mode, Some(id));
+}
+
+pub(crate) fn settings_reply(state: &mut AppState, id: u64, result: Result<(), String>) {
+    let Some(receipt) = state.settings_receipts.remove(&id) else {
+        crate::surfaces::model_mode::settings_reply(state, id, result);
+        return;
+    };
+    match result {
+        Ok(()) => {
+            let text = match receipt {
+                SettingsReceipt::Model(_) => format!("Model set to {}.", state.model_name),
+                SettingsReceipt::Mode(_) => {
+                    format!("Approval mode set to {}.", state.approval_mode.as_str())
+                }
+            };
+            state.push_action_receipt(&text);
+        }
+        Err(message) => state.push_message(ChatMessage::Error(message)),
+    }
+}
+
+fn cancel_settings_reply(state: &mut AppState, id: u64) {
+    if state.settings_receipts.remove(&id).is_none() {
+        crate::surfaces::model_mode::settings_reply(state, id, Err("Change cancelled.".into()));
+    }
+}
 
 /// Routes every TUI settings change through the Full Access confirmation
 /// boundary. Returning `false` means the intent is pending user confirmation.
@@ -72,7 +124,7 @@ fn cancel(state: &mut AppState) {
         .take()
         .and_then(|request| request.reply_id)
     {
-        crate::surfaces::model_mode::settings_reply(state, id, Err("Change cancelled.".into()));
+        cancel_settings_reply(state, id);
     }
 }
 
@@ -114,11 +166,7 @@ pub(crate) fn handle_full_access_confirmation_key(
                     true,
                 )));
             } else if let Some(id) = confirmation.reply_id {
-                crate::surfaces::model_mode::settings_reply(
-                    state,
-                    id,
-                    Err("Change cancelled.".into()),
-                );
+                cancel_settings_reply(state, id);
             }
         }
         _ => {}

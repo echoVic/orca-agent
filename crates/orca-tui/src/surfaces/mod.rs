@@ -41,17 +41,6 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
         SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
         SurfaceData::Help => help::view(state, surface),
         SurfaceData::Rewind(data) => rewind::view(surface, data),
-        SurfaceData::Pending => SurfaceView {
-            title: surface.kind.title().into(),
-            title_note: None,
-            form_error: None,
-            tabs: Vec::new(),
-            search_placeholder: "Search".into(),
-            items: Vec::new(),
-            empty_text: "There are no items to show.".into(),
-            detail: Vec::new(),
-            hints: Vec::new(),
-        },
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::view(surface, items),
     };
@@ -109,7 +98,7 @@ pub(crate) fn on_command(
         SurfaceData::Sessions(_) => sessions::on_command(state, surface, command),
         SurfaceData::GoalsWorkflows(_) => goals_workflows::on_command(state, surface, command),
         SurfaceData::Rewind(_) => rewind::on_command(state, surface, command),
-        SurfaceData::Help | SurfaceData::Pending => SurfaceOutcome::Stay,
+        SurfaceData::Help => SurfaceOutcome::Stay,
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::on_command(surface, items, command),
     }

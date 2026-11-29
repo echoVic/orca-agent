@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::commands::{self, GoalSlashCommand, QueueSlashCommand, SlashCommand, TrustSlashCommand};
 use crate::display_text::path_for_display;
-use crate::full_access_confirmation_actions::request_settings_change;
+use crate::full_access_confirmation_actions::{SettingsReceipt, request_settings_receipt};
 use crate::protocol::TuiMemoryScope;
 use crate::protocol::{GoalDraft, UserAction};
 use crate::surface_actions::TuiHostActions;
@@ -27,7 +27,7 @@ fn request_recap(state: &mut AppState, action_tx: &mpsc::Sender<UserAction>) {
         return;
     }
     match state.visible_recap() {
-        RecapState::Ready { .. } => state.set_recap_detail_open(true),
+        RecapState::Ready { .. } => state.show_recap_in_transcript(),
         RecapState::Requested => {}
         // One is already on its way (maybe an automatic one): let it open in
         // full when it lands instead of asking again.
@@ -232,9 +232,11 @@ fn dispatch_slash_command(
         }
         SlashCommand::Model(Some(model)) => match commands::validate_model(&model) {
             Ok(()) => {
-                pending_settings_action = Some(UserAction::SetModel(
-                    orca_core::model::canonical_model_name(&model).to_string(),
-                ));
+                request_settings_receipt(
+                    state,
+                    action_tx,
+                    SettingsReceipt::Model(orca_core::model::canonical_model_name(&model).into()),
+                );
             }
             Err(error) => state.push_message(ChatMessage::Error(error)),
         },
@@ -242,32 +244,21 @@ fn dispatch_slash_command(
             crate::surfaces::model_mode::open(state, 0)
         }
         SlashCommand::BaseUrl(argument) => match argument.as_deref() {
-            None => state.push_message(ChatMessage::System {
-                text: format!(
-                    "Current base URL: {}",
-                    crate::diagnostics::base_url_summary(config.base_url.as_deref())
-                ),
-                expanded: false,
-            }),
+            None => state.push_action_receipt(&format!(
+                "Current base URL: {}",
+                crate::diagnostics::base_url_summary(config.base_url.as_deref())
+            )),
             Some("reset") => {
                 set_session_base_url(config, shared_config, None);
-                state.push_message(ChatMessage::System {
-                    text: format!(
-                        "Base URL reset to the default: {}",
-                        crate::diagnostics::DEFAULT_BASE_URL
-                    ),
-                    expanded: false,
-                });
+                state.push_action_receipt(&format!(
+                    "Base URL reset to the default: {}",
+                    crate::diagnostics::DEFAULT_BASE_URL
+                ));
             }
             Some(value) => match normalize_base_url_argument(value) {
                 Ok(url) => {
                     set_session_base_url(config, shared_config, Some(url.clone()));
-                    state.push_message(ChatMessage::System {
-                        text: format!(
-                            "Base URL set to {url} for this session. Third-party compatible endpoints usually do not support /beta strict tools."
-                        ),
-                        expanded: false,
-                    });
+                    state.push_action_receipt(&format!("Base URL set to {url} for this session."));
                 }
                 Err(error) => state.push_message(ChatMessage::Error(error)),
             },
@@ -288,7 +279,7 @@ fn dispatch_slash_command(
         } => run_mcp_prompt(state, action_tx, server, prompt, &args),
         SlashCommand::Mode(Some(mode)) => match parse_approval_mode(&mode) {
             Some(approval_mode) => {
-                request_settings_change(state, action_tx, None, None, Some(approval_mode));
+                request_settings_receipt(state, action_tx, SettingsReceipt::Mode(approval_mode));
             }
             None => state.push_message(ChatMessage::Error(
                 "unsupported mode. Use suggest, auto-edit, full-auto, or plan.".to_string(),
@@ -465,7 +456,10 @@ fn dispatch_slash_command(
                     .nth_final_assistant_response(position)
                     .map(str::to_string)
             }) {
-                Some(text) => state.stage_clipboard_copy(text, Instant::now()),
+                Some(text) => {
+                    state.stage_clipboard_copy(text, Instant::now());
+                    state.push_action_receipt(&format!("Copied response {}.", position.unwrap_or(1)));
+                }
                 None => state.push_message(ChatMessage::Error(
                     "usage: /copy [N], where N selects a completed assistant response from newest to oldest"
                         .to_string(),
@@ -484,44 +478,30 @@ fn dispatch_slash_command(
         }
         SlashCommand::Trust(trust_command) => match trust_command {
             TrustSlashCommand::Show => {
-                if TuiHostActions::folder_is_trusted(&cwd) {
-                    state.push_message(ChatMessage::System {
-                        text: format!(
-                            "{} is trusted; the OS sandbox honors the configured write and network policy.",
-                            path_for_display(&cwd)
-                        ),
-                        expanded: false,
-                    })
+                let path = path_for_display(&cwd);
+                let text = if TuiHostActions::folder_is_trusted(&cwd) {
+                    format!("{path} is trusted and uses the configured write and network policy.")
                 } else {
-                    state.push_message(ChatMessage::System {
-                        text: format!(
-                            "{} is not trusted; commands run read-only with no network. Use /trust add to trust it.",
-                            path_for_display(&cwd)
-                        ),
-                        expanded: false,
-                    })
-                }
+                    format!(
+                        "{path} is untrusted. Commands run read-only with no network. Use /trust add to trust it."
+                    )
+                };
+                state.push_action_receipt(&text);
             }
             TrustSlashCommand::Add => match TuiHostActions::set_folder_trust(&cwd, true) {
-                Ok(()) => state.push_message(ChatMessage::System {
-                    text: format!(
-                        "Trusted {}. Restart Orca to load project config from this folder.",
-                        path_for_display(&cwd)
-                    ),
-                    expanded: false,
-                }),
+                Ok(()) => state.push_action_receipt(&format!(
+                    "Trusted {}. Restart Orca to load project config.",
+                    path_for_display(&cwd)
+                )),
                 Err(error) => state.push_message(ChatMessage::Error(format!(
                     "failed to trust folder: {error}"
                 ))),
             },
             TrustSlashCommand::Remove => match TuiHostActions::set_folder_trust(&cwd, false) {
-                Ok(()) => state.push_message(ChatMessage::System {
-                    text: format!(
-                        "Removed trust for {}; commands now run read-only with no network.",
-                        path_for_display(&cwd)
-                    ),
-                    expanded: false,
-                }),
+                Ok(()) => state.push_action_receipt(&format!(
+                    "Removed trust for {}. Commands run read-only with no network.",
+                    path_for_display(&cwd)
+                )),
                 Err(error) => state.push_message(ChatMessage::Error(format!(
                     "failed to update trust: {error}"
                 ))),

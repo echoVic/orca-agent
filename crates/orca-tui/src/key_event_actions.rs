@@ -305,34 +305,22 @@ mod tests {
             |state| !state.recovery_prompt_visible,
         );
         dismiss_child_layer(
-            |state| state.rewind = Some(RewindState::new(Vec::new())),
+            |state| state.rewind = Some(RewindState::new(None)),
             |state| state.rewind.is_none(),
         );
     }
 
     #[test]
     fn focused_child_esc_dismisses_composer_popups_but_keeps_the_draft_and_vim_mode() {
-        use crate::types::{RecapState, SlashMenu, SubMenu};
-        for sub_menu in [
-            None,
-            Some(SubMenu {
-                title: "/mode".into(),
-                items: vec!["suggest".into()],
-                selected: 0,
-                context: None,
-            }),
-        ] {
-            dismiss_child_layer(
-                |state| {
-                    state.slash_menu = Some(SlashMenu {
-                        items: Vec::new(),
-                        selected: 0,
-                        sub_menu,
-                    })
-                },
-                |state| state.slash_menu.is_none(),
-            );
-        }
+        dismiss_child_layer(
+            |state| {
+                state.slash_menu = Some(crate::types::SlashMenu {
+                    items: Vec::new(),
+                    selected: 0,
+                })
+            },
+            |state| state.slash_menu.is_none(),
+        );
         for status in [
             AppStatus::Idle,
             AppStatus::Running,
@@ -362,30 +350,6 @@ mod tests {
                 |state| state.mention.candidates.is_empty(),
             );
         }
-        dismiss_child_layer(
-            |state| {
-                let attachment = crate::protocol::SessionAttachmentId::new(1);
-                let cursor = crate::surface_projection::test_surface_cursor(2);
-                state.active_session_attachment = Some(attachment);
-                state.recap = RecapState::Ready {
-                    attachment,
-                    source: orca_runtime::recap::RecapSourceFence {
-                        cursor: cursor.clone(),
-                        marker: orca_runtime::recap::RecapContentMarker {
-                            thread_id: cursor.thread_id,
-                            incarnation: cursor.incarnation,
-                            completed_user_operations: 3,
-                            evidence_digest: orca_runtime::surface::Sha256Digest::digest("recap"),
-                        },
-                    },
-                    text: "recap".into(),
-                    usage: orca_runtime::recap::RecapUsage::Cached,
-                    detail_open: true,
-                };
-                assert!(state.recap_detail_open());
-            },
-            |state| !state.recap_detail_open(),
-        );
         for mode in [crate::vim::VimMode::Insert, crate::vim::VimMode::Normal] {
             let mut child = ChildKeys::new();
             child.vim = VimState::new(true);
@@ -1803,9 +1767,7 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
         state.blocking_layer(),
         Some(BlockingLayer::Setup | BlockingLayer::Approval | BlockingLayer::Recovery)
     ) || match state.status {
-        AppStatus::Idle | AppStatus::WaitingUserInput => {
-            state.slash_menu.is_some() || mention_open || state.recap_detail_open()
-        }
+        AppStatus::Idle | AppStatus::WaitingUserInput => state.slash_menu.is_some() || mention_open,
         AppStatus::Running => state.panel_mode == PanelMode::Conversation && mention_open,
         _ => false,
     }
@@ -1837,44 +1799,28 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// Preflight, in order:
 ///
 /// 1. Close the image viewer (`focused_child_esc_closes_the_image_viewer`).
-/// 2. Defer full-access confirmation to status.
-/// 3. Defer plan approval, config, MCP, rewind, the questionnaire, the command
-///    surface and its confirmation to status.
-/// 4. Close transcript search.
-/// 5. Close shortcuts help (`esc_precedence_help_overlay_closes_before_it_can_clear_a_selection`).
-/// 6. Clear the mouse selection (`esc_precedence_selection_clears_before_it_can_backtrack`).
-/// 7. Close the task checkpoint within Agents, leaving the panel open
-///    (`escape_returns_from_agent_transcript_before_closing_workspace`,
-///    `focused_child_esc_dismisses_the_transcript_layers_one_at_a_time`).
-/// 8. Collapse the dock only if visible (`focused_child_esc_collapses_the_visible_dock_before_returning`).
-/// 9. Close the Workflows or Agents panel (`focused_child_esc_closes_agents_before_returning`).
-///    Rows 7 and 9 apply in Idle, Running and WaitingUserInput.
-/// 10. Return from a focused child unless `status_layer_owns_escape`. In
-///     particular, a pending approval is not a return: see
-///     `esc_prefers_a_pending_approval_over_returning_to_a_focused_parent`.
+/// 2. Defer Full Access, plan approval, questionnaires, confirmations and
+///    command surfaces to status-key routing.
+/// 3. Close transcript search, then clear the mouse selection.
+/// 4. Close the task transcript within Agents, leaving the panel open.
+/// 5. Collapse the dock when it is visible.
+/// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
+///    WaitingUserInput.
+/// 7. Return from a focused child unless the status layer owns Escape.
 ///
-/// Status, only when preflight yields the key:
+/// Status, when preflight yields the key:
 ///
-/// 11. Setup handles its current step.
-/// 12. Dismiss full-access confirmation.
-/// 13. Deny the pending approval (`focused_child_esc_denies_approval_then_returns_without_interrupting`).
-/// 14. Dismiss idle plan approval, staying in plan mode.
-/// 15. Hide the idle recovery prompt.
-/// 16. Handle config, then MCP, then the current rewind phase
-///     (`focused_child_esc_closes_workspace_and_settings_layers`).
-/// 17. Back out of the current questionnaire step or cancel it
-///     (`focused_child_esc_responds_to_the_questionnaire_before_returning`).
-/// 18. Dismiss a confirmation or back out of the command surface one layer at a time.
-/// 19. In Idle (or WaitingUserInput without a questionnaire), dismiss the
-///     slash menu, mention popup or recap detail in that order. Running also
-///     handles the mention popup before the editor in Conversation
-///     (`focused_child_esc_dismisses_composer_popups_but_keeps_the_draft_and_vim_mode`).
-/// 20. On main, the editor keeps its bindings. In Idle, cancel an expanding
-///     MCP prompt first, otherwise clear a draft or backtrack (cases 5, 3, 4;
-///     `esc_cancels_a_running_prompt_before_it_clears_the_draft`).
-/// 21. Interrupt a running or compacting turn (case 2;
-///     `esc_precedence_interrupts_a_running_turn`). An expanding MCP prompt
-///     runs on until the turn stops and Esc can cancel the expansion.
+/// 8. Advance or exit the current setup step.
+/// 9. Dismiss Full Access, deny a pending approval, dismiss idle plan approval,
+///    or hide the idle recovery prompt, in that order.
+/// 10. Step back in the questionnaire or cancel it.
+/// 11. Dismiss a confirmation, including a file restore, or leave the command
+///     surface in order of form, search, narrow preview, and surface.
+/// 12. Dismiss the slash menu in Idle or WaitingUserInput. In Conversation,
+///     the mention popup handles Escape before the editor.
+/// 13. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
+///     clear a draft, or backtrack.
+/// 14. Interrupt a running or compacting turn.
 pub(crate) fn handle_key_event_preflight<F>(
     key: KeyEvent,
     state: &mut AppState,
@@ -1906,7 +1852,6 @@ where
         layer,
         Some(
             BlockingLayer::PlanApproval
-                | BlockingLayer::Rewind
                 | BlockingLayer::Questionnaire
                 | BlockingLayer::Confirm
                 | BlockingLayer::CommandSurface

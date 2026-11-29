@@ -293,8 +293,11 @@ fn a_manual_recap_opens_in_full_and_an_automatic_one_stays_in_the_strip() {
             text: "done".to_string(),
             usage: orca_runtime::recap::RecapUsage::Cached,
         });
-        assert_eq!(state.recap_detail_open(), opened, "{trigger:?}");
-        assert!(state.transcript.messages.is_empty());
+        assert_eq!(
+            state.transcript.messages.len(),
+            usize::from(opened),
+            "{trigger:?}"
+        );
     }
 }
 
@@ -671,7 +674,9 @@ fn new_session_started_resets_conversation_state_and_preserves_runtime_settings(
     )));
     state.update(TuiEvent::NewSessionStarted);
 
-    assert!(state.transcript.messages.is_empty());
+    assert!(
+        matches!(state.transcript.messages.as_slice(), [ChatMessage::System { text, expanded: false }] if text == "Started a new conversation.")
+    );
     assert!(state.current_plan().is_none());
     assert_eq!(state.usage(), &UsageTotals::default());
     assert_eq!(state.context_used_tokens(), 0);
@@ -3424,6 +3429,7 @@ fn recovery_projection_is_not_overwritten_by_lifecycle_events() {
         crate::command_surface::SurfaceKind::Sessions,
         0,
         "",
+        crate::command_surface::SurfaceData::Fixture(vec![]),
     );
     state.confirm = Some(crate::command_surface::ConfirmRequest {
         title: "Old action?".into(),
@@ -9110,7 +9116,7 @@ fn help_leaves_an_open_plan_proposal_in_control() {
 #[test]
 fn rewind_dialog_blocks_globals_like_other_dialogs() {
     let mut state = state();
-    state.rewind = Some(RewindState::new(vec![]));
+    state.rewind = Some(RewindState::new(None));
     assert_layer_suppresses_global_shortcuts("rewind", state);
 }
 
@@ -9151,4 +9157,18 @@ fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
     assert!(!state.transcript.search.open, "{name}");
     assert!(!cleared, "{name}");
     assert_eq!(state.approval_mode, original_mode, "{name}");
+}
+
+#[test]
+fn every_blocking_layer_is_an_allowed_kind() {
+    use crate::types::BlockingLayer::*;
+    for (name, state) in crate::test_support::blocking_layer_states() {
+        match state
+            .blocking_layer()
+            .unwrap_or_else(|| panic!("missing layer for {name}"))
+        {
+            FullAccess | Confirm | Setup | Approval | Questionnaire | PlanApproval | Recovery
+            | ImageViewer | CommandSurface => {}
+        }
+    }
 }

@@ -90,12 +90,6 @@ where
         return Ok(StatusKeyFlow::Continue);
     }
 
-    if state.rewind.is_some() {
-        vim_state.cancel_pending_command();
-        handle_rewind_key(key, state, action_tx);
-        return Ok(StatusKeyFlow::Continue);
-    }
-
     if state.user_input_dialog.is_some() {
         vim_state.cancel_pending_command();
         handle_user_input_dialog_key(key, state, textarea, action_tx);
@@ -105,7 +99,11 @@ where
     match state.blocking_layer() {
         Some(BlockingLayer::Confirm) => {
             vim_state.cancel_pending_command();
-            crate::command_surface_actions::handle_confirm_key(state, *key, action_tx);
+            if state.rewind.is_some() {
+                handle_rewind_key(key, state, action_tx);
+            } else {
+                crate::command_surface_actions::handle_confirm_key(state, *key, action_tx);
+            }
             return Ok(StatusKeyFlow::Continue);
         }
         Some(BlockingLayer::CommandSurface) => {

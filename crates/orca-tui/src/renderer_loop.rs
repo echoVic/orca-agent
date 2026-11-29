@@ -410,7 +410,7 @@ mod tests {
             detail_scroll: 0,
             form: None,
             notice: None,
-            data: crate::command_surface::SurfaceData::Pending,
+            data: crate::command_surface::SurfaceData::Fixture(vec![]),
         });
         fixture.queue_key(KeyCode::Char('j'), KeyModifiers::NONE);
         fixture.state.last_ctrl_c = Some(Instant::now());
@@ -496,7 +496,13 @@ mod tests {
             Instant::now() - Duration::from_secs(1),
         );
         assert!(fixture.vim.has_pending_insert_escape_for_test());
-        open_surface(&mut fixture.state, SurfaceKind::Sessions, 0, "");
+        open_surface(
+            &mut fixture.state,
+            SurfaceKind::Sessions,
+            0,
+            "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
+        );
         let request_id = fixture.state.composer_images.begin_paste().unwrap();
         fixture
             .state

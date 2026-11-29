@@ -94,7 +94,7 @@ pub(crate) enum RecapState {
         source: orca_runtime::recap::RecapSourceFence,
         text: String,
         usage: orca_runtime::recap::RecapUsage,
-        detail_open: bool,
+        transcript_index: Option<usize>,
     },
     Failed {
         attachment: SessionAttachmentId,
@@ -235,47 +235,30 @@ pub(crate) fn mcp_config_name<'a>(configs: &'a [McpServerConfig], server: &'a st
 /// Centered confirmation for a file restore.
 #[derive(Debug, Clone)]
 pub(crate) struct RewindState {
-    pub(crate) phase: RewindPhase,
-    pub(crate) checkpoints: Vec<RewindCheckpointView>,
-    /// Whether the runtime is applying the restore.
+    pub(crate) checkpoint: Option<RewindCheckpointView>,
+    pub(crate) mode: RewindMode,
+    pub(crate) report: RewindReport,
+    pub(crate) selected: usize,
+    pub(crate) show_preview: bool,
+    pub(crate) preview_scroll: usize,
     pub(crate) pending: bool,
-    /// The last error while applying the restore.
     pub(crate) error: Option<String>,
 }
 
 #[cfg(test)]
 impl RewindState {
-    pub(crate) fn new(checkpoints: Vec<RewindCheckpointView>) -> Self {
+    pub(crate) fn new(checkpoint: Option<RewindCheckpointView>) -> Self {
         Self {
-            phase: RewindPhase::Confirm {
-                checkpoint: 0,
-                mode: RewindMode::Both,
-                report: RewindReport::default(),
-                selected: 0,
-                show_preview: false,
-                preview_scroll: 0,
-            },
-            checkpoints,
+            checkpoint,
+            mode: RewindMode::Both,
+            report: RewindReport::default(),
+            selected: 0,
+            show_preview: false,
+            preview_scroll: 0,
             pending: false,
             error: None,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum RewindPhase {
-    /// Confirming `mode` on `checkpoint` with the report its dry-run
-    /// returned: `selected` is 0 to apply and 1 to cancel. `show_preview`
-    /// toggles the per-file unified diffs, `preview_scroll` the first line
-    /// shown of them.
-    Confirm {
-        checkpoint: usize,
-        mode: RewindMode,
-        report: RewindReport,
-        selected: usize,
-        show_preview: bool,
-        preview_scroll: usize,
-    },
 }
 
 /// A server as `/mcp` lists it.
@@ -538,18 +521,6 @@ pub struct SlashMenuItem {
 pub struct SlashMenu {
     pub items: Vec<SlashMenuItem>,
     pub selected: usize,
-    pub sub_menu: Option<SubMenu>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SubMenu {
-    pub title: String,
-    pub items: Vec<String>,
-    pub selected: usize,
-    /// Carries a value chosen in an earlier step of a multi-step picker (e.g. the
-    /// model picked in step 1 of `/model`, while step 2 asks for reasoning effort).
-    /// Nothing is applied until the final step confirms, so Esc cancels cleanly.
-    pub context: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -594,6 +565,8 @@ pub struct AppState {
     pub reasoning_effort: orca_core::config::ReasoningEffort,
     pub approval_mode: ApprovalMode,
     pub pre_plan_approval_mode: Option<ApprovalMode>,
+    pub(crate) settings_receipts:
+        HashMap<u64, crate::full_access_confirmation_actions::SettingsReceipt>,
     pub cwd: String,
     /// The workspace's absolute path; `cwd` is how the status bar shows it.
     pub(crate) workspace_path: String,
@@ -795,7 +768,6 @@ pub(crate) enum BlockingLayer {
     Approval,
     PlanApproval,
     Recovery,
-    Rewind,
     Questionnaire,
     ImageViewer,
     Confirm,
@@ -843,9 +815,8 @@ impl AppState {
                 self.status == AppStatus::Idle && self.recovery_prompt_visible,
                 Recovery,
             ),
-            (self.rewind.is_some(), Rewind),
             (self.user_input_dialog.is_some(), Questionnaire),
-            (self.confirm.is_some(), Confirm),
+            (self.rewind.is_some() || self.confirm.is_some(), Confirm),
             (self.command_surface.is_some(), CommandSurface),
         ]
         .into_iter()
@@ -900,20 +871,47 @@ impl AppState {
         }
     }
 
-    pub(crate) fn recap_detail_open(&self) -> bool {
-        matches!(
-            self.visible_recap(),
-            RecapState::Ready {
-                detail_open: true,
-                ..
+    pub(crate) fn show_recap_in_transcript(&mut self) {
+        let RecapState::Ready {
+            text,
+            transcript_index,
+            ..
+        } = self.visible_recap()
+        else {
+            return;
+        };
+        let text = format!("{}{text}", crate::recap_view::TRANSCRIPT_HEADER);
+        if let Some(index) = *transcript_index
+            && let Some(ChatMessage::System {
+                text: existing,
+                expanded,
+            }) = self.transcript.messages.get(index)
+            && *existing == text
+        {
+            if !expanded {
+                self.toggle_expandable_at(index);
             }
-        )
+        } else {
+            let index = self.transcript.messages.len();
+            self.push_message(ChatMessage::System {
+                text,
+                expanded: true,
+            });
+            if let RecapState::Ready {
+                transcript_index, ..
+            } = &mut self.recap
+            {
+                *transcript_index = Some(index);
+            }
+        }
+        self.scroll_to_bottom();
     }
 
-    pub(crate) fn set_recap_detail_open(&mut self, open: bool) {
-        if let RecapState::Ready { detail_open, .. } = &mut self.recap {
-            *detail_open = open;
-        }
+    pub(crate) fn push_action_receipt(&mut self, text: &str) {
+        self.push_message(ChatMessage::System {
+            text: crate::command_surface::single_line(text),
+            expanded: false,
+        });
     }
 
     pub(crate) fn begin_recap(
@@ -1101,6 +1099,7 @@ impl AppState {
             reasoning_effort: orca_core::config::ReasoningEffort::default(),
             approval_mode: ApprovalMode::default(),
             pre_plan_approval_mode: None,
+            settings_receipts: HashMap::new(),
             workspace_path: cwd.clone(),
             cwd,
             surface_session: SurfaceSessionProjectionState::default(),
@@ -1520,6 +1519,7 @@ impl AppState {
 
     pub(crate) fn reset_session_projection(&mut self) {
         self.clear_command_surface();
+        self.settings_receipts.clear();
         self.pending_tool_image_call_id = None;
         // Queue revisions and queued turn identities belong to the thread
         // being projected, and start afresh when its session is replaced.

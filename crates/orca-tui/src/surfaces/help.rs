@@ -9,8 +9,7 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[];
 
 pub(crate) fn open(state: &mut AppState) {
     if state.blocking_layer().is_none() {
-        open_surface(state, SurfaceKind::Help, 0, "");
-        state.command_surface.as_mut().unwrap().data = SurfaceData::Help;
+        open_surface(state, SurfaceKind::Help, 0, "", SurfaceData::Help);
     }
 }
 

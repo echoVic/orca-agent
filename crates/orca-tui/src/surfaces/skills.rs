@@ -43,11 +43,16 @@ pub(crate) fn open(state: &mut AppState, config: &RunConfig) {
             Err(error) => notice = Some(error),
         }
     }
-    open_surface(state, SurfaceKind::Skills, 0, "");
+    open_surface(
+        state,
+        SurfaceKind::Skills,
+        0,
+        "",
+        SurfaceData::Skills(SkillsSurfaceState {
+            skills: by_id.into_values().collect(),
+        }),
+    );
     let surface = state.command_surface.as_mut().unwrap();
-    surface.data = SurfaceData::Skills(SkillsSurfaceState {
-        skills: by_id.into_values().collect(),
-    });
     surface.notice = notice;
 }
 

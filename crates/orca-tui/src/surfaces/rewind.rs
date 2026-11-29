@@ -12,7 +12,7 @@ use crate::command_surface::{
 use crate::protocol::UserAction;
 use crate::rewind_actions::{rewind_mode_label, rewind_mode_unavailable_reason};
 use crate::rewind_panel::{preview_text, relative_time};
-use crate::types::{AppState, AppStatus, RewindPhase, RewindState};
+use crate::types::{AppState, AppStatus, RewindState};
 
 pub(super) const SHORTCUTS: &[(char, &str)] = &[];
 
@@ -24,13 +24,18 @@ pub(crate) struct RewindSurfaceState {
 }
 
 pub(crate) fn open(state: &mut AppState, checkpoints: Vec<RewindCheckpointView>, disabled: bool) {
-    open_surface(state, SurfaceKind::Rewind, 0, "");
-    state.command_surface.as_mut().unwrap().data = SurfaceData::Rewind(RewindSurfaceState {
-        checkpoints,
-        disabled,
-        previews: HashMap::new(),
-        confirm: None,
-    });
+    open_surface(
+        state,
+        SurfaceKind::Rewind,
+        0,
+        "",
+        SurfaceData::Rewind(RewindSurfaceState {
+            checkpoints,
+            disabled,
+            previews: HashMap::new(),
+            confirm: None,
+        }),
+    );
     request_preview(state);
 }
 
@@ -254,25 +259,21 @@ pub(crate) fn receive_preview(
         data.confirm = None;
         match result {
             Ok(report) if can_confirm => {
-                let Some((checkpoint, _)) = data
+                let Some(checkpoint) = data
                     .checkpoints
                     .iter()
-                    .enumerate()
-                    .find(|(_, view)| view.message_id == target)
+                    .find(|view| view.message_id == target)
                 else {
                     return;
                 };
-                let show_preview = !report.previews.is_empty();
+                state.confirm_visible = false;
                 state.rewind = Some(RewindState {
-                    phase: RewindPhase::Confirm {
-                        checkpoint,
-                        mode,
-                        report,
-                        selected: 0,
-                        show_preview,
-                        preview_scroll: 0,
-                    },
-                    checkpoints: data.checkpoints.clone(),
+                    checkpoint: Some(checkpoint.clone()),
+                    mode,
+                    show_preview: !report.previews.is_empty(),
+                    report,
+                    selected: 0,
+                    preview_scroll: 0,
                     pending: false,
                     error: None,
                 });

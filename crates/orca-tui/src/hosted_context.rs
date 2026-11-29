@@ -77,10 +77,10 @@ pub(crate) fn handle_hosted_context_action(
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 match actions.remember(scope, &cwd, &note) {
                     Ok(path) => {
-                        let _ = event_tx.send(TuiEvent::Notice(format!(
-                            "Remembered in {}.",
-                            path.display()
-                        )));
+                        let _ =
+                            event_tx.send(TuiEvent::Notice(crate::command_surface::single_line(
+                                &format!("Remembered in {}.", path.display()),
+                            )));
                         if let Err(error) = actions.add_pinned_context(&context) {
                             let _ = event_tx.send(TuiEvent::Error(format!(
                                 "memory was saved but could not be pinned: {error}"

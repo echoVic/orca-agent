@@ -89,11 +89,6 @@ pub(crate) enum SurfaceData {
     Mcp(crate::surfaces::mcp::McpSurfaceState),
     ModelMode(crate::surfaces::model_mode::ModelModeState),
     Sessions(crate::surfaces::sessions::SessionsSurfaceState),
-    #[allow(
-        dead_code,
-        reason = "commands supply their own data as they adopt the surface"
-    )]
-    Pending,
     #[cfg(test)]
     Fixture(Vec<SurfaceItem>),
 }
@@ -181,6 +176,7 @@ pub(crate) fn open_surface(
     kind: SurfaceKind,
     tab: usize,
     initial_query: &str,
+    data: SurfaceData,
 ) {
     let query = single_line(initial_query);
     state.command_surface = Some(CommandSurface {
@@ -194,7 +190,7 @@ pub(crate) fn open_surface(
         detail_scroll: 0,
         form: None,
         notice: None,
-        data: SurfaceData::Pending,
+        data,
     });
     state.surface_geometry = None;
     state.invalidate_selection();

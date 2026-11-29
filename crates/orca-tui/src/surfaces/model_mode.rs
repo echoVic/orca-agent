@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use chrono::{DateTime, FixedOffset, Local, Timelike, Utc};
 use orca_core::approval_types::ApprovalMode;
 use orca_core::config::ReasoningEffort;
@@ -12,7 +10,7 @@ use crate::command_surface::{
     CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind,
     SurfaceOutcome, SurfaceView, open_surface,
 };
-use crate::full_access_confirmation_actions::send_settings_change;
+use crate::full_access_confirmation_actions::{next_settings_reply_id, send_settings_change};
 use crate::transcript_state::ChatMessage;
 use crate::types::AppState;
 
@@ -39,9 +37,14 @@ pub(crate) struct ModelModeState {
 }
 
 pub(crate) fn open(state: &mut AppState, focus: usize) {
-    open_surface(state, SurfaceKind::ModelMode, 0, "");
+    open_surface(
+        state,
+        SurfaceKind::ModelMode,
+        0,
+        "",
+        SurfaceData::ModelMode(ModelModeState::default()),
+    );
     let surface = state.command_surface.as_mut().unwrap();
-    surface.data = SurfaceData::ModelMode(ModelModeState::default());
     let mut models: Vec<String> = crate::commands::available_models()
         .iter()
         .map(|model| (*model).into())
@@ -243,8 +246,7 @@ pub(super) fn on_command(
     if model.is_none() && effort.is_none() && mode.is_none() {
         return SurfaceOutcome::Close;
     }
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_settings_reply_id();
     data.pending = Some(id);
     surface.notice = None;
     send_settings_change(

@@ -59,7 +59,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     state.confirm_visible = false;
     state.viewport.search_area = None;
     state.viewport.recap_strip_area = None;
-    state.viewport.recap_detail_area = None;
     state.agent_hit_areas = Vec::new();
     state.begin_image_render_frame();
     if state.status == AppStatus::Setup {
@@ -281,10 +280,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         render_jump_to_bottom_pill(frame, state, theme);
     }
     render_status(frame, chunks[7], state, theme);
-    if state.panel_mode == PanelMode::Conversation && input_region != InputRegion::Surface {
-        state.viewport.recap_detail_area =
-            recap_view::render_detail(frame, frame.area(), state.visible_recap(), theme);
-    }
 
     if state.blocking_layer().is_none()
         && !state.transcript.search.open
@@ -328,19 +323,18 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         render_recovery_prompt(frame, state, theme);
     }
 
-    if state.rewind.is_some() {
-        crate::rewind_panel::render_rewind_dialog(frame, state, theme);
-    }
-
     if state.full_access_confirmation.is_some() {
         render_full_access_confirmation(frame, state, theme);
     }
 
-    if state.blocking_layer() == Some(BlockingLayer::Confirm)
-        && let Some(confirm) = &state.confirm
-    {
-        surface_view::render_confirm(frame, confirm, theme);
-        state.confirm_visible = true;
+    if state.blocking_layer() == Some(BlockingLayer::Confirm) {
+        if state.rewind.is_some() {
+            crate::rewind_panel::render_rewind_dialog(frame, state, theme);
+            state.confirm_visible = frame.area().width >= 8 && frame.area().height >= 8;
+        } else if let Some(confirm) = &state.confirm {
+            surface_view::render_confirm(frame, confirm, theme);
+            state.confirm_visible = true;
+        }
     }
     if let Some(viewer) = state.image_viewer.clone() {
         crate::image_preview::render_viewer(frame, &viewer, &mut state.image_renderer, theme);
@@ -3144,7 +3138,7 @@ fn append_system_lines(
 ) {
     let notice = system_notice_lines(text, theme.muted_style());
     let rows = notice_rows(&notice, width);
-    if rows <= 2 || expanded || force_expand {
+    if (rows <= 2 && !text.starts_with(recap_view::TRANSCRIPT_HEADER)) || expanded || force_expand {
         lines.extend(notice);
         return;
     }
@@ -3159,7 +3153,7 @@ fn append_system_lines(
             theme.muted_style(),
         ),
     ]));
-    let hidden = rows - 1;
+    let hidden = rows.saturating_sub(1);
     lines.push(Line::from(vec![
         Span::styled(TAIL_ROW.to_string(), theme.dim_style()),
         Span::styled(
@@ -4491,6 +4485,11 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
         ));
     }
     let separator = " · ";
+    let shortcuts_owned = state.rewind.is_none()
+        && matches!(
+            state.blocking_layer(),
+            Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+        );
     // Left zone: mode chip (or side-conversation label) plus vim mode.
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     if state.side_conversation_active()
@@ -4501,10 +4500,6 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
             Style::default().fg(theme.plan_mode),
         ));
     } else {
-        let shortcuts_owned = matches!(
-            state.blocking_layer(),
-            Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
-        );
         left.push(Span::styled(
             if shortcuts_owned {
                 state.approval_mode.as_str().to_owned()
@@ -4558,10 +4553,6 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
         .as_ref()
         .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
         .unwrap_or(0);
-    let shortcuts_owned = matches!(
-        state.blocking_layer(),
-        Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
-    );
     let help_text = if shortcuts_owned {
         String::new()
     } else {
@@ -5220,19 +5211,6 @@ struct ComposerPopup {
 
 impl ComposerPopup {
     fn slash(menu: &crate::types::SlashMenu) -> Self {
-        if let Some(sub) = &menu.sub_menu {
-            return Self {
-                title: sub.title.clone(),
-                items: sub
-                    .items
-                    .iter()
-                    .map(|title| popup_item(title, "", None))
-                    .collect(),
-                selected: sub.selected,
-                status: None,
-                hints: &["Enter to select", "Esc to close"],
-            };
-        }
         Self {
             title: "Commands".into(),
             items: menu
@@ -6758,9 +6736,7 @@ mod tests {
     use crate::protocol::{TuiEvent, TuiInteractionKey, TuiInteractionKind};
     use crate::surface_projection::SurfaceProjectionState;
     use crate::test_support::{assert_golden, frame_string, golden_state, test_state};
-    use crate::types::{
-        ApprovalDialog, PlanApprovalDialog, RewindPhase, RewindState, SlashMenu, SlashMenuItem,
-    };
+    use crate::types::{ApprovalDialog, PlanApprovalDialog, RewindState, SlashMenu, SlashMenuItem};
     use crossbeam_channel as mpsc;
     use orca_core::config::ThemeName;
     use orca_core::goal_types::{ThreadGoal, ThreadGoalStatus};
@@ -8604,7 +8580,6 @@ mod tests {
                 description: "Configure".to_string(),
             }],
             selected: 0,
-            sub_menu: None,
         });
         state.update(TuiEvent::ApprovalNeeded {
             key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
@@ -8662,7 +8637,6 @@ mod tests {
                 description: "Configure".to_string(),
             }],
             selected: 0,
-            sub_menu: None,
         });
         let frame = frame_string(&mut state, 100, 30);
         assert!(frame.contains("Approve · bash"), "{frame}");
@@ -10354,6 +10328,7 @@ mod tests {
             crate::command_surface::SurfaceKind::Sessions,
             0,
             "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
         );
         state.command_surface.as_mut().unwrap().data =
             crate::command_surface::SurfaceData::Fixture(vec![
@@ -10676,7 +10651,6 @@ mod tests {
                 })
                 .collect(),
             selected: 19,
-            sub_menu: None,
         });
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20))
             .expect("test backend");
@@ -10732,7 +10706,6 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         let frame = frame_string(&mut state, 100, 30);
         let rows: Vec<_> = frame.lines().collect();
@@ -10844,7 +10817,6 @@ mod tests {
         state.slash_menu = Some(SlashMenu {
             items: items.clone(),
             selected: 11,
-            sub_menu: None,
         });
         let frame = frame_string(&mut state, 40, 16);
         let rows: Vec<&str> = frame.lines().collect();
@@ -11475,6 +11447,7 @@ mod tests {
             crate::command_surface::SurfaceKind::Sessions,
             0,
             "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
         );
         let surface = status_text(&state, 120);
         assert!(surface.contains("auto-edit"), "{surface}");
@@ -14958,7 +14931,6 @@ mod tests {
                             description: "show help".to_string(),
                         }],
                         selected: 0,
-                        sub_menu: None,
                     });
                 }
                 "mention" => {
@@ -14990,7 +14962,6 @@ mod tests {
                 })
                 .collect(),
             selected: 11,
-            sub_menu: None,
         });
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let textarea =
@@ -16604,46 +16575,43 @@ mod tests {
     fn golden_rewind_confirm_dialog() {
         let mut state = golden_state();
         state.rewind = Some(RewindState {
-            phase: RewindPhase::Confirm {
-                checkpoint: 0,
-                mode: orca_core::rewind::RewindMode::Both,
-                report: orca_core::rewind::RewindReport {
-                    target_message_id: "item_0".into(),
-                    ordinal: 0,
-                    mode: "both".into(),
-                    dry_run: true,
-                    files: orca_core::rewind::RewindFilesReport {
-                        changed: 3,
-                        deleted: 1,
-                        unchanged: 5,
-                        skipped: vec![orca_core::rewind::RewindSkip {
-                            path: "assets/logo.bin".into(),
-                            reason: "blob_missing".into(),
-                        }],
-                    },
-                    stats: orca_core::rewind::RewindStats {
-                        insertions: 41,
-                        deletions: 7,
-                        omitted: false,
-                    },
-                    warnings: vec![orca_core::rewind::RewindWarning {
-                        kind: "untracked_change".into(),
-                        paths: vec!["docs/x.md".into()],
-                        detail: None,
+            mode: orca_core::rewind::RewindMode::Both,
+            report: orca_core::rewind::RewindReport {
+                target_message_id: "item_0".into(),
+                ordinal: 0,
+                mode: "both".into(),
+                dry_run: true,
+                files: orca_core::rewind::RewindFilesReport {
+                    changed: 3,
+                    deleted: 1,
+                    unchanged: 5,
+                    skipped: vec![orca_core::rewind::RewindSkip {
+                        path: "assets/logo.bin".into(),
+                        reason: "blob_missing".into(),
                     }],
-                    conversation: Some(orca_core::rewind::ConversationRewindReport {
-                        kind: "truncate".into(),
-                        kept_messages: 12,
-                    }),
-                    rewind_id: None,
-                    op_id: None,
-                    previews: Vec::new(),
                 },
-                selected: 0,
-                show_preview: false,
-                preview_scroll: 0,
+                stats: orca_core::rewind::RewindStats {
+                    insertions: 41,
+                    deletions: 7,
+                    omitted: false,
+                },
+                warnings: vec![orca_core::rewind::RewindWarning {
+                    kind: "untracked_change".into(),
+                    paths: vec!["docs/x.md".into()],
+                    detail: None,
+                }],
+                conversation: Some(orca_core::rewind::ConversationRewindReport {
+                    kind: "truncate".into(),
+                    kept_messages: 12,
+                }),
+                rewind_id: None,
+                op_id: None,
+                previews: Vec::new(),
             },
-            checkpoints: vec![orca_core::rewind::RewindCheckpointView {
+            selected: 0,
+            show_preview: false,
+            preview_scroll: 0,
+            checkpoint: Some(orca_core::rewind::RewindCheckpointView {
                 message_id: "item_0".into(),
                 ordinal: 0,
                 prompt_preview: "fix the parser".into(),
@@ -16656,7 +16624,7 @@ mod tests {
                 conversation_available: true,
                 files_available: true,
                 unavailable_reasons: Vec::new(),
-            }],
+            }),
             pending: false,
             error: None,
         });

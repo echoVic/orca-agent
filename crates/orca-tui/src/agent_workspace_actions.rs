@@ -754,7 +754,7 @@ mod tests {
             },
             text: text.to_string(),
             usage: orca_runtime::recap::RecapUsage::Cached,
-            detail_open: false,
+            transcript_index: None,
         };
     }
 
@@ -827,12 +827,12 @@ mod tests {
                 MouseFlow::OpenAgent("worker".to_string())
             );
         }
-        assert!(!state.recap_detail_open());
+        let messages = state.transcript.messages.len();
         assert_eq!(
             click(&mut state, (strip.x + 3, strip.y)),
             MouseFlow::Handled
         );
-        assert!(state.recap_detail_open());
+        assert_eq!(state.transcript.messages.len(), messages + 1);
     }
 
     #[test]

@@ -5076,7 +5076,88 @@ fn hosted_submission_start_failure_rejects_prompt_and_preserves_preloaded() {
 }
 
 #[test]
-fn the_recap_command_opens_reuses_or_requests_without_touching_the_transcript() {
+fn action_commands_leave_one_receipt_line() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_owned());
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let mut harness = AttachedHostedTuiHarness::start(config.clone());
+        harness.send(UserAction::Submit("receipt seed".into()));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let tx = harness.action_tx.clone();
+        for (command, expect) in [
+            ("/copy 1", "Copied response"),
+            ("/trust add", "Trusted"),
+            ("/base-url https://example.test/v1", "Base URL set"),
+            ("/remember prefer short receipts", "Remembered in"),
+            ("/model deepseek-pro", "deepseek-pro"),
+            ("/mode suggest", "suggest"),
+            (
+                "/rename Receipt Test",
+                "Renamed conversation to Receipt Test",
+            ),
+            (
+                "/fork Receipt Branch",
+                "Forked conversation as Receipt Branch",
+            ),
+            ("/compact", "Context compaction"),
+            ("/new", "Started a new conversation"),
+            ("/clear", "Started a new conversation"),
+        ] {
+            let before = harness
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { .. }))
+                .count();
+            handle_slash_command(command, &mut config, &shared, &mut harness.state, &tx);
+            if command == "/compact" {
+                // Exercise the completion receipt independently of the compaction policy.
+                harness.state.update(TuiEvent::Compacted {
+                    before_messages: 2,
+                    after_messages: 2,
+                    reason: "manual".into(),
+                    strategy: "none".into(),
+                    collapsed_messages: 0,
+                    status_text: String::new(),
+                });
+            } else if !command.starts_with("/copy")
+                && !command.starts_with("/trust")
+                && !command.starts_with("/base-url")
+            {
+                harness.recv_until(|event| match command.split_whitespace().next().unwrap() {
+                    "/remember" => matches!(event, TuiEvent::Notice(_)),
+                    "/model" | "/mode" => matches!(event, TuiEvent::SettingsUpdated { .. }),
+                    "/rename" | "/fork" => matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.session_presentation.is_some()),
+                    _ => matches!(event, TuiEvent::NewSessionStarted),
+                });
+                while let Ok(event) = harness.event_rx.recv_timeout(Duration::from_millis(50)) {
+                    if let Ok(Some(event)) = accept_attached_tui_event(&mut harness.state, event) {
+                        harness.state.update(event);
+                    }
+                }
+            }
+            let messages = &harness.state.transcript.messages;
+            assert!(
+                matches!(messages.last(), Some(ChatMessage::System { text, expanded: false }) if text.contains(expect) && text.lines().count() == 1),
+                "{command}: {messages:?}"
+            );
+            let count = messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { .. }))
+                .count();
+            if matches!(command, "/new" | "/clear") {
+                assert_eq!(count, 1, "{command}");
+            } else if !command.starts_with("/fork") {
+                assert_eq!(count, before + 1, "{command}");
+            }
+        }
+    });
+}
+
+#[test]
+fn recap_detail_goes_to_the_conversation_not_a_dialog() {
     use orca_runtime::recap::RecapTrigger;
 
     let mut config = test_config(HistoryMode::Disabled);
@@ -5125,12 +5206,19 @@ fn the_recap_command_opens_reuses_or_requests_without_touching_the_transcript() 
         text: "done".to_string(),
         usage: orca_runtime::recap::RecapUsage::Cached,
     });
-    assert!(state.recap_detail_open());
-
-    // One on screen: open it again without asking the model again.
-    state.set_recap_detail_open(false);
+    assert!(
+        matches!(state.transcript.messages.as_slice(), [ChatMessage::System { text, expanded: true }] if text == "Recap\ndone")
+    );
+    assert!(state.blocking_layer().is_none());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("↳ Recap"));
+    assert!(!frame.contains("╭ Recap"));
+    assert!(state.toggle_expandable_at(0));
     assert!(recap(&mut state).is_empty());
-    assert!(state.recap_detail_open());
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::System { expanded: true, .. }]
+    ));
 
     // Mid-turn: say when it will work, and nothing else.
     let (mut state, _) = test_state();
@@ -5408,7 +5496,7 @@ fn running_background_shortcut_dispatches_action_and_returns_to_idle_without_can
 }
 
 #[test]
-fn empty_recorded_session_goal_show_dispatches_agent_action() {
+fn empty_recorded_session_goal_opens_without_dispatching() {
     let (mut state, rx) = test_state();
     let (action_tx, action_rx) = mpsc::unbounded();
     let mut config = test_config(HistoryMode::Record);
@@ -5417,8 +5505,10 @@ fn empty_recorded_session_goal_show_dispatches_agent_action() {
     handle_slash_command("/goal", &mut config, &shared_config, &mut state, &action_tx);
 
     assert!(rx.try_recv().is_err());
-    assert!(matches!(action_rx.try_recv(), Ok(UserAction::GoalShow)));
-    assert_eq!(state.status, AppStatus::Running);
+    assert!(action_rx.try_recv().is_err());
+    assert_eq!(state.status, AppStatus::Idle);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("No goal is set."), "{frame}");
 }
 
 #[test]
@@ -7998,7 +8088,6 @@ fn slash_menu_tab_opens_resume_picker_like_enter() {
                 .iter()
                 .position(|(command, _)| *command == "/resume")
                 .unwrap(),
-            sub_menu: None,
         });
         let mut config = test_config(HistoryMode::Record);
         let shared_config = Arc::new(Mutex::new(config.clone()));
@@ -8056,7 +8145,6 @@ fn slash_menu_tab_completes_goal_objective_prefix_without_dispatching() {
             .iter()
             .position(|(command, _)| *command == "/goal")
             .unwrap(),
-        sub_menu: None,
     });
     let mut config = test_config(HistoryMode::Record);
     let shared_config = Arc::new(Mutex::new(config.clone()));
@@ -8732,9 +8820,9 @@ fn rewind_picker_walks_checkpoints_modes_and_unavailable_reasons() {
 #[test]
 fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
     let (mut state, _) = test_state();
-    state.rewind = Some(crate::types::RewindState::new(vec![
+    state.rewind = Some(crate::types::RewindState::new(Some(
         rewind_checkpoint_view(0, true),
-    ]));
+    )));
     state.rewind.as_mut().unwrap().pending = true;
     state.update(TuiEvent::RewindFailed("disk full".into()));
     assert!(!state.rewind.as_ref().unwrap().pending);

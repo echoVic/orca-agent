@@ -47,13 +47,18 @@ pub(crate) fn open(
         .as_deref()
         .and_then(|dir| orca_core::config::user_edit::list_user_mcp_servers_in(dir).ok())
         .map_or(configured, |config| config.servers);
-    open_surface(state, SurfaceKind::Mcp, 0, "");
+    open_surface(
+        state,
+        SurfaceKind::Mcp,
+        0,
+        "",
+        SurfaceData::Mcp(McpSurfaceState {
+            config_dir,
+            configured,
+            form_error: None,
+        }),
+    );
     let surface = state.command_surface.as_mut().unwrap();
-    surface.data = SurfaceData::Mcp(McpSurfaceState {
-        config_dir,
-        configured,
-        form_error: None,
-    });
     if state.attached_session {
         surface.notice = Some(ATTACHED.into());
     }

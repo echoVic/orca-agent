@@ -110,17 +110,14 @@ impl AppState {
                 if accepted {
                     return Some(event);
                 }
-                self.push_message(ChatMessage::System {
-                    text: format_compaction_notice(
-                        reason,
-                        strategy,
-                        before_messages,
-                        after_messages,
-                        collapsed_messages,
-                        status_text,
-                    ),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format_compaction_notice(
+                    reason,
+                    strategy,
+                    before_messages,
+                    after_messages,
+                    collapsed_messages,
+                    status_text,
+                ));
                 return None;
             }
             if !accepted
@@ -332,6 +329,7 @@ impl AppState {
                 self.turn_diagnostic_seen = false;
                 self.announced_subagent_batches.clear();
                 self.announced_subagent_terminals.clear();
+                self.push_action_receipt("Started a new conversation.");
             }
             TuiEvent::SessionProjectionReset(projection) => {
                 let seed = projection.foreground_operation_id.clone().map(|owner| {
@@ -1197,15 +1195,16 @@ impl AppState {
                     _ => None,
                 };
                 if let Some(trigger) = matching_trigger {
-                    // An explicit `/recap` opens the full text; one that
-                    // arrived on its own stays in the strip.
                     self.recap = RecapState::Ready {
                         attachment,
                         source,
                         text,
                         usage,
-                        detail_open: trigger == orca_runtime::recap::RecapTrigger::Manual,
+                        transcript_index: None,
                     };
+                    if trigger == orca_runtime::recap::RecapTrigger::Manual {
+                        self.show_recap_in_transcript();
+                    }
                 }
             }
             TuiEvent::RecapFailed {
@@ -1279,7 +1278,7 @@ impl AppState {
                 self.set_status(AppStatus::Compacting);
             }
             TuiEvent::SettingsReply { id, result } => {
-                crate::surfaces::model_mode::settings_reply(self, id, result);
+                crate::full_access_confirmation_actions::settings_reply(self, id, result);
             }
             TuiEvent::SettingsUpdated {
                 model,
@@ -1362,17 +1361,14 @@ impl AppState {
                 status_text,
             } => {
                 self.finish_assistant_stream();
-                self.push_message(ChatMessage::System {
-                    text: format_compaction_notice(
-                        &reason,
-                        &strategy,
-                        before_messages,
-                        after_messages,
-                        collapsed_messages,
-                        &status_text,
-                    ),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format_compaction_notice(
+                    &reason,
+                    &strategy,
+                    before_messages,
+                    after_messages,
+                    collapsed_messages,
+                    &status_text,
+                ));
                 self.set_status(AppStatus::Idle);
             }
             TuiEvent::GoalStatus(goal) => {
@@ -1725,19 +1721,13 @@ impl AppState {
             SurfaceSessionProjectionApply::Accepted(Some(
                 SurfaceSessionProjectionEffect::Renamed { title },
             )) => {
-                self.push_message(ChatMessage::System {
-                    text: format!("Renamed conversation to {title}."),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format!("Renamed conversation to {title}."));
                 self.set_status(AppStatus::Idle);
             }
             SurfaceSessionProjectionApply::Accepted(Some(
                 SurfaceSessionProjectionEffect::Forked { title },
             )) => {
-                self.push_message(ChatMessage::System {
-                    text: format!("Forked conversation as {title}."),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format!("Forked conversation as {title}."));
                 self.set_status(AppStatus::Idle);
             }
             SurfaceSessionProjectionApply::Accepted(None)

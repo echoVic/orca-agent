@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use orca_core::rewind::{RewindCheckpointView, RewindMode};
 
 use crate::protocol::UserAction;
-use crate::types::{AppState, RewindPhase, RewindState};
+use crate::types::AppState;
 
 pub(crate) const REWIND_PREVIEW_FILES: usize = 3;
 const REWIND_PREVIEW_PAGE: usize = 10;
@@ -67,47 +67,37 @@ pub(crate) fn handle_rewind_key(
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    let RewindPhase::Confirm {
-        checkpoint,
-        mode,
-        selected,
-        show_preview,
-        preview_scroll,
-        ..
-    } = &mut rewind.phase;
     match key.code {
         KeyCode::Esc | KeyCode::Char('n') if plain => state.rewind = None,
-        KeyCode::Tab => *show_preview = !*show_preview,
-        KeyCode::PageUp if *show_preview => {
-            *preview_scroll = preview_scroll.saturating_sub(REWIND_PREVIEW_PAGE)
+        KeyCode::Tab => rewind.show_preview = !rewind.show_preview,
+        KeyCode::PageUp if rewind.show_preview => {
+            rewind.preview_scroll = rewind.preview_scroll.saturating_sub(REWIND_PREVIEW_PAGE)
         }
-        KeyCode::PageDown if *show_preview => {
-            *preview_scroll = preview_scroll.saturating_add(REWIND_PREVIEW_PAGE)
+        KeyCode::PageDown if rewind.show_preview => {
+            rewind.preview_scroll = rewind.preview_scroll.saturating_add(REWIND_PREVIEW_PAGE)
         }
-        KeyCode::Home if *show_preview => *preview_scroll = 0,
-        KeyCode::End if *show_preview => *preview_scroll = usize::MAX / 2,
-        KeyCode::Left | KeyCode::Up => *selected = 0,
-        KeyCode::Right | KeyCode::Down => *selected = 1,
-        KeyCode::Enter if *selected == 1 && !rewind.pending => state.rewind = None,
-        KeyCode::Enter | KeyCode::Char('y') if plain && !rewind.pending => {
-            if let Some(view) = rewind.checkpoints.get(*checkpoint) {
+        KeyCode::Home if rewind.show_preview => rewind.preview_scroll = 0,
+        KeyCode::End if rewind.show_preview => rewind.preview_scroll = usize::MAX / 2,
+        KeyCode::Left | KeyCode::Up => rewind.selected = 0,
+        KeyCode::Right | KeyCode::Down => rewind.selected = 1,
+        KeyCode::Enter if rewind.selected == 1 && !rewind.pending => state.rewind = None,
+        KeyCode::Enter | KeyCode::Char('y')
+            if plain
+                && !rewind.pending
+                && state.confirm_visible
+                && key.kind == KeyEventKind::Press =>
+        {
+            if let Some(view) = rewind.checkpoint.as_ref() {
                 rewind.pending = true;
+                rewind.error = None;
                 let _ = action_tx.send(UserAction::RewindToCheckpoint {
                     target: view.message_id.clone(),
-                    mode: *mode,
+                    mode: rewind.mode,
                     dry_run: false,
                 });
             }
         }
         _ => {}
-    }
-}
-
-impl RewindState {
-    /// A checkpoint's display number: the runtime counts from zero, people
-    /// from one.
-    pub(crate) fn display_ordinal(number: u32) -> u32 {
-        number + 1
     }
 }
 

@@ -166,7 +166,7 @@ pub(crate) mod test_support {
 
         type LayerFixture = (&'static str, fn(&mut AppState));
         let layers: [LayerFixture; 9] = [
-            ("rewind", |s| s.rewind = Some(RewindState::new(vec![]))),
+            ("rewind", |s| s.rewind = Some(RewindState::new(None))),
             ("setup", |s| s.status = AppStatus::Setup),
             ("full access", |s| {
                 s.full_access_confirmation = Some(FullAccessConfirmation {

@@ -703,6 +703,7 @@ mod tests {
                     crate::command_surface::SurfaceKind::Sessions,
                     0,
                     "",
+                    crate::command_surface::SurfaceData::Fixture(vec![]),
                 );
             } else {
                 state.set_status(AppStatus::Setup);

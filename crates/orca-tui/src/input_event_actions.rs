@@ -331,21 +331,10 @@ pub(crate) fn scroll_conversation(state: &mut AppState, lines: i32, now: Instant
     let upward = lines < 0;
     if let Some(menu) = state.slash_menu.as_mut() {
         for _ in 0..steps {
-            match menu.sub_menu.as_mut() {
-                Some(sub) => {
-                    if upward {
-                        sub.selected = sub.selected.saturating_sub(1);
-                    } else if sub.selected + 1 < sub.items.len() {
-                        sub.selected += 1;
-                    }
-                }
-                None => {
-                    if upward {
-                        menu.selected = menu.selected.saturating_sub(1);
-                    } else if menu.selected + 1 < menu.items.len() {
-                        menu.selected += 1;
-                    }
-                }
+            if upward {
+                menu.selected = menu.selected.saturating_sub(1);
+            } else if menu.selected + 1 < menu.items.len() {
+                menu.selected += 1;
             }
         }
         return;
@@ -412,7 +401,7 @@ pub(crate) fn handle_paste_event(
                 .as_mut()
                 .is_some_and(|dialog| dialog.insert_paste(pasted));
         }
-        Some(BlockingLayer::FullAccess | BlockingLayer::Rewind | BlockingLayer::Confirm) => {
+        Some(BlockingLayer::FullAccess | BlockingLayer::Confirm) => {
             return true;
         }
         _ => {}
@@ -532,7 +521,6 @@ pub(crate) fn handle_mouse_event(
 
             if layer.is_none()
                 && state.panel_mode == PanelMode::Conversation
-                && state.viewport.recap_detail_area.is_none()
                 && !crate::ui::composer_popup_contains(state, mouse.column, mouse.row)
                 && let Some(image) = state
                     .image_hit_areas
@@ -602,18 +590,8 @@ pub(crate) fn handle_mouse_event(
                 && let Some(index) = crate::ui::slash_menu_hit_index(state, mouse.column, mouse.row)
             {
                 let menu = state.slash_menu.as_mut().expect("checked above");
-                let selected = match menu.sub_menu.as_mut() {
-                    Some(sub) => {
-                        let confirm = sub.selected == index;
-                        sub.selected = index;
-                        confirm
-                    }
-                    None => {
-                        let confirm = menu.selected == index;
-                        menu.selected = index;
-                        confirm
-                    }
-                };
+                let selected = menu.selected == index;
+                menu.selected = index;
                 if selected {
                     return MouseFlow::SyntheticEnter;
                 }
@@ -639,17 +617,6 @@ pub(crate) fn handle_mouse_event(
                 return MouseFlow::Handled;
             }
 
-            // The recap detail floats over the transcript, below the modal
-            // and composer popups above: a click inside it does nothing, one
-            // outside closes it, and neither reaches what lies underneath.
-            if let Some(detail) = state.viewport.recap_detail_area {
-                if !detail.contains(ratatui::layout::Position::new(mouse.column, mouse.row)) {
-                    state.set_recap_detail_open(false);
-                }
-                state.viewport.selection = None;
-                state.viewport.last_left_click = None;
-                return MouseFlow::Handled;
-            }
             // A click on the recap strip opens the full text.
             if matches!(
                 state.visible_recap(),
@@ -657,7 +624,7 @@ pub(crate) fn handle_mouse_event(
             ) && state.viewport.recap_strip_area.is_some_and(|area| {
                 area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
             }) {
-                state.set_recap_detail_open(true);
+                state.show_recap_in_transcript();
                 state.viewport.selection = None;
                 state.viewport.last_left_click = None;
                 return MouseFlow::Handled;
@@ -1635,36 +1602,43 @@ mod tests {
             },
             text: text.to_string(),
             usage: orca_runtime::recap::RecapUsage::Cached,
-            detail_open: false,
+            transcript_index: None,
         };
     }
 
     #[test]
-    fn a_click_on_the_drawn_recap_strip_opens_the_detail_and_one_outside_it_closes_it() {
+    fn the_recap_strip_reveals_a_single_collapsible_system_message() {
         let mut state = state_with_transcript();
-        ready_recap(&mut state, "Fixed the relay drain; next: tag the release.");
+        ready_recap(&mut state, "Fixed the relay drain. Next, tag the release.");
         render_once(&mut state, 80, 24);
         let strip = state.viewport.recap_strip_area.expect("drawn recap strip");
-        assert!(state.viewport.recap_detail_area.is_none());
-
         assert!(click_at(&mut state, strip.x + 4, strip.y));
-        assert!(state.recap_detail_open());
+        let index = state.transcript.messages.len() - 1;
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System { expanded: true, .. }
+        ));
         render_once(&mut state, 80, 24);
-        let detail = state
-            .viewport
-            .recap_detail_area
-            .expect("drawn recap detail");
-
-        // Inside the panel a click stays there; it neither closes the panel
-        // nor starts a transcript selection underneath.
-        assert!(click_at(&mut state, detail.x + 2, detail.y + 1));
-        assert!(state.recap_detail_open());
-        assert!(state.viewport.selection.is_none());
-
-        assert!(click_at(&mut state, 0, 0));
-        assert!(!state.recap_detail_open());
-        render_once(&mut state, 80, 24);
-        assert!(state.viewport.recap_detail_area.is_none());
+        let area = state
+            .collapsible_hit_areas
+            .iter()
+            .find(|area| area.message_index == index)
+            .unwrap()
+            .rect;
+        assert!(click_at(&mut state, area.x + 2, area.y));
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System {
+                expanded: false,
+                ..
+            }
+        ));
+        assert!(click_at(&mut state, strip.x + 4, strip.y));
+        assert_eq!(state.transcript.messages.len() - 1, index);
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System { expanded: true, .. }
+        ));
     }
 
     #[test]
@@ -1674,10 +1648,9 @@ mod tests {
         state.active_session_attachment = Some(SessionAttachmentId::new(2));
         render_once(&mut state, 80, 24);
         assert!(state.viewport.recap_strip_area.is_none());
-        state.set_recap_detail_open(true);
+        state.show_recap_in_transcript();
         render_once(&mut state, 80, 24);
-        assert!(state.viewport.recap_detail_area.is_none());
-        assert!(!state.recap_detail_open());
+        assert!(!state.transcript.messages.iter().any(|message| matches!(message, ChatMessage::System { text, .. } if text.starts_with("Recap\n"))));
     }
 
     #[test]
@@ -2083,7 +2056,6 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         state.viewport.frame_area = Some(Rect::new(0, 0, 60, 24));
         state.viewport.input_area = Some(Rect::new(0, 20, 60, 3));
@@ -2123,7 +2095,6 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         let now = Instant::now();
 
@@ -2168,7 +2139,6 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         let now = Instant::now();
 

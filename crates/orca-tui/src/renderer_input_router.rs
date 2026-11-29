@@ -755,7 +755,13 @@ mod tests {
     fn surface_fixture(rows: usize) -> Fixture {
         let mut fixture = Fixture::new();
         fixture.textarea.insert_str("hello");
-        open_surface(&mut fixture.state, SurfaceKind::Sessions, 0, "");
+        open_surface(
+            &mut fixture.state,
+            SurfaceKind::Sessions,
+            0,
+            "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
+        );
         fixture.state.command_surface.as_mut().unwrap().data = SurfaceData::Fixture(
             (0..rows)
                 .map(|index| SurfaceItem {
@@ -1560,7 +1566,7 @@ mod tests {
     #[test]
     fn blocking_layer_input_matrix() {
         use crate::command_surface::ConfirmRequest;
-        use crate::types::{BlockingLayer as Layer, FullAccessConfirmation, RewindState};
+        use crate::types::{BlockingLayer as Layer, FullAccessConfirmation};
         use Layer::*;
         #[derive(Debug, PartialEq, Eq)]
         enum Effect {
@@ -1611,7 +1617,6 @@ mod tests {
                     TranscriptWheel,
                 ],
             ),
-            (Rewind, [Inert, Close, Inert, Inert, Inert, Inert, Inert]),
             (
                 Questionnaire,
                 [
@@ -1710,7 +1715,6 @@ mod tests {
                         })
                     }
                     Recovery => state.recovery_prompt_visible = true,
-                    Rewind => state.rewind = Some(RewindState::new(vec![])),
                     Questionnaire => state.update(TuiEvent::UserInputRequested {
                         key: key(TuiInteractionKind::UserInput),
                         questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
@@ -2242,9 +2246,12 @@ mod tests {
     fn model_with_an_argument_still_applies_directly() {
         let mut fixture = Fixture::new();
         submit_slash(&mut fixture, "/model deepseek-v4-flash");
-        assert!(
-            matches!(fixture.action_rx.try_recv(), Ok(UserAction::SetModel(model)) if model == orca_core::model::FLASH_MODEL)
-        );
+        let Ok(UserAction::SetModel(encoded)) = fixture.action_rx.try_recv() else {
+            panic!("expected model selection");
+        };
+        let intent = crate::slash_command_actions::decode_settings_intent(&encoded).unwrap();
+        assert_eq!(intent.model.as_deref(), Some(orca_core::model::FLASH_MODEL));
+        assert!(intent.reply_id.is_some());
         assert!(fixture.state.command_surface.is_none());
     }
 

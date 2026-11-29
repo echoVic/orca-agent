@@ -1,15 +1,10 @@
-//! The session recap as the TUI draws it: a strip of at most three rows at
-//! the bottom of the activity area, and a detail panel with the full text.
-//! Both are display-only and read their geometry from here, so what is drawn
-//! and what a click hits never disagree.
+//! The session recap in the activity strip. The full text uses a collapsible transcript message.
 
-use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use crate::chrome::{dialog_rect, hint_line, panel_block};
+use crate::chrome::hint_line;
 use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
 use crate::theme::Theme;
 use crate::types::RecapState;
@@ -22,8 +17,7 @@ const INDENT: usize = 10;
 /// Below this many columns of text a recap reads as noise, so it is dropped.
 const MIN_TEXT_WIDTH: usize = 12;
 const HINT_SEPARATOR: &str = " · ";
-const DETAIL_WIDTH: u16 = 76;
-const DETAIL_MAX_HEIGHT: u16 = 18;
+pub(crate) const TRANSCRIPT_HEADER: &str = "Recap\n";
 
 /// The strip's rows for `width` columns: at most three, never more than
 /// `max_rows`, and none when the terminal is too narrow for them to read.
@@ -47,13 +41,13 @@ pub(crate) fn strip_lines(
             None,
         ),
         RecapState::Ready {
-            text, detail_open, ..
+            text,
+            transcript_index,
+            ..
         } => (
             text.clone(),
             Style::default().fg(theme.text),
-            // More to read than the strip holds: point at the full text,
-            // unless it is already open.
-            (!detail_open).then_some(("/recap", "view")),
+            transcript_index.is_none().then_some(("/recap", "view")),
         ),
         RecapState::Failed { message, .. } => (
             format!("couldn't summarize: {message}"),
@@ -122,108 +116,17 @@ pub(crate) fn strip_lines(
         .collect()
 }
 
-/// The detail panel's rectangle inside `area`, or `None` when the recap is
-/// not open or `area` is too small to show it.
-#[cfg(test)]
-fn detail_rect(area: Rect, state: &RecapState) -> Option<Rect> {
-    detail_layout(area, state, None).map(|(rect, _)| rect)
-}
-
-/// Draws the detail panel and returns the rectangle it covers, which is what
-/// mouse clicks are tested against.
-pub(crate) fn render_detail(
-    frame: &mut ratatui::Frame,
-    area: Rect,
-    state: &RecapState,
-    theme: &Theme,
-) -> Option<Rect> {
-    let (popup, content) = detail_layout(area, state, Some(theme))?;
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(content).block(panel_block(theme, LABEL, theme.border)),
-        popup,
-    );
-    Some(popup)
-}
-
-fn detail_layout(
-    area: Rect,
-    state: &RecapState,
-    theme: Option<&Theme>,
-) -> Option<(Rect, Vec<Line<'static>>)> {
-    let RecapState::Ready {
-        text,
-        detail_open: true,
-        ..
-    } = state
-    else {
-        return None;
-    };
-    let width = DETAIL_WIDTH.min(area.width.saturating_sub(4));
-    // `panel_block` spends a border and a padding cell on each side.
-    let inner_width = width.saturating_sub(4);
-    let max_rows = usize::from(
-        DETAIL_MAX_HEIGHT
-            .min(area.height.saturating_sub(2))
-            .saturating_sub(2),
-    );
-    // The text needs at least one row, plus the gap and the hint below it.
-    if usize::from(inner_width) < MIN_TEXT_WIDTH || max_rows < 3 {
-        return None;
-    }
-
-    let mut rows = Vec::new();
-    for paragraph in text.lines().map(str::trim) {
-        if paragraph.is_empty() {
-            if rows.last().is_some_and(|row: &String| !row.is_empty()) {
-                rows.push(String::new());
-            }
-            continue;
-        }
-        rows.extend(wrap_to_display_width(paragraph, usize::from(inner_width)));
-    }
-    while rows.last().is_some_and(String::is_empty) {
-        rows.pop();
-    }
-    let text_rows = max_rows - 2;
-    if rows.len() > text_rows {
-        rows.truncate(text_rows);
-        let last = rows.last_mut().expect("at least one text row");
-        *last = truncate_to_display_width(&format!("{last}…"), usize::from(inner_width));
-    }
-
-    let mut content = Vec::with_capacity(rows.len() + 2);
-    if let Some(theme) = theme {
-        content.extend(
-            rows.into_iter()
-                .map(|row| Line::from(Span::styled(row, Style::default().fg(theme.text)))),
-        );
-        content.push(Line::from(""));
-        content.push(hint_line(
-            theme,
-            usize::from(inner_width),
-            &[("Esc", "close")],
-        ));
-    } else {
-        content.resize(rows.len() + 2, Line::from(""));
-    }
-    let popup = dialog_rect(area, width, content.len() as u16, DETAIL_MAX_HEIGHT);
-    Some((popup, content))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::SessionAttachmentId;
     use orca_core::config::ThemeName;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
 
     fn theme() -> Theme {
         Theme::named(ThemeName::Dark)
     }
 
-    fn ready(text: &str, detail_open: bool) -> RecapState {
+    fn ready(text: &str) -> RecapState {
         let cursor = crate::surface_projection::test_surface_cursor(1);
         RecapState::Ready {
             attachment: SessionAttachmentId::new(1),
@@ -238,14 +141,14 @@ mod tests {
             },
             text: text.to_string(),
             usage: orca_runtime::recap::RecapUsage::Cached,
-            detail_open,
+            transcript_index: None,
         }
     }
 
     fn failed(message: &str) -> RecapState {
         let RecapState::Ready {
             attachment, source, ..
-        } = ready("", false)
+        } = ready("")
         else {
             unreachable!()
         };
@@ -270,9 +173,8 @@ mod tests {
     #[test]
     fn strip_rows_fit_the_width_in_every_state() {
         let states = [
-            ready(LONG, false),
-            ready(LONG, true),
-            ready("done", false),
+            ready(LONG),
+            ready("done"),
             failed(LONG),
             RecapState::Requested,
             RecapState::Notice("available once the current turn finishes".to_string()),
@@ -296,13 +198,13 @@ mod tests {
 
     #[test]
     fn a_recap_that_fits_shows_whole_and_one_that_does_not_points_at_the_full_text() {
-        let short = strip_lines(&ready("Fixed the relay drain.", false), 80, 3, &theme());
+        let short = strip_lines(&ready("Fixed the relay drain."), 80, 3, &theme());
         assert_eq!(
             short.iter().map(text).collect::<Vec<_>>(),
             [" ↳ Recap  Fixed the relay drain."]
         );
 
-        let long = strip_lines(&ready(LONG, false), 60, 3, &theme());
+        let long = strip_lines(&ready(LONG), 60, 3, &theme());
         assert_eq!(long.len(), 3);
         let rows = long.iter().map(text).collect::<Vec<_>>();
         assert!(rows[0].starts_with(" ↳ Recap  已完成"), "{rows:?}");
@@ -310,15 +212,22 @@ mod tests {
         assert!(rows[2].ends_with("… · /recap view"), "{rows:?}");
 
         // The same recap with its detail open needs no pointer to it.
-        let open = strip_lines(&ready(LONG, true), 60, 3, &theme());
+        let mut recap = ready(LONG);
+        if let RecapState::Ready {
+            transcript_index, ..
+        } = &mut recap
+        {
+            *transcript_index = Some(0);
+        }
+        let open = strip_lines(&recap, 60, 3, &theme());
         assert!(text(&open[2]).ends_with('…'), "{:?}", text(&open[2]));
     }
 
     #[test]
     fn a_short_activity_area_gets_fewer_recap_rows_and_a_narrow_one_none() {
-        assert_eq!(strip_lines(&ready(LONG, false), 60, 1, &theme()).len(), 1);
-        assert!(strip_lines(&ready(LONG, false), 60, 0, &theme()).is_empty());
-        assert!(strip_lines(&ready(LONG, false), 20, 3, &theme()).is_empty());
+        assert_eq!(strip_lines(&ready(LONG), 60, 1, &theme()).len(), 1);
+        assert!(strip_lines(&ready(LONG), 60, 0, &theme()).is_empty());
+        assert!(strip_lines(&ready(LONG), 20, 3, &theme()).is_empty());
         assert!(strip_lines(&RecapState::Hidden, 80, 3, &theme()).is_empty());
     }
 
@@ -332,61 +241,5 @@ mod tests {
             rows,
             [" ↳ Recap  couldn't summarize: provider timed out · /recap retry"]
         );
-    }
-
-    #[test]
-    fn the_detail_panel_wraps_the_full_text_inside_its_padding_and_matches_its_hit_rect() {
-        let area = Rect::new(0, 0, 60, 24);
-        let state = ready(&format!("{LONG}\n\nNext: tag v0.4.33."), true);
-        let rect = detail_rect(area, &state).expect("detail rect");
-        let mut terminal = Terminal::new(TestBackend::new(60, 24)).expect("terminal");
-        let mut drawn = None;
-        terminal
-            .draw(|frame| drawn = render_detail(frame, area, &state, &theme()))
-            .expect("draw");
-        assert_eq!(drawn, Some(rect));
-
-        let buffer = terminal.backend().buffer().clone();
-        let rows = (rect.y..rect.y + rect.height)
-            .map(|y| {
-                (rect.x..rect.x + rect.width)
-                    .map(|x| buffer[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>();
-        assert!(rows[0].starts_with("╭ Recap "), "{rows:?}");
-        // Border, padding, text, padding, border: nothing touches the frame.
-        for row in &rows[1..rows.len() - 1] {
-            assert!(row.starts_with("│ ") && row.ends_with(" │"), "{row:?}");
-        }
-        let body = rows.join("\n");
-        assert!(body.contains("Next: tag v0.4.33."), "{body}");
-        assert!(body.contains("Esc close"), "{body}");
-        assert!(rect.height <= DETAIL_MAX_HEIGHT);
-    }
-
-    #[test]
-    fn the_detail_panel_stays_closed_until_asked_and_off_a_tiny_terminal() {
-        let area = Rect::new(0, 0, 80, 24);
-        assert!(detail_rect(area, &ready("done", false)).is_none());
-        assert!(detail_rect(area, &failed("boom")).is_none());
-        assert!(detail_rect(Rect::new(0, 0, 14, 24), &ready("done", true)).is_none());
-        assert!(detail_rect(Rect::new(0, 0, 80, 4), &ready("done", true)).is_none());
-    }
-
-    #[test]
-    fn an_overlong_detail_is_cut_with_an_ellipsis_above_its_hint() {
-        let text = (0..40)
-            .map(|index| format!("line {index}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let area = Rect::new(0, 0, 80, 30);
-        let state = ready(&text, true);
-        let rect = detail_rect(area, &state).expect("detail rect");
-        assert_eq!(rect.height, DETAIL_MAX_HEIGHT);
-        let (_, content) = detail_layout(area, &state, Some(&theme())).expect("layout");
-        let texts = content.iter().map(super::tests::text).collect::<Vec<_>>();
-        assert_eq!(texts[texts.len() - 3], "line 13…");
-        assert_eq!(texts[texts.len() - 1], "Esc close");
     }
 }

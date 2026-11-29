@@ -61,8 +61,13 @@ pub(crate) fn open(state: &mut AppState, config: &RunConfig, tab: usize) {
             .as_ref()
             .map_or_else(|| "None".into(), |profile| profile.id.clone()),
     };
-    open_surface(state, SurfaceKind::UsageStatus, tab, "");
-    state.command_surface.as_mut().unwrap().data = SurfaceData::UsageStatus(data);
+    open_surface(
+        state,
+        SurfaceKind::UsageStatus,
+        tab,
+        "",
+        SurfaceData::UsageStatus(data),
+    );
 }
 
 fn item(group: &str, label: &str, value: impl Into<String>) -> SurfaceItem {

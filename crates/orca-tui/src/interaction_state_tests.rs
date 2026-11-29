@@ -36,7 +36,6 @@ fn user_input_requested_event_tracks_pending_runtime_interaction_id() {
             description: "Configure".to_string(),
         }],
         selected: 0,
-        sub_menu: None,
     });
     state.mention.phase = Some(SearchPhase::Complete);
     state.update(TuiEvent::UserInputRequested {
@@ -89,7 +88,6 @@ fn approval_needed_event_closes_the_slash_menu_and_mention_projection() {
             description: "Configure".to_string(),
         }],
         selected: 0,
-        sub_menu: None,
     });
     state.mention.phase = Some(SearchPhase::Complete);
     state.update(TuiEvent::ApprovalNeeded {
@@ -115,7 +113,6 @@ fn permission_approval_needed_event_closes_the_slash_menu_and_mention_projection
             description: "Configure".to_string(),
         }],
         selected: 0,
-        sub_menu: None,
     });
     state.mention.phase = Some(SearchPhase::Complete);
     state.update(TuiEvent::PermissionApprovalNeeded {

@@ -41,18 +41,24 @@ pub(crate) fn open(state: &mut AppState, config: &RunConfig, cwd: &Path, tab: us
         saved: crate::commands::discover_saved_workflows(cwd),
         scripts: crate::script_prompt::format_scripts(config),
     };
-    open_surface(state, SurfaceKind::GoalsWorkflows, tab, "");
-    let mut surface = state.command_surface.take().unwrap();
-    if tab == WORKFLOWS
+    let selected = if tab == WORKFLOWS
         && let Some(task) = state.selected_workflow_task()
         && let Some(index) = workflow_rows(state, &data, "")
             .iter()
             .position(|row| matches!(row, WorkflowRow::Run(row) if row.task.id == task.id))
     {
-        surface.selected = index;
-    }
-    surface.data = SurfaceData::GoalsWorkflows(data);
-    state.command_surface = Some(surface);
+        index
+    } else {
+        0
+    };
+    open_surface(
+        state,
+        SurfaceKind::GoalsWorkflows,
+        tab,
+        "",
+        SurfaceData::GoalsWorkflows(data),
+    );
+    state.command_surface.as_mut().unwrap().selected = selected;
 }
 
 #[cfg(test)]

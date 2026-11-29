@@ -8,8 +8,8 @@ use ratatui::widgets::{Clear, Paragraph};
 use crate::display_text::truncate_to_display_width;
 use crate::rewind_actions::{REWIND_PREVIEW_FILES, rewind_mode_label};
 use crate::theme::Theme;
-use crate::types::{AppState, RewindPhase, RewindState};
-use orca_core::rewind::{RewindCheckpointView, RewindMode, RewindReport};
+use crate::types::{AppState, RewindState};
+use orca_core::rewind::{RewindCheckpointView, RewindReport};
 
 /// `/rewind`: the picker, whichever step it is on. Without a picker in
 /// `state` it draws nothing.
@@ -28,26 +28,7 @@ pub(crate) fn render_rewind_dialog(frame: &mut Frame, state: &AppState, theme: &
         .saturating_sub(4)
         .saturating_sub(2)
         .max(1);
-    let RewindPhase::Confirm {
-        checkpoint,
-        mode,
-        report,
-        selected,
-        show_preview,
-        preview_scroll,
-    } = &rewind.phase;
-    let lines = confirm_lines(
-        rewind,
-        *checkpoint,
-        *mode,
-        report,
-        *selected,
-        *show_preview,
-        *preview_scroll,
-        theme,
-        inner_width,
-        body_rows,
-    );
+    let lines = confirm_lines(rewind, theme, inner_width, body_rows);
     let popup = crate::chrome::dialog_rect(area, width, lines.len() as u16, area.height);
     frame.render_widget(Clear, popup);
     let block = crate::chrome::panel_block(theme, "Rewind · confirm", theme.border);
@@ -62,25 +43,19 @@ fn dialog_width(area: ratatui::layout::Rect) -> u16 {
 /// The confirm page: what the dry-run reported, with the warnings it raised,
 /// the files it would skip, optionally the per-file unified diffs, then
 /// Apply / Cancel. While the apply runs it says what the runtime is doing.
-#[allow(clippy::too_many_arguments)]
 fn confirm_lines(
     rewind: &RewindState,
-    checkpoint: usize,
-    mode: RewindMode,
-    report: &RewindReport,
-    selected: usize,
-    show_preview: bool,
-    preview_scroll: usize,
     theme: &Theme,
     width: usize,
     rows: usize,
 ) -> Vec<Line<'static>> {
+    let report = &rewind.report;
     let mut lines = Vec::new();
-    let view = rewind.checkpoints.get(checkpoint);
+    let view = rewind.checkpoint.as_ref();
     lines.push(match view {
         Some(view) => Line::from(vec![
             Span::styled(
-                format!("#{}  ", RewindState::display_ordinal(view.ordinal)),
+                format!("#{}  ", view.ordinal + 1),
                 theme.accent_style().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -95,7 +70,10 @@ fn confirm_lines(
     });
     lines.push(Line::from(vec![
         Span::styled("Mode  ", theme.muted_style()),
-        Span::styled(rewind_mode_label(mode), Style::default().fg(theme.text)),
+        Span::styled(
+            rewind_mode_label(rewind.mode),
+            Style::default().fg(theme.text),
+        ),
     ]));
     lines.push(Line::from(""));
     // Files.
@@ -104,20 +82,13 @@ fn confirm_lines(
         "File plan",
         theme.accent_style().add_modifier(Modifier::BOLD),
     )));
-    if mode.is_summarize() {
-        lines.push(Line::from(Span::styled(
-            "Files unchanged by this action",
-            Style::default().fg(theme.text),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} to restore · {} to delete · {} unchanged",
-                files.changed, files.deleted, files.unchanged
-            ),
-            Style::default().fg(theme.text),
-        )));
-    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} to restore · {} to delete · {} unchanged",
+            files.changed, files.deleted, files.unchanged
+        ),
+        Style::default().fg(theme.text),
+    )));
     if report.stats.insertions > 0 || report.stats.deletions > 0 || report.stats.omitted {
         let mut stats = format!("+{} −{}", report.stats.insertions, report.stats.deletions);
         if report.stats.omitted {
@@ -136,26 +107,6 @@ fn confirm_lines(
             Style::default().fg(theme.warning),
         )));
     }
-    // The summarize request is the expensive part of those modes: say so
-    // before the warnings, so a short window cannot cut it away.
-    if mode.is_summarize() {
-        lines.push(Line::from(Span::styled(
-            "Summarize  one summarization request will run; it can take a while.",
-            Style::default().fg(theme.warning),
-        )));
-        for warning in report
-            .warnings
-            .iter()
-            .filter(|warning| warning.kind.contains("summar"))
-        {
-            let (text, style) = summarize_warning_text(warning, theme);
-            lines.push(Line::from(Span::styled(
-                truncate_to_display_width(&text, width),
-                style,
-            )));
-        }
-    }
-    // Warnings, which the user must see before applying.
     if !report.warnings.is_empty() {
         lines.push(Line::from(Span::styled(
             "Warnings",
@@ -164,13 +115,7 @@ fn confirm_lines(
                 .add_modifier(Modifier::BOLD),
         )));
         let mut warning_slots = 6usize;
-        for warning in report
-            .warnings
-            .iter()
-            // A summarize request's warning was already shown above, with the
-            // other summarize-mode details.
-            .filter(|warning| !(mode.is_summarize() && warning.kind.contains("summar")))
-        {
+        for warning in report.warnings.iter() {
             if warning_slots == 0 {
                 break;
             }
@@ -201,7 +146,7 @@ fn confirm_lines(
     }
 
     let tail = 4 + usize::from(rewind.error.is_some()) + usize::from(rewind.pending);
-    if show_preview {
+    if rewind.show_preview {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Diff preview",
@@ -218,7 +163,7 @@ fn confirm_lines(
             let budget = rows
                 .saturating_sub(lines.len() + tail + usize::from(total > 0))
                 .max(1);
-            let scroll = preview_scroll.min(total.saturating_sub(1));
+            let scroll = rewind.preview_scroll.min(total.saturating_sub(1));
             let end = (scroll + budget).min(total);
             lines.extend(previews.into_iter().skip(scroll).take(budget));
             if total > budget {
@@ -243,25 +188,19 @@ fn confirm_lines(
     if rewind.pending {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            if mode.is_summarize() {
-                "Summarizing the conversation… (this can take a while)"
-            } else {
-                "Applying the rewind…"
-            },
+            "Applying the rewind…",
             Style::default().fg(theme.warning),
         )));
     }
     lines.push(Line::from(""));
     let apply_detail = if rewind.pending {
         "waiting for the runtime…"
-    } else if mode.is_summarize() {
-        "apply and summarize now"
     } else {
         "rewind now"
     };
     lines.push(crate::chrome::option_line(
         theme,
-        selected == 0,
+        rewind.selected == 0,
         "y",
         "Apply",
         6,
@@ -270,7 +209,7 @@ fn confirm_lines(
     ));
     lines.push(crate::chrome::option_line(
         theme,
-        selected == 1,
+        rewind.selected == 1,
         "n",
         "Cancel",
         6,
@@ -285,34 +224,11 @@ fn confirm_lines(
     }
     let hints: &[(&str, &str)] = if rewind.pending {
         &[("Esc", "hide"), ("Ctrl+C", "close")]
-    } else if mode.is_summarize() {
-        &[
-            ("y/Enter", "apply & summarize"),
-            ("n/Esc", "back"),
-            ("Tab", "diff"),
-        ]
     } else {
         &[("y/Enter", "apply"), ("n/Esc", "back"), ("Tab", "diff")]
     };
     lines.push(crate::chrome::hint_line(theme, width, hints));
     lines
-}
-
-/// The warning a summarize mode's runtime adds about the request it will run
-/// (the model, the cost), when it adds one.
-fn summarize_warning_text(
-    warning: &orca_core::rewind::RewindWarning,
-    theme: &Theme,
-) -> (String, Style) {
-    let mut text = warning
-        .detail
-        .clone()
-        .unwrap_or_else(|| format!("summarization: {}", warning.kind));
-    if !warning.paths.is_empty() {
-        text.push_str(": ");
-        text.push_str(&warning.paths.join(", "));
-    }
-    (text, Style::default().fg(theme.warning))
 }
 
 /// The per-file unified diffs of a dry-run, each under its path with its line
@@ -425,8 +341,9 @@ pub(crate) fn relative_time(view: &RewindCheckpointView) -> String {
 mod tests {
     use super::*;
     use crate::test_support::frame_string;
-    use crate::types::{RewindPhase, RewindState};
+    use crate::types::RewindState;
     use crossbeam_channel as mpsc;
+    use orca_core::rewind::RewindMode;
 
     fn test_state() -> AppState {
         let (tx, _rx) = mpsc::unbounded();
@@ -504,15 +421,11 @@ mod tests {
     #[test]
     fn the_confirm_page_shows_the_plan_warnings_and_skipped_files() {
         let mut state = test_state();
-        let mut rewind = RewindState::new(vec![checkpoint(1, true)]);
-        rewind.phase = RewindPhase::Confirm {
-            checkpoint: 0,
-            mode: RewindMode::Both,
-            report: report("both"),
-            selected: 0,
-            show_preview: false,
-            preview_scroll: 0,
-        };
+        let mut rewind = RewindState::new(Some(checkpoint(1, true)));
+        rewind.mode = RewindMode::Both;
+        rewind.report = report("both");
+        rewind.show_preview = false;
+        rewind.preview_scroll = 0;
         state.rewind = Some(rewind);
         let frame = frame_string(&mut state, 100, 34);
         assert!(
@@ -536,7 +449,7 @@ mod tests {
     #[test]
     fn a_narrow_window_still_fits_the_dialog() {
         let mut state = test_state();
-        state.rewind = Some(RewindState::new(vec![checkpoint(0, true)]));
+        state.rewind = Some(RewindState::new(Some(checkpoint(0, true))));
         let frame = frame_string(&mut state, 60, 20);
         assert!(frame.contains("Rewind"), "{frame}");
         assert!(frame.contains("#1"), "{frame}");
@@ -555,56 +468,9 @@ mod tests {
     }
 
     #[test]
-    fn summarize_modes_are_available_and_carry_their_request_notice() {
-        let view = checkpoint(0, true);
-        assert_eq!(
-            crate::rewind_actions::rewind_mode_unavailable_reason(&view, RewindMode::SummarizeFrom),
-            None
-        );
-        assert_eq!(
-            crate::rewind_actions::rewind_mode_unavailable_reason(&view, RewindMode::SummarizeUpTo),
-            None
-        );
-
-        let mut state = test_state();
-        let mut rewind = RewindState::new(vec![checkpoint(1, true)]);
-        let report = orca_core::rewind::RewindReport {
-            mode: "summarize_from".to_string(),
-            conversation: Some(orca_core::rewind::ConversationRewindReport {
-                kind: "summarize_from".to_string(),
-                kept_messages: 4,
-            }),
-            warnings: vec![orca_core::rewind::RewindWarning {
-                kind: "summarize_request".to_string(),
-                paths: Vec::new(),
-                detail: Some("model deepseek-flash · one request".to_string()),
-            }],
-            ..report("summarize_from")
-        };
-        rewind.phase = RewindPhase::Confirm {
-            checkpoint: 0,
-            mode: RewindMode::SummarizeFrom,
-            report,
-            selected: 0,
-            show_preview: false,
-            preview_scroll: 0,
-        };
-        state.rewind = Some(rewind);
-        let frame = frame_string(&mut state, 100, 34);
-        assert!(frame.contains("Files unchanged by this action"), "{frame}");
-        assert!(
-            frame.contains("one summarization request will run"),
-            "{frame}"
-        );
-        assert!(frame.contains("model deepseek-flash"), "{frame}");
-        assert!(frame.contains("Conversation: summarize_from"), "{frame}");
-        assert!(frame.contains("apply & summarize"), "{frame}");
-    }
-
-    #[test]
     fn the_confirm_page_renders_real_unified_diffs_on_tab() {
         let mut state = test_state();
-        let mut rewind = RewindState::new(vec![checkpoint(1, true)]);
+        let mut rewind = RewindState::new(Some(checkpoint(1, true)));
         let mut report = report("both");
         report.previews = vec![
             preview(
@@ -617,14 +483,10 @@ mod tests {
                 ..preview("assets/logo.bin", "")
             },
         ];
-        rewind.phase = RewindPhase::Confirm {
-            checkpoint: 0,
-            mode: RewindMode::Both,
-            report,
-            selected: 0,
-            show_preview: true,
-            preview_scroll: 0,
-        };
+        rewind.mode = RewindMode::Both;
+        rewind.report = report;
+        rewind.show_preview = true;
+        rewind.preview_scroll = 0;
         state.rewind = Some(rewind);
         let frame = frame_string(&mut state, 120, 40);
         assert!(frame.contains("Diff preview"), "{frame}");
@@ -641,46 +503,20 @@ mod tests {
     #[test]
     fn the_diff_preview_scrolls_and_says_where_it_is() {
         let mut state = test_state();
-        let mut rewind = RewindState::new(vec![checkpoint(1, true)]);
+        let mut rewind = RewindState::new(Some(checkpoint(1, true)));
         let mut report = report("both");
         let mut diff = String::from("--- a/big.rs\n+++ b/big.rs\n@@ -1,30 +1,30 @@\n");
         for line in 0..30 {
             diff.push_str(&format!("-old line {line}\n+new line {line}\n"));
         }
         report.previews = vec![preview("big.rs", &diff)];
-        rewind.phase = RewindPhase::Confirm {
-            checkpoint: 0,
-            mode: RewindMode::Both,
-            report,
-            selected: 0,
-            show_preview: true,
-            preview_scroll: 20,
-        };
+        rewind.mode = RewindMode::Both;
+        rewind.report = report;
+        rewind.show_preview = true;
+        rewind.preview_scroll = 20;
         state.rewind = Some(rewind);
         let frame = frame_string(&mut state, 120, 30);
         assert!(frame.contains("lines 21–"), "{frame}");
         assert!(frame.contains("PgUp/PgDn scroll"), "{frame}");
-    }
-
-    #[test]
-    fn a_pending_summarize_says_what_the_runtime_is_doing() {
-        let mut state = test_state();
-        let mut rewind = RewindState::new(vec![checkpoint(1, true)]);
-        rewind.phase = RewindPhase::Confirm {
-            checkpoint: 0,
-            mode: RewindMode::SummarizeUpTo,
-            report: orca_core::rewind::RewindReport {
-                mode: "summarize_up_to".to_string(),
-                ..report("summarize_up_to")
-            },
-            selected: 0,
-            show_preview: false,
-            preview_scroll: 0,
-        };
-        rewind.pending = true;
-        state.rewind = Some(rewind);
-        let frame = frame_string(&mut state, 100, 34);
-        assert!(frame.contains("Summarizing the conversation"), "{frame}");
-        assert!(frame.contains("waiting for the runtime"), "{frame}");
     }
 }
