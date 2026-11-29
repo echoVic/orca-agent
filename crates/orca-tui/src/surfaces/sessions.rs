@@ -255,6 +255,7 @@ pub(super) fn view(
     });
     SurfaceView {
         title_note: None,
+        form_error: None,
         title: if data.all_projects {
             "Sessions · all projects"
         } else {
@@ -390,7 +391,7 @@ pub(super) fn on_command(
                     title: "Delete saved conversation?".into(),
                     body: vec![session.title.clone()],
                     confirm_label: "Delete".into(),
-                    action: UserAction::DeleteSavedSession { session_id },
+                    action: UserAction::DeleteSavedSession { session_id }.into(),
                 }),
                 CopySessionId => {
                     state.stage_clipboard_copy(session_id, std::time::Instant::now());

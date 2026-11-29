@@ -426,12 +426,9 @@ pub(crate) fn handle_paste_event(
                 .as_mut()
                 .is_some_and(|dialog| dialog.insert_paste(pasted));
         }
-        Some(
-            BlockingLayer::Mcp
-            | BlockingLayer::FullAccess
-            | BlockingLayer::Rewind
-            | BlockingLayer::Confirm,
-        ) => return true,
+        Some(BlockingLayer::FullAccess | BlockingLayer::Rewind | BlockingLayer::Confirm) => {
+            return true;
+        }
         _ => {}
     }
     if state.transcript.search.open {

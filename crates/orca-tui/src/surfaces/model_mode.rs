@@ -157,6 +157,7 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
     SurfaceView {
         title: SurfaceKind::ModelMode.title().into(),
         title_note: Some(peak_label(now, offset)),
+        form_error: None,
         tabs: vec![],
         search_placeholder: String::new(),
         items,

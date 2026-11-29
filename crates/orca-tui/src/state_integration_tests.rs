@@ -1221,7 +1221,7 @@ mod agent_visit {
                 frame.contains("main_archive") && !frame.contains("child_archive"),
                 "{frame}"
             );
-            state.mcp_dialog = None;
+            state.clear_command_surface();
         }
     }
 
@@ -3429,7 +3429,7 @@ fn recovery_projection_is_not_overwritten_by_lifecycle_events() {
         title: "Old action?".into(),
         body: Vec::new(),
         confirm_label: "Run".into(),
-        action: UserAction::GoalShow,
+        action: UserAction::GoalShow.into(),
     });
     let operation_id = SurfaceOperationId::try_from_bytes([
         0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,

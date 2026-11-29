@@ -182,6 +182,40 @@ pub fn remove_user_mcp_server_in(dir: &Path, name: &str) -> io::Result<PathBuf> 
     })
 }
 
+/// Enable or disable a server in the user-owned configuration.
+pub fn set_user_mcp_server_disabled(name: &str, disabled: bool) -> io::Result<PathBuf> {
+    set_user_mcp_server_disabled_in(&resolve_config_dir()?, name, disabled)
+}
+
+pub fn set_user_mcp_server_disabled_in(
+    dir: &Path,
+    name: &str,
+    disabled: bool,
+) -> io::Result<PathBuf> {
+    let path = user_config_path_in(dir);
+    edit_user_config_in(dir, |document| {
+        let mut servers = mcp_servers_mut(document, &path)?;
+        let mut matches = servers
+            .tables_mut()
+            .into_iter()
+            .filter(|table| table_name(*table) == Some(name));
+        let Some(server) = matches.next() else {
+            return Err(io::Error::other(format!(
+                "no MCP server named '{name}' in {}",
+                path.display()
+            )));
+        };
+        if matches.next().is_some() {
+            return Err(io::Error::other(format!(
+                "more than one MCP server is named '{name}' in {}",
+                path.display()
+            )));
+        }
+        server.insert("disabled", toml_edit::value(disabled));
+        Ok(())
+    })
+}
+
 /// The `mcp_servers` entries of a user config: the servers the ones that
 /// load are, and what is wrong with each of the others.
 #[derive(Debug)]
@@ -439,6 +473,20 @@ impl TableArray<'_> {
                 .iter()
                 .filter_map(Value::as_inline_table)
                 .map(|table| table as &dyn TableLike)
+                .collect(),
+        }
+    }
+
+    fn tables_mut(&mut self) -> Vec<&mut dyn TableLike> {
+        match self {
+            Self::Tables(tables) => tables
+                .iter_mut()
+                .map(|table| table as &mut dyn TableLike)
+                .collect(),
+            Self::Inline(entries) => entries
+                .iter_mut()
+                .filter_map(Value::as_inline_table_mut)
+                .map(|table| table as &mut dyn TableLike)
                 .collect(),
         }
     }
@@ -725,6 +773,9 @@ fn server_to_table(server: &McpServerConfig) -> Table {
         "transport",
         toml_edit::value(transport_str(&server.transport)),
     );
+    if server.disabled {
+        table.insert("disabled", toml_edit::value(true));
+    }
     if server.tool_loading == McpToolLoading::OnDemand {
         table.insert("tool_loading", toml_edit::value("on-demand"));
     }
@@ -784,6 +835,40 @@ mod tests {
     use super::*;
     use crate::approval_rules::PermissionRule;
     use crate::approval_types::Decision;
+
+    #[test]
+    fn disabled_servers_round_trip_through_the_user_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = stdio_server("docs", "docs-mcp");
+        server.disabled = true;
+        add_user_mcp_server_in(dir.path(), &server).unwrap();
+        let read = list_user_mcp_servers_in(dir.path()).unwrap();
+        assert!(read.servers[0].disabled);
+    }
+
+    #[test]
+    fn set_user_mcp_server_disabled_in_toggles_one_server() {
+        for inline in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if inline {
+                std::fs::write(
+                    user_config_path_in(dir.path()),
+                    "mcp_servers = [{ name = 'docs', command = 'docs-mcp' }]\n",
+                )
+                .unwrap();
+            } else {
+                add_user_mcp_server_in(dir.path(), &stdio_server("docs", "docs-mcp")).unwrap();
+            }
+            add_user_mcp_server_in(dir.path(), &stdio_server("notes", "notes-mcp")).unwrap();
+            for disabled in [true, false] {
+                set_user_mcp_server_disabled_in(dir.path(), "docs", disabled).unwrap();
+                let servers = list_user_mcp_servers_in(dir.path()).unwrap().servers;
+                assert_eq!(servers[0].disabled, disabled);
+                assert!(!servers[1].disabled);
+            }
+            assert!(set_user_mcp_server_disabled_in(dir.path(), "missing", true).is_err());
+        }
+    }
 
     #[test]
     fn validate_mcp_server_name_accepts_letters_digits_dash_and_underscore() {

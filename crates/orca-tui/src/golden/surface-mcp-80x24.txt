@@ -1,0 +1,24 @@
+
+  Orca  vtest
+
+  model   mock · max · auto-edit
+  cwd     /tmp
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+MCP  servers  tools  prompts
+⌕ Search MCP
+› ● docs
+  new sessions · stdio · 0 tools
+
+  + Add a server
+
+Tab to switch tabs · Ctrl+R to reconnect · Ctrl+L to log in or cancel login
+Ctrl+X to log out · Ctrl+E to enable or disable · Ctrl+D to remove
+Space to preview · Esc to close
+ auto-edit                            /tmp                            mock · max

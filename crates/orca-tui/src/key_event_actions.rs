@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn focused_child_esc_closes_workspace_and_settings_layers() {
-        use crate::types::{FullAccessConfirmation, McpDialog, PlanApprovalDialog, RewindState};
+        use crate::types::{FullAccessConfirmation, PlanApprovalDialog, RewindState};
         dismiss_child_layer(AppState::show_workflows, |state| {
             state.panel_mode == PanelMode::Conversation
         });
@@ -286,13 +286,8 @@ mod tests {
             |state| state.full_access_confirmation.is_none(),
         );
         dismiss_child_layer(
-            |state| {
-                state.mcp_dialog = Some(McpDialog {
-                    selected: 0,
-                    showing_details: false,
-                })
-            },
-            |state| state.mcp_dialog.is_none(),
+            |state| crate::surfaces::mcp::open(state, None, vec![]),
+            |state| state.command_surface.is_none(),
         );
         dismiss_child_layer(
             |state| {
@@ -1808,10 +1803,7 @@ mod tests {
         // An open panel closes first, and the prompt runs on.
         while action_rx.try_recv().is_ok() {}
         let (mut state, _token) = running_an_mcp_prompt(&action_tx, &action_rx);
-        state.mcp_dialog = Some(crate::types::McpDialog {
-            selected: 0,
-            showing_details: false,
-        });
+        crate::surfaces::mcp::open(&mut state, None, vec![]);
         press_esc(
             &mut state,
             &mut config,
@@ -1820,7 +1812,7 @@ mod tests {
             &mut vim,
             &theme,
         );
-        assert!(state.mcp_dialog.is_none(), "the panel stayed open");
+        assert!(state.command_surface.is_none(), "the panel stayed open");
         assert!(action_rx.try_recv().is_err());
         assert_ne!(
             last_notice(&state),
@@ -1977,7 +1969,6 @@ where
         layer,
         Some(
             BlockingLayer::PlanApproval
-                | BlockingLayer::Mcp
                 | BlockingLayer::Rewind
                 | BlockingLayer::Questionnaire
                 | BlockingLayer::Confirm

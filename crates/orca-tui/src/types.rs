@@ -232,14 +232,6 @@ pub(crate) fn mcp_config_name<'a>(configs: &'a [McpServerConfig], server: &'a st
     mcp_server_config_in(configs, server).map_or(server, |config| config.name.as_str())
 }
 
-/// The `/mcp` panel: the server selected in the list, and whether that
-/// server's details show in place of the list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct McpDialog {
-    pub(crate) selected: usize,
-    pub(crate) showing_details: bool,
-}
-
 /// The `/rewind` dialog: the checkpoints of the conversation in view, and
 /// the step of the picker it is on. The renderer draws it while it is set
 /// (see `rewind_panel`); its keys are handled in `rewind_actions`.
@@ -628,7 +620,6 @@ pub struct AppState {
     pub event_tx: mpsc::Sender<UserAction>,
     pub approval_dialog: Option<ApprovalDialog>,
     pub plan_approval_dialog: Option<PlanApprovalDialog>,
-    pub(crate) mcp_dialog: Option<McpDialog>,
     /// The `/rewind` picker, while it is open.
     pub(crate) rewind: Option<RewindState>,
     /// The MCP servers of the thread in view, with their tools and prompts,
@@ -820,7 +811,6 @@ pub(crate) enum BlockingLayer {
     Approval,
     PlanApproval,
     Recovery,
-    Mcp,
     Rewind,
     Questionnaire,
     ImageViewer,
@@ -871,7 +861,6 @@ impl AppState {
                 self.status == AppStatus::Idle && self.recovery_prompt_visible,
                 Recovery,
             ),
-            (self.mcp_dialog.is_some(), Mcp),
             (self.rewind.is_some(), Rewind),
             (self.user_input_dialog.is_some(), Questionnaire),
             (self.confirm.is_some(), Confirm),
@@ -1109,14 +1098,6 @@ impl AppState {
             .collect()
     }
 
-    /// The server selected in the `/mcp` panel, while it is open.
-    pub(crate) fn selected_mcp_server(&self) -> Option<McpPanelServer> {
-        let dialog = self.mcp_dialog?;
-        let servers = self.mcp_panel_servers();
-        let selected = dialog.selected.min(servers.len().checked_sub(1)?);
-        servers.into_iter().nth(selected)
-    }
-
     pub fn new(
         event_tx: mpsc::Sender<UserAction>,
         app_version: String,
@@ -1149,7 +1130,6 @@ impl AppState {
             event_tx,
             approval_dialog: None,
             plan_approval_dialog: None,
-            mcp_dialog: None,
             rewind: None,
             mcp_catalog: McpCatalogView::default(),
             surface_mcp_catalog_applied: false,
@@ -1589,7 +1569,6 @@ impl AppState {
         self.mention_bindings.clear();
         self.atomic_skill_tokens.clear();
         self.plan_approval_dialog = None;
-        self.mcp_dialog = None;
         self.rewind = None;
         self.full_access_confirmation = None;
         self.user_input_dialog = None;
@@ -1781,7 +1760,6 @@ impl AppState {
 
     pub(crate) fn enter_running_at(&mut self, started_at_ms: Option<u64>) {
         self.plan_approval_dialog = None;
-        self.mcp_dialog = None;
         self.rewind = None;
         if self.running_started_at.is_none() {
             self.turn_diagnostic_seen = false;

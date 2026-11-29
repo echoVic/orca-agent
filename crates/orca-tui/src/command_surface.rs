@@ -80,6 +80,7 @@ impl CommandSurface {
 }
 
 pub(crate) enum SurfaceData {
+    Mcp(crate::surfaces::mcp::McpSurfaceState),
     ModelMode(crate::surfaces::model_mode::ModelModeState),
     Sessions(crate::surfaces::sessions::SessionsSurfaceState),
     #[allow(
@@ -113,6 +114,7 @@ pub(crate) enum ItemMarker {
 pub(crate) struct SurfaceView {
     pub title: String,
     pub title_note: Option<String>,
+    pub form_error: Option<String>,
     pub tabs: Vec<String>,
     pub search_placeholder: String,
     pub items: Vec<SurfaceItem>,
@@ -162,7 +164,7 @@ pub(crate) struct ConfirmRequest {
     pub title: String,
     pub body: Vec<String>,
     pub confirm_label: String,
-    pub action: UserAction,
+    pub action: ConfirmAction,
 }
 
 #[allow(dead_code, reason = "commands call this as they adopt the surface")]
@@ -196,4 +198,18 @@ pub(crate) fn single_line(text: &str) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+pub(crate) enum ConfirmAction {
+    Dispatch(UserAction),
+    RemoveMcp {
+        dir: std::path::PathBuf,
+        name: String,
+    },
+}
+
+impl From<UserAction> for ConfirmAction {
+    fn from(action: UserAction) -> Self {
+        Self::Dispatch(action)
+    }
 }

@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::command_surface::{
-    CommandSurface, FormFieldKind, SurfaceForm, SurfaceOutcome, single_line,
+    CommandSurface, ConfirmAction, FormFieldKind, SurfaceForm, SurfaceOutcome, single_line,
 };
 use crate::protocol::UserAction;
 use crate::surface_view::{DETAIL_MIN_WIDTH, surface_hit_index};
@@ -53,6 +53,9 @@ pub(crate) fn handle_command_surface_key(
     if previous_query != surface.query {
         surfaces::sessions::reload(&mut surface);
         surfaces::sessions::load_more(state, &mut surface, 1);
+    }
+    if command.is_none() {
+        surfaces::mcp::sync_add_form(&mut surface);
     }
     let outcome = command.map_or(SurfaceOutcome::Stay, |command| {
         surfaces::on_command(state, &mut surface, command)
@@ -322,7 +325,12 @@ pub(crate) fn handle_confirm_key(
         KeyCode::Enter if key.modifiers.is_empty() && state.confirm_visible => {
             if let Some(confirm) = state.confirm.take() {
                 state.confirm_visible = false;
-                dispatch_surface_action(action_tx, confirm.action);
+                match confirm.action {
+                    ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, action),
+                    ConfirmAction::RemoveMcp { dir, name } => {
+                        surfaces::mcp::remove_confirmed(state, &dir, &name)
+                    }
+                }
             }
         }
         _ => {}

@@ -1,3 +1,4 @@
+pub(crate) mod mcp;
 pub(crate) mod model_mode;
 pub(crate) mod sessions;
 
@@ -15,6 +16,7 @@ pub(crate) enum SurfaceCommand {
 pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
     match kind {
         SurfaceKind::ModelMode => model_mode::SHORTCUTS,
+        SurfaceKind::Mcp => mcp::SHORTCUTS,
         SurfaceKind::Sessions => sessions::SHORTCUTS,
         _ => &[],
     }
@@ -23,10 +25,12 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
 pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> SurfaceView {
     let mut view = match &surface.data {
         SurfaceData::ModelMode(data) => model_mode::view(surface, data),
+        SurfaceData::Mcp(data) => mcp::view(state, surface, data),
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::Pending => SurfaceView {
             title: surface.kind.title().into(),
             title_note: None,
+            form_error: None,
             tabs: Vec::new(),
             search_placeholder: "Search".into(),
             items: Vec::new(),
@@ -41,7 +45,10 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
     let fixture = matches!(surface.data, SurfaceData::Fixture(_));
     #[cfg(not(test))]
     let fixture = false;
-    if !fixture {
+    if !fixture
+        && (surface.kind != SurfaceKind::Mcp
+            || surface.tab == 0 && surface.form.is_none() && !state.attached_session)
+    {
         view.hints.extend(
             shortcuts(surface.kind)
                 .iter()
@@ -80,6 +87,7 @@ pub(crate) fn on_command(
     }
     match &surface.data {
         SurfaceData::ModelMode(_) => model_mode::on_command(state, surface, command),
+        SurfaceData::Mcp(_) => mcp::on_command(state, surface, command),
         SurfaceData::Sessions(_) => sessions::on_command(state, surface, command),
         SurfaceData::Pending => SurfaceOutcome::Stay,
         #[cfg(test)]
@@ -114,6 +122,7 @@ mod fixture {
         SurfaceView {
             title: surface.kind.title().into(),
             title_note: None,
+            form_error: None,
             tabs: vec!["Workspace".into(), "All".into()],
             search_placeholder: "Search sessions".into(),
             items,

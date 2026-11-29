@@ -2966,17 +2966,12 @@ fn visiting_mcp_catalog_follows_main_until_return() {
         let main = focus_mains_running_agent(&mut harness);
         let registry = main.mcp_registry();
         harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.len()==2 && catalog.servers.iter().all(|server| matches!(server.status,McpServerStatusView::Failed(_)))));
-        harness.state.mcp_dialog = Some(crate::types::McpDialog {
-            selected: 0,
-            showing_details: false,
-        });
+        crate::surfaces::mcp::open(&mut harness.state, None, vec![]);
         assert!(registry.reconnect_server("archive").is_err());
         harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.iter().any(|server|server.name=="archive" && server.status==McpServerStatusView::Starting)));
         let frame = crate::test_support::frame_string(&mut harness.state, 120, 40);
         assert!(
-            frame
-                .lines()
-                .any(|line| line.contains("archive") && line.contains("starting")),
+            frame.lines().any(|line| line.contains("starting")) && frame.contains("archive"),
             "{frame}"
         );
         harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.iter().all(|server|matches!(server.status,McpServerStatusView::Failed(_)))));

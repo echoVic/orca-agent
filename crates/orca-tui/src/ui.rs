@@ -330,10 +330,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         render_recovery_prompt(frame, state, theme);
     }
 
-    if state.mcp_dialog.is_some() {
-        crate::mcp_panel::render_mcp_dialog(frame, state, theme);
-    }
-
     if state.rewind.is_some() {
         crate::rewind_panel::render_rewind_dialog(frame, state, theme);
     }
@@ -11948,7 +11944,7 @@ mod tests {
             title: "Confirm".into(),
             body: vec![],
             confirm_label: "Continue".into(),
-            action: crate::protocol::UserAction::GoalShow,
+            action: crate::protocol::UserAction::GoalShow.into(),
         });
         let confirmation = status_text(&state, 120);
         assert!(confirmation.contains("auto-edit"), "{confirmation}");
@@ -16935,6 +16931,12 @@ mod tests {
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),
+            ("surfaces/mcp.rs", include_str!("surfaces/mcp.rs")),
+            (
+                "surfaces/model_mode.rs",
+                include_str!("surfaces/model_mode.rs"),
+            ),
+            ("surfaces/sessions.rs", include_str!("surfaces/sessions.rs")),
         ] {
             // A Windows checkout has CRLF line endings; the test-module
             // marker must still end the production part.

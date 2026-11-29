@@ -164,6 +164,7 @@ pub(crate) fn surface_height(
         .sum::<usize>();
     let body_height = if let Some(form) = &surface.form {
         form.fields.len()
+            + usize::from(view.form_error.is_some())
             + usize::from(!form.title.is_empty())
             + view
                 .items
@@ -316,7 +317,14 @@ pub(crate) fn render_command_surface(
         frame.render_widget(line, Rect::new(area.x, area.y + row as u16, area.width, 1));
     }
     if let Some(form) = &surface.form {
-        render_form(frame, geometry.content, form, &view.items, theme);
+        render_form(
+            frame,
+            geometry.content,
+            form,
+            &view.items,
+            view.form_error.as_deref(),
+            theme,
+        );
     } else {
         if !geometry.list.is_empty() && view.items.is_empty() {
             frame.render_widget(
@@ -444,6 +452,7 @@ fn render_form(
     area: Rect,
     form: &SurfaceForm,
     items: &[SurfaceItem],
+    error: Option<&str>,
     theme: &Theme,
 ) {
     let mut lines = Vec::new();
@@ -456,7 +465,8 @@ fn render_form(
             area.width,
         ));
     }
-    let capacity = usize::from(area.height).saturating_sub(lines.len());
+    let capacity =
+        usize::from(area.height).saturating_sub(lines.len() + usize::from(error.is_some()));
     let start = form.focus.saturating_sub(capacity.saturating_sub(1));
     for (index, field) in form.fields.iter().enumerate().skip(start).take(capacity) {
         if index == 0
@@ -508,6 +518,14 @@ fn render_form(
             area.width,
         );
         lines.push(line);
+        if index == form.focus
+            && let Some(error) = error
+        {
+            lines.push(Line::styled(
+                truncate_to_display_width(error, usize::from(area.width)),
+                theme.muted_style(),
+            ));
+        }
     }
     frame.render_widget(Paragraph::new(lines), area);
 }

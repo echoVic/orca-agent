@@ -364,7 +364,11 @@ mod tests {
     #[test]
     fn typing_an_exact_command_name_selects_it() {
         let (state, _, actions) = choose_slash_completion("/mode", KeyCode::Enter);
-        assert_eq!(state.slash_menu.unwrap().sub_menu.unwrap().title, "/mode");
+        assert_eq!(
+            state.command_surface.as_ref().unwrap().kind,
+            crate::command_surface::SurfaceKind::ModelMode
+        );
+        assert_eq!(state.command_surface.unwrap().form.unwrap().focus, 2);
         assert!(actions.try_recv().is_err());
     }
 

@@ -9,7 +9,7 @@ use crate::protocol::TuiMemoryScope;
 use crate::protocol::{GoalDraft, UserAction};
 use crate::surface_actions::TuiHostActions;
 use crate::transcript_state::ChatMessage;
-use crate::types::{AppState, AppStatus, McpDialog, RecapState};
+use crate::types::{AppState, AppStatus, RecapState};
 use orca_core::approval_types::ApprovalMode;
 use orca_core::config::RunConfig;
 
@@ -40,46 +40,6 @@ fn request_recap(state: &mut AppState, action_tx: &mpsc::Sender<UserAction>) {
             state.recap = RecapState::Requested;
             let _ = action_tx.send(UserAction::RequestRecap);
         }
-    }
-}
-
-/// `/mcp`: the panel of main's MCP servers when visiting an agent, or, before
-/// the first message, of those that started with the TUI. An attached
-/// daemon session's servers are the daemon's, which this TUI cannot reach.
-fn open_mcp_panel(config: &RunConfig, state: &mut AppState) {
-    use crate::types::SideParentStatus;
-    let busy = if state.conversation_target().task_id().is_some() {
-        matches!(
-            state.main_behind_child,
-            Some(
-                SideParentStatus::Running
-                    | SideParentStatus::NeedsApproval
-                    | SideParentStatus::NeedsInput
-            )
-        )
-    } else {
-        state.status != AppStatus::Idle
-    };
-    if state.attached_session {
-        state.push_message(ChatMessage::System {
-            text: "MCP management is not available in an attached daemon session: run 'orca mcp login <name>' on this machine, then 'orca attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach.".to_string(),
-            expanded: false,
-        });
-    } else if busy {
-        state.push_message(ChatMessage::Error(
-            "finish or cancel the current work before managing MCP servers".to_string(),
-        ));
-    } else if state.mcp_catalog.servers.is_empty() && config.mcp_servers.is_empty() {
-        state.push_message(ChatMessage::System {
-            text: "No MCP servers. Add one with 'orca mcp add'.".to_string(),
-            expanded: false,
-        });
-    } else {
-        state.mcp_server_configs = config.mcp_servers.clone();
-        state.mcp_dialog = Some(McpDialog {
-            selected: 0,
-            showing_details: false,
-        });
     }
 }
 
@@ -329,7 +289,14 @@ fn dispatch_slash_command(
                 expanded: false,
             });
         }
-        SlashCommand::Mcp => open_mcp_panel(config, state),
+        SlashCommand::Mcp => {
+            state.mcp_server_configs = config.mcp_servers.clone();
+            #[cfg(not(test))]
+            let dir = orca_core::config::file::config_dir();
+            #[cfg(test)]
+            let dir = None;
+            crate::surfaces::mcp::open(state, dir, config.mcp_servers.clone());
+        }
         SlashCommand::McpPrompt {
             server,
             prompt,
@@ -1389,73 +1356,15 @@ mod tests {
 
         handle_slash_command("/mcp", &mut config, &shared, &mut state, &action_tx);
 
-        assert!(state.mcp_dialog.is_none());
-        assert!(action_rx.try_recv().is_err());
-        assert!(matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::System { text, .. }) if text == "MCP management is not available in an attached daemon session: run 'orca mcp login <name>' on this machine, then 'orca attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach."
-        ));
-    }
-
-    #[test]
-    fn mcp_without_servers_says_how_to_add_one() {
-        let mut state = mcp_state(&[]);
-        let mut config = test_run_config();
-        let shared = Arc::new(Mutex::new(config.clone()));
-        let (action_tx, _action_rx) = mpsc::unbounded();
-
-        handle_slash_command("/mcp", &mut config, &shared, &mut state, &action_tx);
-
-        assert!(state.mcp_dialog.is_none());
-        assert!(matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::System { text, .. })
-                if text == "No MCP servers. Add one with 'orca mcp add'."
-        ));
-    }
-
-    #[test]
-    fn mcp_waits_for_the_current_work_like_config() {
-        let mut state = mcp_state(&["docs"]);
-        state.enter_running();
-        let mut config = test_run_config();
-        let shared = Arc::new(Mutex::new(config.clone()));
-        let (action_tx, _action_rx) = mpsc::unbounded();
-
-        handle_slash_command("/mcp", &mut config, &shared, &mut state, &action_tx);
-
-        assert!(state.mcp_dialog.is_none());
-        assert!(matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text))
-                if text == "finish or cancel the current work before managing MCP servers"
-        ));
-    }
-
-    #[test]
-    fn visiting_mcp_checks_main_instead_of_the_agent() {
-        use crate::types::SideParentStatus;
-        let mut state = mcp_state(&["main_archive"]);
-        state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent(
-            "agent",
-        ));
-        for main in [
-            SideParentStatus::Running,
-            SideParentStatus::NeedsApproval,
-            SideParentStatus::NeedsInput,
-        ] {
-            state.main_behind_child = Some(main);
-            state.set_status(AppStatus::Idle);
-            open_mcp_panel(&test_run_config(), &mut state);
-            assert!(state.mcp_dialog.is_none(), "main is {main:?}");
-            assert!(
-                matches!(state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text=="finish or cancel the current work before managing MCP servers")
-            );
-        }
-        state.main_behind_child = Some(SideParentStatus::Idle);
-        state.enter_running();
-        open_mcp_panel(&test_run_config(), &mut state);
-        assert!(state.mcp_dialog.is_some());
+        assert!(action_rx.is_empty());
+        let surface = state.command_surface.as_ref().expect("MCP surface");
+        assert!(
+            surface
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("MCP management is not available in an attached daemon session")
+        );
     }
 
     /// A conversation whose runtime has started, with the MCP server

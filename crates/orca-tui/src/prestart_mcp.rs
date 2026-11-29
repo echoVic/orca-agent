@@ -241,9 +241,7 @@ mod tests {
         );
         let screen = crate::test_support::frame_string(&mut state, 100, 30);
         assert!(
-            screen
-                .lines()
-                .any(|row| row.contains("› Archive") && row.contains("disabled")),
+            screen.contains("Archive") && screen.contains("disabled · stdio"),
             "{screen}"
         );
     }
@@ -340,9 +338,7 @@ mod tests {
 
             let screen = crate::test_support::frame_string(&mut state, 100, 30);
             assert!(
-                screen
-                    .lines()
-                    .any(|row| row.contains("› docs") && row.contains("connected · 1 tool")),
+                screen.contains("docs") && screen.contains("connected · stdio · 1 tool"),
                 "{screen}"
             );
 

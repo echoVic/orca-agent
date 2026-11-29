@@ -614,7 +614,7 @@ mod tests {
     ) {
         use std::sync::{Arc, Mutex};
 
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crossterm::event::KeyCode;
 
         use crate::surface_projection::{McpCatalogView, McpServerView};
 
@@ -644,11 +644,7 @@ mod tests {
             &mut state,
             &action_tx,
         );
-        crate::mcp_dialog_actions::handle_mcp_dialog_key(
-            &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
-            &mut state,
-            &action_tx,
-        );
+        crate::test_support::press_in_mcp_panel(&mut state, KeyCode::Char('l'));
         let action = action_rx.try_recv().expect("`l` sent a login");
         assert!(matches!(&action, UserAction::McpLogin { server, .. } if server.name == "linear"));
         assert!(state.mcp_actions_in_flight.contains_key("linear"));
@@ -674,8 +670,7 @@ mod tests {
         assert!(
             frame_rows(&mut state)
                 .iter()
-                .any(|row| row.contains("linear")
-                    && row.contains("waiting for browser login… (l to cancel)")),
+                .any(|row| row.contains("waiting for browser login… (Ctrl+L to cancel)")),
             "{}",
             frame_rows(&mut state).join("\n")
         );
@@ -725,7 +720,7 @@ mod tests {
         assert!(
             frame_rows(&mut state)
                 .iter()
-                .any(|row| row.contains("linear") && row.contains("cancelling login…")),
+                .any(|row| row.contains("cancelling login…")),
             "{}",
             frame_rows(&mut state).join("\n")
         );
@@ -796,13 +791,12 @@ mod tests {
 
         let rows = frame_rows(&mut state);
         assert!(
-            rows.iter()
-                .any(|row| row.contains("linear") && row.contains("finishing login…")),
+            rows.iter().any(|row| row.contains("finishing login…")),
             "{}",
             rows.join("\n")
         );
         assert!(
-            !rows.iter().any(|row| row.contains("to cancel")),
+            !rows.iter().any(|row| row.contains("Ctrl+L to cancel)")),
             "{}",
             rows.join("\n")
         );

@@ -96,7 +96,6 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                             | BlockingLayer::FullAccess
                             | BlockingLayer::Approval
                             | BlockingLayer::Recovery
-                            | BlockingLayer::Mcp
                             | BlockingLayer::Questionnaire
                     )
                 ) || layer == Some(BlockingLayer::CommandSurface)
@@ -1030,7 +1029,7 @@ mod tests {
                 title: "Old action?".into(),
                 body: vec![],
                 confirm_label: "Run".into(),
-                action: UserAction::Submit("old".into()),
+                action: UserAction::Submit("old".into()).into(),
             });
             assert!(fixture.state.surface_geometry.is_some());
             let expected = match &event {
@@ -1285,7 +1284,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec!["Use the selected checkpoint.".into()],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()),
+            action: UserAction::Submit("confirmed".into()).into(),
         });
         let frame = draw_surface_fixture(&mut fixture, 100, 24);
         let (row, line) = frame
@@ -1310,7 +1309,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec!["Restore the selected files.".into()],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()),
+            action: UserAction::Submit("confirmed".into()).into(),
         });
         draw_surface_fixture(&mut fixture, 80, 24);
 
@@ -1334,7 +1333,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec![],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()),
+            action: UserAction::Submit("confirmed".into()).into(),
         });
 
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
@@ -1350,7 +1349,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec!["Long explanation. ".repeat(80)],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()),
+            action: UserAction::Submit("confirmed".into()).into(),
         });
 
         let frame = draw_surface_fixture(&mut fixture, 80, 12);
@@ -1369,7 +1368,7 @@ mod tests {
             title: "Old action?".into(),
             body: vec![],
             confirm_label: "Run".into(),
-            action: UserAction::Submit("old".into()),
+            action: UserAction::Submit("old".into()).into(),
         });
 
         fixture.state.update(TuiEvent::NewSessionStarted);
@@ -1387,7 +1386,7 @@ mod tests {
             title: "Old action?".into(),
             body: Vec::new(),
             confirm_label: "Run".into(),
-            action: UserAction::Submit("old".into()),
+            action: UserAction::Submit("old".into()).into(),
         });
 
         fixture.state.update(TuiEvent::HistoryLoaded {
@@ -1409,7 +1408,7 @@ mod tests {
             title: "Old action?".into(),
             body: Vec::new(),
             confirm_label: "Run".into(),
-            action: UserAction::Submit("old".into()),
+            action: UserAction::Submit("old".into()).into(),
         });
 
         crate::full_access_confirmation_actions::request_settings_change(
@@ -1545,9 +1544,7 @@ mod tests {
     #[test]
     fn blocking_layer_input_matrix() {
         use crate::command_surface::ConfirmRequest;
-        use crate::types::{
-            BlockingLayer as Layer, FullAccessConfirmation, McpDialog, RewindState,
-        };
+        use crate::types::{BlockingLayer as Layer, FullAccessConfirmation, RewindState};
         use Layer::*;
         #[derive(Debug, PartialEq, Eq)]
         enum Effect {
@@ -1563,7 +1560,6 @@ mod tests {
             HelpWheel,
             SurfaceQuestion,
             SurfacePaste,
-            McpDetail,
             Answer,
             Implement,
             Settings,
@@ -1606,18 +1602,6 @@ mod tests {
                     Find,
                     DraftPaste,
                     ComposerClick,
-                    TranscriptWheel,
-                ],
-            ),
-            (
-                Mcp,
-                [
-                    McpDetail,
-                    Close,
-                    Inert,
-                    Inert,
-                    Inert,
-                    Inert,
                     TranscriptWheel,
                 ],
             ),
@@ -1731,12 +1715,6 @@ mod tests {
                         })
                     }
                     Recovery => state.recovery_prompt_visible = true,
-                    Mcp => {
-                        state.mcp_dialog = Some(McpDialog {
-                            selected: 0,
-                            showing_details: false,
-                        })
-                    }
                     Rewind => state.rewind = Some(RewindState::new(vec![])),
                     Questionnaire => state.update(TuiEvent::UserInputRequested {
                         key: key(TuiInteractionKind::UserInput),
@@ -1770,7 +1748,7 @@ mod tests {
                             title: "Run?".into(),
                             body: vec![],
                             confirm_label: "Run".into(),
-                            action: UserAction::Submit("confirmed".into()),
+                            action: UserAction::Submit("confirmed".into()).into(),
                         })
                     }
                     CommandSurface => {}
@@ -1827,12 +1805,6 @@ mod tests {
                         .is_some_and(|surface| surface.query == "pasted") =>
                     {
                         SurfacePaste
-                    }
-                    None if state
-                        .mcp_dialog
-                        .is_some_and(|dialog| dialog.showing_details) =>
-                    {
-                        McpDetail
                     }
                     None if format!("{:?}", state.user_input_dialog) != before_question => {
                         QuestionnaireEdit
@@ -2078,6 +2050,120 @@ mod tests {
             panic!("model surface")
         };
         data.clock = Some(now);
+    }
+
+    #[test]
+    fn mcp_opens_with_no_servers_and_offers_to_add_one() {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/mcp");
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("+ Add a server") && !frame.contains("orca mcp add"),
+            "{frame}"
+        );
+        assert!(fixture.state.transcript.messages.is_empty());
+    }
+
+    fn mcp_surface_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.config.mcp_servers = vec![orca_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            command: Some("docs-mcp".into()),
+            ..Default::default()
+        }];
+        fixture
+            .state
+            .mcp_catalog
+            .prompts
+            .push(crate::surface_projection::McpPromptView {
+                server: "docs".into(),
+                name: "summarize".into(),
+                description: Some("Summarize a document".into()),
+                arguments: vec![],
+            });
+        submit_slash(&mut fixture, "/mcp");
+        fixture
+    }
+
+    #[test]
+    fn adding_a_server_writes_the_user_config_and_says_new_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        open_mcp_in_test_dir(&mut fixture, dir.path());
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("notes".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("notes-mcp".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("--label 'my notes'".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let stored = orca_core::config::user_edit::list_user_mcp_servers_in(dir.path()).unwrap();
+        assert_eq!(stored.servers.len(), 1);
+        assert_eq!(stored.servers[0].name, "notes");
+        assert_eq!(stored.servers[0].args, ["--label", "my notes"]);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Takes effect in new sessions."), "{frame}");
+    }
+
+    #[test]
+    fn removing_a_server_asks_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = mcp_surface_fixture();
+        orca_core::config::user_edit::add_user_mcp_server_in(
+            dir.path(),
+            &fixture.config.mcp_servers[0],
+        )
+        .unwrap();
+        open_mcp_in_test_dir(&mut fixture, dir.path());
+        surface_key(&mut fixture, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(fixture.state.confirm.is_some());
+        let read = || {
+            orca_core::config::user_edit::list_user_mcp_servers_in(dir.path())
+                .unwrap()
+                .servers
+        };
+        assert_eq!(read().len(), 1);
+        assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Remove MCP server?"));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(read().is_empty());
+        assert!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .notice
+                .as_deref()
+                == Some("Takes effect in new sessions.")
+        );
+    }
+
+    #[test]
+    fn prompts_tab_prefills_the_prompt_command() {
+        let mut fixture = mcp_surface_fixture();
+        surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(textarea_text(&fixture.textarea), "/mcp__docs__summarize ");
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
+    fn golden_mcp_surface() {
+        let mut fixture = mcp_surface_fixture();
+        assert_surface_goldens(&mut fixture, "mcp");
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        crate::test_support::assert_golden("surface-mcp-add-120x34", &frame);
+    }
+
+    fn open_mcp_in_test_dir(fixture: &mut Fixture, dir: &std::path::Path) {
+        crate::surfaces::mcp::open(
+            &mut fixture.state,
+            Some(dir.to_path_buf()),
+            fixture.config.mcp_servers.clone(),
+        );
     }
 
     #[test]

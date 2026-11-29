@@ -1,0 +1,34 @@
+
+               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶
+             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋                    ___
+                   ⣿⣿                       / _ \ _ __ ___ __ _
+                 ⢀⣀⣿⣿⡀    ⢠⡄               | | | | '__/ __/ _` |
+      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦     | |_| | | | (_| (_| |
+    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇      \___/|_|  \___\__,_|  vtest
+  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀ ⠙⠻⣿⣿⣿⣿⣿⠿⠟⠁
+  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠻⢿⣿⣿⣷⣦⣼⣿⣿⣿          model   mock · max · auto-edit
+  ⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿⣹⡆ ⠙⢿⣿⣿⣿⣿⣿⠏          cwd     /tmp
+  ⢸⣿⣿⣆          ⠈⠻⣿⣿⣿⣿⣿⣦⣤⣴⣿⣿⣿⣿⡟
+   ⠻⣿⣿⣧⡀          ⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋            › /resume to continue a saved conversation
+    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙⢿⣿⣿⣿⣿⣿⣟⠁             › ? keys · / commands · @ files · $ skills
+      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤⣤⣬⣿⠿⠿⣿⣿⣿⡷⠆
+         ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+MCP  servers  tools  prompts
+
+Add a server
+› Name  server name
+  Transport  stdio
+  Command  program
+  Arguments  optional arguments
+  Tools  on demand
+Takes effect in new sessions.
+Tab to move between fields · Enter to save · Esc to close
+ auto-edit                                                /tmp                                                mock · max

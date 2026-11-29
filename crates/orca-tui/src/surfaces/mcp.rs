@@ -1,0 +1,576 @@
+use std::path::PathBuf;
+
+use orca_core::config::user_edit::{
+    add_user_mcp_server_in, remove_user_mcp_server_in, set_user_mcp_server_disabled_in,
+    validate_mcp_server_name,
+};
+use orca_core::mcp_types::{McpServerConfig, McpToolLoading, McpTransportKind};
+use ratatui::text::Line;
+
+use super::SurfaceCommand;
+use crate::chrome::MetaField;
+use crate::command_surface::{
+    CommandSurface, ConfirmAction, ConfirmRequest, FormField, FormFieldKind, ItemMarker,
+    SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
+};
+use crate::mcp_dialog_actions::{self, McpServerAction};
+use crate::surface_projection::McpServerStatusView;
+use crate::types::{AppState, AppStatus, McpPanelServer, SideParentStatus};
+
+pub(super) const SHORTCUTS: &[(char, &str)] = &[
+    ('r', "reconnect"),
+    ('l', "log in or cancel login"),
+    ('x', "log out"),
+    ('e', "enable or disable"),
+    ('d', "remove"),
+];
+const NEW_SESSIONS: &str = "Takes effect in new sessions.";
+const ADD_ID: &str = "+";
+const ATTACHED: &str = "MCP management is not available in an attached daemon session: run 'orca mcp login <name>' on this machine, then 'orca attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach.";
+
+pub(crate) struct McpSurfaceState {
+    config_dir: Option<PathBuf>,
+    /// Configuration for future sessions. The active catalog keeps its own configuration.
+    configured: Vec<McpServerConfig>,
+    form_error: Option<String>,
+}
+
+pub(crate) fn open(
+    state: &mut AppState,
+    config_dir: Option<PathBuf>,
+    configured: Vec<McpServerConfig>,
+) {
+    let configured = config_dir
+        .as_deref()
+        .and_then(|dir| orca_core::config::user_edit::list_user_mcp_servers_in(dir).ok())
+        .map_or(configured, |config| config.servers);
+    open_surface(state, SurfaceKind::Mcp, 0, "");
+    let surface = state.command_surface.as_mut().unwrap();
+    surface.data = SurfaceData::Mcp(McpSurfaceState {
+        config_dir,
+        configured,
+        form_error: None,
+    });
+    if state.attached_session {
+        surface.notice = Some(ATTACHED.into());
+    }
+}
+
+fn matches(text: &str, query: &str) -> bool {
+    text.to_lowercase().contains(query)
+}
+
+fn transport_name(transport: &McpTransportKind) -> &'static str {
+    match transport {
+        McpTransportKind::Stdio => "stdio",
+        McpTransportKind::Http => "http",
+        McpTransportKind::Sse => "sse",
+    }
+}
+
+fn rows(state: &AppState, data: &McpSurfaceState, surface: &CommandSurface) -> Vec<SurfaceItem> {
+    let query = surface.query.to_lowercase();
+    match surface.tab {
+        1 => state
+            .mcp_catalog
+            .tools
+            .iter()
+            .filter(|tool| matches(&tool.rule_name, &query))
+            .map(|tool| SurfaceItem {
+                id: tool.rule_name.clone(),
+                title: tool.name.clone(),
+                marker: None,
+                group: None,
+                meta: vec![meta(&tool.server, 4), meta(&tool.rule_name, 5)],
+            })
+            .collect(),
+        2 => state
+            .mcp_catalog
+            .prompts
+            .iter()
+            .map(|prompt| {
+                let id = format!("mcp__{}__{}", prompt.server, prompt.name);
+                SurfaceItem {
+                    id,
+                    title: prompt.name.clone(),
+                    marker: None,
+                    group: None,
+                    meta: vec![
+                        meta(&prompt.server, 4),
+                        meta(prompt.description.as_deref().unwrap_or_default(), 5),
+                    ],
+                }
+            })
+            .filter(|item| matches(&item.id, &query))
+            .collect(),
+        _ => {
+            let mut servers = state.mcp_panel_servers();
+            for config in &data.configured {
+                let key = orca_mcp::canonical_server_name(&config.name);
+                if !servers.iter().any(|server| server.key == key) {
+                    servers.push(McpPanelServer {
+                        key,
+                        name: config.name.clone(),
+                        status: McpServerStatusView::Disabled,
+                    });
+                }
+            }
+            let mut rows: Vec<_> = servers
+                .iter()
+                .filter(|server| matches(&server.name, &query))
+                .map(|server| {
+                    let config = state.mcp_server_config(&server.key).or_else(|| {
+                        data.configured
+                            .iter()
+                            .find(|config| config.name == server.name)
+                    });
+                    let marker = match server.status {
+                        McpServerStatusView::Connected => ItemMarker::Ok,
+                        McpServerStatusView::Disabled => ItemMarker::Off,
+                        McpServerStatusView::Starting => ItemMarker::Running,
+                        _ => ItemMarker::Warning,
+                    };
+                    let active = state
+                        .mcp_catalog
+                        .servers
+                        .iter()
+                        .any(|listed| listed.name == server.key);
+                    let mut fields = vec![meta(
+                        if active {
+                            server_status(state, server)
+                        } else if config.is_some_and(|config| config.disabled) {
+                            "disabled".into()
+                        } else {
+                            "new sessions".into()
+                        },
+                        5,
+                    )];
+                    if let Some(config) = config {
+                        fields.push(meta(transport_name(&config.transport), 4));
+                        if config.tool_loading == McpToolLoading::OnDemand {
+                            fields.push(meta("on demand", 2));
+                        }
+                    }
+                    fields.push(meta(
+                        format!(
+                            "{} tools",
+                            state.mcp_catalog.server_tools(&server.key).count()
+                        ),
+                        3,
+                    ));
+                    SurfaceItem {
+                        id: server.key.clone(),
+                        title: server.name.clone(),
+                        meta: fields,
+                        marker: Some(marker),
+                        group: None,
+                    }
+                })
+                .collect();
+            if !state.attached_session && matches("add a server", &query) {
+                rows.push(SurfaceItem {
+                    id: ADD_ID.into(),
+                    title: "+ Add a server".into(),
+                    meta: Vec::new(),
+                    marker: None,
+                    group: None,
+                });
+            }
+            rows
+        }
+    }
+}
+
+fn meta(text: impl Into<String>, priority: u8) -> MetaField {
+    MetaField {
+        text: text.into(),
+        priority,
+    }
+}
+
+fn server_status(state: &AppState, server: &McpPanelServer) -> String {
+    state.mcp_actions_in_flight.get(&server.key).map_or_else(
+        || server.status.summary(None),
+        |action| {
+            action
+                .label()
+                .replace("(l to cancel)", "(Ctrl+L to cancel)")
+        },
+    )
+}
+
+fn details(state: &AppState, item: &SurfaceItem) -> Vec<Line<'static>> {
+    if item.id == ADD_ID {
+        return vec![Line::from(NEW_SESSIONS)];
+    }
+    let mut lines = vec![item.title.clone()];
+    if let Some(server) = state
+        .mcp_panel_servers()
+        .into_iter()
+        .find(|server| server.key == item.id)
+    {
+        lines.push(server_status(state, &server));
+    }
+    if let Some(crate::types::McpActionInFlight::LoggingIn {
+        authorization_url: Some(url),
+        ..
+    }) = state.mcp_actions_in_flight.get(&item.id)
+    {
+        lines.push("If your browser does not open, visit:".into());
+        lines.push(url.clone());
+    }
+    for tool in state.mcp_catalog.server_tools(&item.id) {
+        let access = if tool.read_only { "read-only · " } else { "" };
+        lines.push(format!("{}  {access}{}", tool.name, tool.rule_name));
+    }
+    for prompt in state.mcp_catalog.server_prompts(&item.id) {
+        lines.push(
+            format!(
+                "/mcp__{}__{} {}",
+                prompt.server,
+                prompt.name,
+                crate::commands::mcp_prompt_argument_hint(prompt)
+            )
+            .trim_end()
+            .into(),
+        );
+    }
+    if let Some(reason) = state
+        .mcp_catalog
+        .servers
+        .iter()
+        .find(|server| server.name == item.id)
+        .and_then(|server| server.prompts_error.as_deref())
+    {
+        lines.push(format!("Prompts unavailable: {reason}"));
+    }
+    if let Some(config) = state.mcp_server_config(&item.id) {
+        if let Some(enabled) = &config.enabled_tools {
+            lines.push(format!("enabled_tools  {}", enabled.join(", ")));
+        }
+        if let Some(disabled) = &config.disabled_tools {
+            lines.push(format!("disabled_tools  {}", disabled.join(", ")));
+        }
+    }
+    lines.into_iter().map(Line::from).collect()
+}
+
+pub(super) fn view(
+    state: &AppState,
+    surface: &CommandSurface,
+    data: &McpSurfaceState,
+) -> SurfaceView {
+    let items = if surface.form.is_none() {
+        rows(state, data, surface)
+    } else {
+        Vec::new()
+    };
+    let detail = items.get(surface.selected).map_or_else(Vec::new, |item| {
+        if surface.tab == 0 {
+            details(state, item)
+        } else {
+            item.meta
+                .iter()
+                .map(|field| Line::from(field.text.clone()))
+                .collect()
+        }
+    });
+    let hints = if surface.form.is_some() {
+        vec!["Tab to move between fields".into(), "Enter to save".into()]
+    } else if surface.tab == 2 {
+        vec!["Enter to use".into(), "Tab to switch tabs".into()]
+    } else {
+        vec!["Tab to switch tabs".into()]
+    };
+    SurfaceView {
+        title: "MCP".into(),
+        title_note: None,
+        tabs: vec!["servers".into(), "tools".into(), "prompts".into()],
+        search_placeholder: if surface.form.is_some() {
+            String::new()
+        } else {
+            "Search MCP".into()
+        },
+        items,
+        empty_text: "There are no matching entries.".into(),
+        detail,
+        hints,
+        form_error: data.form_error.clone(),
+    }
+}
+
+fn text(label: &str, placeholder: &str) -> FormField {
+    FormField {
+        label: label.into(),
+        kind: FormFieldKind::Text {
+            value: String::new(),
+            placeholder: placeholder.into(),
+        },
+    }
+}
+fn choice(label: &str, names: &[&str]) -> FormField {
+    FormField {
+        label: label.into(),
+        kind: FormFieldKind::Choice {
+            options: names.iter().map(|name| (*name).into()).collect(),
+            selected: 0,
+        },
+    }
+}
+fn value<'a>(form: &'a SurfaceForm, label: &str) -> &'a str {
+    form.fields
+        .iter()
+        .find(|field| field.label == label)
+        .map_or("", |field| match &field.kind {
+            FormFieldKind::Choice { options, selected } => &options[*selected],
+            FormFieldKind::Text { value, .. } => value.as_str(),
+            FormFieldKind::Toggle { .. } => "",
+        })
+}
+
+pub(crate) fn sync_add_form(surface: &mut CommandSurface) {
+    let SurfaceData::Mcp(data) = &mut surface.data else {
+        return;
+    };
+    let Some(form) = &mut surface.form else {
+        return;
+    };
+    data.form_error = None;
+    let focused = form.fields.get(form.focus).map(|field| field.label.clone());
+    let mut fields = vec![
+        text("Name", "server name"),
+        choice("Transport", &["stdio", "http"]),
+    ];
+    if value(form, "Transport") == "http" {
+        fields.extend([
+            text("URL", "https://"),
+            choice("Sign-in", &["OAuth", "token from env"]),
+        ]);
+        if value(form, "Sign-in") == "token from env" {
+            fields.push(text("Env var", "TOKEN"));
+        }
+    } else {
+        fields.extend([
+            text("Command", "program"),
+            text("Arguments", "optional arguments"),
+        ]);
+    }
+    fields.push(choice("Tools", &["on demand", "all"]));
+    for field in &mut fields {
+        if let Some(old) = form.fields.iter_mut().find(|old| old.label == field.label) {
+            std::mem::swap(field, old);
+        }
+    }
+    form.focus = focused
+        .and_then(|label| fields.iter().position(|field| field.label == label))
+        .unwrap_or_default();
+    form.fields = fields;
+}
+
+fn server_from_form(form: &SurfaceForm) -> Result<McpServerConfig, (&'static str, String)> {
+    let name = value(form, "Name").trim();
+    validate_mcp_server_name(name).map_err(|error| ("Name", error))?;
+    let mut server = McpServerConfig {
+        name: name.into(),
+        tool_loading: if value(form, "Tools") == "all" {
+            McpToolLoading::Eager
+        } else {
+            McpToolLoading::OnDemand
+        },
+        ..Default::default()
+    };
+    if value(form, "Transport") == "http" {
+        let url = value(form, "URL").trim();
+        let parsed = url::Url::parse(url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
+        if parsed.is_none() {
+            return Err(("URL", "Enter an HTTP or HTTPS URL.".into()));
+        }
+        server.transport = McpTransportKind::Http;
+        server.url = Some(url.into());
+        if value(form, "Sign-in") == "token from env" {
+            let env = value(form, "Env var").trim();
+            if env.is_empty() || env.contains(['=', ' ']) {
+                return Err(("Env var", "Enter an environment variable name.".into()));
+            }
+            server.bearer_token_env_var = Some(env.into());
+        }
+    } else {
+        let command = value(form, "Command").trim();
+        if command.is_empty() {
+            return Err(("Command", "Enter a command.".into()));
+        }
+        server.command = Some(command.into());
+        server.args = shlex::split(value(form, "Arguments"))
+            .ok_or_else(|| ("Arguments", "Close the quoted argument.".into()))?;
+    }
+    Ok(server)
+}
+
+fn save_add(surface: &mut CommandSurface) -> SurfaceOutcome {
+    let SurfaceData::Mcp(data) = &mut surface.data else {
+        return SurfaceOutcome::Stay;
+    };
+    let Some(form) = &mut surface.form else {
+        return SurfaceOutcome::Stay;
+    };
+    let result = server_from_form(form).and_then(|server| {
+        let dir = data
+            .config_dir
+            .as_deref()
+            .ok_or_else(|| ("Name", "User config directory is unavailable.".into()))?;
+        add_user_mcp_server_in(dir, &server).map_err(|error| ("Name", error.to_string()))?;
+        Ok(server)
+    });
+    match result {
+        Ok(server) => {
+            data.configured.push(server);
+            data.form_error = None;
+            surface.form = None;
+            surface.reset_selection();
+            SurfaceOutcome::Notice(NEW_SESSIONS.into())
+        }
+        Err((field, message)) => {
+            form.focus = form
+                .fields
+                .iter()
+                .position(|input| input.label == field)
+                .unwrap_or(0);
+            data.form_error = Some(message);
+            SurfaceOutcome::Stay
+        }
+    }
+}
+
+fn busy(state: &AppState) -> bool {
+    if state.conversation_target().task_id().is_some() {
+        matches!(
+            state.main_behind_child,
+            Some(
+                SideParentStatus::Running
+                    | SideParentStatus::NeedsApproval
+                    | SideParentStatus::NeedsInput
+            )
+        )
+    } else {
+        state.status != AppStatus::Idle
+    }
+}
+
+pub(super) fn on_command(
+    state: &mut AppState,
+    surface: &mut CommandSurface,
+    command: SurfaceCommand,
+) -> SurfaceOutcome {
+    if matches!(command, SurfaceCommand::SubmitForm) {
+        return save_add(surface);
+    }
+    let SurfaceData::Mcp(data) = &surface.data else {
+        return SurfaceOutcome::Stay;
+    };
+    let rows = rows(state, data, surface);
+    let Some(item) = rows.get(surface.selected) else {
+        return SurfaceOutcome::Stay;
+    };
+    if surface.tab == 2 && matches!(command, SurfaceCommand::Primary) {
+        return SurfaceOutcome::CloseAndPrefill(format!("/{} ", item.id));
+    }
+    if surface.tab != 0 {
+        return SurfaceOutcome::Stay;
+    }
+    if state.attached_session {
+        return SurfaceOutcome::Notice(ATTACHED.into());
+    }
+    if item.id == ADD_ID {
+        if matches!(command, SurfaceCommand::Primary) {
+            surface.form = Some(SurfaceForm {
+                title: "Add a server".into(),
+                fields: vec![text("Name", "server name")],
+                focus: 0,
+            });
+            surface.notice = Some(NEW_SESSIONS.into());
+            sync_add_form(surface);
+        }
+        return SurfaceOutcome::Stay;
+    }
+    match command {
+        SurfaceCommand::Primary => {
+            surface.detail_open = !surface.detail_open;
+            SurfaceOutcome::Stay
+        }
+        SurfaceCommand::Shortcut('r' | 'l' | 'x') => {
+            if busy(state) {
+                return SurfaceOutcome::Notice("Finish or stop the current turn first.".into());
+            }
+            let Some(server) = state
+                .mcp_panel_servers()
+                .into_iter()
+                .find(|server| server.key == item.id)
+            else {
+                return SurfaceOutcome::Notice(NEW_SESSIONS.into());
+            };
+            let action = match command {
+                SurfaceCommand::Shortcut('r') => McpServerAction::Reconnect,
+                SurfaceCommand::Shortcut('l') => McpServerAction::LogIn,
+                _ => McpServerAction::LogOut,
+            };
+            mcp_dialog_actions::start_action(state, &state.event_tx.clone(), server, action);
+            SurfaceOutcome::Stay
+        }
+        SurfaceCommand::Shortcut('d' | 'e') => {
+            let SurfaceData::Mcp(data) = &mut surface.data else {
+                return SurfaceOutcome::Stay;
+            };
+            let Some(dir) = data.config_dir.clone() else {
+                return SurfaceOutcome::Notice("User config directory is unavailable.".into());
+            };
+            let Some(config) = data
+                .configured
+                .iter_mut()
+                .find(|config| config.name == item.title)
+            else {
+                return SurfaceOutcome::Notice(
+                    "This server has no editable user configuration.".into(),
+                );
+            };
+            if matches!(command, SurfaceCommand::Shortcut('d')) {
+                return SurfaceOutcome::Confirm(ConfirmRequest {
+                    title: "Remove MCP server?".into(),
+                    body: vec![item.title.clone(), NEW_SESSIONS.into()],
+                    confirm_label: "Remove".into(),
+                    action: ConfirmAction::RemoveMcp {
+                        dir,
+                        name: item.title.clone(),
+                    },
+                });
+            }
+            match set_user_mcp_server_disabled_in(&dir, &config.name, !config.disabled) {
+                Ok(_) => {
+                    config.disabled = !config.disabled;
+                    SurfaceOutcome::Notice(NEW_SESSIONS.into())
+                }
+                Err(error) => SurfaceOutcome::Notice(error.to_string()),
+            }
+        }
+        _ => SurfaceOutcome::Stay,
+    }
+}
+
+pub(crate) fn remove_confirmed(state: &mut AppState, dir: &std::path::Path, name: &str) {
+    let Some(surface) = &mut state.command_surface else {
+        return;
+    };
+    let SurfaceData::Mcp(data) = &mut surface.data else {
+        return;
+    };
+    surface.notice = Some(match remove_user_mcp_server_in(dir, name) {
+        Ok(_) => {
+            data.configured.retain(|server| server.name != name);
+            surface.reset_selection();
+            NEW_SESSIONS.into()
+        }
+        Err(error) => error.to_string(),
+    });
+    state.surface_geometry = None;
+}

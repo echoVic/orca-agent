@@ -65,7 +65,6 @@ mod insert_escape;
 mod interaction_state;
 mod key_event_actions;
 mod mcp_dialog_actions;
-mod mcp_panel;
 mod mcp_prompt_actions;
 mod mcp_server_actions;
 mod mention_menu_actions;
@@ -161,12 +160,12 @@ pub(crate) mod test_support {
     pub(crate) fn blocking_layer_states()
     -> impl Iterator<Item = (&'static str, crate::types::AppState)> {
         use crate::types::{
-            AppState, AppStatus, FullAccessConfirmation, McpDialog, PlanApprovalDialog, RewindState,
+            AppState, AppStatus, FullAccessConfirmation, PlanApprovalDialog, RewindState,
         };
         use image::ImageEncoder as _;
 
         type LayerFixture = (&'static str, fn(&mut AppState));
-        let layers: [LayerFixture; 10] = [
+        let layers: [LayerFixture; 9] = [
             ("rewind", |s| s.rewind = Some(RewindState::new(vec![]))),
             ("setup", |s| s.status = AppStatus::Setup),
             ("full access", |s| {
@@ -184,12 +183,6 @@ pub(crate) mod test_support {
                 })
             }),
             ("recovery", |s| s.recovery_prompt_visible = true),
-            ("mcp", |s| {
-                s.mcp_dialog = Some(McpDialog {
-                    selected: 0,
-                    showing_details: false,
-                })
-            }),
             ("questionnaire", |s| {
                 s.user_input_dialog = Some(crate::user_input_dialog::UserInputDialog::from_legacy(
                     "Which?",
@@ -392,9 +385,15 @@ pub(crate) mod test_support {
         code: crossterm::event::KeyCode,
     ) {
         let action_tx = state.event_tx.clone();
-        crate::mcp_dialog_actions::handle_mcp_dialog_key(
-            &crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (code, modifiers) = match code {
+            KeyCode::Char('o') => (KeyCode::Char('x'), KeyModifiers::CONTROL),
+            KeyCode::Char(_) => (code, KeyModifiers::CONTROL),
+            _ => (code, KeyModifiers::NONE),
+        };
+        crate::command_surface_actions::handle_command_surface_key(
             state,
+            KeyEvent::new(code, modifiers),
             &action_tx,
         );
     }
