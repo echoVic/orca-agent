@@ -96,7 +96,14 @@ pub(crate) fn handle_hosted_context_action(
         }
         HostedContextAction::Compact => {
             let Some(runtime_thread) = thread.as_ref() else {
-                let _ = event_tx.send(TuiEvent::Error("nothing to compact".to_string()));
+                let _ = event_tx.send(TuiEvent::Compacted {
+                    before_messages: 0,
+                    after_messages: 0,
+                    reason: "manual".into(),
+                    strategy: "none".into(),
+                    collapsed_messages: 0,
+                    status_text: String::new(),
+                });
                 return;
             };
             let actions = TuiSurfaceActions::new(runtime_thread.typed_surface());
@@ -258,7 +265,11 @@ mod tests {
 
         assert!(matches!(
             event_rx.try_recv(),
-            Ok(TuiEvent::Error(message)) if message == "nothing to compact"
+            Ok(TuiEvent::Compacted {
+                before_messages: 0,
+                after_messages: 0,
+                ..
+            })
         ));
         assert!(matches!(
             event_rx.try_recv(),

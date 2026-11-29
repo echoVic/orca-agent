@@ -5255,6 +5255,31 @@ fn action_commands_leave_one_receipt_line() {
         config.cwd = Some(home.to_owned());
         let shared = Arc::new(Mutex::new(config.clone()));
         let mut harness = AttachedHostedTuiHarness::start(config.clone());
+        let tx = harness.action_tx.clone();
+        handle_slash_command("/compact", &mut config, &shared, &mut harness.state, &tx);
+        assert!(matches!(
+            harness.recv_until(|event| matches!(
+                event,
+                TuiEvent::Error(_) | TuiEvent::Compacted { .. }
+            )),
+            TuiEvent::Compacted {
+                before_messages: 0,
+                after_messages: 0,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&harness.state.transcript.messages[..], [ChatMessage::System { text, .. }] if text == "There is nothing to compact.")
+        );
+        assert_eq!(harness.state.status, AppStatus::Idle);
+        let frame = crate::test_support::frame_string(&mut harness.state, 120, 34);
+        assert_eq!(
+            frame
+                .lines()
+                .filter(|line| line.contains("There is nothing to compact."))
+                .count(),
+            1
+        );
         harness.send(UserAction::Submit("receipt seed".into()));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
         let tx = harness.action_tx.clone();
@@ -5263,8 +5288,8 @@ fn action_commands_leave_one_receipt_line() {
             ("/trust add", "Trusted"),
             ("/base-url https://example.test/v1", "Base URL set"),
             ("/remember prefer short receipts", "Remembered in"),
-            ("/model deepseek-pro", "deepseek-pro"),
-            ("/mode suggest", "suggest"),
+            ("/model deepseek-pro", "Model set to deepseek-pro."),
+            ("/mode suggest", "Approval mode set to suggest."),
             (
                 "/rename Receipt Test",
                 "Renamed conversation to Receipt Test",
@@ -5273,7 +5298,6 @@ fn action_commands_leave_one_receipt_line() {
                 "/fork Receipt Branch",
                 "Forked conversation as Receipt Branch",
             ),
-            ("/compact", "Context compaction"),
             ("/new", "Started a new conversation"),
             ("/clear", "Started a new conversation"),
         ] {
@@ -5285,23 +5309,44 @@ fn action_commands_leave_one_receipt_line() {
                 .filter(|message| matches!(message, ChatMessage::System { .. }))
                 .count();
             handle_slash_command(command, &mut config, &shared, &mut harness.state, &tx);
-            if command == "/compact" {
-                // Exercise the completion receipt independently of the compaction policy.
-                harness.state.update(TuiEvent::Compacted {
-                    before_messages: 2,
-                    after_messages: 2,
-                    reason: "manual".into(),
-                    strategy: "none".into(),
-                    collapsed_messages: 0,
-                    status_text: String::new(),
+            if command.starts_with("/copy") {
+                assert_eq!(
+                    harness
+                        .state
+                        .transcript
+                        .messages
+                        .iter()
+                        .filter(|message| matches!(message, ChatMessage::System { .. }))
+                        .count(),
+                    before
+                );
+                harness
+                    .state
+                    .viewport
+                    .response_copies
+                    .start(|_| Err(std::io::Error::other("clipboard unavailable")));
+                finish_copy_for_test(&mut harness.state);
+                assert!(
+                    matches!(harness.state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "Copy failed: clipboard unavailable")
+                );
+                let frame = crate::test_support::frame_string(&mut harness.state, 120, 34);
+                assert_eq!(
+                    frame
+                        .lines()
+                        .filter(|line| line.contains("Copy failed: clipboard unavailable"))
+                        .count(),
+                    1
+                );
+                handle_slash_command(command, &mut config, &shared, &mut harness.state, &tx);
+                harness.state.viewport.response_copies.start(|text| {
+                    assert!(!text.is_empty());
+                    Ok(())
                 });
-            } else if !command.starts_with("/copy")
-                && !command.starts_with("/trust")
-                && !command.starts_with("/base-url")
-            {
+                finish_copy_for_test(&mut harness.state);
+            } else if !command.starts_with("/trust") && !command.starts_with("/base-url") {
                 harness.recv_until(|event| match command.split_whitespace().next().unwrap() {
                     "/remember" => matches!(event, TuiEvent::Notice(_)),
-                    "/model" | "/mode" => matches!(event, TuiEvent::SettingsUpdated { .. }),
+                    "/model" | "/mode" => matches!(event, TuiEvent::SettingsReply { result: Ok(()), .. }),
                     "/rename" | "/fork" => matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.session_presentation.is_some()),
                     _ => matches!(event, TuiEvent::NewSessionStarted),
                 });
@@ -5322,11 +5367,27 @@ fn action_commands_leave_one_receipt_line() {
                 .count();
             if matches!(command, "/new" | "/clear") {
                 assert_eq!(count, 1, "{command}");
-            } else if !command.starts_with("/fork") {
+            } else if command.starts_with("/fork") {
+                assert_eq!(messages.iter().filter(|message| matches!(message, ChatMessage::System { text, .. } if text.contains(expect))).count(), 1);
+            } else {
                 assert_eq!(count, before + 1, "{command}");
             }
+            let frame = crate::test_support::frame_string(&mut harness.state, 160, 34);
+            assert_eq!(
+                frame.lines().filter(|line| line.contains(expect)).count(),
+                1,
+                "{command}: {frame}"
+            );
         }
     });
+}
+
+fn finish_copy_for_test(state: &mut AppState) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.finish_response_copy() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]

@@ -1280,6 +1280,17 @@ impl AppState {
         self.viewport.pending_clipboard_copy = Some(text);
     }
 
+    pub(crate) fn finish_response_copy(&mut self) -> bool {
+        let Some((position, result)) = self.viewport.response_copies.take_result() else {
+            return false;
+        };
+        match result {
+            Ok(()) => self.push_action_receipt(&format!("Copied response {position}.")),
+            Err(error) => self.push_message(ChatMessage::Error(format!("Copy failed: {error}"))),
+        }
+        true
+    }
+
     /// The staged copy notice while it is still fresh.
     pub fn copy_notice_at(&self, now: Instant) -> Option<CopyNotice> {
         self.viewport
@@ -1575,6 +1586,7 @@ impl AppState {
         self.workflow_provider_retries.clear();
         self.last_completed_at = None;
         self.viewport.pending_clipboard_copy = None;
+        self.viewport.response_copies = crate::clipboard::ResponseCopies::new();
         self.viewport.last_left_click = None;
         self.viewport.copy_notice = None;
         self.viewport.composer_mouse_selecting = false;

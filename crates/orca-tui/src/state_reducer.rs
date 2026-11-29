@@ -2104,6 +2104,9 @@ fn format_compaction_notice(
     // The runtime reports a compaction whose result did not shrink the
     // history with strategy "none": the history is unchanged.
     if strategy == "none" {
+        if before_messages == 0 {
+            return "There is nothing to compact.".into();
+        }
         return format!(
             "Context compaction could not shrink the conversation ({before_messages} messages unchanged)."
         );

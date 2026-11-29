@@ -1,6 +1,5 @@
 use crossbeam_channel as mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use crate::commands::{self, GoalSlashCommand, QueueSlashCommand, SlashCommand, TrustSlashCommand};
 use crate::display_text::path_for_display;
@@ -455,8 +454,7 @@ fn dispatch_slash_command(
                     .map(str::to_string)
             }) {
                 Some(text) => {
-                    state.stage_clipboard_copy(text, Instant::now());
-                    state.push_action_receipt(&format!("Copied response {}.", position.unwrap_or(1)));
+                    state.viewport.response_copies.pending.push_back((position.unwrap_or(1), text));
                 }
                 None => state.push_message(ChatMessage::Error(
                     "usage: /copy [N], where N selects a completed assistant response from newest to oldest"
@@ -752,9 +750,17 @@ mod tests {
 
         handle_slash_command("/copy 2", &mut config, &shared, &mut state, &action_tx);
 
+        assert!(!state.transcript.messages.iter().any(
+            |message| matches!(message, ChatMessage::System { text, .. } if text.contains("Copied"))
+        ));
         assert_eq!(
-            state.viewport.pending_clipboard_copy.as_deref(),
-            Some("older")
+            state
+                .viewport
+                .response_copies
+                .pending
+                .front()
+                .map(|(position, text)| (*position, text.as_str())),
+            Some((2, "older"))
         );
     }
 
