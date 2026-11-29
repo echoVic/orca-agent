@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use orca_platform::fs::{AtomicWritePolicy, atomic_write};
+use orca_platform::fs::{AtomicWritePolicy, atomic_write, path_starts_with};
 use serde::{Deserialize, Serialize};
 
 const TRUST_FILE: &str = "folder_trust.toml";
@@ -149,10 +149,18 @@ fn trust_level_in(store: &TrustFile, path: &Path) -> Option<TrustLevel> {
         let key_path = PathBuf::from(key);
         if targets
             .iter()
-            .any(|target| target == &key_path || target.starts_with(&key_path))
+            .any(|target| path_starts_with(target, &key_path))
         {
             let depth = key_path.components().count();
-            if best.map(|(d, _)| depth > d).unwrap_or(true) {
+            if best
+                .map(|(best_depth, best_level)| {
+                    depth > best_depth
+                        || (depth == best_depth
+                            && entry.level == TrustLevel::Untrusted
+                            && best_level == TrustLevel::Trusted)
+                })
+                .unwrap_or(true)
+            {
                 best = Some((depth, entry.level));
             }
         }
@@ -186,12 +194,21 @@ pub fn is_trusted_project_scope(workspace: &Path, scope: &Path, config_dir: &Pat
     }
     let store = load_path(&trust_file_path_in(config_dir));
     trust_level_in(&store, workspace) == Some(TrustLevel::Trusted)
-        && scope.ancestors().all(|dir| {
-            store
-                .folders
-                .get(dir.to_string_lossy().as_ref())
-                .is_none_or(|entry| entry.level != TrustLevel::Untrusted)
+        && !store.folders.iter().any(|(key, entry)| {
+            entry.level == TrustLevel::Untrusted && path_starts_with(scope, Path::new(key))
         })
+}
+
+fn remove_trust_key(store: &mut TrustFile, key: &str) -> bool {
+    let before = store.folders.len();
+    store.folders.retain(|stored, _| {
+        let same = stored == key
+            || cfg!(windows)
+                && path_starts_with(Path::new(stored), Path::new(key))
+                && path_starts_with(Path::new(key), Path::new(stored));
+        !same
+    });
+    store.folders.len() != before
 }
 
 /// Record a trust decision for `path`.
@@ -210,7 +227,9 @@ pub fn set_trust_with_config_dir(
     with_trust_lock(config_dir, || {
         let trust_path = trust_file_path_in(config_dir);
         let mut store = load_path(&trust_path);
-        store.folders.insert(trust_key(path), TrustEntry { level });
+        let key = trust_key(path);
+        remove_trust_key(&mut store, &key);
+        store.folders.insert(key, TrustEntry { level });
         save_path(&trust_path, &store)
     })
 }
@@ -241,7 +260,7 @@ pub fn clear_trust(path: &Path) -> Result<(), String> {
     with_trust_lock(&config_dir, || {
         let trust_path = trust_file_path_in(&config_dir);
         let mut store = load_path(&trust_path);
-        if store.folders.remove(&trust_key(path)).is_some() {
+        if remove_trust_key(&mut store, &trust_key(path)) {
             save_path(&trust_path, &store)?;
         }
         Ok(())
@@ -307,6 +326,31 @@ mod tests {
             &project.join("nested"),
             home.path()
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_workspace_keeps_trust_recorded_with_an_ordinary_path() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let canonical = project.canonicalize().unwrap();
+        let ordinary = orca_platform::fs::ordinary_windows_path(canonical.to_str().unwrap())
+            .unwrap()
+            .into_owned();
+        let mut store = TrustFile::default();
+        store.folders.insert(
+            ordinary,
+            TrustEntry {
+                level: TrustLevel::Trusted,
+            },
+        );
+        assert_eq!(
+            trust_level_in(&store, &canonical.join("child")),
+            Some(TrustLevel::Trusted)
+        );
+        assert!(remove_trust_key(&mut store, &trust_key(&canonical)));
+        assert!(store.folders.is_empty());
     }
 
     #[test]

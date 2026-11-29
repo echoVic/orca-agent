@@ -1,7 +1,103 @@
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use crate::PlatformError;
+
+/// Spell an absolute Windows path for a child that requires ordinary drive or
+/// UNC syntax and cannot open paths past MAX_PATH.
+pub fn ordinary_windows_path(path: &str) -> Result<Cow<'_, str>, PlatformError> {
+    const MAX_PATH: usize = 260;
+    let ordinary = without_verbatim_prefix(path)?;
+    if ordinary.encode_utf16().count() >= MAX_PATH {
+        return invalid(path, "ordinary path exceeds MAX_PATH (259 UTF-16 units)");
+    }
+    Ok(ordinary)
+}
+
+/// Match path components, including when Windows paths use different prefix
+/// spellings. This comparison does not follow links or change case.
+pub fn path_starts_with(path: &Path, root: &Path) -> bool {
+    if path.starts_with(root) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        comparable_windows_path(path)
+            .zip(comparable_windows_path(root))
+            .is_some_and(|(path, root)| {
+                Path::new(path.as_ref()).starts_with(Path::new(root.as_ref()))
+            })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(windows)]
+fn comparable_windows_path(path: &Path) -> Option<Cow<'_, str>> {
+    without_verbatim_prefix(path.to_str()?).ok()
+}
+
+fn without_verbatim_prefix(path: &str) -> Result<Cow<'_, str>, PlatformError> {
+    // Check that ordinary Windows syntax can address the same path.
+    let identity = PathIdentity::windows(path)?;
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        if matches!(
+            identity.prefix,
+            WindowsPrefix::Drive { extended: true, .. } | WindowsPrefix::Unc { extended: true, .. }
+        ) {
+            return invalid(path, "path has no equivalent ordinary Windows spelling");
+        }
+        return Ok(Cow::Borrowed(path));
+    };
+    if rest.contains('/') || rest.split('\\').any(|part| part == ".") {
+        return invalid(path, "path has no equivalent ordinary Windows spelling");
+    }
+    if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+    {
+        Ok(Cow::Owned(format!(r"\\{}", &rest[4..])))
+    } else {
+        Ok(Cow::Borrowed(rest))
+    }
+}
+
+#[cfg(test)]
+mod ordinary_path_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_windows_paths_use_drive_and_unc_spelling() {
+        for (input, expected) in [
+            (r"\\?\C:\work\file.json", r"C:\work\file.json"),
+            (
+                r"\\?\UNC\server\share\file.json",
+                r"\\server\share\file.json",
+            ),
+            (r"c:\work\file.json", r"c:\work\file.json"),
+        ] {
+            assert_eq!(ordinary_windows_path(input).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn ordinary_windows_paths_count_utf16_units_and_the_terminator() {
+        let last_valid = format!(r"\\?\C:\{}\x", "😀".repeat(127));
+        assert!(ordinary_windows_path(&last_valid).is_ok());
+        for too_long in [format!("{last_valid}x"), format!(r"C:\{}", "x".repeat(257))] {
+            let error = ordinary_windows_path(&too_long).unwrap_err();
+            assert!(error.to_string().contains("MAX_PATH"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ordinary_windows_paths_reject_names_that_need_verbatim_syntax() {
+        for path in [r"\\?\C:\work.\file.json", r"\\?\Volume{123}\file.json"] {
+            assert!(ordinary_windows_path(path).is_err(), "{path}");
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PathIdentity {

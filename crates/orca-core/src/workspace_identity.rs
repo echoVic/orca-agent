@@ -147,7 +147,19 @@ pub(crate) fn attach_stable_cwd(command: &mut Command, cwd: &Path) -> io::Result
                 format!("cwd must not be a reparse point: {}", cwd.display()),
             ));
         }
-        command.current_dir(cwd);
+        let cwd = cwd.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "child cwd is not valid Unicode",
+            )
+        })?;
+        let ordinary = orca_platform::fs::ordinary_windows_path(cwd).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("child cwd requires an ordinary Windows path: {error}"),
+            )
+        })?;
+        command.current_dir(ordinary.as_ref());
         return Ok(());
     }
 
@@ -175,9 +187,8 @@ impl From<WorkspacePathError> for io::Error {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::process::Command;
 
-    use super::{WorkspaceIdentity, WorkspacePathError, attach_stable_cwd};
+    use super::{WorkspaceIdentity, WorkspacePathError};
 
     #[test]
     fn cwd_must_remain_inside_canonical_workspace() {
@@ -235,7 +246,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stable_cwd_uses_open_directory_identity_after_path_replacement() {
-        use std::process::Stdio;
+        use super::attach_stable_cwd;
+        use std::process::{Command, Stdio};
 
         let temp = tempfile::tempdir().expect("tempdir");
         let original = temp.path().join("original");

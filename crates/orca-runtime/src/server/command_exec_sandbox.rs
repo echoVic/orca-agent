@@ -482,7 +482,9 @@ fn inherited_permission_profile_glob_scan_max_depth(
 }
 
 fn contains_glob_chars(path: &std::path::Path) -> bool {
-    path.to_string_lossy()
+    let path = path.to_string_lossy();
+    let prefix_length = if path.starts_with(r"\\?\") { 4 } else { 0 };
+    path[prefix_length..]
         .chars()
         .any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
 }
@@ -550,19 +552,23 @@ fn split_permission_profile_glob(pattern: &Path) -> Option<(PathBuf, String)> {
     let pattern = pattern.to_string_lossy();
     let first_glob_index = pattern
         .char_indices()
+        .skip_while(|(index, _)| pattern.starts_with(r"\\?\") && *index < 4)
         .find_map(|(index, ch)| matches!(ch, '*' | '?' | '[' | ']').then_some(index))?;
     let static_prefix = &pattern[..first_glob_index];
     if static_prefix.is_empty() || static_prefix == "/" {
         return None;
     }
-    let search_root_end =
-        if static_prefix.ends_with(std::path::MAIN_SEPARATOR) || static_prefix.ends_with('/') {
-            static_prefix.len().saturating_sub(1)
-        } else {
-            static_prefix
-                .rfind(std::path::MAIN_SEPARATOR)
-                .or_else(|| static_prefix.rfind('/'))?
-        };
+    let search_root_end = if static_prefix.ends_with(std::path::MAIN_SEPARATOR)
+        || static_prefix.ends_with('/')
+        || static_prefix.ends_with('\\')
+    {
+        static_prefix.len().saturating_sub(1)
+    } else {
+        static_prefix
+            .rfind(std::path::MAIN_SEPARATOR)
+            .or_else(|| static_prefix.rfind('/'))
+            .or_else(|| static_prefix.rfind('\\'))?
+    };
     if search_root_end == 0 {
         return None;
     }
@@ -575,6 +581,16 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.contains(&path) {
         paths.push(path);
     }
+}
+
+#[test]
+fn profile_globs_keep_the_verbatim_workspace_prefix() {
+    let pattern = Path::new(r"\\?\C:\workspace\src\*.rs");
+    assert_eq!(
+        split_permission_profile_glob(pattern),
+        Some((PathBuf::from(r"\\?\C:\workspace\src"), "*.rs".into()))
+    );
+    assert!(!contains_glob_chars(Path::new(r"\\?\C:\workspace\src")));
 }
 
 fn push_writable_root(
