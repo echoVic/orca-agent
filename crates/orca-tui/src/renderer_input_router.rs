@@ -1070,6 +1070,21 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_tab_switches_to_it() {
+        let mut fixture = surface_fixture(4);
+        draw_surface_fixture(&mut fixture, 80, 24);
+        let geometry = fixture.state.surface_geometry.as_ref().unwrap();
+        let tab_area = geometry.area;
+        crate::command_surface_actions::click_command_surface(
+            &mut fixture.state,
+            tab_area.x + 22,
+            tab_area.y + 1,
+        );
+
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().tab, 1);
+    }
+
+    #[test]
     fn filter_then_click_in_one_batch_ignores_stale_rows() {
         let mut fixture = surface_fixture(4);
         let frame = draw_surface_fixture(&mut fixture, 80, 24);

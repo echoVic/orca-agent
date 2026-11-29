@@ -3,6 +3,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 use crate::chrome;
 use crate::command_surface::{
@@ -39,6 +40,7 @@ pub(crate) struct SurfaceGeometry {
     hints: Rect,
     rows: Vec<ListRow>,
     pub(crate) first_item: usize,
+    tabs: Vec<(Rect, usize)>,
 }
 
 impl SurfaceGeometry {
@@ -216,6 +218,7 @@ pub(crate) fn surface_geometry(
         hints,
         rows,
         first_item,
+        tabs: Vec::new(),
     }
 }
 
@@ -242,8 +245,9 @@ pub(crate) fn render_command_surface(
     theme: &Theme,
     focused: bool,
 ) -> SurfaceGeometry {
-    let geometry = surface_geometry(area, view, surface);
+    let mut geometry = surface_geometry(area, view, surface);
     let tabs: Vec<_> = view.tabs.iter().map(String::as_str).collect();
+    geometry.tabs = tab_hit_areas(area, view, surface.tab);
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
         chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
@@ -313,6 +317,37 @@ pub(crate) fn render_command_surface(
         geometry.hints,
     );
     geometry
+}
+
+fn tab_hit_areas(area: Rect, view: &SurfaceView, _active_tab: usize) -> Vec<(Rect, usize)> {
+    let tabs_width: usize = view
+        .tabs
+        .iter()
+        .map(|tab| UnicodeWidthStr::width(tab.as_str()) + 2)
+        .sum();
+    if view.tabs.is_empty()
+        || UnicodeWidthStr::width(view.title.as_str()) + tabs_width > usize::from(area.width)
+    {
+        return Vec::new();
+    }
+    let mut x = area.x + UnicodeWidthStr::width(view.title.as_str()) as u16 + 2;
+    view.tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let width = UnicodeWidthStr::width(tab.as_str()) as u16;
+            let rect = Rect::new(x, area.y + 1, width, 1);
+            x += width + 2;
+            (rect, index)
+        })
+        .collect()
+}
+
+pub(crate) fn surface_tab_hit(geometry: &SurfaceGeometry, column: u16, row: u16) -> Option<usize> {
+    geometry
+        .tabs
+        .iter()
+        .find_map(|(area, tab)| area.contains(Position::new(column, row)).then_some(*tab))
 }
 
 pub(crate) fn surface_item_lines(

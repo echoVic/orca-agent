@@ -237,6 +237,18 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
 }
 
 pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16) -> bool {
+    if let Some(tab) = state
+        .surface_geometry
+        .as_ref()
+        .and_then(|geometry| crate::surface_view::surface_tab_hit(geometry, column, row))
+        && let Some(surface) = state.command_surface.as_mut()
+    {
+        surface.tab = tab;
+        surface.reset_selection();
+        surface.detail_open = false;
+        state.surface_geometry = None;
+        return false;
+    }
     if let Some(index) = state
         .surface_geometry
         .as_ref()
