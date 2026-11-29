@@ -1310,10 +1310,7 @@ mod tests {
             let mut seen = std::collections::HashSet::new();
             for &(key, _) in crate::surfaces::shortcuts(kind) {
                 let key = key.to_ascii_lowercase();
-                assert!(
-                    !"bcpuo".contains(key) && (key != 'n' || kind == SurfaceKind::Sessions),
-                    "{kind:?} uses {key}"
-                );
+                assert!(!"bcnopu".contains(key), "{kind:?} uses {key}");
                 assert!(seen.insert(key), "{kind:?} repeats {key}");
             }
         }
