@@ -2425,6 +2425,66 @@ mod tests {
     }
 
     #[test]
+    fn remote_mcp_surface_shows_only_remote_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        fixture.state.attached_session = true;
+        fixture
+            .state
+            .mcp_catalog
+            .servers
+            .push(crate::surface_projection::McpServerView {
+                name: "remote-notes".into(),
+                status: crate::surface_projection::McpServerStatusView::Connected,
+                prompts_error: None,
+            });
+        orca_core::config::user_edit::add_user_mcp_server_in(
+            dir.path(),
+            &orca_core::mcp_types::McpServerConfig {
+                name: "local-only".into(),
+                command: Some("fixture".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        open_mcp_in_test_dir(&mut fixture, dir.path());
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("remote-notes") && !frame.contains("local-only"),
+            "{frame}"
+        );
+        for text in ["Add a server", "to reconnect", "to remove", "to log in"] {
+            assert!(!frame.contains(text), "{frame}");
+        }
+        surface_key(&mut fixture, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(fixture.action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn invalid_saved_mcp_entry_remains_visible_with_its_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[[mcp_servers]]\nname = 'bad-notes'\ncommand = 'fixture'\ntool_timeout_ms = 'soon'\n",
+        )
+        .unwrap();
+        let mut fixture = Fixture::new();
+        open_mcp_in_test_dir(&mut fixture, dir.path());
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.lines().any(|line| line.contains("invalid MCP server entry") && line.contains("bad-notes")), "{frame}");
+        assert!(
+            frame
+                .lines()
+                .any(|line| line.trim_start().starts_with("›") && line.contains("bad-notes")),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("tool_timeout_ms") && !frame.contains("soon"),
+            "{frame}"
+        );
+    }
+
+    #[test]
     fn mcp_rows_show_pending_saved_changes_and_only_available_actions() {
         let dir = tempfile::tempdir().unwrap();
         let mut fixture = Fixture::new();
@@ -2492,6 +2552,7 @@ mod tests {
             ..Default::default()
         }];
         fixture.shared_config.lock().unwrap().mcp_servers = fixture.config.mcp_servers.clone();
+        fixture.state.mcp_server_configs = fixture.config.mcp_servers.clone();
         fixture
             .state
             .mcp_catalog

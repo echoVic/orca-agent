@@ -1127,6 +1127,11 @@ impl AppState {
                     self.mcp_catalog = catalog;
                 }
             }
+            TuiEvent::McpAttachmentConfigs(configs) => {
+                if self.conversation_target().task_id().is_none() && !self.attached_session {
+                    self.mcp_server_configs = configs.0;
+                }
+            }
             TuiEvent::MainMcpCatalogWhileVisiting(catalog) => {
                 if self.conversation_target().task_id().is_some() {
                     self.mcp_catalog = catalog;

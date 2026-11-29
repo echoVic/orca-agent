@@ -1031,6 +1031,75 @@ fn test_task_surface() -> (
 }
 
 #[test]
+fn invalid_mcp_reload_keeps_last_valid_attachment_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = Mutex::new(test_config(HistoryMode::Record));
+    let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test()
+        .with_user_config_dir(Some(dir.path().to_path_buf()));
+    let load =
+        || crate::hosted_session_lifecycle::config_for_attachment(&config, &control).mcp_servers;
+    let valid = "[[mcp_servers]]\nname = 'notes'\ncommand = 'fixture'\n";
+    std::fs::write(&path, valid).unwrap();
+    assert_eq!(load()[0].name, "notes");
+    std::fs::write(&path, format!("{valid}[[mcp_servers]]\nname = 'bad-notes'\ncommand = 'fixture'\ntool_timeout_ms = 'soon'\n")).unwrap();
+    assert_eq!(load()[0].name, "notes");
+    std::fs::write(&path, "mcp_servers = []\n").unwrap();
+    assert!(load().is_empty());
+}
+
+#[test]
+fn mcp_side_catalog_uses_its_own_server_config() {
+    with_orca_home(|home| {
+        let mut main = test_config(HistoryMode::Record);
+        main.cwd = Some(home.to_path_buf());
+        main.mcp_servers = vec![orca_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            command: Some("fixture".into()),
+            disabled: true,
+            ..Default::default()
+        }];
+        let mut side = main.clone();
+        side.history_mode = HistoryMode::Disabled;
+        side.mcp_servers = vec![orca_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            transport: orca_core::mcp_types::McpTransportKind::Http,
+            url: Some("https://example.invalid/mcp".into()),
+            disabled: true,
+            ..Default::default()
+        }];
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let parent = host.handle().start_thread(main.clone(), "Main").unwrap();
+        let child = host
+            .handle()
+            .start_side_thread(&parent, side, "Side")
+            .unwrap();
+        let (mut state, _) = test_state();
+        let shared = Arc::new(Mutex::new(main.clone()));
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        for (thread, transport) in [(&child, "http"), (&parent, "stdio")] {
+            let (tx, rx) = mpsc::unbounded();
+            announce_runtime_ready(thread, &tx, &control);
+            for event in rx.try_iter() {
+                state.update(event);
+            }
+            let action_tx = state.event_tx.clone();
+            handle_slash_command("/mcp", &mut main, &shared, &mut state, &action_tx);
+            let frame = crate::test_support::frame_string(&mut state, 120, 34);
+            assert!(
+                frame.lines().any(|line| line.contains(transport)),
+                "{frame}"
+            );
+            state.clear_command_surface();
+        }
+        child.shutdown().unwrap();
+        parent.shutdown().unwrap();
+        control.shutdown();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn runtime_ready_warns_about_an_mcp_server_that_failed_to_start() {
     with_orca_home(|home| {
         let mut config = test_config(HistoryMode::Record);

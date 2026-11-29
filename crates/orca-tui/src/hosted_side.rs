@@ -131,14 +131,7 @@ pub(crate) fn handle_hosted_side_action(
                 .map(|snapshot| snapshot.thread.title.as_str().to_string())
                 .unwrap_or_else(|_| "main".to_string());
             let mut side_config =
-                match crate::hosted_session_lifecycle::config_for_attachment(config, control) {
-                    Ok(config) => config,
-                    Err(message) => {
-                        *thread = Some(parent);
-                        let _ = event_tx.send(TuiEvent::OperationRejected(message));
-                        return;
-                    }
-                };
+                crate::hosted_session_lifecycle::config_for_attachment(config, control);
             side_config.history_mode = HistoryMode::Disabled;
             side_config.auto_memory = false;
             side_config.approval_mode = ApprovalMode::Plan;

@@ -362,6 +362,18 @@ impl TuiEvent {
     }
 }
 
+#[derive(Clone)]
+pub struct McpAttachmentConfigs(pub(crate) Vec<orca_core::mcp_types::McpServerConfig>);
+
+impl std::fmt::Debug for McpAttachmentConfigs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpAttachmentConfigs")
+            .field("server_count", &self.0.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum TuiEvent {
@@ -742,6 +754,7 @@ pub enum TuiEvent {
     /// thread has taken them: once a thread's catalog is in view, it is the
     /// one `/mcp` shows.
     McpCatalogPrestart(crate::surface_projection::McpCatalogView),
+    McpAttachmentConfigs(McpAttachmentConfigs),
     MainMcpCatalogWhileVisiting(crate::surface_projection::McpCatalogView),
 }
 

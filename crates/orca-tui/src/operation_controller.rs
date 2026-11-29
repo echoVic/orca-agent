@@ -27,6 +27,7 @@ pub(crate) struct TuiSurfaceTaskControl {
     surface_ids: Arc<OperationIdAllocator>,
     process_interrupt: ProcessInterruptHandle,
     user_config_dir: Option<PathBuf>,
+    pub(crate) last_valid_mcp: Arc<Mutex<Option<crate::protocol::McpAttachmentConfigs>>>,
 }
 
 impl TuiSurfaceTaskControl {
@@ -36,6 +37,7 @@ impl TuiSurfaceTaskControl {
             surface_ids: Arc::new(OperationIdAllocator::default()),
             process_interrupt: ProcessInterruptHandle::shared_with_runtime(),
             user_config_dir: None,
+            last_valid_mcp: Default::default(),
         }
     }
 

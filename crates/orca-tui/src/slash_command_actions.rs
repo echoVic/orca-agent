@@ -265,7 +265,6 @@ fn dispatch_slash_command(
         },
         SlashCommand::Cost => crate::surfaces::usage_status::open(state, config, 0),
         SlashCommand::Mcp => {
-            state.mcp_server_configs = shared_config.lock().unwrap().mcp_servers.clone();
             #[cfg(not(test))]
             let dir = orca_core::config::file::config_dir();
             #[cfg(test)]

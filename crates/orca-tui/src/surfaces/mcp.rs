@@ -29,12 +29,14 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
 ];
 const NEW_SESSIONS: &str = "Takes effect in new sessions.";
 const ADD_ID: &str = "+";
+const INVALID_ID: &str = "invalid-config:";
 const ATTACHED: &str = "MCP management is not available in an attached daemon session: run 'orca mcp login <name>' on this machine, then 'orca attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach.";
 
 pub(crate) struct McpSurfaceState {
     config_dir: Option<PathBuf>,
     /// Configuration for future sessions. The active catalog keeps its own configuration.
     configured: Vec<McpServerConfig>,
+    diagnostics: Vec<(String, String)>,
     form_error: Option<String>,
 }
 
@@ -43,10 +45,47 @@ pub(crate) fn open(
     config_dir: Option<PathBuf>,
     configured: Vec<McpServerConfig>,
 ) {
-    let configured = config_dir
-        .as_deref()
-        .and_then(|dir| orca_core::config::user_edit::list_user_mcp_servers_in(dir).ok())
-        .map_or(configured, |config| config.servers);
+    use orca_core::history_redaction::redact_sensitive_text;
+    let config_dir = config_dir.filter(|_| !state.attached_session);
+    let (configured, diagnostics) = if state.attached_session {
+        (Vec::new(), Vec::new())
+    } else {
+        match config_dir
+            .as_deref()
+            .map(orca_core::config::user_edit::list_user_mcp_servers_in)
+        {
+            Some(Ok(saved)) => (
+                saved.servers,
+                saved
+                    .invalid
+                    .into_iter()
+                    .map(|entry| {
+                        let name = entry
+                            .name
+                            .as_deref()
+                            .map(redact_sensitive_text)
+                            .unwrap_or_else(|| "Unnamed server".into());
+                        (name, redact_sensitive_text(&entry.message))
+                    })
+                    .collect(),
+            ),
+            Some(Err(error)) => (
+                configured,
+                vec![(
+                    "User MCP config".into(),
+                    redact_sensitive_text(&error.to_string()),
+                )],
+            ),
+            None => (configured, Vec::new()),
+        }
+    };
+    let notice = diagnostics.first().map(|(_, message)| {
+        // The config path can be long. Keep the entry and the field visible first.
+        message
+            .split_once(": ")
+            .map_or(message.as_str(), |(_, detail)| detail)
+            .to_owned()
+    });
     open_surface(
         state,
         SurfaceKind::Mcp,
@@ -55,12 +94,15 @@ pub(crate) fn open(
         SurfaceData::Mcp(McpSurfaceState {
             config_dir,
             configured,
+            diagnostics,
             form_error: None,
         }),
     );
     let surface = state.command_surface.as_mut().unwrap();
     if state.attached_session {
         surface.notice = Some(ATTACHED.into());
+    } else {
+        surface.notice = notice;
     }
 }
 
@@ -194,6 +236,21 @@ fn rows(state: &AppState, data: &McpSurfaceState, surface: &CommandSurface) -> V
                     }
                 })
                 .collect();
+            rows.extend(
+                data.diagnostics
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (name, message))| {
+                        matches(name, &query) || matches(message, &query)
+                    })
+                    .map(|(index, (name, _))| SurfaceItem {
+                        id: format!("{INVALID_ID}{index}"),
+                        title: name.clone(),
+                        marker: Some(ItemMarker::Warning),
+                        group: None,
+                        meta: vec![meta("invalid saved config", 5)],
+                    }),
+            );
             if !state.attached_session && matches("add a server", &query) {
                 rows.push(SurfaceItem {
                     id: ADD_ID.into(),
@@ -229,6 +286,14 @@ fn server_status(state: &AppState, server: &McpPanelServer) -> String {
 fn details(state: &AppState, data: &McpSurfaceState, item: &SurfaceItem) -> Vec<Line<'static>> {
     if item.id == ADD_ID {
         return vec![Line::from(NEW_SESSIONS)];
+    }
+    if let Some(index) = item
+        .id
+        .strip_prefix(INVALID_ID)
+        .and_then(|index| index.parse::<usize>().ok())
+        && let Some((_, message)) = data.diagnostics.get(index)
+    {
+        return vec![Line::from(item.title.clone()), Line::from(message.clone())];
     }
     let mut lines = vec![item.title.clone()];
     if let Some(server) = state
@@ -319,6 +384,7 @@ pub(super) fn view(
         && surface.form.is_none()
         && let Some(item) = items.get(surface.selected)
         && item.id != ADD_ID
+        && !item.id.starts_with(INVALID_ID)
     {
         if let Some(server) = state
             .mcp_catalog
@@ -622,6 +688,9 @@ pub(super) fn on_command(
             surface.notice = Some(NEW_SESSIONS.into());
             sync_add_form(surface);
         }
+        return SurfaceOutcome::Stay;
+    }
+    if item.id.starts_with(INVALID_ID) && !matches!(command, SurfaceCommand::Primary) {
         return SurfaceOutcome::Stay;
     }
     match command {

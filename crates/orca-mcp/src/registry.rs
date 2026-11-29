@@ -1633,6 +1633,14 @@ impl McpRegistry {
         self.read().server_statuses()
     }
 
+    pub fn server_configs(&self) -> Vec<McpServerConfig> {
+        self.read()
+            .servers
+            .iter()
+            .map(|server| server.config.clone())
+            .collect()
+    }
+
     /// Connects `name` again with its saved config, and replaces its client
     /// and tools with the new ones. When that fails, the server has no
     /// client or tools until it is reconnected, and its state says why.

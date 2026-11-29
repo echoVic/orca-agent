@@ -478,6 +478,9 @@ pub(crate) fn announce_runtime_ready(
     let actions = TuiSurfaceActions::new(thread.typed_surface());
     match actions.read_snapshot() {
         Ok(snapshot) => {
+            let _ = event_tx.send(TuiEvent::McpAttachmentConfigs(
+                crate::protocol::McpAttachmentConfigs(thread.mcp_registry().server_configs()),
+            ));
             match settings_updated_from_surface(&snapshot.settings.effective) {
                 Ok(event) => {
                     let _ = event_tx.send(event);

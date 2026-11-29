@@ -27,19 +27,22 @@ use crate::surface_projection::{SessionProjectionPresentation, SurfaceProjection
 pub(crate) fn config_for_attachment(
     config: &Mutex<RunConfig>,
     control: &TuiSurfaceTaskControl,
-) -> Result<RunConfig, String> {
+) -> RunConfig {
     let mut next = config.lock().unwrap().clone();
     if let Some(dir) = control.user_config_dir() {
-        let saved =
-            orca_core::config::user_edit::list_user_mcp_servers_in(dir).map_err(|error| {
-                format!("Could not load MCP settings for the conversation: {error}")
-            })?;
-        if let Some(invalid) = saved.invalid.first() {
-            return Err(invalid.message.clone());
+        let mut last_valid = control.last_valid_mcp.lock().unwrap();
+        if let Ok(saved) = orca_core::config::user_edit::list_user_mcp_servers_in(dir)
+            && saved.invalid.is_empty()
+        {
+            next.mcp_servers = saved.servers;
+            *last_valid = Some(crate::protocol::McpAttachmentConfigs(
+                next.mcp_servers.clone(),
+            ));
+        } else if let Some(saved) = last_valid.as_ref() {
+            next.mcp_servers.clone_from(&saved.0);
         }
-        next.mcp_servers = saved.servers;
     }
-    Ok(next)
+    next
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -53,7 +56,7 @@ pub(crate) fn ensure_hosted_thread(
     control: &TuiSurfaceTaskControl,
 ) -> Result<(), String> {
     if thread.is_none() {
-        let mut next_config = config_for_attachment(config, control)?;
+        let mut next_config = config_for_attachment(config, control);
         let request = offer_prestarted_mcp(
             RuntimeThreadStartRequest::new(next_config.clone(), title),
             control,
@@ -120,7 +123,7 @@ pub(crate) fn start_new_hosted_session(
 ) -> Result<SurfaceProjectionState, String> {
     ensure_current_session_switchable(thread.as_ref())?;
 
-    let mut next_config = config_for_attachment(config, control)?;
+    let mut next_config = config_for_attachment(config, control);
     next_config.history_mode = HistoryMode::Record;
     next_config.prompt.clear();
     next_config.show_session_picker = false;
@@ -303,7 +306,7 @@ pub(crate) fn start_forked_hosted_session(
         .to_string();
     let mode = HistoryMode::Fork(source_id);
     let fork_title = title.unwrap_or_else(|| "Forked conversation".to_string());
-    let mut next_config = config_for_attachment(config, control)?;
+    let mut next_config = config_for_attachment(config, control);
     next_config.history_mode = mode.clone();
     next_config.prompt.clear();
     next_config.show_session_picker = false;
@@ -357,7 +360,7 @@ pub(crate) fn switch_saved_hosted_session(
         HistoryMode::Fork(_) => format!("Fork of {}", transcript.meta.title),
         HistoryMode::Record | HistoryMode::Disabled => unreachable!(),
     });
-    let mut next_config = config_for_attachment(config, control)?;
+    let mut next_config = config_for_attachment(config, control);
     next_config.history_mode = mode.clone();
     next_config.prompt.clear();
     next_config.show_session_picker = false;
@@ -704,13 +707,7 @@ pub(crate) fn resume_latest_active_goal_hosted(
             return;
         }
     };
-    let mut cfg = match config_for_attachment(config, control) {
-        Ok(config) => config,
-        Err(message) => {
-            let _ = event_tx.send(TuiEvent::Error(message));
-            return;
-        }
-    };
+    let mut cfg = config_for_attachment(config, control);
     cfg.history_mode = HistoryMode::Resume(goal.session_id.clone());
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(cfg.clone(), &goal.objective).with_preloaded(transcript),
