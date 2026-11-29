@@ -774,6 +774,30 @@ mod tests {
     }
 
     #[test]
+    fn opening_help_keeps_mention_candidates_and_search_active() {
+        let root = tempdir().unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let mut manager = MentionSearchManager::new(root.path().to_path_buf(), event_tx);
+        let mut state = state();
+        manager.sync("@src", true, &mut state, Instant::now());
+        state.mention.candidates = file_candidates(&["src/main.rs"]);
+        state.mention.selected = 0;
+        state.show_shortcuts = true;
+
+        assert!(MentionSearchManager::is_enabled(&state));
+        manager.sync(
+            "@src",
+            MentionSearchManager::is_enabled(&state),
+            &mut state,
+            Instant::now(),
+        );
+
+        assert_eq!(state.mention.candidates[0].display, "src/main.rs");
+        assert_eq!(state.mention.selected, 0);
+        assert!(manager.session.is_some());
+    }
+
+    #[test]
     fn moving_between_same_query_tokens_advances_generation_without_a_second_catalog() {
         let root = tempdir().unwrap();
         let (event_tx, _event_rx) = mpsc::unbounded();
