@@ -1,9 +1,7 @@
 use crate::command_surface::{CommandSurface, ConfirmRequest};
 use crate::surface_view::SurfaceGeometry;
 use crossbeam_channel as mpsc;
-#[cfg(any(test, debug_assertions))]
-use std::collections::HashMap;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
