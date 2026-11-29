@@ -571,6 +571,7 @@ expectReviewedDrift("source ACP dispositions cannot authorize themselves", (mani
     "ForkSavedSession",
     "RenameSavedSession",
     "ArchiveSavedSession",
+    "UnarchiveSavedSession",
     "DeleteSavedSession",
   ]);
   manifest.closed_inventory.current_tui_user_actions =
@@ -578,9 +579,9 @@ expectReviewedDrift("source ACP dispositions cannot authorize themselves", (mani
       (action) => !sessionActions.has(action),
     );
   expectFailure(
-    "inventory drift lists all seven missing current session actions",
+    "inventory drift lists all eight missing current session actions",
     () => validateCurrentInventories(manifest, { repoRoot }),
-    /missing: ForkCurrentSession, RenameCurrentSession, ResumeSavedSession, ForkSavedSession, RenameSavedSession, ArchiveSavedSession, DeleteSavedSession/,
+    /missing: ForkCurrentSession, RenameCurrentSession, ResumeSavedSession, ForkSavedSession, RenameSavedSession, ArchiveSavedSession, UnarchiveSavedSession, DeleteSavedSession/,
   );
 }
 

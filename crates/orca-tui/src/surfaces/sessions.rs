@@ -47,17 +47,19 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
     ('y', "copy the ID"),
     ('a', "show all projects"),
     ('t', "show test sessions"),
+    ('g', "show archived conversations"),
 ];
 
 pub(crate) struct SessionsSurfaceState {
     all_projects: bool,
     show_test_sessions: bool,
+    archived: bool,
     page: SessionSummaryPage,
     rename_target: Option<String>,
 }
 
 pub(crate) fn open_at_launch(state: &mut AppState) {
-    let Ok(page) = read_page(0, None) else {
+    let Ok(page) = read_page(0, None, false) else {
         return;
     };
     show_session_page(state, page);
@@ -87,6 +89,7 @@ pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPa
         SurfaceData::Sessions(SessionsSurfaceState {
             all_projects: false,
             show_test_sessions: false,
+            archived: false,
             page,
             rename_target: None,
         }),
@@ -107,7 +110,11 @@ pub(crate) fn open(state: &mut AppState, query: &str) {
     state.command_surface = Some(surface);
 }
 
-fn read_page(offset: usize, query: Option<&str>) -> std::io::Result<SessionSummaryPage> {
+fn read_page(
+    offset: usize,
+    query: Option<&str>,
+    archived: bool,
+) -> std::io::Result<SessionSummaryPage> {
     #[cfg(test)]
     if let Some(page) =
         TEST_PAGES.with_borrow_mut(|pages| pages.as_mut().and_then(|pages| pages.pop_front()))
@@ -115,7 +122,15 @@ fn read_page(offset: usize, query: Option<&str>) -> std::io::Result<SessionSumma
         assert_eq!(page.0, offset);
         return Ok(page.1);
     }
-    RuntimeSurfaceHostHandle::list_saved_session_page(offset, SESSION_PICKER_PAGE_SIZE, query)
+    if archived {
+        RuntimeSurfaceHostHandle::list_saved_session_page_with_archived(
+            offset,
+            SESSION_PICKER_PAGE_SIZE,
+            query,
+        )
+    } else {
+        RuntimeSurfaceHostHandle::list_saved_session_page(offset, SESSION_PICKER_PAGE_SIZE, query)
+    }
 }
 
 #[cfg(test)]
@@ -144,7 +159,7 @@ pub(crate) fn reload(surface: &mut CommandSurface) {
         return;
     };
     let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
-    match read_page(0, query) {
+    match read_page(0, query, data.archived) {
         Ok(page) => data.page = page,
         Err(error) => surface.notice = Some(format!("Could not load saved conversations: {error}")),
     }
@@ -180,7 +195,7 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
     let query = (!surface.query.is_empty()).then(|| surface.query.clone());
     if let SurfaceData::Sessions(data) = &mut surface.data
         && !data.page.backfill_complete
-        && let Ok(page) = read_page(0, query.as_deref())
+        && let Ok(page) = read_page(0, query.as_deref(), data.archived)
         && page.backfill_complete
     {
         data.page = page;
@@ -198,7 +213,7 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
         let Some(offset) = data.page.next_offset else {
             break;
         };
-        match read_page(offset, query.as_deref()) {
+        match read_page(offset, query.as_deref(), data.archived) {
             Ok(page) => {
                 let mut seen: HashSet<_> = data
                     .page
@@ -209,7 +224,8 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
                 data.page
                     .sessions
                     .extend(page.sessions.into_iter().filter(|session| {
-                        !session.archived && seen.insert(session_key(session).to_owned())
+                        session.archived == data.archived
+                            && seen.insert(session_key(session).to_owned())
                     }));
                 data.page.next_offset = page.next_offset.filter(|next| *next > offset);
                 data.page.backfill_complete = page.backfill_complete;
@@ -236,7 +252,7 @@ pub(crate) fn refresh(
     if let Some(surface) = &mut state.command_surface
         && let SurfaceData::Sessions(data) = &mut surface.data
     {
-        if surface.query.is_empty() {
+        if surface.query.is_empty() && !data.archived {
             data.page = SessionSummaryPage {
                 sessions,
                 next_offset,
@@ -284,7 +300,7 @@ fn matching<'a>(
         .page
         .sessions
         .iter()
-        .filter(|session| !session.archived && !session.is_child_thread())
+        .filter(|session| session.archived == data.archived && !session.is_child_thread())
         .filter(|session| data.show_test_sessions || session.provider != "mock")
         .filter(|session| data.all_projects || session.cwd == state.workspace_path)
         .filter(|session| needle.is_empty() || session.title.to_lowercase().contains(&needle))
@@ -367,7 +383,11 @@ pub(super) fn view(
     SurfaceView {
         title_note: None,
         form_error: None,
-        title: if data.all_projects {
+        title: if data.archived && data.all_projects {
+            "Sessions · archived · all projects"
+        } else if data.archived {
+            "Sessions · archived · this project"
+        } else if data.all_projects {
             "Sessions · all projects"
         } else {
             "Sessions · this project"
@@ -383,15 +403,26 @@ pub(super) fn view(
         }
         .into(),
         detail,
-        hints: std::iter::once("Enter to resume".into())
-            .chain(SHORTCUTS.iter().map(|(binding, hint)| {
-                let hint = match (*binding, data.all_projects, data.show_test_sessions) {
-                    ('a', true, _) => "show this project only",
-                    ('t', _, true) => "hide test sessions",
-                    _ => hint,
-                };
-                format!("Ctrl+{} to {hint}", binding.to_ascii_uppercase())
-            }))
+        hints: (!data.archived)
+            .then(|| "Enter to resume".into())
+            .into_iter()
+            .chain(
+                SHORTCUTS
+                    .iter()
+                    .filter(|(binding, _)| {
+                        !data.archived || matches!(binding, 'e' | 'g' | 'a' | 't' | 'y')
+                    })
+                    .map(|(binding, hint)| {
+                        let hint = match (*binding, data.all_projects, data.show_test_sessions) {
+                            ('e', _, _) if data.archived => "unarchive",
+                            ('g', _, _) if data.archived => "show active conversations",
+                            ('a', true, _) => "show this project only",
+                            ('t', _, true) => "hide test sessions",
+                            _ => hint,
+                        };
+                        format!("Ctrl+{} to {hint}", binding.to_ascii_uppercase())
+                    }),
+            )
             .collect(),
     }
 }
@@ -414,6 +445,19 @@ pub(super) fn on_command(
         return SurfaceOutcome::Notice("Finish or stop the current turn first.".into());
     }
     match command {
+        SurfaceCommand::Shortcut('g') => {
+            data.archived = !data.archived;
+            data.page = SessionSummaryPage {
+                sessions: Vec::new(),
+                next_offset: None,
+                backfill_complete: true,
+            };
+            surface.notice = None;
+            surface.reset_selection();
+            reload(surface);
+            ensure_matches(state, surface, 0);
+            return SurfaceOutcome::Stay;
+        }
         SurfaceCommand::Shortcut('a') => {
             data.all_projects = !data.all_projects;
         }
@@ -445,6 +489,15 @@ pub(super) fn on_command(
             let Some(session) = rows.get(surface.selected).copied() else {
                 return SurfaceOutcome::Stay;
             };
+            if data.archived && !matches!(command, SurfaceCommand::Shortcut('y')) {
+                return if matches!(command, SurfaceCommand::Shortcut('e')) {
+                    SurfaceOutcome::Dispatch(UserAction::UnarchiveSavedSession {
+                        session_id: session_selector(session),
+                    })
+                } else {
+                    SurfaceOutcome::Stay
+                };
+            }
             let action = match command {
                 SurfaceCommand::Primary => Resume,
                 SurfaceCommand::Shortcut('f') => Fork,

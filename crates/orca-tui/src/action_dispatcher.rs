@@ -854,6 +854,7 @@ fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
         | UserAction::ForkSavedSession { .. }
         | UserAction::RenameSavedSession { .. }
         | UserAction::ArchiveSavedSession { .. }
+        | UserAction::UnarchiveSavedSession { .. }
         | UserAction::DeleteSavedSession { .. }
         | UserAction::SubmitWorkflowNotification(_)
         | UserAction::RunWorkflow { .. }

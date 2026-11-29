@@ -6,7 +6,7 @@ use crate::protocol::UserAction;
 const MANIFEST: &str = include_str!(
     "../../../docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json"
 );
-const CURRENT_ACTIONS: [(&str, &str); 57] = [
+const CURRENT_ACTIONS: [(&str, &str); 58] = [
     ("OpenToolImages", "authoritative_read"),
     ("StartSideConversation", "host_session_lifecycle_mutation"),
     ("ToggleSideConversation", "host_session_lifecycle_mutation"),
@@ -20,6 +20,7 @@ const CURRENT_ACTIONS: [(&str, &str); 57] = [
     ("ForkSavedSession", "host_session_lifecycle_mutation"),
     ("RenameSavedSession", "host_store_mutation"),
     ("ArchiveSavedSession", "host_store_mutation"),
+    ("UnarchiveSavedSession", "host_store_mutation"),
     ("DeleteSavedSession", "host_store_mutation"),
     ("Submit", "runtime_mutation"),
     ("SubmitWithMentions", "runtime_mutation"),
@@ -82,6 +83,7 @@ fn current_user_action_name(action: &UserAction) -> &'static str {
         UserAction::ForkSavedSession { .. } => "ForkSavedSession",
         UserAction::RenameSavedSession { .. } => "RenameSavedSession",
         UserAction::ArchiveSavedSession { .. } => "ArchiveSavedSession",
+        UserAction::UnarchiveSavedSession { .. } => "UnarchiveSavedSession",
         UserAction::DeleteSavedSession { .. } => "DeleteSavedSession",
         UserAction::Submit(_) => "Submit",
         UserAction::SubmitWithMentions { .. } => "SubmitWithMentions",

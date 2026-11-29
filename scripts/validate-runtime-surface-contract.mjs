@@ -1111,6 +1111,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
+  ["crates/orca-tui/src/surfaces/rewind.rs:request_list_when_idle:user_action.route", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.tool_result_images", 1],
   ["crates/orca-tui/src/action_dispatcher.rs:route_action:controller.control", 3],
   ["crates/orca-tui/src/action_dispatcher.rs:drop:controller.control", 1],
@@ -1244,6 +1245,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   // Local surface hints, settings receipts and rewind previews.
   ["crates/orca-tui/src/surfaces/goals_workflows.rs:goal_view:view.hints.insert", 1],
   ["crates/orca-tui/src/full_access_confirmation_actions.rs:request_settings_receipt:state.settings_receipts.insert", 1],
+  ["crates/orca-tui/src/surfaces/model_mode.rs:on_command:state.settings_receipts.insert", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:entry.insert", 1],
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.settings_receipts.clear", 1],
   ["crates/orca-tui/src/surfaces/sessions.rs:show_session_page:seen.insert", 1],
@@ -1930,11 +1932,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 57 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 58 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 57,
-          "current_tui_user_actions must contain 57 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 58,
+          "current_tui_user_actions must contain 58 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,

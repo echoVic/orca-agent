@@ -906,6 +906,9 @@ pub enum UserAction {
     ArchiveSavedSession {
         session_id: String,
     },
+    UnarchiveSavedSession {
+        session_id: String,
+    },
     DeleteSavedSession {
         session_id: String,
     },

@@ -345,35 +345,58 @@ pub fn archive_session(selector: &str) -> io::Result<PathBuf> {
         )
     })?;
     let relative = path.strip_prefix(sessions_dir()).unwrap_or(&path);
-    let archived_path = archive_dir().join(relative);
-    if let Some(parent) = archived_path.parent() {
+    move_saved_session(&path, archive_dir().join(relative), true)
+}
+
+pub(crate) fn unarchive_session(selector: &str) -> io::Result<PathBuf> {
+    let archived = archive_dir();
+    let mut candidates = Vec::new();
+    collect_matching_paths(&archived, selector, &mut candidates)?;
+    let path = candidates.into_iter().max().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no archived session matches '{selector}'"),
+        )
+    })?;
+    let relative = path
+        .strip_prefix(&archived)
+        .expect("candidate was found in the archive");
+    move_saved_session(&path, sessions_dir().join(relative), false)
+}
+
+fn move_saved_session(path: &Path, destination: PathBuf, archived: bool) -> io::Result<PathBuf> {
+    if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    let _owner = super::retention::acquire_idle_owner(&path)?;
-    let _lock = acquire_file_lock(&path)?;
-    if fs::symlink_metadata(&archived_path).is_ok() {
+    let _owner = super::retention::acquire_idle_owner(path)?;
+    let _lock = acquire_file_lock(path)?;
+    if fs::symlink_metadata(&destination).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "archive already exists",
+            if archived {
+                "archive already exists"
+            } else {
+                "active session already exists"
+            },
         ));
     }
-    let asset_dir_existed = fs::symlink_metadata(assets::directory(&archived_path)).is_ok();
-    let publish = assets::copy_directory(&path, &archived_path)
-        .and_then(|()| fs::rename(&path, &archived_path));
+    let asset_dir_existed = fs::symlink_metadata(assets::directory(&destination)).is_ok();
+    let publish =
+        assets::copy_directory(path, &destination).and_then(|()| fs::rename(path, &destination));
     if let Err(error) = publish {
         if !asset_dir_existed {
-            assets::remove_directory(&archived_path).map_err(|cleanup| {
+            assets::remove_directory(&destination).map_err(|cleanup| {
                 io::Error::other(format!(
-                    "archive failed: {error}; asset cleanup failed: {cleanup}"
+                    "session move failed: {error}; asset cleanup failed: {cleanup}"
                 ))
             })?;
         }
         return Err(error);
     }
-    assets::remove_directory(&path)?;
+    assets::remove_directory(path)?;
     #[cfg(not(test))]
-    let _ = session_index::move_path(&path, &archived_path, true);
-    Ok(archived_path)
+    let _ = session_index::move_path(path, &destination, archived);
+    Ok(destination)
 }
 
 pub fn rename_session(selector: &str, title: &str) -> io::Result<PathBuf> {
@@ -1853,6 +1876,13 @@ mod tests {
 
             let archived = archive_session(&storage_identity).expect("archive corrupt source");
             let archived_identity = storage_identity_for_path(&archived);
+            assert_eq!(unarchive_session(&archived_identity).unwrap(), corrupt_path);
+            assert!(!archived.exists());
+            assert_eq!(
+                fs::read(&corrupt_path).unwrap(),
+                b"{\"type\":\"session.meta\",bad}\n"
+            );
+            let archived = archive_session(&storage_identity).unwrap();
             assert_eq!(
                 delete_session(&archived_identity).expect("delete corrupt source"),
                 archived

@@ -417,6 +417,7 @@ pub(crate) enum HostedSessionAction {
     ForkSaved { session_id: String },
     RenameSaved { session_id: String, title: String },
     ArchiveSaved { session_id: String },
+    UnarchiveSaved { session_id: String },
     DeleteSaved { session_id: String },
 }
 
@@ -642,6 +643,19 @@ pub(crate) fn handle_hosted_session_action(
                 Err(error) => {
                     let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(format!(
                         "failed to archive conversation: {error}"
+                    )));
+                }
+            }
+        }
+        HostedSessionAction::UnarchiveSaved { session_id } => {
+            match RuntimeSurfaceHostHandle::unarchive_saved_session(&session_id) {
+                Ok(_) => refresh_saved_session_picker(
+                    root_event_tx,
+                    "Unarchived saved conversation.".into(),
+                ),
+                Err(error) => {
+                    let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(format!(
+                        "failed to unarchive conversation: {error}"
                     )));
                 }
             }
