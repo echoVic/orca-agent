@@ -321,6 +321,10 @@ pub(crate) fn item_lines(
     [Line::from(spans), metadata]
 }
 
+pub(crate) fn surface_item_marker(style: Style) -> Span<'static> {
+    Span::styled("●", style)
+}
+
 pub(crate) fn group_line(theme: &Theme, title: &str) -> Line<'static> {
     Line::styled(title.to_owned(), theme.muted_style())
 }

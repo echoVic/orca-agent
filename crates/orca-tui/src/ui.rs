@@ -35,13 +35,14 @@ use crate::selection::{TranscriptSelection, apply_style_to_line_range};
 use crate::session_picker::SessionPickerRow;
 use crate::session_picker_actions::available_session_actions_with_health;
 use crate::shortcuts::{self, ShortcutScope};
+use crate::surface_view;
 use crate::syntax_highlight::highlight_code;
 use crate::theme::Theme;
 use crate::transcript_search::TranscriptSearchState;
 use crate::transcript_state::ChatMessage;
 use crate::transcript_view::{TranscriptRenderContext, viewport_paragraph};
 use crate::types::{
-    AppState, AppStatus, ApprovalDialog, ApprovalOption, ConfigDialog, PanelMode,
+    AppState, AppStatus, ApprovalDialog, ApprovalOption, BlockingLayer, ConfigDialog, PanelMode,
     SessionPickerPhase,
 };
 use crate::user_input_dialog::{UserInputDialog, UserInputDialogMode};
@@ -63,6 +64,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     state.viewport.jump_to_bottom_area = None;
     state.viewport.frame_area = Some(frame.area());
     state.viewport.input_area = None;
+    state.surface_geometry = None;
     state.viewport.search_area = None;
     state.viewport.recap_strip_area = None;
     state.viewport.recap_detail_area = None;
@@ -83,8 +85,18 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         main_composer_hardware_cursor_visible(state) && search_height == 0;
     let composer_layout = (input_region == InputRegion::Composer)
         .then(|| composer_visual_layout(frame.area().width, textarea, theme));
+    let surface_view = (input_region == InputRegion::Surface).then(|| {
+        let surface = state.command_surface.as_ref().expect("surface is open");
+        crate::surfaces::view(state, surface, frame.area().width)
+    });
     let input_height = match input_region {
         InputRegion::Hidden => 0,
+        InputRegion::Surface => surface_view::surface_height(
+            frame.area().height,
+            surface_view.as_ref().expect("surface view is ready"),
+            state.command_surface.as_ref().expect("surface is open"),
+            frame.area().width,
+        ),
         InputRegion::Composer => composer_layout
             .as_ref()
             .map(composer_input_height)
@@ -102,8 +114,17 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     }
     .min(frame.area().height.saturating_sub(3));
 
-    let plan_height = plan_panel_height(state);
     let goal_height: u16 = if state.current_goal().is_some() { 3 } else { 0 };
+    let plan_height = if input_region == InputRegion::Surface {
+        plan_panel_height(state).min(
+            frame
+                .area()
+                .height
+                .saturating_sub(goal_height + input_height + 2),
+        )
+    } else {
+        plan_panel_height(state)
+    };
     // Live child work is visible from the conversation view. Keep the stack bounded so
     // a large fan-out cannot displace the transcript and composer entirely.
     let (activity_lines, activity_targets): (Vec<_>, Vec<_>) =
@@ -206,6 +227,18 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     }
     match input_region {
         InputRegion::Hidden => {}
+        InputRegion::Surface => {
+            let surface = state.command_surface.as_mut().expect("surface is open");
+            let geometry = surface_view::render_command_surface(
+                frame,
+                chunks[6],
+                surface_view.as_ref().expect("surface view is ready"),
+                surface,
+                theme,
+            );
+            surface.scroll = geometry.first_item;
+            state.surface_geometry = Some(geometry);
+        }
         InputRegion::Composer => {
             state.viewport.input_area = Some(chunks[6]);
             render_composer(
@@ -241,7 +274,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         render_jump_to_bottom_pill(frame, state, theme);
     }
     render_status(frame, chunks[7], state, theme);
-    if state.panel_mode == PanelMode::Conversation {
+    if state.panel_mode == PanelMode::Conversation && input_region != InputRegion::Surface {
         state.viewport.recap_detail_area =
             recap_view::render_detail(frame, frame.area(), state.visible_recap(), theme);
     }
@@ -306,6 +339,11 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
 
     if state.show_shortcuts {
         render_shortcuts(frame, state, theme);
+    }
+    if state.blocking_layer() == Some(BlockingLayer::Confirm)
+        && let Some(confirm) = &state.confirm
+    {
+        surface_view::render_confirm(frame, confirm, theme);
     }
     if let Some(viewer) = state.image_viewer.clone() {
         crate::image_preview::render_viewer(frame, &viewer, &mut state.image_renderer, theme);
@@ -407,6 +445,7 @@ enum InputRegion {
     Composer,
     Interaction,
     Approval,
+    Surface,
 }
 
 fn input_region(state: &AppState) -> InputRegion {
@@ -417,6 +456,13 @@ fn input_region(state: &AppState) -> InputRegion {
         InputRegion::Approval
     } else if state.user_input_dialog.is_some() {
         InputRegion::Interaction
+    } else if state.command_surface.is_some()
+        && matches!(
+            state.blocking_layer(),
+            Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+        )
+    {
+        InputRegion::Surface
     } else {
         InputRegion::Composer
     }
@@ -7702,7 +7748,7 @@ mod tests {
     use super::*;
     use crate::protocol::{TuiEvent, TuiInteractionKey, TuiInteractionKind};
     use crate::surface_projection::SurfaceProjectionState;
-    use crate::test_support::frame_string;
+    use crate::test_support::{assert_golden, frame_string, golden_state, test_state};
     use crate::types::{
         ApprovalDialog, PlanApprovalDialog, RewindPhase, RewindState, SlashMenu, SlashMenuItem,
     };
@@ -11256,16 +11302,6 @@ mod tests {
         assert!(rendered.contains("· interrupted"));
         assert!(rendered.contains("· state unknown"));
         assert!(!rendered.contains("(completed)"));
-    }
-
-    fn test_state() -> AppState {
-        let (tx, _rx) = mpsc::unbounded();
-        AppState::new(
-            tx,
-            "0.0.0".to_string(),
-            "deepseek".to_string(),
-            "/tmp".to_string(),
-        )
     }
 
     #[test]
@@ -17940,6 +17976,7 @@ mod tests {
             ("chrome.rs", include_str!("chrome.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
+            ("surface_view.rs", include_str!("surface_view.rs")),
         ] {
             // A Windows checkout has CRLF line endings; the test-module
             // marker must still end the production part.
@@ -17977,46 +18014,6 @@ mod tests {
                 "WELCOME_WHALE_ART row {index} is {width} columns wide (max {WELCOME_ART_WIDTH}): {row:?}"
             );
         }
-    }
-
-    /// Compares `actual` against `src/golden/<name>.txt`. With
-    /// `ORCA_UPDATE_GOLDEN` set, (re)writes the file instead of asserting —
-    /// run once by hand, then reviewed like any other diff. A missing golden
-    /// file with the variable unset is a hard failure rather than a silent
-    /// pass against empty text, so a first run always says how to fix itself.
-    fn assert_golden(name: &str, actual: &str) {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/golden")
-            .join(format!("{name}.txt"));
-        if std::env::var_os("ORCA_UPDATE_GOLDEN").is_some() {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, actual).expect("write golden");
-            return;
-        }
-        let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            panic!(
-                "golden `{name}` is missing at {}; rerun with ORCA_UPDATE_GOLDEN=1 set \
-                 (e.g. `ORCA_UPDATE_GOLDEN=1 cargo test -p orca-tui --lib golden_ -- --test-threads=1`) \
-                 to generate it",
-                path.display()
-            )
-        });
-        assert_eq!(
-            actual,
-            expected.trim_end_matches('\n'),
-            "golden `{name}` differs; review and rerun with ORCA_UPDATE_GOLDEN=1 to accept"
-        );
-    }
-
-    /// Fixed app identity/cwd/version and a pinned tick, so nothing in these
-    /// frames depends on the wall clock or an advancing spinner.
-    fn golden_state() -> AppState {
-        let mut state = test_state();
-        state.model_name = "auto".into();
-        state.cwd = "/Users/dev/Documents/GitHub/blade-deepseek".into();
-        state.app_version = "0.4.32".into();
-        state.tick = 0;
-        state
     }
 
     #[test]

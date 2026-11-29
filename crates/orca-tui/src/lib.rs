@@ -20,6 +20,8 @@ pub mod cli;
 mod clipboard;
 mod clipboard_image;
 mod command_ends;
+mod command_surface;
+mod command_surface_actions;
 pub mod commands;
 mod composer_image_actions;
 mod composer_images;
@@ -113,6 +115,8 @@ mod surface_actions;
 mod surface_boundary_tests;
 mod surface_client;
 mod surface_projection;
+mod surface_view;
+mod surfaces;
 mod syntax_highlight;
 mod terminal_capabilities;
 mod terminal_output;
@@ -164,7 +168,8 @@ pub(crate) mod test_support {
         };
         use image::ImageEncoder as _;
 
-        let layers: [(&str, fn(&mut AppState)); 12] = [
+        type LayerFixture = (&'static str, fn(&mut AppState));
+        let layers: [LayerFixture; 12] = [
             ("rewind", |s| s.rewind = Some(RewindState::new(vec![]))),
             ("setup", |s| s.status = AppStatus::Setup),
             ("session picker", |s| s.status = AppStatus::SessionPicker),
@@ -230,6 +235,56 @@ pub(crate) mod test_support {
             open(&mut state);
             (name, state)
         })
+    }
+
+    pub(crate) fn test_state() -> crate::types::AppState {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        crate::types::AppState::new(
+            tx,
+            "0.0.0".to_string(),
+            "deepseek".to_string(),
+            "/tmp".to_string(),
+        )
+    }
+
+    /// Compares `actual` against `src/golden/<name>.txt`. With
+    /// `ORCA_UPDATE_GOLDEN` set, (re)writes the file instead of asserting —
+    /// run once by hand, then reviewed like any other diff. A missing golden
+    /// file with the variable unset is a hard failure rather than a silent
+    /// pass against empty text, so a first run always says how to fix itself.
+    pub(crate) fn assert_golden(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/golden")
+            .join(format!("{name}.txt"));
+        if std::env::var_os("ORCA_UPDATE_GOLDEN").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, actual).expect("write golden");
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            panic!(
+                "golden `{name}` is missing at {}; rerun with ORCA_UPDATE_GOLDEN=1 set \
+                 (e.g. `ORCA_UPDATE_GOLDEN=1 cargo test -p orca-tui --lib golden_ -- --test-threads=1`) \
+                 to generate it",
+                path.display()
+            )
+        });
+        assert_eq!(
+            actual,
+            expected.trim_end_matches('\n'),
+            "golden `{name}` differs; review and rerun with ORCA_UPDATE_GOLDEN=1 to accept"
+        );
+    }
+
+    /// Fixed app identity/cwd/version and a pinned tick, so nothing in these
+    /// frames depends on the wall clock or an advancing spinner.
+    pub(crate) fn golden_state() -> crate::types::AppState {
+        let mut state = test_state();
+        state.model_name = "auto".into();
+        state.cwd = "/Users/dev/Documents/GitHub/blade-deepseek".into();
+        state.app_version = "0.4.32".into();
+        state.tick = 0;
+        state
     }
 
     static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());

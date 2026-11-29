@@ -1950,7 +1950,8 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 ///
 /// 1. Close the image viewer (`focused_child_esc_closes_the_image_viewer`).
 /// 2. Defer full-access confirmation to status.
-/// 3. Defer plan approval, config, MCP, rewind and the questionnaire to status.
+/// 3. Defer plan approval, config, MCP, rewind, the questionnaire, the command
+///    surface and its confirmation to status.
 /// 4. Close transcript search.
 /// 5. Close shortcuts help (`esc_precedence_help_overlay_closes_before_it_can_clear_a_selection`).
 /// 6. Clear the mouse selection (`esc_precedence_selection_clears_before_it_can_backtrack`).
@@ -1975,14 +1976,15 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 ///     (`focused_child_esc_closes_workspace_and_settings_layers`).
 /// 17. Back out of the current questionnaire step or cancel it
 ///     (`focused_child_esc_responds_to_the_questionnaire_before_returning`).
-/// 18. In Idle (or WaitingUserInput without a questionnaire), dismiss the
+/// 18. Dismiss a confirmation or back out of the command surface one layer at a time.
+/// 19. In Idle (or WaitingUserInput without a questionnaire), dismiss the
 ///     slash menu, mention popup or recap detail in that order. Running also
 ///     handles the mention popup before the editor in Conversation
 ///     (`focused_child_esc_dismisses_composer_popups_but_keeps_the_draft_and_vim_mode`).
-/// 19. On main, the editor keeps its bindings. In Idle, cancel an expanding
+/// 20. On main, the editor keeps its bindings. In Idle, cancel an expanding
 ///     MCP prompt first, otherwise clear a draft or backtrack (cases 6, 3, 4;
 ///     `esc_cancels_a_running_prompt_before_it_clears_the_draft`).
-/// 20. Interrupt a running or compacting turn (case 2;
+/// 21. Interrupt a running or compacting turn (case 2;
 ///     `esc_precedence_interrupts_a_running_turn`). An expanding MCP prompt
 ///     runs on until the turn stops and Esc can cancel the expansion.
 pub(crate) fn handle_key_event_preflight<F>(
@@ -2020,6 +2022,8 @@ where
                 | BlockingLayer::Mcp
                 | BlockingLayer::Rewind
                 | BlockingLayer::Questionnaire
+                | BlockingLayer::Confirm
+                | BlockingLayer::CommandSurface
         )
     );
     if key.code == KeyCode::Esc && !modal {
@@ -2070,6 +2074,12 @@ where
             return Ok(KeyEventFlow::Continue);
         }
         if layer == BlockingLayer::Help {
+            if resolve_shortcut(ShortcutContext::Global, key)
+                == Some(ShortcutAction::Global(GlobalShortcut::ToggleShortcuts))
+            {
+                state.toggle_shortcuts();
+                return Ok(KeyEventFlow::Continue);
+            }
             let step = match (key.code, key.modifiers) {
                 (KeyCode::Up, KeyModifiers::NONE) => Some(-1),
                 (KeyCode::Down, KeyModifiers::NONE) => Some(1),

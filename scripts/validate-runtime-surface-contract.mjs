@@ -1108,6 +1108,7 @@ const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
+  ["crates/orca-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.tool_result_images", 1],
   ["crates/orca-tui/src/action_dispatcher.rs:route_action:controller.control", 3],
@@ -1414,6 +1415,8 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/terminal_presentation.rs:write_pending:self.pending_notifications.clear", 1],
   ["crates/orca-tui/src/terminal_presentation.rs:write_reset_title:self.pending_notifications.clear", 1],
   ["crates/orca-tui/src/transcript_search.rs:clear_matches:self.matches.clear", 1],
+  ["crates/orca-tui/src/command_surface.rs:clear_query:self.query.clear", 1],
+  ["crates/orca-tui/src/command_surface_actions.rs:handle_form_key:value.clear", 1],
   ["crates/orca-tui/src/transcript_search.rs:clear_query:self.matches.clear", 1],
   ["crates/orca-tui/src/transcript_search.rs:clear_query:self.query.clear", 1],
   ["crates/orca-tui/src/transcript_search.rs:insert_char:self.query.insert", 1],

@@ -882,6 +882,7 @@ impl AppState {
                 target,
                 preview,
             } => {
+                self.command_surface = None;
                 self.user_input_dialog = None;
                 self.slash_menu = None;
                 self.mention.clear_projection();
@@ -909,6 +910,7 @@ impl AppState {
                 preview,
                 permission_kind,
             } => {
+                self.command_surface = None;
                 self.user_input_dialog = None;
                 self.slash_menu = None;
                 self.mention.clear_projection();
@@ -930,6 +932,7 @@ impl AppState {
                 });
             }
             TuiEvent::UserInputRequested { key, questionnaire } => {
+                self.command_surface = None;
                 self.set_status(AppStatus::WaitingUserInput);
                 self.interaction.pending_input = Some(PendingTuiInput::UserInput(key));
                 self.interaction.pending_mcp_elicitation_mode = None;
@@ -1341,6 +1344,7 @@ impl AppState {
                 self.finalize_turn();
                 self.set_status(AppStatus::Idle);
                 if let Some(plan) = proposed_plan {
+                    self.command_surface = None;
                     self.plan_approval_dialog = Some(PlanApprovalDialog { plan, selected: 0 });
                     self.request_runtime_queue_pause();
                     self.suspend_queued_follow_up_autosend();

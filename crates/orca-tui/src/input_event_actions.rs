@@ -229,10 +229,14 @@ mod running_paste_tests {
 /// captured under the old width no longer describe the same text. Drop the
 /// selection rather than let it highlight (and copy) unrelated rows.
 pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
-    if !matches!(ev, Event::Resize(..)) {
+    let Event::Resize(width, height) = *ev else {
         return false;
-    }
+    };
     state.invalidate_selection();
+    if state.command_surface.is_some() {
+        state.surface_geometry = None;
+        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, height));
+    }
     true
 }
 
@@ -290,6 +294,13 @@ pub(crate) fn handle_scroll_lines(state: &mut AppState, lines: i32, now: Instant
                     }
                 }
             }
+        }
+        Some(BlockingLayer::CommandSurface) => {
+            let steps = steps as isize;
+            crate::command_surface_actions::scroll_command_surface(
+                state,
+                if upward { -steps } else { steps },
+            );
         }
         Some(BlockingLayer::Help) => {
             let max = crate::ui::shortcuts_max_scroll(state);
@@ -410,6 +421,10 @@ pub(crate) fn handle_paste_event(
             insert_pasted_text(textarea, pasted);
             return true;
         }
+        Some(BlockingLayer::CommandSurface) => {
+            crate::command_surface_actions::paste_into_command_surface(state, pasted);
+            return true;
+        }
         Some(BlockingLayer::Questionnaire) => {
             return state
                 .user_input_dialog
@@ -472,6 +487,39 @@ pub(crate) fn handle_mouse_event(
         return MouseFlow::NotMouse;
     };
     let layer = state.blocking_layer();
+    if layer == Some(BlockingLayer::CommandSurface) {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if crate::command_surface_actions::click_command_surface(
+                    state,
+                    mouse.column,
+                    mouse.row,
+                ) =>
+            {
+                return MouseFlow::SyntheticEnter;
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let inside = state.surface_geometry.as_ref().is_some_and(|geometry| {
+                    geometry
+                        .area
+                        .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                });
+                if inside {
+                    handle_scroll_lines(
+                        state,
+                        if mouse.kind == MouseEventKind::ScrollUp {
+                            -3
+                        } else {
+                            3
+                        },
+                        now,
+                    );
+                }
+            }
+            _ => {}
+        }
+        return MouseFlow::Handled;
+    }
     if let Some(layer) = layer {
         state.viewport.selection = None;
         state.viewport.drag_edge_scroll = None;

@@ -1,0 +1,405 @@
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::{Clear, Paragraph, Wrap};
+
+use crate::chrome;
+use crate::command_surface::{
+    CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceForm, SurfaceItem,
+    SurfaceView,
+};
+use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
+use crate::theme::Theme;
+
+pub(crate) const DETAIL_MIN_WIDTH: u16 = 100;
+const HEADER_ROWS: u16 = 3;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ListRow {
+    Group { item: usize, row: u16 },
+    Item { item: usize, row: u16 },
+}
+
+impl ListRow {
+    pub(crate) fn bottom(self) -> u16 {
+        match self {
+            Self::Group { row, .. } => row + 1,
+            Self::Item { row, .. } => row + 2,
+        }
+    }
+}
+
+pub(crate) struct SurfaceGeometry {
+    pub(crate) area: Rect,
+    content: Rect,
+    list: Rect,
+    detail: Rect,
+    notice: Rect,
+    hints: Rect,
+    rows: Vec<ListRow>,
+    pub(crate) first_item: usize,
+}
+
+impl SurfaceGeometry {
+    pub(crate) fn visible_items(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| matches!(row, ListRow::Item { .. }))
+            .count()
+    }
+}
+
+fn full_list_height(items: &[SurfaceItem]) -> usize {
+    let mut group = None;
+    let mut height = items.len().saturating_mul(3).saturating_sub(1);
+    for item in items {
+        if item.group.as_deref() != group {
+            group = item.group.as_deref();
+            height = height.saturating_add(usize::from(group.is_some()));
+        }
+    }
+    height
+}
+
+fn list_rows(items: &[SurfaceItem], start: usize, height: u16, limit: usize) -> Vec<ListRow> {
+    let mut layout = Vec::new();
+    let mut row = 0u16;
+    let mut group = None;
+    for (index, item) in items.iter().enumerate().skip(start).take(limit) {
+        let remaining = height.saturating_sub(row);
+        if remaining < 2 {
+            break;
+        }
+        if item.group.as_deref() != group {
+            group = item.group.as_deref();
+            if group.is_some() && remaining >= 3 {
+                layout.push(ListRow::Group { item: index, row });
+                row += 1;
+            }
+        }
+        layout.push(ListRow::Item { item: index, row });
+        row = row.saturating_add(3);
+    }
+    layout
+}
+
+pub(crate) fn list_window(
+    items: &[SurfaceItem],
+    selected: usize,
+    scroll: usize,
+    height: u16,
+    limit: usize,
+) -> (usize, Vec<ListRow>) {
+    let selected = selected.min(items.len().saturating_sub(1));
+    let capacity = ((usize::from(height) + 1) / 3).min(limit);
+    let mut start = scroll
+        .min(selected)
+        .max(selected.saturating_sub(capacity.saturating_sub(1)));
+    loop {
+        let rows = list_rows(items, start, height, limit);
+        if start >= selected
+            || matches!(rows.last(), Some(ListRow::Item { item, .. }) if *item >= selected)
+        {
+            return (start, rows);
+        }
+        start += 1;
+    }
+}
+
+fn hint_texts(view: &SurfaceView) -> Vec<&str> {
+    view.hints.iter().map(String::as_str).collect()
+}
+
+fn preview_replaces_list(width: u16, view: &SurfaceView, surface: &CommandSurface) -> bool {
+    width < DETAIL_MIN_WIDTH && surface.detail_open && !view.detail.is_empty()
+}
+
+fn minimum_body_rows(width: u16, view: &SurfaceView, surface: &CommandSurface) -> u16 {
+    if surface.form.is_some()
+        || view.items.is_empty()
+        || preview_replaces_list(width, view, surface)
+    {
+        1
+    } else {
+        2
+    }
+}
+
+pub(crate) fn surface_height(
+    frame_height: u16,
+    view: &SurfaceView,
+    surface: &CommandSurface,
+    width: u16,
+) -> u16 {
+    let hints = chrome::wrap_hint_sentences(width, &hint_texts(view)).len();
+    let list_height = full_list_height(&view.items).max(1);
+    let body_height = if let Some(form) = &surface.form {
+        form.fields.len().saturating_add(1)
+    } else if preview_replaces_list(width, view, surface) {
+        view.detail.len()
+    } else if width >= DETAIL_MIN_WIDTH {
+        list_height.max(view.detail.len())
+    } else {
+        list_height
+    };
+    let desired =
+        usize::from(HEADER_ROWS) + body_height + usize::from(surface.notice.is_some()) + hints;
+    let minimum = HEADER_ROWS + minimum_body_rows(width, view, surface) + u16::from(hints > 0);
+    let maximum = ((u32::from(frame_height) * 3 / 5) as u16)
+        .max(minimum)
+        .min(frame_height.saturating_sub(2));
+    desired.min(usize::from(maximum)) as u16
+}
+
+pub(crate) fn surface_geometry(
+    area: Rect,
+    view: &SurfaceView,
+    surface: &CommandSurface,
+) -> SurfaceGeometry {
+    let header_rows = HEADER_ROWS.min(area.height);
+    let footer_budget = area
+        .height
+        .saturating_sub(header_rows + minimum_body_rows(area.width, view, surface));
+    let hint_count = chrome::wrap_hint_sentences(area.width, &hint_texts(view))
+        .len()
+        .min(usize::from(footer_budget)) as u16;
+    let notice_count = u16::from(surface.notice.is_some() && footer_budget > hint_count);
+    let hints = Rect::new(area.x, area.bottom() - hint_count, area.width, hint_count);
+    let notice = Rect::new(area.x, hints.y - notice_count, area.width, notice_count);
+    let content = Rect::new(
+        area.x,
+        area.y + header_rows,
+        area.width,
+        notice.y.saturating_sub(area.y + header_rows),
+    );
+    let (list, detail) = if surface.form.is_some() {
+        (Rect::default(), Rect::default())
+    } else if preview_replaces_list(area.width, view, surface) {
+        (Rect::default(), content)
+    } else if area.width >= DETAIL_MIN_WIDTH && !view.detail.is_empty() {
+        let split = (u32::from(content.width) * 55 / 100) as u16;
+        (
+            Rect::new(
+                content.x,
+                content.y,
+                split.saturating_sub(1),
+                content.height,
+            ),
+            Rect::new(
+                content.x + split,
+                content.y,
+                content.width - split,
+                content.height,
+            ),
+        )
+    } else {
+        (content, Rect::default())
+    };
+    let (first_item, rows) = if list.is_empty() {
+        (surface.scroll, Vec::new())
+    } else {
+        list_window(
+            &view.items,
+            surface.selected,
+            surface.scroll,
+            list.height,
+            usize::MAX,
+        )
+    };
+    SurfaceGeometry {
+        area,
+        content,
+        list,
+        detail,
+        notice,
+        hints,
+        rows,
+        first_item,
+    }
+}
+
+pub(crate) fn surface_hit_index(
+    geometry: &SurfaceGeometry,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    if !geometry.list.contains(Position::new(column, row)) {
+        return None;
+    }
+    let row = row - geometry.list.y;
+    geometry.rows.iter().find_map(|entry| match *entry {
+        ListRow::Item { item, row: start } if (start..entry.bottom()).contains(&row) => Some(item),
+        _ => None,
+    })
+}
+
+pub(crate) fn render_command_surface(
+    frame: &mut Frame,
+    area: Rect,
+    view: &SurfaceView,
+    surface: &CommandSurface,
+    theme: &Theme,
+) -> SurfaceGeometry {
+    let geometry = surface_geometry(area, view, surface);
+    let tabs: Vec<_> = view.tabs.iter().map(String::as_str).collect();
+    for (row, line) in [
+        chrome::surface_rule(theme, area.width),
+        chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
+        chrome::search_line(
+            theme,
+            &surface.query,
+            &view.search_placeholder,
+            surface.query_cursor,
+            surface.form.is_none(),
+            area.width,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .take(usize::from(area.height))
+    {
+        frame.render_widget(line, Rect::new(area.x, area.y + row as u16, area.width, 1));
+    }
+    if let Some(form) = &surface.form {
+        render_form(frame, geometry.content, form, theme);
+    } else {
+        if !geometry.list.is_empty() && view.items.is_empty() {
+            frame.render_widget(
+                Paragraph::new(view.empty_text.as_str())
+                    .style(theme.muted_style())
+                    .wrap(Wrap { trim: true }),
+                geometry.list,
+            );
+        }
+        for row in &geometry.rows {
+            let list = geometry.list;
+            match *row {
+                ListRow::Group { item, row } => {
+                    let title = view.items[item].group.as_deref().unwrap_or_default();
+                    frame.render_widget(
+                        chrome::group_line(theme, title),
+                        Rect::new(list.x, list.y + row, list.width, 1),
+                    );
+                }
+                ListRow::Item { item, row } => {
+                    let lines = surface_item_lines(
+                        theme,
+                        &view.items[item],
+                        item == surface.selected,
+                        list.width,
+                    );
+                    frame.render_widget(
+                        Paragraph::new(Vec::from(lines)),
+                        Rect::new(list.x, list.y + row, list.width, 2),
+                    );
+                }
+            }
+        }
+        if !geometry.detail.is_empty() {
+            frame.render_widget(
+                Paragraph::new(view.detail.clone()).wrap(Wrap { trim: true }),
+                geometry.detail,
+            );
+        }
+    }
+    if let Some(notice) = &surface.notice {
+        let notice = truncate_to_display_width(notice, usize::from(area.width));
+        frame.render_widget(Line::styled(notice, theme.muted_style()), geometry.notice);
+    }
+    frame.render_widget(
+        Paragraph::new(chrome::hint_sentences(theme, area.width, &hint_texts(view))),
+        geometry.hints,
+    );
+    geometry
+}
+
+pub(crate) fn surface_item_lines(
+    theme: &Theme,
+    item: &SurfaceItem,
+    selected: bool,
+    width: u16,
+) -> [Line<'static>; 2] {
+    let marker = item.marker.map(|marker| {
+        let style = match marker {
+            ItemMarker::Ok => Style::default().fg(theme.success),
+            ItemMarker::Warning => Style::default().fg(theme.warning),
+            ItemMarker::Off => theme.muted_style(),
+            ItemMarker::Running => theme.accent_style(),
+        };
+        chrome::surface_item_marker(style)
+    });
+    chrome::item_lines(theme, selected, marker, &item.title, &item.meta, width)
+}
+
+fn render_form(frame: &mut Frame, area: Rect, form: &SurfaceForm, theme: &Theme) {
+    let mut lines = vec![chrome::surface_title_line(
+        theme,
+        &form.title,
+        &[],
+        0,
+        area.width,
+    )];
+    let capacity = usize::from(area.height.saturating_sub(1));
+    let start = form.focus.saturating_sub(capacity.saturating_sub(1));
+    for (index, field) in form.fields.iter().enumerate().skip(start).take(capacity) {
+        let value = match &field.kind {
+            FormFieldKind::Text { value, placeholder } if value.is_empty() => placeholder.as_str(),
+            FormFieldKind::Text { value, .. } => value.as_str(),
+            FormFieldKind::Choice { options, selected } => {
+                options.get(*selected).map_or("", String::as_str)
+            }
+            FormFieldKind::Toggle { on } => {
+                if *on {
+                    "On"
+                } else {
+                    "Off"
+                }
+            }
+        };
+        let [line, _] = chrome::item_lines(
+            theme,
+            index == form.focus,
+            None,
+            &format!("{}  {value}", field.label),
+            &[],
+            area.width,
+        );
+        lines.push(line);
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+pub(crate) fn render_confirm(frame: &mut Frame, confirm: &ConfirmRequest, theme: &Theme) {
+    let frame_area = frame.area();
+    let width = frame_area.width.saturating_sub(4).clamp(1, 72);
+    let inner_width = width.saturating_sub(4);
+    let mut lines: Vec<_> = confirm
+        .body
+        .iter()
+        .flat_map(|line| wrap_to_display_width(line, usize::from(inner_width)))
+        .map(|line| Line::styled(line, Style::default().fg(theme.text)))
+        .collect();
+    if !confirm.confirm_label.is_empty() {
+        lines.push(
+            chrome::item_lines(theme, true, None, &confirm.confirm_label, &[], inner_width)[0]
+                .clone(),
+        );
+    }
+    lines.extend(chrome::hint_sentences(
+        theme,
+        inner_width,
+        &["Enter to confirm", "Esc to cancel"],
+    ));
+    let area = chrome::dialog_rect(
+        frame_area,
+        width,
+        lines.len().min(usize::from(u16::MAX)) as u16,
+        frame_area.height,
+    );
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(chrome::panel_block(theme, &confirm.title, theme.border)),
+        area,
+    );
+}

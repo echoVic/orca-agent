@@ -1,3 +1,5 @@
+use crate::command_surface::{CommandSurface, ConfirmRequest};
+use crate::surface_view::SurfaceGeometry;
 use crossbeam_channel as mpsc;
 #[cfg(any(test, debug_assertions))]
 use std::collections::HashMap;
@@ -687,6 +689,9 @@ pub struct AppState {
     /// whose MCP servers it cannot manage.
     pub(crate) attached_session: bool,
     pub full_access_confirmation: Option<FullAccessConfirmation>,
+    pub(crate) command_surface: Option<CommandSurface>,
+    pub(crate) confirm: Option<ConfirmRequest>,
+    pub(crate) surface_geometry: Option<SurfaceGeometry>,
     pub(crate) user_input_dialog: Option<UserInputDialog>,
     pub(crate) interaction: InteractionState,
     /// Tool / "tool\u{0}target" keys the user chose to always allow this
@@ -865,6 +870,8 @@ pub(crate) enum BlockingLayer {
     Questionnaire,
     ImageViewer,
     Help,
+    Confirm,
+    CommandSurface,
 }
 
 impl AppState {
@@ -914,6 +921,8 @@ impl AppState {
             (self.rewind.is_some(), Rewind),
             (self.user_input_dialog.is_some(), Questionnaire),
             (self.show_shortcuts, Help),
+            (self.confirm.is_some(), Confirm),
+            (self.command_surface.is_some(), CommandSurface),
         ]
         .into_iter()
         .find_map(|(open, layer)| open.then_some(layer))
@@ -1191,6 +1200,9 @@ impl AppState {
             next_mcp_prompt_token: 1,
             attached_session: false,
             full_access_confirmation: None,
+            command_surface: None,
+            confirm: None,
+            surface_geometry: None,
             user_input_dialog: None,
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),

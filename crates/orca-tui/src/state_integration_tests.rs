@@ -9167,6 +9167,10 @@ fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
         (KeyCode::Char('l'), KeyModifiers::CONTROL),
         (KeyCode::BackTab, KeyModifiers::SHIFT),
     ] {
+        // Help owns its advertised close key. It still blocks the other shortcuts.
+        if original_help && code == KeyCode::Char('?') {
+            continue;
+        }
         crate::key_event_actions::handle_key_event_preflight(
             KeyEvent::new(code, modifiers),
             &mut state,

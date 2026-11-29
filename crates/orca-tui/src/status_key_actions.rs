@@ -23,7 +23,7 @@ use crate::session_picker_actions::handle_session_picker_key;
 use crate::setup_actions::{SetupFlow, handle_setup_key};
 use crate::shortcuts::{RunningShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
 use crate::theme::Theme;
-use crate::types::{AppState, AppStatus};
+use crate::types::{AppState, AppStatus, BlockingLayer};
 use crate::user_input_dialog::handle_user_input_dialog_key;
 use crate::vim::{VimState, VimTranscriptSearchIntent};
 
@@ -121,6 +121,25 @@ where
         vim_state.cancel_pending_command();
         handle_user_input_dialog_key(key, state, textarea, action_tx);
         return Ok(StatusKeyFlow::Continue);
+    }
+
+    match state.blocking_layer() {
+        Some(BlockingLayer::Confirm) => {
+            vim_state.cancel_pending_command();
+            crate::command_surface_actions::handle_confirm_key(state, *key, action_tx);
+            return Ok(StatusKeyFlow::Continue);
+        }
+        Some(BlockingLayer::CommandSurface) => {
+            vim_state.cancel_pending_command();
+            if let Some(prefill) =
+                crate::command_surface_actions::handle_command_surface_key(state, *key, action_tx)
+            {
+                *textarea =
+                    crate::composer_textarea::make_textarea_with_text(&prefill, vim_state, theme);
+            }
+            return Ok(StatusKeyFlow::Continue);
+        }
+        _ => {}
     }
 
     if matches!(

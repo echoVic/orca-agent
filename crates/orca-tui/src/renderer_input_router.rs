@@ -22,7 +22,7 @@ use crate::protocol::UserAction;
 use crate::status_key_actions::{StatusKeyFlow, handle_status_key};
 use crate::terminal_presentation::TerminalPresentation;
 use crate::theme::Theme;
-use crate::types::AppState;
+use crate::types::{AppState, BlockingLayer};
 use crate::vim::VimState;
 
 pub(crate) struct RendererInputRouter<'a, 'text> {
@@ -96,19 +96,24 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                     }
                     return Ok(None);
                 }
-                if resolve_pending_insert_escape_before_routing(
-                    &event,
-                    now,
-                    self.vim_state,
-                    self.textarea,
-                    self.state,
-                    self.config,
-                    self.theme,
-                ) == PendingInsertEscapeRouting::Consumed
+                let surface_owns_input = matches!(
+                    self.state.blocking_layer(),
+                    Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+                );
+                if !surface_owns_input
+                    && resolve_pending_insert_escape_before_routing(
+                        &event,
+                        now,
+                        self.vim_state,
+                        self.textarea,
+                        self.state,
+                        self.config,
+                        self.theme,
+                    ) == PendingInsertEscapeRouting::Consumed
                 {
                     return Ok(None);
                 }
-                if matches!(event, Event::Paste(_)) {
+                if !surface_owns_input && matches!(event, Event::Paste(_)) {
                     flush_pending_insert_escape_before_non_key(
                         self.vim_state,
                         self.textarea,
@@ -129,7 +134,7 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 if handle_resize_event(&event, self.state) {
                     return Ok(None);
                 }
-                if matches!(event, Event::Mouse(_)) {
+                if !surface_owns_input && matches!(event, Event::Mouse(_)) {
                     flush_pending_insert_escape_before_non_key(
                         self.vim_state,
                         self.textarea,
@@ -707,5 +712,419 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::Other);
         assert_eq!(error.to_string(), "clear failed");
+    }
+    use crate::command_surface::{
+        ConfirmRequest, FormField, FormFieldKind, ItemMarker, SurfaceData, SurfaceForm,
+        SurfaceItem, SurfaceKind, open_surface,
+    };
+    use crate::surface_view::{surface_height, surface_hit_index};
+
+    fn surface_fixture(rows: usize) -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.textarea.insert_str("hello");
+        open_surface(&mut fixture.state, SurfaceKind::Sessions, 0, "");
+        fixture.state.command_surface.as_mut().unwrap().data = SurfaceData::Fixture(
+            (0..rows)
+                .map(|index| SurfaceItem {
+                    id: index.to_string(),
+                    title: if index == 0 {
+                        "First thread".into()
+                    } else {
+                        format!("Session {index:02}")
+                    },
+                    meta: vec![crate::chrome::MetaField {
+                        text: "Today".into(),
+                        priority: 3,
+                    }],
+                    marker: Some(ItemMarker::Ok),
+                    group: Some("Workspace".into()),
+                })
+                .collect(),
+        );
+        fixture
+    }
+
+    fn draw_surface_fixture(fixture: &mut Fixture, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn route_surface_event(fixture: &mut Fixture, event: Event) {
+        fixture
+            .route(BatchedInputEvent::Event(event), Instant::now(), || Ok(()))
+            .unwrap();
+    }
+
+    fn surface_key(fixture: &mut Fixture, code: KeyCode, modifiers: KeyModifiers) {
+        route_surface_event(fixture, Event::Key(KeyEvent::new(code, modifiers)));
+    }
+
+    #[test]
+    fn surface_takes_the_composer_slot_and_keeps_the_draft() {
+        let mut fixture = surface_fixture(2);
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(
+            !frame.lines().any(|line| line.starts_with(" › ")),
+            "{frame}"
+        );
+        assert!(!frame.contains("hello"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none());
+        assert_eq!(textarea_text(&fixture.textarea), "hello");
+        assert!(draw_surface_fixture(&mut fixture, 80, 24).contains("› hello"));
+    }
+
+    #[test]
+    fn typing_filters_items_and_ctrl_u_clears_the_query() {
+        let mut fixture = surface_fixture(3);
+        for c in "02".chars() {
+            surface_key(&mut fixture, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(frame.contains("Session 02"));
+        assert!(!frame.contains("First thread"));
+        surface_key(&mut fixture, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .query
+                .is_empty()
+        );
+        assert!(draw_surface_fixture(&mut fixture, 80, 24).contains("First thread"));
+    }
+
+    #[test]
+    fn space_toggles_detail_only_when_the_query_is_empty() {
+        let mut fixture = surface_fixture(3);
+        draw_surface_fixture(&mut fixture, 80, 24);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('s'), KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert!(!surface.detail_open);
+        assert_eq!(surface.query, "s ");
+    }
+
+    #[test]
+    fn esc_closes_form_then_query_then_detail_then_surface() {
+        let mut fixture = surface_fixture(3);
+        draw_surface_fixture(&mut fixture, 80, 24);
+        let surface = fixture.state.command_surface.as_mut().unwrap();
+        surface.query = "First".into();
+        surface.query_cursor = surface.query.len();
+        surface.detail_open = true;
+        surface.form = Some(SurfaceForm {
+            title: "Rename".into(),
+            fields: vec![FormField {
+                label: "Name".into(),
+                kind: FormFieldKind::Text {
+                    value: "First".into(),
+                    placeholder: "Title".into(),
+                },
+            }],
+            focus: 0,
+        });
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert!(surface.form.is_none());
+        assert_eq!(surface.query, "First");
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert!(surface.query.is_empty() && surface.detail_open);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!fixture.state.command_surface.as_ref().unwrap().detail_open);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none());
+        assert_eq!(textarea_text(&fixture.textarea), "hello");
+    }
+
+    #[test]
+    fn surface_height_never_exceeds_sixty_percent_of_the_frame() {
+        let fixture = surface_fixture(40);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        assert!((6..=20).contains(&surface_height(34, &view, surface, 120)));
+    }
+
+    #[test]
+    fn surface_fits_a_twelve_row_terminal() {
+        let mut fixture = surface_fixture(40);
+        let frame = draw_surface_fixture(&mut fixture, 80, 12);
+        for visible in ["⌕ Search sessions", "First thread", "Enter to select"] {
+            assert!(frame.contains(visible), "{visible} missing from\n{frame}");
+        }
+    }
+
+    #[test]
+    fn surface_items_fit_cjk_titles_at_eighty_columns() {
+        let mut fixture = surface_fixture(2);
+        let SurfaceData::Fixture(items) = &mut fixture.state.command_surface.as_mut().unwrap().data
+        else {
+            unreachable!()
+        };
+        items[0].title = "修复登录页面在窄屏下的布局问题".repeat(4);
+        items[0].meta.push(crate::chrome::MetaField {
+            text: "分支".repeat(40),
+            priority: 1,
+        });
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        let rows: Vec<_> = frame.lines().collect();
+        let title = rows
+            .iter()
+            .position(|row| row.replace(' ', "").contains("修复登录"))
+            .unwrap();
+        assert!(rows[title].ends_with('…'));
+        assert_eq!(rows[title + 1].trim(), "Today");
+        assert!(!frame.contains("分支"));
+    }
+
+    #[test]
+    fn detail_sits_beside_the_list_from_one_hundred_columns() {
+        let mut fixture = surface_fixture(2);
+        let wide = draw_surface_fixture(&mut fixture, 100, 24);
+        assert!(
+            wide.contains("First thread") && wide.contains("Preview for 0"),
+            "{wide}"
+        );
+        let narrow = draw_surface_fixture(&mut fixture, 99, 24);
+        assert!(narrow.contains("First thread") && !narrow.contains("Preview for 0"));
+    }
+
+    #[test]
+    fn ctrl_o_inside_a_surface_does_nothing_and_does_not_expand_tool_output() {
+        let mut fixture = surface_fixture(2);
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::ToolCall {
+                id: "call".into(),
+                name: "bash".into(),
+                target: None,
+                status: "completed".into(),
+                output: Some("one\ntwo\nthree\nfour".into()),
+                diff: None,
+                kind: None,
+                expanded: false,
+            });
+        surface_key(&mut fixture, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!((surface.selected, surface.detail_open), (0, false));
+        assert!(matches!(
+            fixture.state.transcript.messages.last(),
+            Some(crate::transcript_state::ChatMessage::ToolCall {
+                expanded: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn approval_arriving_while_a_surface_is_open_takes_the_slot_and_keeps_the_draft() {
+        use crate::protocol::TuiUserInputQuestionnaire;
+        use orca_core::cancel::OperationIdAllocator;
+        use orca_runtime::runtime_permission::RuntimePermissionRequestKind;
+
+        let key =
+            |kind| TuiInteractionKey::new(OperationIdAllocator::new().allocate(), "request", kind);
+        for event in [
+            TuiEvent::ApprovalNeeded {
+                key: key(TuiInteractionKind::Approval),
+                tool: "bash".into(),
+                target: None,
+                preview: None,
+            },
+            TuiEvent::PermissionApprovalNeeded {
+                key: key(TuiInteractionKind::Permission),
+                tool: "web_fetch".into(),
+                target: None,
+                preview: None,
+                permission_kind: RuntimePermissionRequestKind::NetworkBlock,
+            },
+            TuiEvent::UserInputRequested {
+                key: key(TuiInteractionKind::UserInput),
+                questionnaire: TuiUserInputQuestionnaire::single("Choose one", vec!["Yes".into()]),
+            },
+            TuiEvent::SessionCompleted {
+                status: "success".into(),
+            },
+        ] {
+            let mut fixture = surface_fixture(2);
+            let expected = match &event {
+                TuiEvent::ApprovalNeeded { .. } => "Approve · bash",
+                TuiEvent::PermissionApprovalNeeded { .. } => "Network Permission Required",
+                TuiEvent::UserInputRequested { .. } => "Choose one",
+                _ => {
+                    fixture.state.approval_mode = ApprovalMode::Plan;
+                    fixture.state.enter_running();
+                    fixture.state.update(TuiEvent::MessageDelta(
+                        "<proposed_plan>\n# Plan\n1. Inspect\n</proposed_plan>".into(),
+                    ));
+                    "The plan is ready"
+                }
+            };
+            fixture.state.update(event);
+            assert!(fixture.state.command_surface.is_none(), "{expected}");
+            let frame = draw_surface_fixture(&mut fixture, 100, 24);
+            assert!(frame.contains(expected), "{expected} missing from\n{frame}");
+            assert_eq!(textarea_text(&fixture.textarea), "hello");
+        }
+    }
+
+    #[test]
+    fn paste_into_an_open_surface_fills_its_search_field() {
+        let mut fixture = surface_fixture(3);
+        route_surface_event(&mut fixture, Event::Paste("Session\r\n  02".into()));
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(surface.query, "Session 02");
+        assert_eq!(surface.query_cursor, "Session 02".len());
+        assert_eq!(textarea_text(&fixture.textarea), "hello");
+    }
+
+    #[test]
+    fn resizing_with_a_surface_open_keeps_the_selection() {
+        let mut fixture = surface_fixture(40);
+        draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Resize(80, 24));
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 39);
+        assert!(frame.contains("Session 39"));
+    }
+
+    #[test]
+    fn clicking_a_row_selects_it_and_clicking_it_again_runs_the_primary_action() {
+        let mut fixture = surface_fixture(4);
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        let row = frame
+            .lines()
+            .position(|line| line.contains("Session 01"))
+            .unwrap() as u16;
+        let geometry = fixture.state.surface_geometry.as_ref().unwrap();
+        assert_eq!(surface_hit_index(geometry, 5, row), Some(1));
+        assert_eq!(surface_hit_index(geometry, 5, row + 1), Some(1));
+        route_surface_event(&mut fixture, mouse_down(5, row));
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 1);
+        assert!(fixture.action_rx.try_recv().is_err());
+        route_surface_event(&mut fixture, mouse_down(5, row));
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::Submit(text)) if text == "1")
+        );
+    }
+
+    #[test]
+    fn wheel_over_a_surface_scrolls_its_list_not_the_transcript() {
+        let mut fixture = surface_fixture(40);
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        let row = frame
+            .lines()
+            .position(|line| line.contains("First thread"))
+            .unwrap() as u16;
+        fixture.state.viewport.total_lines = 100;
+        fixture.state.viewport.visible_height = 12;
+        fixture.state.viewport.scroll_offset = 20;
+        route_surface_event(
+            &mut fixture,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 5,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert!(fixture.state.command_surface.as_ref().unwrap().scroll > 0);
+        assert_eq!(fixture.state.viewport.scroll_offset, 20);
+        fixture
+            .route(BatchedInputEvent::ScrollLines(3), Instant::now(), || Ok(()))
+            .unwrap();
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().scroll, 2);
+        assert_eq!(fixture.state.viewport.scroll_offset, 20);
+    }
+
+    #[test]
+    fn surface_shortcuts_avoid_reserved_keys_and_each_other() {
+        for kind in SurfaceKind::ALL {
+            let mut seen = std::collections::HashSet::new();
+            for &(key, _) in crate::surfaces::shortcuts(kind) {
+                let key = key.to_ascii_lowercase();
+                assert!(!"cpnuo".contains(key), "{kind:?} uses {key}");
+                assert!(seen.insert(key), "{kind:?} repeats {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_request_renders_centered_and_enter_dispatches_its_action() {
+        let mut fixture = surface_fixture(2);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Restore files?".into(),
+            body: vec!["Use the selected checkpoint.".into()],
+            confirm_label: "Restore".into(),
+            action: UserAction::Submit("confirmed".into()),
+        });
+        let frame = draw_surface_fixture(&mut fixture, 100, 24);
+        let (row, line) = frame
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Restore files?"))
+            .unwrap();
+        assert!((6..12).contains(&row));
+        assert!(line.starts_with(' '));
+        assert!(frame.contains("Enter to confirm · Esc to cancel"));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.state.confirm.is_none());
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::Submit(text)) if text == "confirmed")
+        );
+    }
+
+    #[test]
+    fn help_keeps_its_advertised_close_shortcut() {
+        let mut fixture = Fixture::new();
+        fixture.state.show_shortcuts = true;
+        surface_key(&mut fixture, KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(!fixture.state.show_shortcuts);
+    }
+
+    #[test]
+    fn golden_command_surface() {
+        let mut fixture = surface_fixture(5);
+        let mut state = crate::test_support::golden_state();
+        state.command_surface = fixture.state.command_surface.take();
+        state.push_message(crate::transcript_state::ChatMessage::User(
+            "Find a saved session".into(),
+        ));
+        fixture.state = state;
+        for width in [80, 120, 160] {
+            for height in [24, 34] {
+                let frame = draw_surface_fixture(&mut fixture, width, height);
+                crate::test_support::assert_golden(
+                    &format!("command-surface-{width}x{height}"),
+                    &frame,
+                );
+            }
+        }
     }
 }
