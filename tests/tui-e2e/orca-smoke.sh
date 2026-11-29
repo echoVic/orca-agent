@@ -4,7 +4,7 @@
 # Usage: ./orca-smoke.sh [workspace-dir]
 #   With no argument a fresh temp workspace is used, so the first-run
 #   Welcome/trust screen always appears (Orca records onboarding per folder).
-#   Set SNAPSHOT=1 to also write/compare a golden snapshot of the help overlay.
+#   Set SNAPSHOT=1 to also write/compare a local snapshot of the Help surface.
 #
 # Requires: orca and tui-test on PATH. Exits non-zero if any check fails.
 set -uo pipefail
@@ -81,40 +81,50 @@ check "composer visible"              tt expect text "Message Orca"
 check "composer cursor visible"       tt expect cursor --visible
 tt screenshot -o "$SHOT/02-chat.png" >/dev/null 2>&1
 
-# 3. help overlay (?)
+# 3. Help surface (?)
 tt type '?' >/dev/null 2>&1
-check "help overlay opens"            tt expect text "cancel and quit"
-check "help lists editor keys"        tt expect text "ctrl+w/d/k/u"
+check "help surface opens"            tt expect text "Help keys commands" --whitespace normalize
+tt type 'delete word' >/dev/null 2>&1
+check "help lists editor keys"        tt expect text "ctrl+w/d/k/u" --after-text "Editor"
 tt screenshot -o "$SHOT/03-help.png" >/dev/null 2>&1
-[ "${SNAPSHOT:-0}" = "1" ] && check "help overlay snapshot" tt expect snapshot help-overlay
+[ "${SNAPSHOT:-0}" = "1" ] && check "help surface snapshot" tt expect snapshot help-overlay
+tt key press Ctrl+u >/dev/null 2>&1
 tt key press Escape >/dev/null 2>&1
+check "help Esc returns to composer" tt expect text "Message Orca"
 
 # 4. command palette (/)
 tt type '/' >/dev/null 2>&1
 check "palette lists /new"            tt expect text "/new"
-check "palette lists /status"         tt expect text "/status"
+tt type 'sta' >/dev/null 2>&1
+check "palette finds /status from /sta" tt expect text "/status" --after-text "Commands"
 tt screenshot -o "$SHOT/04-palette.png" >/dev/null 2>&1
 tt key press Escape >/dev/null 2>&1
 tt key press Ctrl+u >/dev/null 2>&1
 
-# 5. /status card: the security rows are the point, so it opens expanded
+# 5. /status opens the Status tab. Search to bring the Safety rows into view.
 tt type '/status' >/dev/null 2>&1
 tt key press Enter >/dev/null 2>&1
-check "status card renders"           tt expect text "Session status"
-check "status details are expanded"   tt expect text "mode: full-auto"
-check "status names folder trust"     tt expect text "folder trust:"
-check "status names capability profile" tt expect text "capability profile:"
-check "status shows cwd"              tt expect text "$WSREAL"
-# Ctrl+O still collapses the long card and brings it back.
-tt key press Ctrl+o >/dev/null 2>&1
-check "ctrl+o collapses status"       tt expect text "ctrl+o to expand"
-tt key press Ctrl+o >/dev/null 2>&1
-check "ctrl+o re-expands status"      tt expect text "mode: full-auto"
+check "status surface renders"        tt expect text "Usage & status"
 tt screenshot -o "$SHOT/05-status.png" >/dev/null 2>&1
+tt type 'Mode' >/dev/null 2>&1
+check "status shows approval mode"    tt expect text 'Mode\s+full-auto' --regex --after-text "Safety"
+tt key press Ctrl+u >/dev/null 2>&1
+tt type 'Folder trust' >/dev/null 2>&1
+check "status names folder trust"     tt expect text 'Folder trust\s+untrusted' --regex --after-text "Safety"
+tt key press Ctrl+u >/dev/null 2>&1
+tt type 'Capability profile' >/dev/null 2>&1
+check "status names capability profile" tt expect text 'Capability profile\s+trusted-host' --regex --after-text "Safety"
+tt key press Ctrl+u >/dev/null 2>&1
+tt type 'Working directory' >/dev/null 2>&1
+check "status shows cwd"              tt expect text "Working directory $WSREAL" --whitespace normalize
+tt key press Ctrl+u >/dev/null 2>&1
+tt key press Escape >/dev/null 2>&1
+check "Esc closes status"             tt expect text "Usage & status" --not
+check "composer returns after status" tt expect text "Message Orca"
 
 # 6. resize down and back
 tt resize 60 20 >/dev/null 2>&1
-check "narrow layout renders"         tt expect text "deepseek-flash"
+check "narrow layout renders"         tt expect text "Message Orca"
 tt resize 100 30 >/dev/null 2>&1
 check "restored layout renders"       tt expect text "Message Orca"
 
