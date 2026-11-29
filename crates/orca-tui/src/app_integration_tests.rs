@@ -8572,203 +8572,176 @@ fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
 }
 
 #[test]
-fn rewind_checkpoints_open_the_picker_and_an_empty_list_is_an_error() {
-    let (mut state, _rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![
-        rewind_checkpoint_view(0, true),
-        rewind_checkpoint_view(1, false),
-    ]));
-    let rewind = state.rewind.as_ref().expect("rewind picker");
-    assert_eq!(rewind.checkpoints.len(), 2);
-    assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::PickCheckpoint {
-            selected: 0,
-            scroll: 0
-        }
-    ));
-
-    state.rewind = None;
+fn empty_rewind_shows_a_sentence_not_a_runtime_error() {
+    let (mut state, _) = test_state();
     state.update(TuiEvent::RewindCheckpoints(Vec::new()));
-    assert!(state.rewind.is_none());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "no rewindable checkpoints in this session"
-        ),
-        "{:?}",
-        state.transcript.messages
+        frame.contains("No checkpoints yet. They appear after Orca edits files."),
+        "{frame}"
     );
+    assert!(!frame.contains("Runtime error"));
+    assert!(!frame.contains("runtime.failed"));
+    assert!(state.transcript.messages.is_empty());
 }
 
 #[test]
-fn rewind_picker_walks_checkpoints_modes_and_unavailable_reasons() {
-    let (mut state, action_rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![
-        rewind_checkpoint_view(0, true),
-        rewind_checkpoint_view(1, false),
-        rewind_checkpoint_view(2, true),
-    ]));
-    // Down moves the selection; Enter opens the mode menu of the selected
-    // checkpoint.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickCheckpoint { selected: 1, .. }
-    ));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode {
-            checkpoint: 1,
-            selected: 0,
-            show_preview: false
-        }
-    ));
-    // Tab previews the highlighted mode through a dry-run; an unavailable
-    // mode says why instead of asking the runtime.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode {
-            show_preview: false,
-            ..
-        }
-    ));
-    assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text.contains("no file snapshot")
-        ),
-        "{:?}",
-        state.transcript.messages
-    );
-    // The second checkpoint has no snapshot: file modes say why they cannot
-    // be used, and stay on the menu.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode { .. }
-    ));
-    assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text))
-                if text.contains("no file snapshot") && text.contains("#2")
-        ),
-        "{:?}",
-        state.transcript.messages
-    );
-    // The summarize modes are available even without a file snapshot: they
-    // ask the runtime for a dry-run like the file modes do.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('4'));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode { .. }
-    ));
-    assert!(state.rewind.as_ref().unwrap().pending);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::SummarizeFrom,
-                dry_run: true,
-                ..
-            })
-        ),
-        "the summarize dry-run must be asked of the runtime"
-    );
-    // Esc backs out step by step; Esc on the list closes it.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickCheckpoint { .. }
-    ));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
-    assert!(state.rewind.is_none());
+fn disabled_rewind_shows_the_settings_sentence() {
+    with_orca_home(|home| {
+        std::fs::write(home.join("config.toml"), "[rewind]\nenabled = false\n").unwrap();
+        let harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::ListRewindCheckpoints);
+        let event = harness.recv_until_timeout(Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                TuiEvent::RewindDisabled | TuiEvent::RewindCheckpoints(_) | TuiEvent::Error(_)
+            )
+        });
+        let (mut state, _) = test_state();
+        state.update(event);
+        let frame = crate::test_support::frame_string(&mut state, 120, 34);
+        assert!(
+            frame.contains("Rewind is off in this session's settings."),
+            "{frame}"
+        );
+        assert!(!frame.contains("Runtime error"));
+        assert!(!frame.contains("runtime.failed"));
+        assert!(state.transcript.messages.is_empty());
+    });
+}
+
+fn rewind_surface_preview() -> orca_core::rewind::RewindOutcome {
+    let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Code, 0, true);
+    outcome.report.previews = vec![orca_core::rewind::RewindFilePreview {
+        path: "src/main.rs".into(),
+        diff: "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old();\n+new();\n".into(),
+        truncated: false,
+        binary: false,
+        insertions: 1,
+        deletions: 1,
+    }];
+    outcome
 }
 
 #[test]
-fn rewind_mode_dry_run_opens_the_confirm_page_and_y_applies() {
-    let (mut state, action_rx) = test_state();
+fn rewind_lists_checkpoints_with_a_diff_preview() {
+    let (mut state, _) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        1, true,
+        0, true,
     )]));
+    state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for text in [
+        "Search checkpoints",
+        "prompt 0",
+        "files changed",
+        "old();",
+        "new();",
+    ] {
+        assert!(frame.contains(text), "missing {text} in {frame}");
+    }
+}
+
+#[test]
+fn restoring_code_still_asks_in_the_centered_dialog() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    assert!(state.command_surface.is_some());
+    while actions.try_recv().is_ok() {}
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    // Both is the default mode: Enter starts its dry-run.
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(
-        state.transcript.messages.is_empty(),
-        "{:?}",
-        state.transcript.messages
-    );
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::Both,
-                dry_run: true,
-                ..
-            })
-        ),
-        "the dry-run must be asked of the runtime"
-    );
-    let rewind = state.rewind.as_ref().unwrap();
     assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::PickMode { .. }
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
     ));
-    assert!(rewind.pending);
     state.update(TuiEvent::RewindPreviewed(rewind_outcome(
         orca_core::rewind::RewindMode::Both,
-        1,
+        0,
         true,
     )));
-    let rewind = state.rewind.as_ref().unwrap();
-    assert!(!rewind.pending);
-    let crate::types::RewindPhase::Confirm { mode, report, .. } = &rewind.phase else {
-        panic!("confirm page: {:?}", rewind.phase);
-    };
-    assert_eq!(*mode, orca_core::rewind::RewindMode::Both);
-    assert!(report.dry_run);
-    // `y` applies the mode the dry-run showed.
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.starts_with(' ') && line.contains("Rewind · confirm")),
+        "{frame}"
+    );
+    assert!(actions.try_recv().is_err());
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('y'));
-    assert!(state.rewind.as_ref().unwrap().pending);
     assert!(matches!(
-        action_rx.try_recv(),
+        actions.try_recv(),
         Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
     ));
 }
 
 #[test]
-fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
-    let (mut state, _rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        0, true,
-    )]));
-    let mut rewind = state.rewind.take().unwrap();
-    rewind.phase = crate::types::RewindPhase::Confirm {
-        checkpoint: 0,
-        mode: orca_core::rewind::RewindMode::Both,
-        report: rewind_outcome(orca_core::rewind::RewindMode::Both, 0, true).report,
-        selected: 0,
-        show_preview: false,
-        preview_scroll: 0,
-    };
-    rewind.pending = true;
-    state.rewind = Some(rewind);
+fn golden_rewind_surface() {
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let (mut state, _) = test_state();
+            state.update(TuiEvent::RewindCheckpoints(vec![
+                rewind_checkpoint_view(0, true),
+                rewind_checkpoint_view(1, false),
+            ]));
+            state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+            crate::test_support::assert_golden(
+                &format!("surface-rewind-{width}x{height}"),
+                &crate::test_support::frame_string(&mut state, width, height),
+            );
+        }
+    }
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(Vec::new()));
+    crate::test_support::assert_golden(
+        "surface-rewind-empty-120x34",
+        &crate::test_support::frame_string(&mut state, 120, 34),
+    );
+}
 
-    state.update(TuiEvent::RewindFailed("disk full".to_string()));
-    assert!(state.rewind.is_some());
+#[test]
+fn rewind_picker_walks_checkpoints_modes_and_unavailable_reasons() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![
+        rewind_checkpoint_view(0, true),
+        rewind_checkpoint_view(1, false),
+    ]));
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    let surface = state.command_surface.as_ref().unwrap();
+    assert_eq!(surface.selected, 1);
+    assert!(surface.form.is_some());
+    assert!(
+        surface
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.contains("no file snapshot"))
+    );
+    assert!(state.transcript.messages.is_empty());
+    assert!(actions.try_recv().is_err());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
+    assert!(state.command_surface.as_ref().unwrap().form.is_none());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
+    assert!(state.command_surface.is_none());
+}
+
+#[test]
+fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
+    let (mut state, _) = test_state();
+    state.rewind = Some(crate::types::RewindState::new(vec![
+        rewind_checkpoint_view(0, true),
+    ]));
+    state.rewind.as_mut().unwrap().pending = true;
+    state.update(TuiEvent::RewindFailed("disk full".into()));
     assert!(!state.rewind.as_ref().unwrap().pending);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "disk full"
-        ),
-        "{:?}",
-        state.transcript.messages
+        matches!(state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "disk full")
     );
 }
 
@@ -8897,8 +8870,7 @@ fn a_code_only_rewind_leaves_the_conversation_view_alone() {
 fn hosted_tui_routes_rewind_requests_through_the_runtime() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        // Listing a fresh recorded conversation starts its thread and comes
-        // back empty rather than failing.
+        // Listing a fresh recorded conversation comes back empty.
         harness.send(UserAction::ListRewindCheckpoints);
         let listed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
             matches!(event, TuiEvent::RewindCheckpoints(_) | TuiEvent::Error(_))
@@ -8917,11 +8889,11 @@ fn hosted_tui_routes_rewind_requests_through_the_runtime() {
         let failed = harness.recv_until(|event| {
             matches!(
                 event,
-                TuiEvent::RewindFailed(_) | TuiEvent::RewindPreviewed(_)
+                TuiEvent::RewindPreviewFailed { .. } | TuiEvent::RewindPreviewed(_)
             )
         });
         assert!(
-            matches!(&failed, TuiEvent::RewindFailed(message) if !message.is_empty()),
+            matches!(&failed, TuiEvent::RewindPreviewFailed { message, .. } if !message.is_empty()),
             "{failed:?}"
         );
         harness.shutdown();
@@ -9007,7 +8979,7 @@ fn hosted_tui_summarize_rewind_calls_the_runtime_summarizer() {
         let previewed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
             matches!(
                 event,
-                TuiEvent::RewindPreviewed(_) | TuiEvent::RewindFailed(_)
+                TuiEvent::RewindPreviewed(_) | TuiEvent::RewindPreviewFailed { .. }
             )
         });
         let preview = match previewed {
@@ -9122,64 +9094,30 @@ fn hosted_tui_summarize_rewind_calls_the_runtime_summarizer() {
 }
 
 #[test]
-fn a_summarize_mode_dry_runs_and_applies_without_cutting_the_view() {
+fn a_rewind_summarize_mode_applies_without_cutting_the_view() {
     let (mut state, action_rx) = test_state();
     state.push_message(ChatMessage::User("first".to_string()));
     state.push_message(ChatMessage::Assistant("answer one".to_string()));
     state.push_message(ChatMessage::User("second".to_string()));
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        1, true,
+        1, false,
     )]));
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    // 4 picks Summarize from here; Enter starts its dry-run instead of
-    // refusing the mode.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('4'));
+    for _ in 0..3 {
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    }
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::SummarizeFrom,
-                dry_run: true,
-                ..
-            })
-        ),
-        "the summarize dry-run must be asked of the runtime"
-    );
-    assert!(state.rewind.as_ref().unwrap().pending);
-
-    state.update(TuiEvent::RewindPreviewed(rewind_outcome(
-        orca_core::rewind::RewindMode::SummarizeFrom,
-        1,
-        true,
-    )));
-    let rewind = state.rewind.as_ref().expect("confirm page");
-    assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::Confirm {
-            mode: orca_core::rewind::RewindMode::SummarizeFrom,
-            ..
-        }
-    ));
-    // Tab shows the (empty here) diff preview area without leaving the page.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::Confirm {
-            show_preview: true,
-            ..
-        }
-    ));
-    // Applying shows the compacting status until the runtime answers.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('y'));
     assert_eq!(state.status, AppStatus::Compacting);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
-        ),
-        "the summarize apply must be asked of the runtime"
-    );
+    assert!(state.command_surface.is_none());
+    assert!(state.rewind.is_none());
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::SummarizeFrom,
+            dry_run: false,
+            ..
+        })
+    ));
 
     let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::SummarizeFrom, 0, false);
     outcome.prompt = Some("second".to_string());
@@ -9205,35 +9143,13 @@ fn a_summarize_mode_dry_runs_and_applies_without_cutting_the_view() {
 }
 
 #[test]
-fn a_failed_summarize_returns_to_idle_and_keeps_the_dialog() {
-    let (mut state, _rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        0, true,
-    )]));
-    let mut rewind = state.rewind.take().unwrap();
-    rewind.phase = crate::types::RewindPhase::Confirm {
-        checkpoint: 0,
-        mode: orca_core::rewind::RewindMode::SummarizeUpTo,
-        report: rewind_outcome(orca_core::rewind::RewindMode::SummarizeUpTo, 0, true).report,
-        selected: 0,
-        show_preview: false,
-        preview_scroll: 0,
-    };
-    rewind.pending = true;
-    state.rewind = Some(rewind);
+fn a_failed_rewind_summarize_returns_to_idle() {
+    let (mut state, _) = test_state();
     state.set_status(AppStatus::Compacting);
-
     state.update(TuiEvent::RewindFailed("summarizer unavailable".to_string()));
     assert_eq!(state.status, AppStatus::Idle);
-    assert!(state.rewind.is_some());
-    assert!(!state.rewind.as_ref().unwrap().pending);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "summarizer unavailable"
-        ),
-        "{:?}",
-        state.transcript.messages
+        matches!(state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "summarizer unavailable")
     );
 }
 
@@ -9243,6 +9159,7 @@ fn a_confirm_preview_renders_the_dry_run_diffs() {
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
         1, true,
     )]));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 1, true);
     outcome.report.previews = vec![orca_core::rewind::RewindFilePreview {
@@ -9271,101 +9188,30 @@ fn a_confirm_preview_renders_the_dry_run_diffs() {
 }
 
 #[test]
-fn tab_in_the_mode_menu_previews_the_modes_dry_run_diffs() {
-    let (mut state, action_rx) = test_state();
+fn escaping_a_pending_rewind_confirmation_abandons_it() {
+    let (mut state, actions) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
         1, true,
     )]));
+    let _ = actions.try_recv();
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::Both,
-                dry_run: true,
-                ..
-            })
-        ),
-        "Tab must ask the runtime for the highlighted mode's dry-run"
-    );
-    assert!(state.rewind.as_ref().unwrap().pending);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode {
-            show_preview: true,
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::Both,
+            dry_run: true,
             ..
-        }
+        })
     ));
-
-    let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 1, true);
-    outcome.report.previews = vec![orca_core::rewind::RewindFilePreview {
-        path: "src/lib.rs".to_string(),
-        diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old();\n+new();\n".to_string(),
-        truncated: false,
-        binary: false,
-        insertions: 1,
-        deletions: 1,
-    }];
-    state.update(TuiEvent::RewindPreviewed(outcome));
-    let rewind = state.rewind.as_ref().expect("confirm page after preview");
-    assert!(
-        matches!(
-            rewind.phase,
-            crate::types::RewindPhase::Confirm {
-                show_preview: true,
-                ..
-            }
-        ),
-        "the preview arrives with the diffs expanded"
-    );
-    let frame = crate::test_support::frame_string(&mut state, 120, 40);
-    assert!(frame.contains("old();"), "{frame}");
-    assert!(frame.contains("new();"), "{frame}");
-}
-
-#[test]
-fn escaping_a_pending_mode_preview_abandons_it() {
-    let (mut state, action_rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        1, true,
-    )]));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(matches!(
-        action_rx.try_recv(),
-        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
-    ));
-    assert!(state.rewind.as_ref().unwrap().pending);
-
-    // Esc leaves the menu and stops waiting on the dry-run.
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
-    let rewind = state.rewind.as_ref().unwrap();
-    assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::PickCheckpoint { .. }
-    ));
-    assert!(!rewind.pending, "the abandoned preview stops the wait");
-
-    // Its late reply changes nothing.
     state.update(TuiEvent::RewindPreviewed(rewind_outcome(
         orca_core::rewind::RewindMode::Both,
         1,
         true,
     )));
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickCheckpoint { .. }
-    ));
-
-    // The menu is usable again.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(state.rewind.as_ref().unwrap().pending);
-    assert!(matches!(
-        action_rx.try_recv(),
-        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
-    ));
+    assert!(state.rewind.is_none());
+    assert!(state.command_surface.as_ref().unwrap().form.is_none());
 }
 
 #[test]

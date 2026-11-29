@@ -697,6 +697,12 @@ pub enum TuiEvent {
     /// The rewindable checkpoints of the conversation in view, listed when
     /// `/rewind` opens: the rewind dialog shows them, or says there are none.
     RewindCheckpoints(Vec<RewindCheckpointView>),
+    RewindDisabled,
+    RewindPreviewFailed {
+        target: String,
+        mode: RewindMode,
+        message: String,
+    },
     /// The dry-run of a rewind: what applying its mode to its target would
     /// do, for the dialog's confirm page.
     RewindPreviewed(RewindOutcome),

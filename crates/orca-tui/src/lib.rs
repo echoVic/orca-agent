@@ -406,11 +406,12 @@ pub(crate) mod test_support {
         code: crossterm::event::KeyCode,
     ) {
         let action_tx = state.event_tx.clone();
-        crate::rewind_actions::handle_rewind_key(
-            &crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
-            state,
-            &action_tx,
-        );
+        let key = crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        if state.rewind.is_some() {
+            crate::rewind_actions::handle_rewind_key(&key, state, &action_tx);
+        } else {
+            crate::command_surface_actions::handle_command_surface_key(state, key, &action_tx);
+        }
     }
 
     pub(crate) fn test_run_config() -> RunConfig {

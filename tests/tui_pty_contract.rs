@@ -3427,16 +3427,16 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
         }
     }
 
-    // `/rewind` lists the conversation's checkpoints in their own dialog.
+    // `/rewind` lists the conversation's checkpoints in the rewind surface.
     process.write(b"/rewind\r").expect("open the rewind picker");
     receive_until(
         &process,
         &mut output,
-        "Enter choose",
+        "Enter to choose a restore action",
         Duration::from_secs(5),
         "TUI did not open the /rewind picker",
     );
-    assert_screen_shows(&process, &mut output, "Rewind", "rewind dialog title");
+    assert_screen_shows(&process, &mut output, "Rewind", "rewind surface title");
 
     // Esc closes it without rewinding: the composer takes the next prompt.
     // A lone ESC byte is only delivered as `Esc` if nothing follows it
@@ -3444,7 +3444,7 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     // typing into the composer again.
     process.write(&[0x1b]).expect("close the rewind picker");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while screen_contains(&output, "Enter choose") {
+    while screen_contains(&output, "Enter to choose a restore action") {
         assert!(
             Instant::now() < deadline,
             "Esc did not close the /rewind picker; reconstructed screen=\n{}",

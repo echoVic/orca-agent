@@ -1,0 +1,24 @@
+
+  Orca  v0.0.0-test
+
+  model   deepseek-flash · max · auto-edit
+  cwd     /tmp
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Rewind
+⌕ Search checkpoints
+› prompt 0                                                                              Diff preview
+  2 files changed                                                                       src/main.rs
+                                                                                        --- a/src/main.rs
+  prompt 1                                                                              +++ b/src/main.rs
+  2 files changed                                                                       @@ -1 +1 @@
+                                                                                        -old();
+                                                                                        +new();
+Enter to choose a restore action · Esc to close
+ auto-edit                                                               /tmp                                                               deepseek-flash · max

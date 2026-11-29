@@ -232,28 +232,28 @@ pub(crate) fn mcp_config_name<'a>(configs: &'a [McpServerConfig], server: &'a st
     mcp_server_config_in(configs, server).map_or(server, |config| config.name.as_str())
 }
 
-/// The `/rewind` dialog: the checkpoints of the conversation in view, and
-/// the step of the picker it is on. The renderer draws it while it is set
-/// (see `rewind_panel`); its keys are handled in `rewind_actions`.
+/// Centered confirmation for a file restore.
 #[derive(Debug, Clone)]
 pub(crate) struct RewindState {
     pub(crate) phase: RewindPhase,
     pub(crate) checkpoints: Vec<RewindCheckpointView>,
-    /// A runtime read the dialog waits on: the list, a dry-run on the way to
-    /// the confirm page, or the apply from it. Keys that would start another
-    /// call are ignored while it is set; Esc still closes the dialog.
+    /// Whether the runtime is applying the restore.
     pub(crate) pending: bool,
-    /// Why the last choice could not be made (an unavailable mode), shown in
-    /// the dialog until the selection changes.
+    /// The last error while applying the restore.
     pub(crate) error: Option<String>,
 }
 
+#[cfg(test)]
 impl RewindState {
     pub(crate) fn new(checkpoints: Vec<RewindCheckpointView>) -> Self {
         Self {
-            phase: RewindPhase::PickCheckpoint {
+            phase: RewindPhase::Confirm {
+                checkpoint: 0,
+                mode: RewindMode::Both,
+                report: RewindReport::default(),
                 selected: 0,
-                scroll: 0,
+                show_preview: false,
+                preview_scroll: 0,
             },
             checkpoints,
             pending: false,
@@ -262,21 +262,8 @@ impl RewindState {
     }
 }
 
-/// The step of the `/rewind` picker: the checkpoint list, the mode menu of a
-/// checkpoint, or the confirm page of a rewind's dry-run.
 #[derive(Debug, Clone)]
 pub(crate) enum RewindPhase {
-    /// Choosing the checkpoint: `selected` indexes `RewindState::checkpoints`,
-    /// `scroll` is the first row the windowed list shows.
-    PickCheckpoint { selected: usize, scroll: usize },
-    /// Choosing the mode of checkpoint `checkpoint`: `selected` indexes the
-    /// action menu in [`crate::rewind_actions`], whose last entry cancels;
-    /// `show_preview` toggles the file preview.
-    PickMode {
-        checkpoint: usize,
-        selected: usize,
-        show_preview: bool,
-    },
     /// Confirming `mode` on `checkpoint` with the report its dry-run
     /// returned: `selected` is 0 to apply and 1 to cancel. `show_preview`
     /// toggles the per-file unified diffs, `preview_scroll` the first line

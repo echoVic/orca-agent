@@ -406,9 +406,7 @@ fn dispatch_slash_command(
                     "stop the current turn before rewinding".to_string(),
                 ));
             } else {
-                // The checkpoint list comes from the runtime as
-                // `TuiEvent::RewindCheckpoints`; an empty one is reported
-                // there, with the rest of the dialog's state.
+                // The runtime supplies the checkpoints for the surface.
                 let _ = action_tx.send(UserAction::ListRewindCheckpoints);
             }
         }

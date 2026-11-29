@@ -87,6 +87,7 @@ pub(crate) fn handle_command_surface_key(
     }
     reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
     state.command_surface = Some(surface);
+    surfaces::rewind::request_preview(state);
     state.surface_geometry = None;
     None
 }
@@ -271,6 +272,7 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
             navigate(state, &mut surface, width, 0);
         }
         state.command_surface = Some(surface);
+        surfaces::rewind::request_preview(state);
     }
 }
 
@@ -291,6 +293,7 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
             state.surface_geometry = None;
         }
         state.command_surface = Some(surface);
+        surfaces::rewind::request_preview(state);
     }
 }
 
@@ -333,6 +336,7 @@ pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16)
             surface.detail_scroll = 0;
         }
         surface.selected = index;
+        surfaces::rewind::request_preview(state);
         return accept;
     }
     false

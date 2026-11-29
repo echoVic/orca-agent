@@ -1,19 +1,12 @@
-//! The `/rewind` dialog: the conversation's checkpoints, the action menu of
-//! a checkpoint, and the confirm page of that action's dry-run. The renderer
-//! draws it over the conversation while `AppState::rewind` is set; its keys
-//! are handled in `rewind_actions`.
+//! Centered confirmation for restoring files with `/rewind`.
 
 use ratatui::Frame;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
-use unicode_width::UnicodeWidthStr;
 
 use crate::display_text::truncate_to_display_width;
-use crate::rewind_actions::{
-    REWIND_MODE_CHOICES, REWIND_PREVIEW_FILES, REWIND_VISIBLE_CHECKPOINTS, rewind_list_window,
-    rewind_mode_at, rewind_mode_description, rewind_mode_label, rewind_mode_unavailable_reason,
-};
+use crate::rewind_actions::{REWIND_PREVIEW_FILES, rewind_mode_label};
 use crate::theme::Theme;
 use crate::types::{AppState, RewindPhase, RewindState};
 use orca_core::rewind::{RewindCheckpointView, RewindMode, RewindReport};
@@ -35,317 +28,35 @@ pub(crate) fn render_rewind_dialog(frame: &mut Frame, state: &AppState, theme: &
         .saturating_sub(4)
         .saturating_sub(2)
         .max(1);
-    let (title, lines) = match &rewind.phase {
-        RewindPhase::PickCheckpoint { selected, scroll } => (
-            "Rewind",
-            checkpoint_lines(rewind, *selected, *scroll, theme, inner_width, body_rows),
-        ),
-        RewindPhase::PickMode {
-            checkpoint,
-            selected,
-            show_preview,
-        } => (
-            "Rewind · choose an action",
-            mode_lines(
-                rewind,
-                *checkpoint,
-                *selected,
-                *show_preview,
-                theme,
-                inner_width,
-                body_rows,
-            ),
-        ),
-        RewindPhase::Confirm {
-            checkpoint,
-            mode,
-            report,
-            selected,
-            show_preview,
-            preview_scroll,
-        } => (
-            "Rewind · confirm",
-            confirm_lines(
-                rewind,
-                *checkpoint,
-                *mode,
-                report,
-                *selected,
-                *show_preview,
-                *preview_scroll,
-                theme,
-                inner_width,
-                body_rows,
-            ),
-        ),
-    };
+    let RewindPhase::Confirm {
+        checkpoint,
+        mode,
+        report,
+        selected,
+        show_preview,
+        preview_scroll,
+    } = &rewind.phase;
+    let lines = confirm_lines(
+        rewind,
+        *checkpoint,
+        *mode,
+        report,
+        *selected,
+        *show_preview,
+        *preview_scroll,
+        theme,
+        inner_width,
+        body_rows,
+    );
     let popup = crate::chrome::dialog_rect(area, width, lines.len() as u16, area.height);
     frame.render_widget(Clear, popup);
-    let block = crate::chrome::panel_block(theme, title, theme.border);
+    let block = crate::chrome::panel_block(theme, "Rewind · confirm", theme.border);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn dialog_width(area: ratatui::layout::Rect) -> u16 {
     let preferred = u16::try_from(u32::from(area.width) * 7 / 10).unwrap_or(u16::MAX);
     preferred.max(50).min(area.width.saturating_sub(4)).max(8)
-}
-
-/// One checkpoint per two rows: `#3  2h ago  fix the parser`, then what its
-/// file snapshot holds.
-fn checkpoint_lines(
-    rewind: &RewindState,
-    selected: usize,
-    scroll: usize,
-    theme: &Theme,
-    width: usize,
-    rows: usize,
-) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let len = rewind.checkpoints.len();
-    if len == 0 {
-        lines.push(Line::from(Span::styled(
-            "No rewindable checkpoints.",
-            theme.muted_style(),
-        )));
-    } else {
-        let capacity = (rows / 2).max(1).min(REWIND_VISIBLE_CHECKPOINTS);
-        let start = rewind_list_window(selected, scroll, len, capacity);
-        let label_width = rewind
-            .checkpoints
-            .iter()
-            .map(|view| UnicodeWidthStr::width(preview_text(view).as_str()))
-            .max()
-            .unwrap_or(0)
-            .min(width.saturating_sub(14))
-            .max(8);
-        for (index, view) in rewind
-            .checkpoints
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(capacity)
-        {
-            let key = format!("#{}", RewindState::display_ordinal(view.ordinal));
-            lines.push(crate::chrome::option_line(
-                theme,
-                index == selected,
-                &key,
-                &preview_text(view),
-                label_width,
-                &relative_time(view),
-                width,
-            ));
-            lines.push(checkpoint_files_line(view, theme, width));
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(crate::chrome::hint_line(
-        theme,
-        width,
-        &[
-            ("↑↓", "move"),
-            ("PgUp/PgDn", "page"),
-            ("Enter", "choose"),
-            ("Esc", "close"),
-        ],
-    ));
-    lines
-}
-
-/// The second row of a checkpoint: `3 files changed +41 −7`,
-/// `No code changes`, or why its files cannot be restored.
-fn checkpoint_files_line(
-    view: &RewindCheckpointView,
-    theme: &Theme,
-    width: usize,
-) -> Line<'static> {
-    let (text, warning) = checkpoint_files_summary(view);
-    let indent = "   ";
-    let text = truncate_to_display_width(&text, width.saturating_sub(indent.len()));
-    let style = if warning {
-        Style::default().fg(theme.warning)
-    } else {
-        theme.dim_style()
-    };
-    Line::from(vec![
-        Span::styled(indent.to_string(), theme.dim_style()),
-        Span::styled(text, style),
-    ])
-}
-
-fn checkpoint_files_summary(view: &RewindCheckpointView) -> (String, bool) {
-    if !view.has_snapshot {
-        if view.snapshot_evicted {
-            return ("⚠ snapshot evicted (conversation only)".to_string(), true);
-        }
-        return ("⚠ no file snapshot (conversation only)".to_string(), true);
-    }
-    if view.files_changed == 0 {
-        return ("No code changes".to_string(), false);
-    }
-    (
-        format!(
-            "{} files changed +{} −{}",
-            view.files_changed, view.insertions, view.deletions
-        ),
-        false,
-    )
-}
-
-/// The action menu of one checkpoint, with an optional preview of the files
-/// a dry-run would report.
-fn mode_lines(
-    rewind: &RewindState,
-    checkpoint: usize,
-    selected: usize,
-    show_preview: bool,
-    theme: &Theme,
-    width: usize,
-    rows: usize,
-) -> Vec<Line<'static>> {
-    let view = rewind.checkpoints.get(checkpoint);
-    let mut lines = Vec::new();
-    lines.push(match view {
-        Some(view) => Line::from(vec![
-            Span::styled(
-                format!("#{}  ", RewindState::display_ordinal(view.ordinal)),
-                theme.accent_style().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate_to_display_width(&preview_text(view), width.saturating_sub(5)),
-                Style::default().fg(theme.text),
-            ),
-        ]),
-        None => Line::from(Span::styled(
-            "This checkpoint is no longer available.",
-            theme.muted_style(),
-        )),
-    });
-    lines.push(Line::from(""));
-    let label_width = (1..=REWIND_MODE_CHOICES)
-        .filter_map(|index| {
-            rewind_mode_at(index - 1).map(|mode| UnicodeWidthStr::width(rewind_mode_label(mode)))
-        })
-        .chain(std::iter::once(UnicodeWidthStr::width("Cancel")))
-        .max()
-        .unwrap_or(0);
-    for index in 0..REWIND_MODE_CHOICES {
-        let key = (index + 1).to_string();
-        match rewind_mode_at(index) {
-            Some(mode) => match view.and_then(|view| rewind_mode_unavailable_reason(view, mode)) {
-                Some(reason) => {
-                    let label = rewind_mode_label(mode);
-                    let padding = label_width.saturating_sub(UnicodeWidthStr::width(label));
-                    let reason = truncate_to_display_width(&reason, width.saturating_sub(28));
-                    lines.push(Line::from(vec![
-                        Span::styled("   ", theme.dim_style()),
-                        Span::styled(format!("{key}  "), theme.dim_style()),
-                        Span::styled(format!("{label}{}", " ".repeat(padding)), theme.dim_style()),
-                        Span::styled(format!("  {reason}"), theme.muted_style()),
-                    ]));
-                }
-                None => lines.push(crate::chrome::option_line(
-                    theme,
-                    index == selected,
-                    &key,
-                    rewind_mode_label(mode),
-                    label_width,
-                    rewind_mode_description(mode),
-                    width,
-                )),
-            },
-            None => lines.push(crate::chrome::option_line(
-                theme,
-                index == selected,
-                &key,
-                "Cancel",
-                label_width,
-                "never mind",
-                width,
-            )),
-        }
-    }
-    if show_preview {
-        lines.push(Line::from(""));
-        if rewind_mode_at(selected).is_some_and(|mode| mode.is_summarize()) {
-            lines.push(Line::from(Span::styled(
-                "Conversation",
-                theme.accent_style().add_modifier(Modifier::BOLD),
-            )));
-            lines.push(Line::from(Span::styled(
-                "Files stay as they are; this action calls one summarization request.",
-                theme.muted_style(),
-            )));
-            lines.push(Line::from(Span::styled(
-                "The confirm page shows the summary plan after a dry-run.",
-                theme.dim_style(),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "Files",
-                theme.accent_style().add_modifier(Modifier::BOLD),
-            )));
-            match view {
-                Some(view) => {
-                    let (summary, warning) = checkpoint_files_summary(view);
-                    lines.push(Line::from(Span::styled(
-                        summary,
-                        if warning {
-                            Style::default().fg(theme.warning)
-                        } else {
-                            theme.muted_style()
-                        },
-                    )));
-                    for reason in &view.unavailable_reasons {
-                        lines.push(Line::from(Span::styled(
-                            format!("· {reason}"),
-                            Style::default().fg(theme.warning),
-                        )));
-                    }
-                    lines.push(Line::from(Span::styled(
-                        "The confirm page shows the full plan after a dry-run.",
-                        theme.dim_style(),
-                    )));
-                }
-                None => lines.push(Line::from(Span::styled(
-                    "No preview is available.",
-                    theme.muted_style(),
-                ))),
-            }
-        }
-    }
-    if let Some(error) = &rewind.error {
-        lines.push(Line::from(Span::styled(
-            truncate_to_display_width(error, width),
-            Style::default().fg(theme.error),
-        )));
-    }
-    // Keep the keys on screen: the body may be taller than the window.
-    while lines.len() + 2 > rows && lines.len() > REWIND_MODE_CHOICES + 1 {
-        // Drop from the middle: the preview block first, then the header.
-        let preview_start = lines.iter().position(|line| line.to_string() == "Files");
-        match preview_start {
-            Some(start) => {
-                lines.truncate(start);
-            }
-            None => {
-                lines.remove(1);
-            }
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(crate::chrome::hint_line(
-        theme,
-        width,
-        &[
-            ("↑↓", "choose"),
-            ("1-6", "pick"),
-            ("Enter", "confirm"),
-            ("Tab", "files"),
-            ("Esc", "back"),
-        ],
-    ));
-    lines
 }
 
 /// The confirm page: what the dry-run reported, with the warnings it raised,
@@ -677,7 +388,7 @@ fn warning_text(warning: &orca_core::rewind::RewindWarning) -> String {
 }
 
 /// The first line of a checkpoint's prompt, as the rows show it.
-fn preview_text(view: &RewindCheckpointView) -> String {
+pub(crate) fn preview_text(view: &RewindCheckpointView) -> String {
     let preview = view
         .prompt_preview
         .split_whitespace()
@@ -690,7 +401,7 @@ fn preview_text(view: &RewindCheckpointView) -> String {
     }
 }
 
-fn relative_time(view: &RewindCheckpointView) -> String {
+pub(crate) fn relative_time(view: &RewindCheckpointView) -> String {
     let Some(at) = view.recorded_at else {
         return String::new();
     };
@@ -791,51 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn the_checkpoint_list_renders_both_rows_per_checkpoint() {
-        let mut state = test_state();
-        state.rewind = Some(RewindState::new(vec![
-            checkpoint(0, true),
-            checkpoint(1, false),
-        ]));
-        let frame = frame_string(&mut state, 100, 30);
-        assert!(frame.contains("#1"), "{frame}");
-        assert!(frame.contains("#2"), "{frame}");
-        assert!(frame.contains("fix parser bug 0"), "{frame}");
-        assert!(frame.contains("3 files changed +41 −7"), "{frame}");
-        assert!(
-            frame.contains("⚠ no file snapshot (conversation only)"),
-            "{frame}"
-        );
-        assert!(frame.contains("Enter choose"), "{frame}");
-        assert!(frame.contains("Rewind"), "{frame}");
-    }
-
-    #[test]
-    fn the_mode_menu_greys_out_unavailable_modes_with_a_reason() {
-        let mut state = test_state();
-        let mut rewind = RewindState::new(vec![checkpoint(0, false)]);
-        rewind.phase = RewindPhase::PickMode {
-            checkpoint: 0,
-            selected: 0,
-            show_preview: true,
-        };
-        state.rewind = Some(rewind);
-        let frame = frame_string(&mut state, 100, 30);
-        assert!(frame.contains("Restore code and conversation"), "{frame}");
-        assert!(frame.contains("no file snapshot"), "{frame}");
-        assert!(frame.contains("Cancel"), "{frame}");
-        assert!(frame.contains("Files"), "{frame}");
-        // Summarize modes are available: they are conversation-scoped, which
-        // this checkpoint still has.
-        assert!(
-            frame
-                .lines()
-                .any(|line| line.contains("4  Summarize from here") && !line.contains("no file")),
-            "{frame}"
-        );
-    }
-
-    #[test]
     fn the_confirm_page_shows_the_plan_warnings_and_skipped_files() {
         let mut state = test_state();
         let mut rewind = RewindState::new(vec![checkpoint(1, true)]);
@@ -892,11 +558,11 @@ mod tests {
     fn summarize_modes_are_available_and_carry_their_request_notice() {
         let view = checkpoint(0, true);
         assert_eq!(
-            rewind_mode_unavailable_reason(&view, RewindMode::SummarizeFrom),
+            crate::rewind_actions::rewind_mode_unavailable_reason(&view, RewindMode::SummarizeFrom),
             None
         );
         assert_eq!(
-            rewind_mode_unavailable_reason(&view, RewindMode::SummarizeUpTo),
+            crate::rewind_actions::rewind_mode_unavailable_reason(&view, RewindMode::SummarizeUpTo),
             None
         );
 

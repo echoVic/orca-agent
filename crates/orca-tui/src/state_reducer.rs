@@ -21,8 +21,8 @@ use crate::surface_projection::{
 };
 use crate::transcript_state::ChatMessage;
 use crate::types::{
-    AppState, AppStatus, ApprovalDialog, PanelMode, PlanApprovalDialog, RecapState, RewindPhase,
-    RewindState, SideConversationUiState, SideParentStatus, TaskTranscriptViewState,
+    AppState, AppStatus, ApprovalDialog, PanelMode, PlanApprovalDialog, RecapState,
+    SideConversationUiState, SideParentStatus, TaskTranscriptViewState,
 };
 use crate::user_input_dialog::UserInputDialog;
 
@@ -1406,22 +1406,32 @@ impl AppState {
                 self.set_status(AppStatus::Idle);
             }
             TuiEvent::RewindCheckpoints(checkpoints) => {
-                if self.status != AppStatus::Idle {
-                    // A turn started while the list was read: a rewind needs
-                    // a still workspace.
-                    return;
+                if self.blocking_layer().is_none() {
+                    crate::surfaces::rewind::open(self, checkpoints, false);
                 }
-                if checkpoints.is_empty() {
-                    self.rewind = None;
-                    self.push_message(ChatMessage::Error(
-                        "no rewindable checkpoints in this session".to_string(),
-                    ));
-                } else {
-                    self.rewind = Some(RewindState::new(checkpoints));
+            }
+            TuiEvent::RewindDisabled => {
+                if self.blocking_layer().is_none() {
+                    crate::surfaces::rewind::open(self, Vec::new(), true);
                 }
             }
             TuiEvent::RewindPreviewed(outcome) => {
-                self.apply_rewind_preview(outcome);
+                let report = outcome.report;
+                if let Some(mode) = orca_core::rewind::RewindMode::parse(&report.mode) {
+                    crate::surfaces::rewind::receive_preview(
+                        self,
+                        report.target_message_id.clone(),
+                        mode,
+                        Ok(report),
+                    );
+                }
+            }
+            TuiEvent::RewindPreviewFailed {
+                target,
+                mode,
+                message,
+            } => {
+                crate::surfaces::rewind::receive_preview(self, target, mode, Err(message));
             }
             TuiEvent::RewindCompleted(outcome) => {
                 self.apply_rewind_completed(outcome);
@@ -1440,38 +1450,6 @@ impl AppState {
         }
     }
 
-    /// The dry-run of the rewind the dialog asked for: if the dialog still
-    /// waits on it for the same checkpoint and mode (it may have been closed,
-    /// or the selection may have moved), it moves to the confirm page.
-    fn apply_rewind_preview(&mut self, outcome: orca_core::rewind::RewindOutcome) {
-        let Some(rewind) = self.rewind.as_mut() else {
-            return;
-        };
-        let checkpoint = match &rewind.phase {
-            RewindPhase::PickMode { checkpoint, .. } => *checkpoint,
-            _ => return,
-        };
-        let Some(view) = rewind.checkpoints.get(checkpoint) else {
-            return;
-        };
-        if outcome.report.target_message_id != view.message_id {
-            return;
-        }
-        let Some(mode) = orca_core::rewind::RewindMode::parse(&outcome.report.mode) else {
-            return;
-        };
-        let show_preview = !outcome.report.previews.is_empty();
-        rewind.phase = RewindPhase::Confirm {
-            checkpoint,
-            mode,
-            report: outcome.report,
-            selected: 0,
-            show_preview,
-            preview_scroll: 0,
-        };
-        rewind.pending = false;
-    }
-
     /// Applies an applied rewind to the view: the conversation is cut before
     /// the `user_ordinal`-th user message (the message the rewind targeted),
     /// with a rule marking where, and the files report becomes a notice. The
@@ -1479,6 +1457,13 @@ impl AppState {
     /// `runtime_event_actions`.
     fn apply_rewind_completed(&mut self, outcome: orca_core::rewind::RewindOutcome) {
         self.rewind = None;
+        if self
+            .command_surface
+            .as_ref()
+            .is_some_and(|surface| surface.kind == crate::command_surface::SurfaceKind::Rewind)
+        {
+            self.clear_command_surface();
+        }
         self.invalidate_recap();
         let mode = orca_core::rewind::RewindMode::parse(&outcome.report.mode);
         let conversation_kind = outcome

@@ -1,0 +1,285 @@
+use std::collections::HashMap;
+
+use orca_core::rewind::{RewindCheckpointView, RewindMode, RewindReport};
+use ratatui::text::Line;
+
+use super::SurfaceCommand;
+use crate::chrome::MetaField;
+use crate::command_surface::{
+    CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind,
+    SurfaceOutcome, SurfaceView, open_surface,
+};
+use crate::protocol::UserAction;
+use crate::rewind_actions::{rewind_mode_label, rewind_mode_unavailable_reason};
+use crate::rewind_panel::{preview_text, relative_time};
+use crate::types::{AppState, AppStatus, RewindPhase, RewindState};
+
+pub(super) const SHORTCUTS: &[(char, &str)] = &[];
+
+pub(crate) struct RewindSurfaceState {
+    checkpoints: Vec<RewindCheckpointView>,
+    disabled: bool,
+    previews: HashMap<String, Option<Result<RewindReport, String>>>,
+    confirm: Option<(String, RewindMode)>,
+}
+
+pub(crate) fn open(state: &mut AppState, checkpoints: Vec<RewindCheckpointView>, disabled: bool) {
+    open_surface(state, SurfaceKind::Rewind, 0, "");
+    state.command_surface.as_mut().unwrap().data = SurfaceData::Rewind(RewindSurfaceState {
+        checkpoints,
+        disabled,
+        previews: HashMap::new(),
+        confirm: None,
+    });
+    request_preview(state);
+}
+
+fn matching<'a>(
+    data: &'a RewindSurfaceState,
+    query: &str,
+) -> impl Iterator<Item = &'a RewindCheckpointView> {
+    let query = query.to_lowercase();
+    data.checkpoints
+        .iter()
+        .filter(move |view| view.prompt_preview.to_lowercase().contains(&query))
+}
+
+pub(crate) fn request_preview(state: &mut AppState) {
+    if state.status != AppStatus::Idle
+        || state.blocking_layer() != Some(crate::types::BlockingLayer::CommandSurface)
+    {
+        return;
+    }
+    let Some(surface) = state.command_surface.as_mut() else {
+        return;
+    };
+    let SurfaceData::Rewind(data) = &mut surface.data else {
+        return;
+    };
+    if surface.form.is_none() {
+        data.confirm = None;
+    }
+    let Some(view) = matching(data, &surface.query)
+        .nth(surface.selected)
+        .filter(|view| view.files_available)
+    else {
+        return;
+    };
+    let target = view.message_id.clone();
+    if let std::collections::hash_map::Entry::Vacant(entry) = data.previews.entry(target.clone()) {
+        entry.insert(None);
+        let _ = state.event_tx.send(UserAction::RewindToCheckpoint {
+            target,
+            mode: RewindMode::Code,
+            dry_run: true,
+        });
+    }
+}
+
+pub(super) fn view(surface: &CommandSurface, data: &RewindSurfaceState) -> SurfaceView {
+    let rows = matching(data, &surface.query).collect::<Vec<_>>();
+    let items = rows
+        .iter()
+        .map(|view| {
+            let time = relative_time(view);
+            let mut meta = Vec::new();
+            if !time.is_empty() {
+                meta.push(MetaField {
+                    text: time,
+                    priority: 5,
+                });
+            }
+            meta.push(MetaField {
+                text: format!("{} files changed", view.files_changed),
+                priority: 4,
+            });
+            SurfaceItem {
+                id: view.message_id.clone(),
+                title: preview_text(view),
+                meta,
+                marker: None,
+                group: None,
+            }
+        })
+        .collect();
+    let mut detail = Vec::new();
+    if let Some(view) = rows.get(surface.selected) {
+        detail.push(Line::from("Diff preview"));
+        match data.previews.get(&view.message_id).and_then(Option::as_ref) {
+            Some(Ok(report)) if !report.previews.is_empty() => {
+                detail.extend(report.previews.iter().flat_map(|preview| {
+                    std::iter::once(Line::from(preview.path.clone()))
+                        .chain(preview.diff.lines().map(|line| Line::from(line.to_owned())))
+                }))
+            }
+            Some(Ok(_)) => detail.push(Line::from("There are no file changes to preview.")),
+            Some(Err(error)) => detail.push(Line::from(error.clone())),
+            None if view.files_available => detail.push(Line::from("Loading the file diff…")),
+            None => detail.push(Line::from(
+                "This checkpoint has no available file snapshot.",
+            )),
+        }
+    }
+    let empty_text = if data.disabled {
+        "Rewind is off in this session's settings."
+    } else if data.checkpoints.is_empty() {
+        "No checkpoints yet. They appear after Orca edits files."
+    } else {
+        "No checkpoints match your search."
+    };
+    let hints = if surface.form.is_some() {
+        vec!["↑↓ to choose an action".into(), "Enter to continue".into()]
+    } else if rows.is_empty() {
+        vec![]
+    } else {
+        vec!["Enter to choose a restore action".into()]
+    };
+    SurfaceView {
+        title: "Rewind".into(),
+        title_note: None,
+        form_error: None,
+        tabs: vec![],
+        search_placeholder: "Search checkpoints".into(),
+        items,
+        empty_text: empty_text.into(),
+        detail,
+        hints,
+    }
+}
+
+pub(super) fn on_command(
+    state: &mut AppState,
+    surface: &mut CommandSurface,
+    command: SurfaceCommand,
+) -> SurfaceOutcome {
+    let SurfaceData::Rewind(data) = &mut surface.data else {
+        return SurfaceOutcome::Stay;
+    };
+    let Some(view) = matching(data, &surface.query).nth(surface.selected) else {
+        return SurfaceOutcome::Stay;
+    };
+    if state.status != AppStatus::Idle {
+        return SurfaceOutcome::Notice("Stop the current turn before rewinding.".into());
+    }
+    match command {
+        SurfaceCommand::Primary => {
+            surface.notice = None;
+            surface.form = Some(SurfaceForm {
+                title: "Choose a rewind action".into(),
+                fields: vec![FormField {
+                    label: "Action".into(),
+                    kind: FormFieldKind::Choice {
+                        options: RewindMode::ALL
+                            .iter()
+                            .map(|&mode| rewind_mode_label(mode).into())
+                            .collect(),
+                        selected: 0,
+                        inline: false,
+                    },
+                }],
+                focus: 0,
+            });
+            SurfaceOutcome::Stay
+        }
+        SurfaceCommand::SubmitForm if data.confirm.is_none() => {
+            let Some(FormFieldKind::Choice { selected, .. }) = surface
+                .form
+                .as_ref()
+                .and_then(|form| form.fields.first())
+                .map(|field| &field.kind)
+            else {
+                return SurfaceOutcome::Stay;
+            };
+            let mode = RewindMode::ALL[*selected];
+            if let Some(reason) = rewind_mode_unavailable_reason(view, mode) {
+                return SurfaceOutcome::Notice(format!(
+                    "Cannot rewind to #{} with this action: {reason}.",
+                    view.ordinal + 1
+                ));
+            }
+            let target = view.message_id.clone();
+            if mode.includes_files() {
+                data.confirm = Some((target.clone(), mode));
+                surface.notice = Some("Preparing the restore preview…".into());
+                if mode == RewindMode::Code
+                    && data.previews.get(&target).is_some_and(Option::is_none)
+                {
+                    return SurfaceOutcome::Stay;
+                }
+                SurfaceOutcome::Dispatch(UserAction::RewindToCheckpoint {
+                    target,
+                    mode,
+                    dry_run: true,
+                })
+            } else {
+                if mode.is_summarize() {
+                    state.set_status(AppStatus::Compacting);
+                }
+                SurfaceOutcome::CloseAndDispatch(UserAction::RewindToCheckpoint {
+                    target,
+                    mode,
+                    dry_run: false,
+                })
+            }
+        }
+        _ => SurfaceOutcome::Stay,
+    }
+}
+
+pub(crate) fn receive_preview(
+    state: &mut AppState,
+    target: String,
+    mode: RewindMode,
+    result: Result<RewindReport, String>,
+) {
+    let can_confirm = state.status == AppStatus::Idle
+        && state.blocking_layer() == Some(crate::types::BlockingLayer::CommandSurface);
+    let Some(surface) = state.command_surface.as_mut() else {
+        return;
+    };
+    let SurfaceData::Rewind(data) = &mut surface.data else {
+        return;
+    };
+    if mode == RewindMode::Code
+        && let Some(preview) = data.previews.get_mut(&target)
+    {
+        *preview = Some(result.clone());
+    }
+    if surface.form.is_some()
+        && data
+            .confirm
+            .as_ref()
+            .is_some_and(|waiting| waiting.0 == target && waiting.1 == mode)
+    {
+        data.confirm = None;
+        match result {
+            Ok(report) if can_confirm => {
+                let Some((checkpoint, _)) = data
+                    .checkpoints
+                    .iter()
+                    .enumerate()
+                    .find(|(_, view)| view.message_id == target)
+                else {
+                    return;
+                };
+                let show_preview = !report.previews.is_empty();
+                state.rewind = Some(RewindState {
+                    phase: RewindPhase::Confirm {
+                        checkpoint,
+                        mode,
+                        report,
+                        selected: 0,
+                        show_preview,
+                        preview_scroll: 0,
+                    },
+                    checkpoints: data.checkpoints.clone(),
+                    pending: false,
+                    error: None,
+                });
+                surface.notice = None;
+            }
+            Ok(_) => surface.notice = Some("Stop the current turn before rewinding.".into()),
+            Err(error) => surface.notice = Some(error),
+        }
+    }
+}

@@ -16940,6 +16940,7 @@ mod tests {
             ),
             ("surfaces/sessions.rs", include_str!("surfaces/sessions.rs")),
             ("surfaces/skills.rs", include_str!("surfaces/skills.rs")),
+            ("surfaces/rewind.rs", include_str!("surfaces/rewind.rs")),
             (
                 "surfaces/usage_status.rs",
                 include_str!("surfaces/usage_status.rs"),
