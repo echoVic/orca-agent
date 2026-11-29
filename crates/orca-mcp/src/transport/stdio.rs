@@ -579,6 +579,7 @@ impl StdioTransport {
                 continue;
             }
             if let Some(error) = response.get("error") {
+                let error = orca_core::history_redaction::redact_sensitive_text(&error.to_string());
                 return Err(format!("MCP request '{method}' failed: {error}"));
             }
             return match response.get("result").cloned() {

@@ -1075,6 +1075,52 @@ fn runtime_ready_warns_about_an_mcp_server_that_failed_to_start() {
 }
 
 #[test]
+#[cfg(unix)]
+fn mcp_initialize_error_redacts_authorization_in_frames_and_logs() {
+    with_orca_home(|home| {
+        let script = home.join("mcp-fixture.sh");
+        let credential = "fixture-authorization-value";
+        std::fs::write(&script, format!(
+            "read -r request\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32603,\"message\":\"Authorization: Bearer {credential}\"}}}}'\n"
+        )).unwrap();
+        let mut config = test_config(HistoryMode::Record);
+        config.mcp_servers = vec![stdio_mcp_server("notes", &script, &home.join("unused"))];
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host
+            .handle()
+            .start_thread(config.clone(), "MCP initialize fixture")
+            .unwrap();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        announce_runtime_ready(&thread, &event_tx, &control);
+        let (mut state, _) = test_state();
+        let warning = loop {
+            match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                TuiEvent::StartupWarning(warning) if warning.contains("initialize") => {
+                    break warning;
+                }
+                event => state.update(event),
+            }
+        };
+        assert!(warning.contains("initialize"), "{warning}");
+        assert!(
+            !warning.contains(credential),
+            "credential reached the startup log"
+        );
+        state.update(TuiEvent::StartupWarning(warning));
+        crate::surfaces::mcp::open(&mut state, None, config.mcp_servers);
+        for (width, height) in [(80, 12), (120, 34)] {
+            let frame = crate::test_support::frame_string(&mut state, width, height);
+            assert!(!frame.contains(credential), "credential reached the frame");
+        }
+        thread.shutdown().unwrap();
+        control.shutdown();
+        host.shutdown().unwrap();
+        assert!(!recorded_session_logs(home).contains(credential));
+    });
+}
+
+#[test]
 fn runtime_ready_reports_mcp_startup_warnings_only_with_its_projection() {
     with_orca_home(|home| {
         // A thread that records no history has no typed surface to project.

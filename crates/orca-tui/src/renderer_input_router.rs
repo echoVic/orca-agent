@@ -2376,6 +2376,44 @@ mod tests {
     }
 
     #[test]
+    fn mcp_argument_values_are_masked_in_form_and_saved_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        open_mcp_in_test_dir(&mut fixture, dir.path());
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("notes".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("notes-mcp".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let args = "--api-key fixture-one --token=fixture-two --password 'fixture three' --secret fixture-four --auth fixture-five -H 'Authorization: Bearer fixture-six' --header='authorization: Basic fixture-seven' sk-fixture-eight --label notes";
+        route_surface_event(&mut fixture, Event::Paste(args.into()));
+        let form = draw_surface_fixture(&mut fixture, 240, 34);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let detail = draw_surface_fixture(&mut fixture, 240, 34);
+        let stored = orca_core::config::user_edit::list_user_mcp_servers_in(dir.path()).unwrap();
+        assert_eq!(stored.servers[0].args, shlex::split(args).unwrap());
+        for frame in [form, detail] {
+            assert!(
+                frame.contains("--api-key") && frame.contains("<redacted>"),
+                "{frame}"
+            );
+            for word in [
+                "fixture-one",
+                "fixture-two",
+                "fixture three",
+                "fixture-four",
+                "fixture-five",
+                "fixture-six",
+                "fixture-seven",
+                "fixture-eight",
+            ] {
+                assert!(!frame.contains(word), "credential was rendered");
+            }
+        }
+    }
+
+    #[test]
     fn mcp_add_shows_the_focused_name_and_error_at_80_by_12() {
         let mut fixture = Fixture::new();
         submit_slash(&mut fixture, "/mcp");

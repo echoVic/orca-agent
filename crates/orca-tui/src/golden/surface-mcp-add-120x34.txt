@@ -27,7 +27,7 @@ Add a server
 › Name  server name
   Transport  stdio
   Command  program
-  Arguments  optional arguments
+  Arguments  optional · use environment variables for credentials
   Tools  on demand
 Takes effect in new sessions.
 Tab to move between fields · Enter to save · Esc to close

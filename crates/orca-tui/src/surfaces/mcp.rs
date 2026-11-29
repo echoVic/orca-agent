@@ -226,7 +226,7 @@ fn server_status(state: &AppState, server: &McpPanelServer) -> String {
     )
 }
 
-fn details(state: &AppState, item: &SurfaceItem) -> Vec<Line<'static>> {
+fn details(state: &AppState, data: &McpSurfaceState, item: &SurfaceItem) -> Vec<Line<'static>> {
     if item.id == ADD_ID {
         return vec![Line::from(NEW_SESSIONS)];
     }
@@ -270,7 +270,13 @@ fn details(state: &AppState, item: &SurfaceItem) -> Vec<Line<'static>> {
     {
         lines.push(format!("Prompts unavailable: {reason}"));
     }
-    if let Some(config) = state.mcp_server_config(&item.id) {
+    if let Some(config) = state
+        .mcp_server_config(&item.id)
+        .or_else(|| crate::types::mcp_server_config_in(&data.configured, &item.id))
+    {
+        if !config.args.is_empty() {
+            lines.push(format!("Arguments  {}", display_arguments(&config.args)));
+        }
         if let Some(enabled) = &config.enabled_tools {
             lines.push(format!("enabled_tools  {}", enabled.join(", ")));
         }
@@ -293,7 +299,7 @@ pub(super) fn view(
     };
     let detail = items.get(surface.selected).map_or_else(Vec::new, |item| {
         if surface.tab == 0 {
-            details(state, item)
+            details(state, data, item)
         } else {
             item.meta
                 .iter()
@@ -434,7 +440,10 @@ pub(crate) fn sync_add_form(surface: &mut CommandSurface) {
     } else {
         fields.extend([
             text("Command", "program"),
-            text("Arguments", "optional arguments"),
+            text(
+                "Arguments",
+                "optional · use environment variables for credentials",
+            ),
         ]);
     }
     fields.push(choice("Tools", &["on demand", "all"]));
@@ -447,6 +456,60 @@ pub(crate) fn sync_add_form(surface: &mut CommandSurface) {
         .and_then(|label| fields.iter().position(|field| field.label == label))
         .unwrap_or_default();
     form.fields = fields;
+}
+
+pub(crate) fn display_argument_input(input: &str) -> String {
+    shlex::split(input).map_or_else(|| "<redacted>".into(), |args| display_arguments(&args))
+}
+
+fn display_arguments(args: &[String]) -> String {
+    use orca_core::history_redaction::redact_sensitive_text;
+    const REDACTED: &str = "<redacted>";
+
+    fn credential_flag(flag: &str) -> bool {
+        let Some(flag) = flag.strip_prefix("--") else {
+            return false;
+        };
+        ["api-key", "token", "password", "secret", "auth"]
+            .iter()
+            .any(|name| {
+                flag == *name
+                    || flag
+                        .strip_suffix(name)
+                        .is_some_and(|prefix| prefix.ends_with('-'))
+            })
+    }
+
+    fn authorization_header(value: &str) -> bool {
+        value
+            .split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+    }
+
+    let mut words = Vec::with_capacity(args.len());
+    let mut mask_value = false;
+    let mut header_value = false;
+    for arg in args {
+        let (flag, value) = arg.split_once('=').unwrap_or((arg, ""));
+        let header_flag = matches!(flag, "-H" | "--header");
+        let redact_next = credential_flag(&flag.to_ascii_lowercase());
+        let word = if mask_value || (header_value && authorization_header(arg)) {
+            REDACTED.into()
+        } else if arg.contains('=') && (redact_next || (header_flag && authorization_header(value)))
+        {
+            format!("{flag}={REDACTED}")
+        } else if arg.strip_prefix("-H").is_some_and(authorization_header) {
+            format!("-H{REDACTED}")
+        } else if let Some((name, value)) = arg.split_once('=') {
+            redact_sensitive_text(&format!("{name}={}", redact_sensitive_text(value)))
+        } else {
+            redact_sensitive_text(arg)
+        };
+        words.push(word);
+        mask_value = redact_next && !arg.contains('=');
+        header_value = header_flag && !arg.contains('=');
+    }
+    words.join(" ")
 }
 
 fn server_from_form(form: &SurfaceForm) -> Result<McpServerConfig, (&'static str, String)> {

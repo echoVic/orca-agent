@@ -510,6 +510,10 @@ fn render_form(
                 value, placeholder, ..
             } if value.is_empty() => placeholder.as_str(),
             FormFieldKind::Text { masked: true, .. } => "••••••••",
+            FormFieldKind::Text { value, .. } if field.label == "Arguments" => {
+                inline_value = crate::surfaces::mcp::display_argument_input(value);
+                inline_value.as_str()
+            }
             FormFieldKind::Text { value, .. } => value.as_str(),
             FormFieldKind::Choice {
                 options,
