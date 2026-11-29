@@ -3474,6 +3474,106 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
 
+#[test]
+fn tui_saved_mcp_server_changes_only_the_next_conversations_offered_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let history = home.path().join("sessions");
+    let offered = |process: &mut PtyProcess, output: &mut Vec<u8>| {
+        let start = output.len();
+        process.write(b"mock_offered_tools\r").unwrap();
+        receive_until_after(
+            process,
+            output,
+            "Mock offered tools:",
+            start,
+            Duration::from_secs(10),
+            "provider did not report the offered tools",
+        );
+    };
+    offered(&mut process, &mut output);
+    assert!(!session_contains(&history, "mcp__docs__search"));
+
+    let server = home.path().join("docs.sh");
+    std::fs::write(&server, r#"while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"docs","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"search","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+  esac
+done
+"#).unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[[mcp_servers]]\nname = 'docs'\ndisabled = true\ncommand = '/bin/sh'\nargs = [{:?}]\n",
+            server.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(&process, &mut output, "docs", "saved docs server");
+    process.write(&[5]).unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Takes effect in new sessions.",
+        "MCP save notice",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Takes effect in new sessions."),
+        "MCP surface did not close",
+    );
+    offered(&mut process, &mut output);
+    assert!(!session_contains(&history, "mcp__docs__search"));
+
+    process.write(b"/new\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Message Orca") && !screen.contains("mock_offered_tools"),
+        "new conversation composer",
+    );
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "connected",
+        "new conversation's docs connection",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Add a server"),
+        "MCP surface did not close",
+    );
+    offered(&mut process, &mut output);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session_contains(&history, "mcp__docs__search") {
+        assert!(
+            Instant::now() < deadline,
+            "docs search was missing from the next conversation's request"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
 struct PtyProcess {
     child: Option<Child>,
     writer: Option<File>,

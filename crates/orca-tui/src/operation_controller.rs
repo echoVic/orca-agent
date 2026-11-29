@@ -26,6 +26,7 @@ pub(crate) struct TuiSurfaceTaskControl {
     hosted: Arc<HostedOperationState>,
     surface_ids: Arc<OperationIdAllocator>,
     process_interrupt: ProcessInterruptHandle,
+    user_config_dir: Option<PathBuf>,
 }
 
 impl TuiSurfaceTaskControl {
@@ -34,7 +35,17 @@ impl TuiSurfaceTaskControl {
             hosted: Arc::new(HostedOperationState::default()),
             surface_ids: Arc::new(OperationIdAllocator::default()),
             process_interrupt: ProcessInterruptHandle::shared_with_runtime(),
+            user_config_dir: None,
         }
+    }
+
+    pub(crate) fn with_user_config_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.user_config_dir = dir;
+        self
+    }
+
+    pub(crate) fn user_config_dir(&self) -> Option<&std::path::Path> {
+        self.user_config_dir.as_deref()
     }
 
     #[cfg(test)]

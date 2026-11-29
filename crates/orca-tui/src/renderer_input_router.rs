@@ -2147,6 +2147,7 @@ mod tests {
             command: Some("docs-mcp".into()),
             ..Default::default()
         }];
+        fixture.shared_config.lock().unwrap().mcp_servers = fixture.config.mcp_servers.clone();
         fixture
             .state
             .mcp_catalog
@@ -2183,15 +2184,9 @@ mod tests {
             "the active catalog is unchanged"
         );
         assert_eq!(
-            fixture
-                .shared_config
-                .lock()
-                .unwrap()
-                .mcp_servers
-                .first()
-                .map(|server| server.name.as_str()),
-            Some("notes"),
-            "the next session should use the saved server"
+            fixture.shared_config.lock().unwrap().mcp_servers.len(),
+            0,
+            "saving does not edit the active attachment's configuration"
         );
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
         assert!(frame.contains("Takes effect in new sessions."), "{frame}");
@@ -2255,7 +2250,6 @@ mod tests {
             Some(dir.to_path_buf()),
             fixture.config.mcp_servers.clone(),
         );
-        crate::surfaces::mcp::prepare_future_config(&mut fixture.state, &fixture.shared_config);
     }
 
     fn skills_fixture() -> (Fixture, crate::test_support::OrcaHomeGuard) {

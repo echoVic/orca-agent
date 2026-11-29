@@ -274,13 +274,12 @@ fn dispatch_slash_command(
         },
         SlashCommand::Cost => crate::surfaces::usage_status::open(state, config, 0),
         SlashCommand::Mcp => {
-            state.mcp_server_configs = config.mcp_servers.clone();
+            state.mcp_server_configs = shared_config.lock().unwrap().mcp_servers.clone();
             #[cfg(not(test))]
             let dir = orca_core::config::file::config_dir();
             #[cfg(test)]
             let dir = None;
-            crate::surfaces::mcp::open(state, dir, config.mcp_servers.clone());
-            crate::surfaces::mcp::prepare_future_config(state, shared_config);
+            crate::surfaces::mcp::open(state, dir, state.mcp_server_configs.clone());
         }
         SlashCommand::McpPrompt {
             server,

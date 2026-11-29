@@ -276,7 +276,8 @@ fn run_tui_inner(
     let agent_preloaded = Arc::clone(&preloaded_transcript);
     let agent_event_tx = event_tx.clone();
     let agent_workflow_notifications = pending_workflow_notifications.clone();
-    let agent_controller = TuiSurfaceTaskControl::new();
+    let agent_controller =
+        TuiSurfaceTaskControl::new().with_user_config_dir(orca_core::config::file::config_dir());
     // Nothing the workspace's config runs starts before the user has
     // accepted the workspace: on a first run, its MCP servers start once
     // setup is done.
