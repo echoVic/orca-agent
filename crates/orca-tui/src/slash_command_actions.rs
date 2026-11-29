@@ -387,7 +387,7 @@ fn dispatch_slash_command(
         SlashCommand::WorkflowList => {
             state.show_workflows();
         }
-        SlashCommand::SkillList => return Some(SlashOutcome::Prefill("$".to_string())),
+        SlashCommand::SkillList => crate::surfaces::skills::open(state, config),
         SlashCommand::WorkflowRun { name, args } => {
             state.enter_running();
             let _ = action_tx.send(UserAction::RunWorkflow { name, args });
@@ -1299,7 +1299,8 @@ mod tests {
     }
 
     #[test]
-    fn skills_slash_command_opens_picker_without_writing_transcript() {
+    fn skills_slash_command_opens_the_surface_without_writing_transcript() {
+        let _home = crate::test_support::isolate_orca_home();
         let mut state = state();
         let mut config = test_run_config();
         let shared = Arc::new(Mutex::new(config.clone()));
@@ -1307,10 +1308,11 @@ mod tests {
 
         let outcome = handle_slash_command("/skills", &mut config, &shared, &mut state, &action_tx);
 
-        assert!(matches!(
-            outcome,
-            Some(SlashOutcome::Prefill(value)) if value == "$"
-        ));
+        assert!(matches!(outcome, Some(SlashOutcome::Continue)));
+        assert_eq!(
+            state.command_surface.unwrap().kind,
+            crate::command_surface::SurfaceKind::Skills
+        );
         assert!(state.transcript.messages.is_empty());
         assert!(action_rx.try_recv().is_err());
     }

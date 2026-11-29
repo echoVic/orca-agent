@@ -16937,6 +16937,7 @@ mod tests {
                 include_str!("surfaces/model_mode.rs"),
             ),
             ("surfaces/sessions.rs", include_str!("surfaces/sessions.rs")),
+            ("surfaces/skills.rs", include_str!("surfaces/skills.rs")),
         ] {
             // A Windows checkout has CRLF line endings; the test-module
             // marker must still end the production part.

@@ -1,0 +1,24 @@
+
+     ___
+    / _ \ _ __ ___ __ _
+   | | | | '__/ __/ _` |
+   | |_| | | | (_| (_| |
+    \___/|_|  \___\__,_|  vtest
+
+  model   mock · max · auto-edit
+  cwd     /tmp
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Skills
+⌕ fixture-
+› fixture-review                                                                        ---
+  Review a change with evidence · user                                                  name: fixture-review
+                                                                                        description: Review a change with evidence
+  fixture-tests                                                                         ---
+  Run the smallest check first · user                                                   Check the diff before reviewing.
+Enter to use · Esc to close
+ auto-edit                                                                    /tmp                                                                    mock · max

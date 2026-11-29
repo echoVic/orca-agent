@@ -1241,6 +1241,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
 const RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS = new Map([]);
 
 const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
+  ["crates/orca-tui/src/surfaces/skills.rs:open:entry.insert", 1],
   // The route tracks pending display request IDs locally; none of these settles a runtime request.
   ["crates/orca-tui/src/attachment_routing.rs:accept_parent_delivery:self.parent_waiting.insert", 1],
   ["crates/orca-tui/src/attachment_routing.rs:accept_parent_delivery:self.parent_waiting.clear", 1],

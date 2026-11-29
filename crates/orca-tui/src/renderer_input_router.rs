@@ -2166,6 +2166,66 @@ mod tests {
         );
     }
 
+    fn skills_fixture() -> (Fixture, crate::test_support::OrcaHomeGuard) {
+        let home = crate::test_support::isolate_orca_home();
+        for (name, description, body) in [
+            (
+                "fixture-review",
+                "Review a change with evidence",
+                "Check the diff before reviewing.",
+            ),
+            (
+                "fixture-tests",
+                "Run the smallest check first",
+                "Run the focused test.",
+            ),
+        ] {
+            let dir = home.path().join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/skills");
+        for character in "fixture-".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        (fixture, home)
+    }
+
+    #[test]
+    fn skills_surface_lists_each_skill_once_with_its_description() {
+        let (mut fixture, _home) = skills_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 80, 34);
+        assert_eq!(frame.matches("fixture-review").count(), 1, "{frame}");
+        assert!(
+            frame.contains("Review a change with evidence · user"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("Run the smallest check first · user"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn enter_prefills_the_skill_token() {
+        let (mut fixture, _home) = skills_fixture();
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(textarea_text(&fixture.textarea), "$fixture-review ");
+        assert!(fixture.state.command_surface.is_none());
+        assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn golden_skills_surface() {
+        let (mut fixture, _home) = skills_fixture();
+        assert_surface_goldens(&mut fixture, "skills");
+    }
+
     #[test]
     fn golden_command_surface() {
         let mut fixture = surface_fixture(5);
