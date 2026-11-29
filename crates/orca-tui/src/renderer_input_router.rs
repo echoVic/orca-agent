@@ -2017,12 +2017,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("removed-project");
         let missing = missing.to_str().unwrap();
+        let other_spelling = format!("{missing}{}.", std::path::MAIN_SEPARATOR);
         let mut fixture = Fixture::new();
         fixture.state.workspace_path = missing.into();
         crate::surfaces::sessions::show_session_page(
             &mut fixture.state,
             paged_sessions(
-                &[("a", missing), ("b", missing), ("c", "/elsewhere")],
+                &[("a", missing), ("b", missing), ("c", &other_spelling)],
                 None,
                 true,
             ),
@@ -2035,6 +2036,18 @@ mod tests {
             .map(|item| item.group.as_deref())
             .collect();
         assert_eq!(groups, [Some(missing), Some(missing)]);
+        surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        let groups: Vec<_> = view
+            .items
+            .iter()
+            .map(|item| item.group.as_deref())
+            .collect();
+        assert_eq!(
+            groups,
+            [Some(missing), Some(missing), Some(other_spelling.as_str())]
+        );
     }
 
     #[test]
@@ -2297,6 +2310,52 @@ mod tests {
         crate::surfaces::sessions::with_pages([(0, paged_sessions(&[], None, true))], || {
             surface_key(fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
         });
+    }
+
+    #[test]
+    fn sessions_preview_stays_closed_after_visiting_an_empty_archive() {
+        let mut fixture = saved_sessions_fixture();
+        draw_surface_fixture(&mut fixture, 80, 24);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        let preview = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(preview.contains("Session ID"), "{preview}");
+        show_empty_archive(&mut fixture);
+        let empty = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(empty.contains("No archived conversations."), "{empty}");
+        let active = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+        crate::surfaces::sessions::with_pages([(0, active)], || {
+            surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        });
+        let list = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(list.contains("Space to preview"), "{list}");
+        assert!(!list.contains("Session ID"), "{list}");
+    }
+
+    #[test]
+    fn sessions_preview_stays_closed_after_an_empty_refresh() {
+        let mut fixture = saved_sessions_fixture();
+        draw_surface_fixture(&mut fixture, 80, 24);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        let preview = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(preview.contains("Session ID"), "{preview}");
+        crate::surfaces::sessions::refresh(
+            &mut fixture.state,
+            Vec::new(),
+            None,
+            true,
+            "Updated".into(),
+        );
+        let sessions = paged_sessions(&[("saved", "/work/demo-app")], None, true).sessions;
+        crate::surfaces::sessions::refresh(
+            &mut fixture.state,
+            sessions,
+            None,
+            true,
+            "Updated".into(),
+        );
+        let list = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(list.contains("Space to preview"), "{list}");
+        assert!(!list.contains("Session ID"), "{list}");
     }
 
     #[test]

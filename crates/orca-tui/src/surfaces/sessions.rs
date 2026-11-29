@@ -200,7 +200,7 @@ pub(crate) fn selected_id(state: &AppState, surface: &CommandSurface) -> Option<
     let SurfaceData::Sessions(data) = &surface.data else {
         return None;
     };
-    matching(state, data, &surface.query)
+    matching(&state.workspace_path, data, &surface.query)
         .get(surface.selected)
         .map(|session| session_catalog_identity(session).to_owned())
 }
@@ -209,7 +209,7 @@ fn relocate(state: &AppState, surface: &mut CommandSurface, id: Option<&str>) ->
     let SurfaceData::Sessions(data) = &surface.data else {
         return (0, false);
     };
-    let rows = matching(state, data, &surface.query);
+    let rows = matching(&state.workspace_path, data, &surface.query);
     let position = id.and_then(|id| {
         rows.iter()
             .position(|session| session_catalog_identity(session) == id)
@@ -294,6 +294,12 @@ pub(crate) fn refresh(
             reload(surface);
         }
         surface.reset_selection();
+        if surface.detail_open
+            && let SurfaceData::Sessions(data) = &surface.data
+            && matching(&state.workspace_path, data, &surface.query).is_empty()
+        {
+            surface.detail_open = false;
+        }
         surface.notice = Some(notice);
         state.surface_geometry = None;
     } else {
@@ -323,12 +329,12 @@ fn session_key(session: &SessionSummary) -> &str {
 }
 
 fn matching<'a>(
-    state: &AppState,
+    workspace_path: &str,
     data: &'a SessionsSurfaceState,
     query: &str,
 ) -> Vec<&'a SessionSummary> {
     let needle = query.to_lowercase();
-    let workspace_key = data.project_keys.get(&state.workspace_path);
+    let workspace_key = data.project_keys.get(workspace_path);
     let mut rows = data
         .page
         .sessions
@@ -365,7 +371,7 @@ pub(super) fn view(
     surface: &CommandSurface,
     data: &SessionsSurfaceState,
 ) -> SurfaceView {
-    let rows = matching(state, data, &surface.query);
+    let rows = matching(&state.workspace_path, data, &surface.query);
     let workspace_key = data.project_keys.get(&state.workspace_path);
     let mut group_labels = HashMap::new();
     let now = Utc::now();
@@ -538,7 +544,7 @@ pub(super) fn on_command(
             return SurfaceOutcome::Dispatch(UserAction::RenameSavedSession { session_id, title });
         }
         _ => {
-            let rows = matching(state, data, &surface.query);
+            let rows = matching(&state.workspace_path, data, &surface.query);
             let Some(session) = rows.get(surface.selected).copied() else {
                 return SurfaceOutcome::Stay;
             };

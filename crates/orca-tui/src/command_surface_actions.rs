@@ -254,7 +254,18 @@ fn reset_detail_if_selection_changed(
     width: u16,
     previous_id: Option<String>,
 ) {
-    if previous_id.is_some() && scrolled_item_id(state, surface, width) != previous_id {
+    if !surface.detail_open && previous_id.is_none() {
+        return;
+    }
+    let view = surfaces::view(state, surface, width);
+    let selected = view.items.get(surface.selected);
+    if selected.is_none() {
+        surface.detail_open = false;
+    }
+    if previous_id
+        .as_deref()
+        .is_some_and(|id| selected.is_none_or(|item| item.id != id))
+    {
         surface.detail_scroll = 0;
     }
 }
