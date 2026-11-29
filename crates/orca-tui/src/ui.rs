@@ -8046,6 +8046,7 @@ mod tests {
         // its keys, leaving "Continue with Full Access" alone on screen.
         let mut state = test_state();
         state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
             selected: 1,
             model: None,
             reasoning_effort: None,
@@ -8067,6 +8068,7 @@ mod tests {
     fn full_access_confirmation_renders_risk_and_defaults_to_cancel() {
         let mut state = test_state();
         state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
             selected: 1,
             model: None,
             reasoning_effort: None,

@@ -678,6 +678,10 @@ pub enum TuiEvent {
         collapsed_messages: usize,
         status_text: String,
     },
+    SettingsReply {
+        id: u64,
+        result: Result<(), String>,
+    },
     SettingsUpdated {
         model: String,
         reasoning_effort: orca_core::config::ReasoningEffort,

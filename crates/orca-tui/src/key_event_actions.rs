@@ -278,6 +278,7 @@ mod tests {
         dismiss_child_layer(
             |state| {
                 state.full_access_confirmation = Some(FullAccessConfirmation {
+                    reply_id: None,
                     selected: 1,
                     model: None,
                     reasoning_effort: None,
@@ -644,6 +645,7 @@ mod tests {
         state.close_transcript_search();
         state.enter_running();
         state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
             selected: 1,
             model: None,
             reasoning_effort: None,

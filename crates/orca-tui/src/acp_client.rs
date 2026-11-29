@@ -1037,6 +1037,16 @@ fn reject_action(client: &TuiClient, action: UserAction, message: &str) {
         // An ACP agent gives no recap. The one the TUI asks for on its own
         // when focus returns is dropped; `/recap` says it is unavailable here
         // instead of waiting for a summary that never comes.
+        UserAction::SetModel(encoded) => {
+            if let Some(id) = crate::hosted_settings::QueuedSettings::reply_id(&encoded) {
+                let _ = client.events.send(TuiEvent::SettingsReply {
+                    id,
+                    result: Err(message.into()),
+                });
+            } else {
+                client.reject_operation(message.into());
+            }
+        }
         UserAction::RequestAutomaticRecap { .. } => {}
         UserAction::RequestRecap => {
             // It answers the `/recap` still only requested, which no request
@@ -1224,6 +1234,7 @@ pub(crate) fn run(
             let connected_at = tokio::time::Instant::now();
             let mut prompt: Option<PendingPrompt> = None;
             let mut control: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
+            let mut settings_reply = None;
             loop {
                 if connected_at.elapsed() >= Duration::from_secs(10) {
                     attempts = 0;
@@ -1238,6 +1249,9 @@ pub(crate) fn run(
                 if connection.is_closed() || client.reload.get() {
                     client.disconnect(&mut prompt);
                     if let Some(control) = control.take() { control.abort(); }
+                    if let Some(id) = settings_reply.take() {
+                        let _ = events.send(TuiEvent::SettingsReply { id, result: Err("ACP disconnected during the settings change.".into()) });
+                    }
                     let Some(delay) = retry_delay(&mut attempts) else {
                         client.reject_operation("ACP reconnect limit reached; attach again explicitly".into());
                         return Err(io::Error::other("ACP reconnect limit reached"));
@@ -1256,10 +1270,14 @@ pub(crate) fn run(
                     finish_prompt(&client, pending.submission, pending.task.await);
                 }
                 if control.as_ref().is_some_and(|task| task.is_finished()) {
-                    match control.take().expect("finished control").await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => client.reject_operation(error),
-                        Err(error) => client.reject_operation(format!("ACP control task failed: {error}")),
+                    let result = control.take().expect("finished control").await
+                        .map_err(|error| format!("ACP control task failed: {error}"))
+                        .and_then(|result| result);
+                    client.flush();
+                    if let Some(id) = settings_reply.take() {
+                        let _ = events.send(TuiEvent::SettingsReply { id, result });
+                    } else if let Err(error) = result {
+                        client.reject_operation(error);
                     }
                 }
                 while let Ok(action) = actions.try_recv() {
@@ -1278,12 +1296,16 @@ pub(crate) fn run(
                             submit(&connection, &id, Submission { text, bindings, images, queued_id: None }, &mut prompt, &client),
                         action @ (UserAction::SetModel(_) | UserAction::Interrupt) => {
                             if control.is_some() {
-                                client.reject_operation("An ACP settings/cancel request is already pending".into());
+                                reject_action(&client, action, "An ACP settings/cancel request is already pending");
                                 continue;
                             }
                             if matches!(action, UserAction::Interrupt) {
                                 client.cancel_permissions("ACP permission cancelled by user");
                             }
+                            settings_reply = match &action {
+                                UserAction::SetModel(encoded) => crate::hosted_settings::QueuedSettings::reply_id(encoded),
+                                _ => None,
+                            };
                             let agent = connection.agent.clone();
                             let session = id.clone();
                             control = Some(tokio::task::spawn_local(async move {

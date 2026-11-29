@@ -580,6 +580,7 @@ pub(crate) struct SettingsIntent {
     pub reasoning_effort: Option<orca_core::config::ReasoningEffort>,
     pub approval_mode: Option<ApprovalMode>,
     pub full_access_confirmed: bool,
+    pub reply_id: Option<u64>,
 }
 
 pub(crate) fn encode_settings_intent(
@@ -629,7 +630,7 @@ pub(crate) fn decode_settings_intent(value: &str) -> Option<SettingsIntent> {
         .strip_prefix(SETTINGS_INTENT_PREFIX)?
         .split('|')
         .collect::<Vec<_>>();
-    if !matches!(fields.len(), 3 | 4) {
+    if !matches!(fields.len(), 3..=5) {
         return None;
     }
     let model = match fields[0] {
@@ -659,6 +660,7 @@ pub(crate) fn decode_settings_intent(value: &str) -> Option<SettingsIntent> {
         "full-access-confirmed" => true,
         _ => return None,
     };
+    let reply_id = fields.get(4).map(|id| id.parse().ok()).unwrap_or(Some(0))?;
     if full_access_confirmed && approval_mode != Some(ApprovalMode::FullAuto) {
         return None;
     }
@@ -668,6 +670,7 @@ pub(crate) fn decode_settings_intent(value: &str) -> Option<SettingsIntent> {
             reasoning_effort,
             approval_mode,
             full_access_confirmed,
+            reply_id: (reply_id != 0).then_some(reply_id),
         },
     )
 }

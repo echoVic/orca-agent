@@ -17,6 +17,24 @@ pub(crate) fn request_settings_change(
     reasoning_effort: Option<ReasoningEffort>,
     approval_mode: Option<ApprovalMode>,
 ) -> bool {
+    send_settings_change(
+        state,
+        action_tx,
+        model,
+        reasoning_effort,
+        approval_mode,
+        None,
+    )
+}
+
+pub(crate) fn send_settings_change(
+    state: &mut AppState,
+    action_tx: &mpsc::Sender<UserAction>,
+    model: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
+    approval_mode: Option<ApprovalMode>,
+    reply_id: Option<u64>,
+) -> bool {
     if approval_mode == Some(ApprovalMode::FullAuto)
         && state.approval_mode != ApprovalMode::FullAuto
     {
@@ -25,16 +43,37 @@ pub(crate) fn request_settings_change(
             selected: 1,
             model,
             reasoning_effort,
+            reply_id,
         });
         return false;
     }
 
-    let _ = action_tx.send(UserAction::SetModel(encode_settings_intent(
-        model.as_deref(),
-        reasoning_effort,
-        approval_mode,
+    let encoded = encode_settings_intent(model.as_deref(), reasoning_effort, approval_mode);
+    let _ = action_tx.send(UserAction::SetModel(with_reply_id(
+        encoded, reply_id, false,
     )));
     true
+}
+
+fn with_reply_id(mut encoded: String, reply_id: Option<u64>, confirmed: bool) -> String {
+    if let Some(id) = reply_id {
+        if !confirmed {
+            encoded.push_str("|-");
+        }
+        encoded.push('|');
+        encoded.push_str(&id.to_string());
+    }
+    encoded
+}
+
+fn cancel(state: &mut AppState) {
+    if let Some(id) = state
+        .full_access_confirmation
+        .take()
+        .and_then(|request| request.reply_id)
+    {
+        crate::surfaces::model_mode::settings_reply(state, id, Err("Change cancelled.".into()));
+    }
 }
 
 pub(crate) fn handle_full_access_confirmation_key(
@@ -48,7 +87,7 @@ pub(crate) fn handle_full_access_confirmation_key(
 
     match key.code {
         KeyCode::Esc => {
-            state.full_access_confirmation = None;
+            cancel(state);
         }
         KeyCode::Up
         | KeyCode::Down
@@ -65,10 +104,21 @@ pub(crate) fn handle_full_access_confirmation_key(
                 return;
             };
             if confirmation.selected == 0 {
-                let _ = action_tx.send(UserAction::SetModel(encode_confirmed_full_access_intent(
+                let encoded = encode_confirmed_full_access_intent(
                     confirmation.model.as_deref(),
                     confirmation.reasoning_effort,
+                );
+                let _ = action_tx.send(UserAction::SetModel(with_reply_id(
+                    encoded,
+                    confirmation.reply_id,
+                    true,
                 )));
+            } else if let Some(id) = confirmation.reply_id {
+                crate::surfaces::model_mode::settings_reply(
+                    state,
+                    id,
+                    Err("Change cancelled.".into()),
+                );
             }
         }
         _ => {}

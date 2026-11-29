@@ -4686,6 +4686,60 @@ fn hosted_canonical_permission_uses_operation_fence_and_resumes_turn() {
 }
 
 #[test]
+fn model_form_applies_pro_and_reports_refused_mode_during_an_auto_edit_turn() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.cwd = Some(home.to_path_buf());
+        let mut harness = HostedTuiHarness::start(config, None);
+        harness.send(UserAction::Submit(
+            "request_network_permissions_then_done example.com".into(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
+        let mut state = AppState::new(
+            harness.action_tx.clone(),
+            "test".into(),
+            orca_core::model::FLASH_MODEL.into(),
+            home.display().to_string(),
+        );
+        state.approval_mode = ApprovalMode::AutoEdit;
+        state.enter_running();
+        for (focus, arrow, accepted) in [(0, KeyCode::Down, true), (2, KeyCode::Left, false)] {
+            crate::surfaces::model_mode::open(&mut state, focus);
+            for code in [arrow, KeyCode::Enter] {
+                crate::command_surface_actions::handle_command_surface_key(
+                    &mut state,
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    &harness.action_tx,
+                );
+            }
+            let before = state.transcript.messages.len();
+            let reply = harness.recv_until(|event| {
+                if let TuiEvent::SettingsUpdated { .. } = event {
+                    state.update(event.clone());
+                }
+                matches!(event, TuiEvent::SettingsReply { .. })
+            });
+            assert!(
+                matches!(&reply, TuiEvent::SettingsReply { result, .. } if result.is_ok() == accepted),
+                "{reply:?}"
+            );
+            state.update(reply);
+            assert_eq!(state.model_name, orca_core::model::PRO_MODEL);
+            assert_eq!(state.approval_mode, ApprovalMode::AutoEdit);
+            assert_eq!(
+                state.transcript.messages.len(),
+                before + usize::from(accepted)
+            );
+            if !accepted {
+                assert!(state.command_surface.as_ref().unwrap().notice.is_some());
+            }
+        }
+        harness.shutdown();
+    });
+}
+
+#[test]
 fn hosted_approval_wait_allows_full_access_and_then_resumes_the_same_turn() {
     for (permission, mode) in [
         (true, ApprovalMode::Suggest),

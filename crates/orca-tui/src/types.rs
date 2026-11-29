@@ -344,6 +344,7 @@ impl McpActionInFlight {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullAccessConfirmation {
+    pub reply_id: Option<u64>,
     pub selected: usize,
     pub model: Option<String>,
     pub reasoning_effort: Option<orca_core::config::ReasoningEffort>,

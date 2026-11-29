@@ -1278,6 +1278,9 @@ impl AppState {
                 self.invalidate_recap();
                 self.set_status(AppStatus::Compacting);
             }
+            TuiEvent::SettingsReply { id, result } => {
+                crate::surfaces::model_mode::settings_reply(self, id, result);
+            }
             TuiEvent::SettingsUpdated {
                 model,
                 reasoning_effort,

@@ -321,13 +321,22 @@ fn route_action(
         return deliver_dispatcher_outcome(
             event_tx,
             pending,
-            TuiEvent::CommandRefused(reason.to_string()),
+            if let UserAction::SetModel(encoded) = &action
+                && let Some(id) = crate::hosted_settings::QueuedSettings::reply_id(encoded)
+            {
+                TuiEvent::SettingsReply {
+                    id,
+                    result: Err(reason.to_string()),
+                }
+            } else {
+                TuiEvent::CommandRefused(reason.to_string())
+            },
         );
     }
     match action {
         UserAction::SetModel(encoded) => {
             let encoded = controller.stamp_settings_action(encoded);
-            if !controller.try_apply_active_full_access(&encoded) {
+            if !controller.try_apply_active_settings(&encoded) {
                 match enqueue_action(
                     UserAction::SetModel(encoded),
                     command_tx,
@@ -855,6 +864,15 @@ fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
         | UserAction::GoalClear
         | UserAction::GoalPause
         | UserAction::GoalResume => TuiEvent::OperationRejected(message),
+        UserAction::SetModel(encoded) => {
+            match crate::hosted_settings::QueuedSettings::reply_id(&encoded) {
+                Some(id) => TuiEvent::SettingsReply {
+                    id,
+                    result: Err(message),
+                },
+                None => TuiEvent::Error(message),
+            }
+        }
         _ => TuiEvent::Error(message),
     };
     // A message the controller never gets is one it did not start a turn for;

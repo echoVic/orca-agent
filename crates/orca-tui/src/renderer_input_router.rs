@@ -1697,6 +1697,7 @@ mod tests {
                     }
                     FullAccess => {
                         state.full_access_confirmation = Some(FullAccessConfirmation {
+                            reply_id: None,
                             selected: 0,
                             model: None,
                             reasoning_effort: None,
@@ -2040,6 +2041,61 @@ mod tests {
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         assert!(fixture.state.full_access_confirmation.is_some());
         assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn choosing_pro_during_auto_edit_only_sends_the_model_and_waits_for_acknowledgement() {
+        let mut fixture = Fixture::new();
+        fixture.state.model_name = orca_core::model::FLASH_MODEL.into();
+        fixture.state.approval_mode = ApprovalMode::AutoEdit;
+        fixture.state.enter_running();
+        submit_slash(&mut fixture, "/model");
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let UserAction::SetModel(encoded) = fixture.action_rx.try_recv().unwrap() else {
+            panic!("expected settings action");
+        };
+        let intent = crate::slash_command_actions::decode_settings_intent(&encoded).unwrap();
+        assert_eq!(intent.model.as_deref(), Some(orca_core::model::PRO_MODEL));
+        assert_eq!(intent.approval_mode, None);
+        assert_eq!(intent.reasoning_effort, None);
+        assert!(fixture.state.command_surface.is_some());
+        assert!(fixture.state.transcript.messages.is_empty());
+        fixture.state.update(TuiEvent::SettingsUpdated {
+            model: orca_core::model::PRO_MODEL.into(),
+            reasoning_effort: fixture.state.reasoning_effort,
+            approval_mode: ApprovalMode::AutoEdit,
+        });
+        fixture.state.update(TuiEvent::SettingsReply {
+            id: intent.reply_id.unwrap(),
+            result: Ok(()),
+        });
+        assert!(fixture.state.command_surface.is_none());
+        assert!(
+            matches!(&fixture.state.transcript.messages[0], crate::transcript_state::ChatMessage::System { text, .. } if text.contains(orca_core::model::PRO_MODEL))
+        );
+    }
+
+    #[test]
+    fn submitting_a_mode_change_keeps_the_form_open_for_a_runtime_refusal() {
+        let mut fixture = Fixture::new();
+        fixture.state.approval_mode = ApprovalMode::AutoEdit;
+        fixture.state.enter_running();
+        submit_slash(&mut fixture, "/mode");
+        surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let UserAction::SetModel(encoded) = fixture.action_rx.try_recv().unwrap() else {
+            panic!("expected settings action");
+        };
+        let intent = crate::slash_command_actions::decode_settings_intent(&encoded).unwrap();
+        let message = "Finish the current turn before changing mode.";
+        fixture.state.update(TuiEvent::SettingsReply {
+            id: intent.reply_id.unwrap(),
+            result: Err(message.into()),
+        });
+        assert!(fixture.state.command_surface.is_some());
+        assert!(fixture.state.transcript.messages.is_empty());
+        assert!(draw_surface_fixture(&mut fixture, 120, 34).contains(message));
     }
 
     #[test]

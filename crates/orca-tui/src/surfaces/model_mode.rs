@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use chrono::{DateTime, FixedOffset, Local, Timelike, Utc};
 use orca_core::approval_types::ApprovalMode;
 use orca_core::config::ReasoningEffort;
@@ -10,7 +12,7 @@ use crate::command_surface::{
     CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind,
     SurfaceOutcome, SurfaceView, open_surface,
 };
-use crate::full_access_confirmation_actions::request_settings_change;
+use crate::full_access_confirmation_actions::send_settings_change;
 use crate::transcript_state::ChatMessage;
 use crate::types::AppState;
 
@@ -29,6 +31,7 @@ const MODES: [ApprovalMode; 4] = [
 
 #[derive(Default)]
 pub(crate) struct ModelModeState {
+    pending: Option<u64>,
     #[cfg(test)]
     pub(crate) clock: Option<DateTime<Utc>>,
 }
@@ -173,10 +176,16 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
 
 pub(super) fn on_command(
     state: &mut AppState,
-    surface: &CommandSurface,
+    surface: &mut CommandSurface,
     command: SurfaceCommand,
 ) -> SurfaceOutcome {
     if !matches!(command, SurfaceCommand::SubmitForm) {
+        return SurfaceOutcome::Stay;
+    }
+    let SurfaceData::ModelMode(data) = &mut surface.data else {
+        return SurfaceOutcome::Stay;
+    };
+    if data.pending.is_some() {
         return SurfaceOutcome::Stay;
     }
     let Some(form) = &surface.form else {
@@ -200,17 +209,53 @@ pub(super) fn on_command(
     };
     let effort = EFFORTS[effort];
     let mode = MODES[mode];
-    if request_settings_change(
+    let model = (model != state.model_name).then_some(model);
+    let effort = (effort != state.reasoning_effort).then_some(effort);
+    let mode = (mode != state.approval_mode).then_some(mode);
+    if model.is_none() && effort.is_none() && mode.is_none() {
+        return SurfaceOutcome::Close;
+    }
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    data.pending = Some(id);
+    surface.notice = None;
+    send_settings_change(
         state,
         &state.event_tx.clone(),
-        Some(model.clone()),
-        Some(effort),
-        Some(mode),
-    ) {
-        state.push_message(ChatMessage::System {
-            text: format!("Model: {model} · {} · {}", effort.as_str(), mode.as_str()),
-            expanded: false,
-        });
+        model,
+        effort,
+        mode,
+        Some(id),
+    );
+    SurfaceOutcome::Stay
+}
+
+pub(crate) fn settings_reply(state: &mut AppState, id: u64, result: Result<(), String>) {
+    let surface = state.command_surface.as_mut().filter(
+        |surface| matches!(&surface.data, SurfaceData::ModelMode(data) if data.pending == Some(id)),
+    );
+    match result {
+        Ok(()) => {
+            if surface.is_some() {
+                state.clear_command_surface();
+            }
+            state.push_message(ChatMessage::System {
+                text: format!(
+                    "Model: {} · {} · {}",
+                    state.model_name,
+                    state.reasoning_effort.as_str(),
+                    state.approval_mode.as_str()
+                ),
+                expanded: false,
+            });
+        }
+        Err(message) => {
+            if let Some(surface) = surface {
+                if let SurfaceData::ModelMode(data) = &mut surface.data {
+                    data.pending = None;
+                }
+                surface.notice = Some(message);
+            }
+        }
     }
-    SurfaceOutcome::Close
 }

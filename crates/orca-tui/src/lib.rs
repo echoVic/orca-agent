@@ -170,6 +170,7 @@ pub(crate) mod test_support {
             ("setup", |s| s.status = AppStatus::Setup),
             ("full access", |s| {
                 s.full_access_confirmation = Some(FullAccessConfirmation {
+                    reply_id: None,
                     selected: 0,
                     model: None,
                     reasoning_effort: None,
