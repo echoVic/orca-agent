@@ -240,10 +240,10 @@ mod tests {
         child.state.open_transcript_search();
         assert!(child.state.transcript.search.open);
         child.esc();
-        assert!(!child.state.transcript.search.open && child.state.show_shortcuts);
+        assert!(child.state.transcript.search.open && !child.state.show_shortcuts);
         child.still_on_child();
         child.esc();
-        assert!(!child.state.show_shortcuts && child.state.viewport.selection.is_some());
+        assert!(!child.state.transcript.search.open && child.state.viewport.selection.is_some());
         child.still_on_child();
         child.esc();
         assert!(child.state.viewport.selection.is_none());

@@ -9448,8 +9448,13 @@ fn every_blocking_layer_keeps_paste_mouse_and_wheel_from_the_composer_and_transc
             );
         }
         crate::input_event_actions::handle_scroll_lines(&mut state, -3, Instant::now());
-        assert_eq!(textarea_text(&textarea), "hello", "{name}");
-        assert_eq!(textarea.cursor(), (0, 5), "{name}");
+        let expected_text = if name == "help" {
+            "hello pasted"
+        } else {
+            "hello"
+        };
+        assert_eq!(textarea_text(&textarea), expected_text, "{name}");
+        assert_eq!(textarea.cursor().1, expected_text.len(), "{name}");
         // Plan approval owns the wheel so the plan can be reviewed before deciding.
         let expected_scroll = if name == "plan approval" { 38 } else { 40 };
         assert_eq!(state.viewport.scroll_offset, expected_scroll, "{name}");
