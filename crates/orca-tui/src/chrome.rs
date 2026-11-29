@@ -221,6 +221,28 @@ pub(crate) fn surface_title_line(
     Line::from(spans)
 }
 
+pub(crate) fn surface_title_with_note(
+    theme: &Theme,
+    title: &str,
+    note: &str,
+    width: u16,
+) -> Line<'static> {
+    let width = usize::from(width);
+    let note = truncate_to_display_width(note, width.saturating_sub(2));
+    let title = truncate_to_display_width(
+        title,
+        width.saturating_sub(2 + UnicodeWidthStr::width(note.as_str())),
+    );
+    let padding = width.saturating_sub(
+        UnicodeWidthStr::width(title.as_str()) + UnicodeWidthStr::width(note.as_str()),
+    );
+    Line::from(vec![
+        Span::styled(title, theme.accent_style().add_modifier(Modifier::BOLD)),
+        Span::raw(" ".repeat(padding)),
+        Span::styled(note, theme.muted_style()),
+    ])
+}
+
 pub(crate) fn search_line(
     theme: &Theme,
     query: &str,

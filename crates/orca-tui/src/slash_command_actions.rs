@@ -9,7 +9,7 @@ use crate::protocol::TuiMemoryScope;
 use crate::protocol::{GoalDraft, UserAction};
 use crate::surface_actions::TuiHostActions;
 use crate::transcript_state::ChatMessage;
-use crate::types::{AppState, AppStatus, ConfigDialog, McpDialog, RecapState};
+use crate::types::{AppState, AppStatus, McpDialog, RecapState};
 use orca_core::approval_types::ApprovalMode;
 use orca_core::config::RunConfig;
 
@@ -278,15 +278,8 @@ fn dispatch_slash_command(
             }
             Err(error) => state.push_message(ChatMessage::Error(error)),
         },
-        SlashCommand::Model(None) => {
-            state.push_message(ChatMessage::System {
-                text: format!(
-                    "Current model: {} (reasoning effort: {}). Use the /model menu to change both.",
-                    state.model_name,
-                    state.reasoning_effort.as_str()
-                ),
-                expanded: false,
-            });
+        SlashCommand::Model(None) | SlashCommand::Config => {
+            crate::surfaces::model_mode::open(state, 0)
         }
         SlashCommand::BaseUrl(argument) => match argument.as_deref() {
             None => state.push_message(ChatMessage::System {
@@ -336,20 +329,6 @@ fn dispatch_slash_command(
                 expanded: false,
             });
         }
-        SlashCommand::Config => {
-            if state.status == AppStatus::Idle {
-                state.config_dialog = Some(ConfigDialog {
-                    selected: 0,
-                    model: state.model_name.clone(),
-                    reasoning_effort: state.reasoning_effort,
-                    approval_mode: state.approval_mode,
-                });
-            } else {
-                state.push_message(ChatMessage::Error(
-                    "finish or cancel the current work before changing configuration".to_string(),
-                ));
-            }
-        }
         SlashCommand::Mcp => open_mcp_panel(config, state),
         SlashCommand::McpPrompt {
             server,
@@ -364,12 +343,7 @@ fn dispatch_slash_command(
                 "unsupported mode. Use suggest, auto-edit, full-auto, or plan.".to_string(),
             )),
         },
-        SlashCommand::Mode(None) => {
-            state.push_message(ChatMessage::System {
-                text: format!("Current mode: {}", state.approval_mode.as_str()),
-                expanded: false,
-            });
-        }
+        SlashCommand::Mode(None) => crate::surfaces::model_mode::open(state, 2),
         SlashCommand::Plan(arg) => match arg.as_deref() {
             Some("off") => {
                 pending_settings_action = Some(UserAction::SetModel(encode_settings_intent(
@@ -1254,8 +1228,8 @@ mod tests {
         handle_slash_command("/mode", &mut config, &shared, &mut state, &action_tx);
 
         assert!(matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::System { text: message, .. }) if message == "Current mode: full-auto"
+            state.command_surface.as_ref(),
+            Some(surface) if surface.kind == crate::command_surface::SurfaceKind::ModelMode
         ));
 
         handle_slash_command("/plan off", &mut config, &shared, &mut state, &action_tx);
@@ -1370,29 +1344,6 @@ mod tests {
             outcome,
             Some(SlashOutcome::Prefill(value)) if value == "$"
         ));
-        assert!(state.transcript.messages.is_empty());
-        assert!(action_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn config_slash_command_opens_interactive_dialog_without_transcript_output() {
-        let mut state = state();
-        state.reasoning_effort = orca_core::config::ReasoningEffort::High;
-        state.approval_mode = ApprovalMode::AutoEdit;
-        let mut config = test_run_config();
-        let shared = Arc::new(Mutex::new(config.clone()));
-        let (action_tx, action_rx) = mpsc::unbounded();
-
-        let outcome = handle_slash_command("/config", &mut config, &shared, &mut state, &action_tx);
-
-        assert!(matches!(outcome, Some(SlashOutcome::Continue)));
-        let dialog = state.config_dialog.as_ref().expect("config dialog");
-        assert_eq!(dialog.model, "deepseek-v4-pro");
-        assert_eq!(
-            dialog.reasoning_effort,
-            orca_core::config::ReasoningEffort::High
-        );
-        assert_eq!(dialog.approval_mode, ApprovalMode::AutoEdit);
         assert!(state.transcript.messages.is_empty());
         assert!(action_rx.try_recv().is_err());
     }

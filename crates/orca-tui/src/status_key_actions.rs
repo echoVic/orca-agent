@@ -10,7 +10,6 @@ use orca_runtime::history::SessionTranscript;
 
 use crate::agent_workspace_actions::handle_agent_workspace_key;
 use crate::approval_dialog_actions::handle_approval_dialog_key;
-use crate::config_dialog_actions::handle_config_dialog_key;
 use crate::full_access_confirmation_actions::handle_full_access_confirmation_key;
 use crate::idle_key_actions::handle_idle_key;
 use crate::mcp_dialog_actions::handle_mcp_dialog_key;
@@ -89,12 +88,6 @@ where
     if state.status == AppStatus::Idle && state.recovery_prompt_visible {
         vim_state.cancel_pending_command();
         handle_recovery_prompt_key(key, state, action_tx);
-        return Ok(StatusKeyFlow::Continue);
-    }
-
-    if state.config_dialog.is_some() {
-        vim_state.cancel_pending_command();
-        handle_config_dialog_key(key, state, action_tx);
         return Ok(StatusKeyFlow::Continue);
     }
 

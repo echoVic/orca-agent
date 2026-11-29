@@ -64,7 +64,7 @@ use crate::protocol::TaskTranscriptRequest;
 use crate::protocol::{TuiInteractionKey, TuiInteractionKind, TuiInteractionResponse};
 use crate::selection::{SelectionGranularity, SelectionPos, TranscriptSelection};
 use crate::slash_command_actions::handle_slash_command;
-use crate::types::{ApprovalOption, SlashMenu, SlashMenuItem, SubMenu};
+use crate::types::{ApprovalOption, SlashMenu, SlashMenuItem};
 use crate::workflow_notifications::drain_pending_workflow_notifications;
 use crate::workflow_notifications::{
     is_workflow_notification_turn_boundary, queue_workflow_terminal_notification,
@@ -8042,101 +8042,6 @@ fn slash_menu_tab_completes_goal_objective_prefix_without_dispatching() {
     assert_eq!(state.status, AppStatus::Idle);
     assert!(state.slash_menu.is_none());
     assert!(action_rx.try_recv().is_err());
-}
-
-#[test]
-fn slash_submenu_model_flow_asks_for_reasoning_effort_then_applies_both() {
-    let (mut state, _rx) = test_state();
-    state.slash_menu = Some(SlashMenu {
-        items: Vec::new(),
-        selected: 0,
-        sub_menu: Some(SubMenu {
-            title: "/model".to_string(),
-            items: vec!["deepseek-v4-pro".to_string()],
-            selected: 0,
-            context: None,
-        }),
-    });
-    let mut config = test_config(HistoryMode::Record);
-    config.reasoning_effort = orca_core::config::ReasoningEffort::Max;
-    let shared_config = Arc::new(Mutex::new(config.clone()));
-    let (action_tx, action_rx) = mpsc::unbounded();
-    let theme = Theme::named(ThemeName::Dark);
-    let mut textarea = make_textarea(&VimState::new(false), &theme);
-    let vim_state = VimState::new(false);
-
-    let press = |key_code: KeyCode,
-                 state: &mut AppState,
-                 config: &mut RunConfig,
-                 textarea: &mut TextArea| {
-        let event = Event::Key(crossterm::event::KeyEvent::new(
-            key_code,
-            crossterm::event::KeyModifiers::NONE,
-        ));
-        let key = match &event {
-            Event::Key(key) => *key,
-            _ => unreachable!(),
-        };
-        assert!(crate::slash_menu_actions::handle_slash_menu_key(
-            &event,
-            &key,
-            state,
-            config,
-            &shared_config,
-            &action_tx,
-            textarea,
-            &vim_state,
-            &theme,
-        ));
-    };
-
-    // Step 1: picking a model must NOT apply anything yet — it opens the
-    // reasoning-effort picker, pre-selected on the current effort (max).
-    press(KeyCode::Tab, &mut state, &mut config, &mut textarea);
-    let sub = state
-        .slash_menu
-        .as_ref()
-        .and_then(|menu| menu.sub_menu.as_ref())
-        .expect("reasoning submenu should open");
-    assert_eq!(
-        sub.title,
-        crate::slash_menu_actions::REASONING_SUBMENU_TITLE
-    );
-    assert_eq!(sub.context.as_deref(), Some("deepseek-v4-pro"));
-    assert!(sub.items[sub.selected].starts_with("max"));
-    assert_eq!(state.model_name, "auto", "not applied yet");
-
-    // Step 2: pick "high" (first item), applying model + effort together.
-    press(KeyCode::Up, &mut state, &mut config, &mut textarea);
-    press(KeyCode::Enter, &mut state, &mut config, &mut textarea);
-
-    assert_eq!(
-        state.model_name, "auto",
-        "not applied before runtime commit"
-    );
-    assert_eq!(
-        state.reasoning_effort,
-        orca_core::config::ReasoningEffort::Max,
-        "not applied before runtime commit"
-    );
-    assert_eq!(config.model.display_name(), "auto");
-    assert_eq!(
-        config.reasoning_effort,
-        orca_core::config::ReasoningEffort::Max
-    );
-    let shared = shared_config.lock().unwrap();
-    assert_eq!(shared.model.display_name(), "auto");
-    assert_eq!(
-        shared.reasoning_effort,
-        orca_core::config::ReasoningEffort::Max
-    );
-    drop(shared);
-    assert!(matches!(
-        action_rx.try_recv(),
-        Ok(UserAction::SetModel(intent))
-            if intent == "__orca_runtime_settings__:deepseek-v4-pro|high|-"
-    ));
-    assert!(state.slash_menu.is_none());
 }
 
 #[test]

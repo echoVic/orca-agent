@@ -1,3 +1,4 @@
+pub(crate) mod model_mode;
 pub(crate) mod sessions;
 
 use crate::command_surface::{
@@ -13,6 +14,7 @@ pub(crate) enum SurfaceCommand {
 
 pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
     match kind {
+        SurfaceKind::ModelMode => model_mode::SHORTCUTS,
         SurfaceKind::Sessions => sessions::SHORTCUTS,
         _ => &[],
     }
@@ -20,9 +22,11 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
 
 pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> SurfaceView {
     let mut view = match &surface.data {
+        SurfaceData::ModelMode(data) => model_mode::view(surface, data),
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::Pending => SurfaceView {
             title: surface.kind.title().into(),
+            title_note: None,
             tabs: Vec::new(),
             search_placeholder: "Search".into(),
             items: Vec::new(),
@@ -44,7 +48,8 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
                 .map(|(key, verb)| format!("Ctrl+{} to {verb}", key.to_ascii_uppercase())),
         );
     }
-    if width < crate::surface_view::DETAIL_MIN_WIDTH
+    if surface.form.is_none()
+        && width < crate::surface_view::DETAIL_MIN_WIDTH
         && !view.detail.is_empty()
         && surface.query.is_empty()
     {
@@ -74,6 +79,7 @@ pub(crate) fn on_command(
         return SurfaceOutcome::Stay;
     }
     match &surface.data {
+        SurfaceData::ModelMode(_) => model_mode::on_command(state, surface, command),
         SurfaceData::Sessions(_) => sessions::on_command(state, surface, command),
         SurfaceData::Pending => SurfaceOutcome::Stay,
         #[cfg(test)]
@@ -107,6 +113,7 @@ mod fixture {
             .map(|item| Line::from(format!("Preview for {}", item.id)));
         SurfaceView {
             title: surface.kind.title().into(),
+            title_note: None,
             tabs: vec!["Workspace".into(), "All".into()],
             search_placeholder: "Search sessions".into(),
             items,

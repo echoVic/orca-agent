@@ -427,8 +427,7 @@ pub(crate) fn handle_paste_event(
                 .is_some_and(|dialog| dialog.insert_paste(pasted));
         }
         Some(
-            BlockingLayer::Config
-            | BlockingLayer::Mcp
+            BlockingLayer::Mcp
             | BlockingLayer::FullAccess
             | BlockingLayer::Rewind
             | BlockingLayer::Confirm,

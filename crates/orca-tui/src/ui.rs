@@ -36,9 +36,7 @@ use crate::theme::Theme;
 use crate::transcript_search::TranscriptSearchState;
 use crate::transcript_state::ChatMessage;
 use crate::transcript_view::{TranscriptRenderContext, viewport_paragraph};
-use crate::types::{
-    AppState, AppStatus, ApprovalDialog, ApprovalOption, BlockingLayer, ConfigDialog, PanelMode,
-};
+use crate::types::{AppState, AppStatus, ApprovalDialog, ApprovalOption, BlockingLayer, PanelMode};
 use crate::user_input_dialog::{UserInputDialog, UserInputDialogMode};
 use crate::workspace_status::{GitIdentity, compact_cwd};
 
@@ -330,10 +328,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
 
     if state.status == AppStatus::Idle && state.recovery_prompt_visible {
         render_recovery_prompt(frame, state, theme);
-    }
-
-    if state.config_dialog.is_some() {
-        render_config_dialog(frame, state, theme);
     }
 
     if state.mcp_dialog.is_some() {
@@ -892,55 +886,6 @@ fn render_user_input_unanswered_confirmation(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_config_dialog(frame: &mut Frame, state: &AppState, theme: &Theme) {
-    let Some(dialog) = state.config_dialog.as_ref() else {
-        return;
-    };
-    let popup = crate::chrome::dialog_rect(frame.area(), 72, 7, 12);
-    frame.render_widget(Clear, popup);
-    let inner_width = usize::from(popup.width.saturating_sub(4));
-
-    let rows = [
-        ("Model", dialog.model.as_str()),
-        ("Reasoning effort", dialog.reasoning_effort.as_str()),
-        ("Approval mode", dialog.approval_mode.as_str()),
-    ];
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "Changes apply to the current session.",
-            theme.muted_style(),
-        )),
-        Line::from(""),
-    ];
-    for (index, (label, value)) in rows.into_iter().enumerate() {
-        lines.push(config_dialog_row(
-            dialog,
-            index,
-            label,
-            value,
-            18,
-            theme,
-            inner_width,
-        ));
-    }
-    lines.extend([
-        Line::from(""),
-        crate::chrome::hint_line(
-            theme,
-            inner_width,
-            &[
-                ("↑↓", "move"),
-                ("←→", "change"),
-                ("Enter", "apply"),
-                ("Esc", "cancel"),
-            ],
-        ),
-    ]);
-
-    let block = crate::chrome::panel_block(theme, "Runtime settings", theme.border);
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
-}
-
 fn render_full_access_confirmation(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let Some(confirmation) = state.full_access_confirmation.as_ref() else {
         return;
@@ -1030,24 +975,6 @@ fn render_full_access_confirmation(frame: &mut Frame, state: &AppState, theme: &
     frame.render_widget(Clear, popup);
     let block = crate::chrome::panel_block(theme, "Enable Full Access?", theme.error);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
-}
-
-fn config_dialog_row(
-    dialog: &ConfigDialog,
-    index: usize,
-    label: &str,
-    value: &str,
-    label_width: usize,
-    theme: &Theme,
-    width: usize,
-) -> Line<'static> {
-    let selected = dialog.selected == index;
-    let value_text = if selected {
-        format!("‹ {value} ›")
-    } else {
-        value.to_string()
-    };
-    crate::chrome::option_line(theme, selected, "", label, label_width, &value_text, width)
 }
 
 fn queued_preview_lines(state: &AppState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
@@ -8080,39 +8007,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_dialog_renders_runtime_settings_and_hides_composer_cursor() {
-        let mut state = test_state();
-        state.config_dialog = Some(ConfigDialog {
-            selected: 1,
-            model: "deepseek-v4-pro".to_string(),
-            reasoning_effort: orca_core::config::ReasoningEffort::High,
-            approval_mode: ApprovalMode::AutoEdit,
-        });
-        let theme = Theme::named(ThemeName::Dark);
-        let textarea = TextArea::from(["/config"]);
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20))
-            .expect("test backend");
-
-        terminal
-            .draw(|frame| render(frame, &mut state, &textarea, &theme))
-            .expect("draw");
-
-        let rendered = format!("{:?}", terminal.backend().buffer());
-        assert!(rendered.contains("Runtime settings"));
-        assert!(rendered.contains("deepseek-v4-pro"));
-        assert!(rendered.contains("Reasoning effort"));
-        assert!(rendered.contains("auto-edit"));
-        assert!(
-            !terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .any(|cell| { cell.modifier.contains(Modifier::REVERSED) && cell.symbol() == " " })
-        );
-    }
-
     fn help_screen(state: &mut AppState, width: u16, height: u16) -> String {
         let theme = Theme::named(ThemeName::Dark);
         let textarea = TextArea::from([""]);
@@ -9241,25 +9135,6 @@ mod tests {
         let frame = frame_string(&mut state, 100, 30);
         assert!(frame.contains("Approve · bash"), "{frame}");
         assert!(!frame.contains("mention-target.rs"), "{frame}");
-    }
-
-    #[test]
-    fn config_dialog_height_fits_its_rows() {
-        let mut state = test_state();
-        state.config_dialog = Some(ConfigDialog {
-            selected: 0,
-            model: "deepseek-flash".into(),
-            reasoning_effort: orca_core::config::ReasoningEffort::Max,
-            approval_mode: ApprovalMode::AutoEdit,
-        });
-        let frame = frame_string(&mut state, 100, 30);
-        let box_rows = frame.lines().filter(|line| line.contains('│')).count();
-        assert_eq!(box_rows, 7, "{frame}");
-        assert!(frame.contains("› Model"), "{frame}");
-        assert!(
-            frame.contains("↑↓ move · ←→ change · Enter apply · Esc cancel"),
-            "{frame}"
-        );
     }
 
     #[test]

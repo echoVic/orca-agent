@@ -80,6 +80,7 @@ impl CommandSurface {
 }
 
 pub(crate) enum SurfaceData {
+    ModelMode(crate::surfaces::model_mode::ModelModeState),
     Sessions(crate::surfaces::sessions::SessionsSurfaceState),
     #[allow(
         dead_code,
@@ -111,6 +112,7 @@ pub(crate) enum ItemMarker {
 
 pub(crate) struct SurfaceView {
     pub title: String,
+    pub title_note: Option<String>,
     pub tabs: Vec<String>,
     pub search_placeholder: String,
     pub items: Vec<SurfaceItem>,

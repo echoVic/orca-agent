@@ -211,14 +211,6 @@ pub struct PlanApprovalDialog {
     pub selected: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigDialog {
-    pub selected: usize,
-    pub model: String,
-    pub reasoning_effort: orca_core::config::ReasoningEffort,
-    pub approval_mode: ApprovalMode,
-}
-
 /// The entry of `configs` for the MCP server the catalog names `server`:
 /// the one whose name is `server` once made canonical. `None` when no
 /// entry, or more than one, is.
@@ -636,7 +628,6 @@ pub struct AppState {
     pub event_tx: mpsc::Sender<UserAction>,
     pub approval_dialog: Option<ApprovalDialog>,
     pub plan_approval_dialog: Option<PlanApprovalDialog>,
-    pub config_dialog: Option<ConfigDialog>,
     pub(crate) mcp_dialog: Option<McpDialog>,
     /// The `/rewind` picker, while it is open.
     pub(crate) rewind: Option<RewindState>,
@@ -829,7 +820,6 @@ pub(crate) enum BlockingLayer {
     Approval,
     PlanApproval,
     Recovery,
-    Config,
     Mcp,
     Rewind,
     Questionnaire,
@@ -881,7 +871,6 @@ impl AppState {
                 self.status == AppStatus::Idle && self.recovery_prompt_visible,
                 Recovery,
             ),
-            (self.config_dialog.is_some(), Config),
             (self.mcp_dialog.is_some(), Mcp),
             (self.rewind.is_some(), Rewind),
             (self.user_input_dialog.is_some(), Questionnaire),
@@ -1160,7 +1149,6 @@ impl AppState {
             event_tx,
             approval_dialog: None,
             plan_approval_dialog: None,
-            config_dialog: None,
             mcp_dialog: None,
             rewind: None,
             mcp_catalog: McpCatalogView::default(),
@@ -1601,7 +1589,6 @@ impl AppState {
         self.mention_bindings.clear();
         self.atomic_skill_tokens.clear();
         self.plan_approval_dialog = None;
-        self.config_dialog = None;
         self.mcp_dialog = None;
         self.rewind = None;
         self.full_access_confirmation = None;
@@ -1794,7 +1781,6 @@ impl AppState {
 
     pub(crate) fn enter_running_at(&mut self, started_at_ms: Option<u64>) {
         self.plan_approval_dialog = None;
-        self.config_dialog = None;
         self.mcp_dialog = None;
         self.rewind = None;
         if self.running_started_at.is_none() {

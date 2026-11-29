@@ -163,7 +163,13 @@ pub(crate) fn surface_height(
         .map(|line| wrap_to_display_width(&line.to_string(), usize::from(detail_width)).len())
         .sum::<usize>();
     let body_height = if let Some(form) = &surface.form {
-        form.fields.len().saturating_add(1)
+        form.fields.len()
+            + usize::from(!form.title.is_empty())
+            + view
+                .items
+                .len()
+                .saturating_mul(2)
+                .saturating_sub(usize::from(!view.items.is_empty()))
     } else if preview_replaces_list(width, view, surface) {
         detail_rows
     } else if width >= DETAIL_MIN_WIDTH {
@@ -285,15 +291,23 @@ pub(crate) fn render_command_surface(
         .sum();
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
-        chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
-        chrome::search_line(
-            theme,
-            &surface.query,
-            &view.search_placeholder,
-            surface.query_cursor,
-            focused && surface.form.is_none(),
-            area.width,
-        ),
+        if let Some(note) = &view.title_note {
+            chrome::surface_title_with_note(theme, &view.title, note, area.width)
+        } else {
+            chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width)
+        },
+        if view.search_placeholder.is_empty() {
+            Line::default()
+        } else {
+            chrome::search_line(
+                theme,
+                &surface.query,
+                &view.search_placeholder,
+                surface.query_cursor,
+                focused && surface.form.is_none(),
+                area.width,
+            )
+        },
     ]
     .into_iter()
     .enumerate()
@@ -302,7 +316,7 @@ pub(crate) fn render_command_surface(
         frame.render_widget(line, Rect::new(area.x, area.y + row as u16, area.width, 1));
     }
     if let Some(form) = &surface.form {
-        render_form(frame, geometry.content, form, theme);
+        render_form(frame, geometry.content, form, &view.items, theme);
     } else {
         if !geometry.list.is_empty() && view.items.is_empty() {
             frame.render_widget(
@@ -425,17 +439,52 @@ pub(crate) fn surface_item_lines(
     chrome::item_lines(theme, selected, marker, &item.title, &item.meta, width)
 }
 
-fn render_form(frame: &mut Frame, area: Rect, form: &SurfaceForm, theme: &Theme) {
-    let mut lines = vec![chrome::surface_title_line(
-        theme,
-        &form.title,
-        &[],
-        0,
-        area.width,
-    )];
-    let capacity = usize::from(area.height.saturating_sub(1));
+fn render_form(
+    frame: &mut Frame,
+    area: Rect,
+    form: &SurfaceForm,
+    items: &[SurfaceItem],
+    theme: &Theme,
+) {
+    let mut lines = Vec::new();
+    if !form.title.is_empty() {
+        lines.push(chrome::surface_title_line(
+            theme,
+            &form.title,
+            &[],
+            0,
+            area.width,
+        ));
+    }
+    let capacity = usize::from(area.height).saturating_sub(lines.len());
     let start = form.focus.saturating_sub(capacity.saturating_sub(1));
     for (index, field) in form.fields.iter().enumerate().skip(start).take(capacity) {
+        if index == 0
+            && !items.is_empty()
+            && let FormFieldKind::Choice { selected, .. } = field.kind
+        {
+            let reserved = if form.focus == 0 {
+                form.fields
+                    .len()
+                    .saturating_sub(1)
+                    .min(capacity.saturating_sub(2))
+            } else {
+                form.fields.len().saturating_sub(1)
+            };
+            let visible = capacity.saturating_sub(reserved) / 2;
+            if visible > 0 {
+                let first = selected.saturating_add(1).saturating_sub(visible);
+                for (row, item) in items.iter().enumerate().skip(first).take(visible) {
+                    lines.extend(surface_item_lines(
+                        theme,
+                        item,
+                        row == selected && form.focus == 0,
+                        area.width,
+                    ));
+                }
+                continue;
+            }
+        }
         let value = match &field.kind {
             FormFieldKind::Text { value, placeholder } if value.is_empty() => placeholder.as_str(),
             FormFieldKind::Text { value, .. } => value.as_str(),

@@ -96,7 +96,6 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                             | BlockingLayer::FullAccess
                             | BlockingLayer::Approval
                             | BlockingLayer::Recovery
-                            | BlockingLayer::Config
                             | BlockingLayer::Mcp
                             | BlockingLayer::Questionnaire
                     )
@@ -599,31 +598,6 @@ mod tests {
 
         assert_eq!(textarea_text(&fixture.textarea), "j");
         assert!(!fixture.vim.has_pending_command_for_test());
-    }
-
-    #[test]
-    fn config_dialog_consumes_coalesced_scroll_without_moving_transcript() {
-        let mut fixture = Fixture::new();
-        fixture.state.viewport.total_lines = 100;
-        fixture.state.viewport.visible_height = 20;
-        fixture.state.viewport.scroll_offset = 40;
-        fixture.state.config_dialog = Some(crate::types::ConfigDialog {
-            selected: 0,
-            model: fixture.state.model_name.clone(),
-            reasoning_effort: fixture.state.reasoning_effort,
-            approval_mode: fixture.state.approval_mode,
-        });
-
-        fixture
-            .route(
-                BatchedInputEvent::ScrollLines(-3),
-                Instant::now(),
-                || Ok(()),
-            )
-            .expect("config scroll routing");
-
-        assert_eq!(fixture.state.viewport.scroll_offset, 40);
-        assert!(fixture.state.config_dialog.is_some());
     }
 
     #[test]
@@ -1572,7 +1546,7 @@ mod tests {
     fn blocking_layer_input_matrix() {
         use crate::command_surface::ConfirmRequest;
         use crate::types::{
-            BlockingLayer as Layer, ConfigDialog, FullAccessConfirmation, McpDialog, RewindState,
+            BlockingLayer as Layer, FullAccessConfirmation, McpDialog, RewindState,
         };
         use Layer::*;
         #[derive(Debug, PartialEq, Eq)]
@@ -1634,10 +1608,6 @@ mod tests {
                     ComposerClick,
                     TranscriptWheel,
                 ],
-            ),
-            (
-                Config,
-                [Close, Close, Inert, Inert, Inert, Inert, TranscriptWheel],
             ),
             (
                 Mcp,
@@ -1761,14 +1731,6 @@ mod tests {
                         })
                     }
                     Recovery => state.recovery_prompt_visible = true,
-                    Config => {
-                        state.config_dialog = Some(ConfigDialog {
-                            selected: 0,
-                            model: state.model_name.clone(),
-                            reasoning_effort: state.reasoning_effort,
-                            approval_mode: state.approval_mode,
-                        })
-                    }
                     Mcp => {
                         state.mcp_dialog = Some(McpDialog {
                             selected: 0,
@@ -2032,6 +1994,90 @@ mod tests {
         let mut fixture = saved_sessions_fixture();
         surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
         assert_surface_goldens(&mut fixture, "sessions");
+    }
+
+    #[test]
+    fn config_model_and_mode_open_the_same_surface() {
+        for (command, focus) in [("/config", 0), ("/model", 0), ("/mode", 2)] {
+            let mut fixture = Fixture::new();
+            submit_slash(&mut fixture, command);
+            let surface = fixture
+                .state
+                .command_surface
+                .as_ref()
+                .expect("model surface");
+            assert_eq!(surface.kind, SurfaceKind::ModelMode);
+            assert_eq!(surface.form.as_ref().unwrap().focus, focus);
+        }
+    }
+
+    #[test]
+    fn model_items_show_cache_hit_and_miss_prices() {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/model");
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("$0.003 cached") && frame.contains("$0.15/M in"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn peak_label_reflects_the_clock() {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/model");
+        set_model_surface_clock(&mut fixture, orca_runtime::pricing::rates::peak_instant());
+        assert!(
+            draw_surface_fixture(&mut fixture, 120, 34).contains("Peak · prices are doubled until")
+        );
+        set_model_surface_clock(
+            &mut fixture,
+            orca_runtime::pricing::rates::off_peak_instant(),
+        );
+        assert!(
+            draw_surface_fixture(&mut fixture, 120, 34).contains("Off-peak · half price until")
+        );
+    }
+
+    #[test]
+    fn choosing_full_auto_still_asks_for_full_access() {
+        let mut fixture = Fixture::new();
+        fixture.state.approval_mode = ApprovalMode::AutoEdit;
+        submit_slash(&mut fixture, "/mode");
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.state.full_access_confirmation.is_some());
+        assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn model_with_an_argument_still_applies_directly() {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/model deepseek-v4-flash");
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::SetModel(model)) if model == orca_core::model::FLASH_MODEL)
+        );
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
+    fn golden_model_mode_surface() {
+        let mut fixture = Fixture::new();
+        fixture.state.model_name = orca_core::model::FLASH_MODEL.into();
+        submit_slash(&mut fixture, "/model");
+        set_model_surface_clock(
+            &mut fixture,
+            orca_runtime::pricing::rates::off_peak_instant(),
+        );
+        assert_surface_goldens(&mut fixture, "model");
+    }
+
+    fn set_model_surface_clock(fixture: &mut Fixture, now: chrono::DateTime<chrono::Utc>) {
+        let surface = fixture.state.command_surface.as_mut().unwrap();
+        let crate::command_surface::SurfaceData::ModelMode(data) = &mut surface.data else {
+            panic!("model surface")
+        };
+        data.clock = Some(now);
     }
 
     #[test]

@@ -4511,7 +4511,7 @@
       [
         "crates/orca-tui/src/protocol.rs:384",
         "crates/orca-tui/src/slash_command_actions.rs:30",
-        "crates/orca-tui/src/slash_menu_actions.rs:117"
+        "crates/orca-tui/src/surfaces/model_mode.rs:167"
       ],
       "settings_mutation",
       "UserAction::SetModel(String)",
@@ -5324,7 +5324,7 @@
         "crates/orca-tui/src/slash_command_actions.rs:84",
         "crates/orca-tui/src/key_event_actions.rs:58",
         "crates/orca-tui/src/approval_mode_actions.rs:7",
-        "crates/orca-tui/src/slash_menu_actions.rs:119-130"
+        "crates/orca-tui/src/surfaces/model_mode.rs:167"
       ],
       "settings_mutation",
       "direct_runconfig_shared_config_without_user_action",
@@ -5356,7 +5356,7 @@
       "slash.config",
       [
         "crates/orca-tui/src/slash_command_actions.rs:66-79",
-        "crates/orca-tui/src/config_dialog_actions.rs:13-108"
+        "crates/orca-tui/src/surfaces/model_mode.rs:167"
       ],
       "settings_mutation",
       "dialog_local_draft_without_user_action",

@@ -271,9 +271,7 @@ mod tests {
 
     #[test]
     fn focused_child_esc_closes_workspace_and_settings_layers() {
-        use crate::types::{
-            ConfigDialog, FullAccessConfirmation, McpDialog, PlanApprovalDialog, RewindState,
-        };
+        use crate::types::{FullAccessConfirmation, McpDialog, PlanApprovalDialog, RewindState};
         dismiss_child_layer(AppState::show_workflows, |state| {
             state.panel_mode == PanelMode::Conversation
         });
@@ -286,17 +284,6 @@ mod tests {
                 })
             },
             |state| state.full_access_confirmation.is_none(),
-        );
-        dismiss_child_layer(
-            |state| {
-                state.config_dialog = Some(ConfigDialog {
-                    selected: 0,
-                    model: "mock".into(),
-                    reasoning_effort: state.reasoning_effort,
-                    approval_mode: state.approval_mode,
-                })
-            },
-            |state| state.config_dialog.is_none(),
         );
         dismiss_child_layer(
             |state| {
@@ -653,36 +640,6 @@ mod tests {
         assert!(!vim.has_pending_command_for_test());
         assert_eq!(vim.named_register_for_test(0), Some(("saved", false)));
         assert!(vim.has_repeat_for_test());
-    }
-
-    #[test]
-    fn config_dialog_owns_non_cancel_global_shortcuts() {
-        let (action_tx, _action_rx) = mpsc::unbounded();
-        let mut state = state_with_search_matches();
-        state.close_transcript_search();
-        state.config_dialog = Some(crate::types::ConfigDialog {
-            selected: 0,
-            model: state.model_name.clone(),
-            reasoning_effort: state.reasoning_effort,
-            approval_mode: state.approval_mode,
-        });
-        let config = test_run_config();
-        let mut vim = crate::vim::VimState::new(false);
-
-        let flow = handle_key_event_preflight(
-            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            &mut state,
-            &config,
-            &action_tx,
-            &mut vim,
-            false,
-            || Ok(()),
-        )
-        .unwrap();
-
-        assert!(matches!(flow, KeyEventFlow::Unhandled));
-        assert!(!state.transcript.search.open);
-        assert!(state.config_dialog.is_some());
     }
 
     #[test]
@@ -2020,7 +1977,6 @@ where
         layer,
         Some(
             BlockingLayer::PlanApproval
-                | BlockingLayer::Config
                 | BlockingLayer::Mcp
                 | BlockingLayer::Rewind
                 | BlockingLayer::Questionnaire

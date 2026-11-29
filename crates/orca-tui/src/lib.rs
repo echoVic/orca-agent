@@ -27,7 +27,6 @@ mod composer_image_actions;
 mod composer_images;
 mod composer_input_actions;
 mod composer_textarea;
-mod config_dialog_actions;
 mod diagnostics;
 pub mod diff;
 mod diff_highlight;
@@ -162,13 +161,12 @@ pub(crate) mod test_support {
     pub(crate) fn blocking_layer_states()
     -> impl Iterator<Item = (&'static str, crate::types::AppState)> {
         use crate::types::{
-            AppState, AppStatus, ConfigDialog, FullAccessConfirmation, McpDialog,
-            PlanApprovalDialog, RewindState,
+            AppState, AppStatus, FullAccessConfirmation, McpDialog, PlanApprovalDialog, RewindState,
         };
         use image::ImageEncoder as _;
 
         type LayerFixture = (&'static str, fn(&mut AppState));
-        let layers: [LayerFixture; 11] = [
+        let layers: [LayerFixture; 10] = [
             ("rewind", |s| s.rewind = Some(RewindState::new(vec![]))),
             ("setup", |s| s.status = AppStatus::Setup),
             ("full access", |s| {
@@ -186,14 +184,6 @@ pub(crate) mod test_support {
                 })
             }),
             ("recovery", |s| s.recovery_prompt_visible = true),
-            ("config", |s| {
-                s.config_dialog = Some(ConfigDialog {
-                    selected: 0,
-                    model: s.model_name.clone(),
-                    reasoning_effort: s.reasoning_effort,
-                    approval_mode: s.approval_mode,
-                })
-            }),
             ("mcp", |s| {
                 s.mcp_dialog = Some(McpDialog {
                     selected: 0,

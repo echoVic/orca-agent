@@ -378,13 +378,13 @@ const TUI_ENTRYPOINT_ANCHORS = new Map([
   ["slash.model_read", /SlashCommand::Model\(None/],
   [
     "slash.mode_plan_and_backtab",
-    /SlashCommand::Mode|SlashCommand::Plan|KeyCode::BackTab|cycle_approval_mode|title == "\/mode"/,
+    /SlashCommand::Mode|SlashCommand::Plan|KeyCode::BackTab|cycle_approval_mode|model_mode::open|fn on_command/,
   ],
   [
     "full_access.confirmation",
     /request_settings_change|handle_full_access_confirmation_key/,
   ],
-  ["slash.config", /SlashCommand::Config|handle_config_dialog_key/],
+  ["slash.config", /SlashCommand::Config|fn on_command/],
   ["slash.cost", /SlashCommand::Cost/],
   ["slash.goal", /SlashCommand::Goal/],
   ["slash.workflow_run", /saved workflow|SlashCommand::WorkflowRun/],
@@ -1222,7 +1222,6 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
     "crates/orca-tui/src/slash_command_actions.rs:dispatch_slash_command:input_history.record",
     1,
   ],
-  ["crates/orca-tui/src/slash_menu_actions.rs:handle_slash_menu_key:user_action.route", 1],
   ["crates/orca-tui/src/status_key_actions.rs:handle_recovery_prompt_key:user_action.route", 1],
   ["crates/orca-tui/src/surface_actions.rs:backtrack_last_user:thread.backtrack_last_user", 1],
   ["crates/orca-tui/src/surface_actions.rs:remember:memory.update", 2],

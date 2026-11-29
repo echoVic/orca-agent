@@ -254,6 +254,7 @@ pub(super) fn view(
         .collect()
     });
     SurfaceView {
+        title_note: None,
         title: if data.all_projects {
             "Sessions · all projects"
         } else {
