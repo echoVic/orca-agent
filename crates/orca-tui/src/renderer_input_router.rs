@@ -2304,6 +2304,47 @@ mod tests {
     }
 
     #[test]
+    fn skill_preview_only_shows_the_body() {
+        let (mut fixture, _home) = skills_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("Check the diff before reviewing."),
+            "{frame}"
+        );
+        assert!(!frame.contains("name: fixture-review"), "{frame}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skill_preview_refuses_a_file_linked_outside_the_project_after_opening() {
+        let home = crate::test_support::isolate_orca_home();
+        let project = tempfile::tempdir().unwrap();
+        orca_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            orca_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let dir = project.path().join(".orca/skills/fixture-project-preview");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        std::fs::write(&path, "---\nname: Preview\n---\nOriginal body\n").unwrap();
+        let outside = home.path().join("outside.md");
+        std::fs::write(&outside, "Outside preview fixture").unwrap();
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = project.path().display().to_string();
+        fixture.config.cwd = Some(project.path().to_path_buf());
+        submit_slash(&mut fixture, "/skills");
+        route_surface_event(&mut fixture, Event::Paste("fixture-project-preview".into()));
+        assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Original body"));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(outside, path).unwrap();
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(!frame.contains("Outside preview fixture"), "{frame}");
+        assert!(frame.contains("outside its allowed root"), "{frame}");
+    }
+
+    #[test]
     fn enter_prefills_the_skill_token() {
         let (mut fixture, _home) = skills_fixture();
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);

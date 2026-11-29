@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use orca_core::config::RunConfig;
-use orca_tools::skills::{Skill, SkillSource, discover_metadata_from_env};
+use orca_tools::skills::{Skill, SkillSource, discover_metadata_from_env, read_skill_preview};
 use ratatui::text::Line;
 
 use super::SurfaceCommand;
@@ -60,17 +60,6 @@ fn matching<'a>(data: &'a SkillsSurfaceState, query: &str) -> impl Iterator<Item
     })
 }
 
-fn preview(path: &Path) -> Vec<Line<'static>> {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return vec![Line::from("The skill file could not be opened.")];
-    };
-    contents
-        .lines()
-        .take(40)
-        .map(|line| Line::from(line.to_owned()))
-        .collect()
-}
-
 pub(super) fn view(surface: &CommandSurface, data: &SkillsSurfaceState) -> SurfaceView {
     let rows = matching(data, &surface.query).collect::<Vec<_>>();
     let items = rows
@@ -96,9 +85,15 @@ pub(super) fn view(surface: &CommandSurface, data: &SkillsSurfaceState) -> Surfa
             }
         })
         .collect();
-    let detail = rows
-        .get(surface.selected)
-        .map_or_else(Vec::new, |skill| preview(&skill.path));
+    let detail =
+        rows.get(surface.selected)
+            .map_or_else(Vec::new, |skill| match read_skill_preview(skill) {
+                Ok(body) => body
+                    .lines()
+                    .map(|line| Line::from(line.to_owned()))
+                    .collect(),
+                Err(message) => vec![Line::from(message)],
+            });
     SurfaceView {
         title: "Skills".into(),
         title_note: None,

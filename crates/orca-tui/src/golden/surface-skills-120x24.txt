@@ -15,10 +15,10 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Skills
 ⌕ fixture-
-› fixture-review                                                  ---
-  Review a change with evidence · user                            name: fixture-review
-                                                                  description: Review a change with evidence
-  fixture-tests                                                   ---
-  Run the smallest check first · user                             Check the diff before reviewing.
+› fixture-review                                                  Check the diff before reviewing.
+  Review a change with evidence · user
+
+  fixture-tests
+  Run the smallest check first · user
 Enter to use · Esc to close
  auto-edit                                                /tmp                                                mock · max
