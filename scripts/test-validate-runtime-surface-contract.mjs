@@ -2457,6 +2457,12 @@ expectFailure(
       /scroll_flushes_insert_escape_and_cancels_pending_vim_command_first/,
     ],
     [
+      "positioned wheel routing",
+      /self\.route_scroll\(\s*lines,\s*Some\(ratatui::layout::Position::new\(column,\s*row\)\),\s*now,?\s*\);/,
+      "removed_positioned_wheel(lines, column, row, now);",
+      /scroll_flushes_insert_escape_and_cancels_pending_vim_command_first/,
+    ],
+    [
       "focus short circuit",
       /if\s+consume_focus_event\(&event,\s*self\.presentation\)\s*\{/,
       "if removed_focus_event(&event, self.presentation) {",
@@ -2470,8 +2476,8 @@ expectFailure(
     ],
     [
       "paste preflush",
-      /if\s+matches!\(event,\s*Event::Paste\(_\)\)\s*\{\s*flush_pending_insert_escape_before_non_key\(/,
-      "if matches!(event, Event::Paste(_)) {\n                    removed_paste_preflush(",
+      /if\s+!surface_owns_input\s+&&\s+matches!\(event,\s*Event::Paste\(_\)\)\s*\{\s*flush_pending_insert_escape_before_non_key\(/,
+      "if !surface_owns_input && matches!(event, Event::Paste(_)) {\n                    removed_paste_preflush(",
       /paste_flushes_insert_escape_before_paste_ownership/,
     ],
     [
@@ -2482,8 +2488,8 @@ expectFailure(
     ],
     [
       "mouse preflush",
-      /if\s+matches!\(event,\s*Event::Mouse\(_\)\)\s*\{\s*flush_pending_insert_escape_before_non_key\(/,
-      "if matches!(event, Event::Mouse(_)) {\n                    removed_mouse_preflush(",
+      /if\s+!surface_owns_input\s+&&\s+matches!\(event,\s*Event::Mouse\(_\)\)\s*\{\s*flush_pending_insert_escape_before_non_key\(/,
+      "if !surface_owns_input && matches!(event, Event::Mouse(_)) {\n                    removed_mouse_preflush(",
       /mouse_confirmation_dispatches_the_selected_plan_action/,
     ],
     [
@@ -2730,13 +2736,13 @@ expectFailure(
     ],
     [
       "expired insert escape before frame preparation",
-      /if\s+flush_expired_insert_escape\(/,
-      "if removed_expired_insert_escape(",
+      /&&\s+flush_expired_insert_escape\(/,
+      "&& removed_expired_insert_escape(",
       /use\s+crate::insert_escape::flush_expired_insert_escape;/,
     ],
     [
       "frame preparation before input wake",
-      /let\s+poll_timeout\s*=\s*frame\.prepare_iteration\(now,\s*state,\s*presentation\);\s*let\s+input_events\s*=\s*input_wake\.receive\(poll_timeout,\s*\|\|\s*frame\.resume\(terminal,\s*presentation\)\)\?;/,
+      /let\s+poll_timeout\s*=\s*frame\.prepare_iteration\(now,\s*state,\s*presentation\);[\s\S]*?let\s+input_events\s*=\s*input_wake\.receive\(poll_timeout,\s*\|\|\s*frame\.resume\(terminal,\s*presentation\)\)\?;/,
       "let input_events = input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))?;\n            let poll_timeout = frame.prepare_iteration(now, state, presentation);",
       /frame\.prepare_iteration/,
     ],
