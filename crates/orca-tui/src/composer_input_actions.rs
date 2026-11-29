@@ -308,22 +308,33 @@ pub(crate) fn delete_atomic_skill_token(
     true
 }
 
-fn normalize_windows_altgr_event(ev: &Event) -> Event {
-    #[cfg(windows)]
-    if let Event::Key(key) = ev
+pub(crate) fn normalize_windows_altgr_key(
+    key: crossterm::event::KeyEvent,
+) -> crossterm::event::KeyEvent {
+    normalize_altgr_key(key, cfg!(windows))
+}
+
+fn normalize_altgr_key(
+    mut key: crossterm::event::KeyEvent,
+    is_windows: bool,
+) -> crossterm::event::KeyEvent {
+    if is_windows
         && matches!(key.code, KeyCode::Char(_))
         && key
             .modifiers
             .contains(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT)
     {
-        let mut normalized = *key;
-        normalized
-            .modifiers
+        key.modifiers
             .remove(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT);
-        return Event::Key(normalized);
     }
+    key
+}
 
-    ev.clone()
+fn normalize_windows_altgr_event(ev: &Event) -> Event {
+    match ev {
+        Event::Key(key) => Event::Key(normalize_windows_altgr_key(*key)),
+        _ => ev.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +358,32 @@ mod windows_input_tests {
         } else {
             assert_eq!(normalized, event);
         }
+    }
+
+    #[test]
+    fn altgr_normalization_removes_only_the_windows_modifier_pair() {
+        let event = KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(
+            normalize_altgr_key(event, true),
+            KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)
+        );
+        assert_eq!(normalize_altgr_key(event, false), event);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_altgr_key_is_normalized_for_surface_text_fields() {
+        let event = KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(
+            normalize_windows_altgr_key(event).modifiers,
+            KeyModifiers::NONE
+        );
     }
 }
 

@@ -15,6 +15,7 @@ pub(crate) fn handle_command_surface_key(
     key: KeyEvent,
     action_tx: &Sender<UserAction>,
 ) -> Option<String> {
+    let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let mut surface = state.command_surface.take()?;
     let width = state.viewport.frame_area.map_or(0, |area| area.width);
     let command = if key.code == KeyCode::Esc {
