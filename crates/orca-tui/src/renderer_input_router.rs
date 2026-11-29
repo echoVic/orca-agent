@@ -2246,7 +2246,7 @@ mod tests {
         submit_slash(&mut fixture, "/model");
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
         assert!(
-            frame.contains("$0.003 cached") && frame.contains("$0.15/M in"),
+            frame.contains("$0.15/M in · $0.003/M cached · $0.6/M out"),
             "{frame}"
         );
     }

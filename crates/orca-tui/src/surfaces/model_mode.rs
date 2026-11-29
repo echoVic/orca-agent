@@ -165,7 +165,7 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
             let meta = if let Some(price) = rates {
                 vec![MetaField {
                     text: format!(
-                        "${}/M in · ${} cached · ${}/M out",
+                        "${}/M in · ${}/M cached · ${}/M out",
                         price.input_cache_miss * multiplier,
                         price.input_cache_hit * multiplier,
                         price.output * multiplier
