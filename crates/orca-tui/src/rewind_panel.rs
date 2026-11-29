@@ -13,26 +13,28 @@ use orca_core::rewind::{RewindCheckpointView, RewindReport};
 
 /// `/rewind`: the picker, whichever step it is on. Without a picker in
 /// `state` it draws nothing.
-pub(crate) fn render_rewind_dialog(frame: &mut Frame, state: &AppState, theme: &Theme) {
+pub(crate) fn render_rewind_dialog(frame: &mut Frame, state: &AppState, theme: &Theme) -> bool {
     let Some(rewind) = state.rewind.as_ref() else {
-        return;
+        return false;
     };
     let area = frame.area();
     if area.width < 8 || area.height < 8 {
-        return;
+        return false;
     }
     let width = dialog_width(area);
     let inner_width = usize::from(width.saturating_sub(4));
     // The borders, and the blank row plus the keys under the body.
-    let body_rows = usize::from(area.height)
-        .saturating_sub(4)
-        .saturating_sub(2)
-        .max(1);
-    let lines = confirm_lines(rewind, theme, inner_width, body_rows);
+    let rows = usize::from(area.height.saturating_sub(4));
+    let lines = confirm_lines(rewind, theme, inner_width, rows);
     let popup = crate::chrome::dialog_rect(area, width, lines.len() as u16, area.height);
     frame.render_widget(Clear, popup);
     let block = crate::chrome::panel_block(theme, "Rewind · confirm", theme.border);
+    let inner = block.inner(popup);
+    let armed = usize::from(inner.height) >= lines.len()
+        && inner_width >= "y/Enter apply".len()
+        && rewind.checkpoint.is_some();
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+    armed
 }
 
 fn dialog_width(area: ratatui::layout::Rect) -> u16 {
@@ -75,14 +77,14 @@ fn confirm_lines(
             Style::default().fg(theme.text),
         ),
     ]));
-    lines.push(Line::from(""));
+    let mut body = Vec::new();
     // Files.
     let files = &report.files;
-    lines.push(Line::from(Span::styled(
+    body.push(Line::from(Span::styled(
         "File plan",
         theme.accent_style().add_modifier(Modifier::BOLD),
     )));
-    lines.push(Line::from(Span::styled(
+    body.push(Line::from(Span::styled(
         format!(
             "{} to restore · {} to delete · {} unchanged",
             files.changed, files.deleted, files.unchanged
@@ -94,7 +96,7 @@ fn confirm_lines(
         if report.stats.omitted {
             stats.push_str(" (line counts omitted)");
         }
-        lines.push(Line::from(Span::styled(stats, theme.muted_style())));
+        body.push(Line::from(Span::styled(stats, theme.muted_style())));
     }
     let mut skipped_slots = 3usize;
     for skip in &files.skipped {
@@ -102,13 +104,13 @@ fn confirm_lines(
             break;
         }
         skipped_slots -= 1;
-        lines.push(Line::from(Span::styled(
+        body.push(Line::from(Span::styled(
             format!("Skip  {} ({})", skip.path, skip.reason),
             Style::default().fg(theme.warning),
         )));
     }
     if !report.warnings.is_empty() {
-        lines.push(Line::from(Span::styled(
+        body.push(Line::from(Span::styled(
             "Warnings",
             Style::default()
                 .fg(theme.warning)
@@ -129,14 +131,14 @@ fn confirm_lines(
                 text.push_str(" — ");
                 text.push_str(detail);
             }
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 truncate_to_display_width(&text, width),
                 Style::default().fg(theme.warning),
             )));
         }
     }
     if let Some(conversation) = &report.conversation {
-        lines.push(Line::from(Span::styled(
+        body.push(Line::from(Span::styled(
             format!(
                 "Conversation: {} · keeps {} messages",
                 conversation.kind, conversation.kept_messages
@@ -145,54 +147,57 @@ fn confirm_lines(
         )));
     }
 
-    let tail = 4 + usize::from(rewind.error.is_some()) + usize::from(rewind.pending);
     if rewind.show_preview {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
+        body.push(Line::from(Span::styled(
             "Diff preview",
             theme.accent_style().add_modifier(Modifier::BOLD),
         )));
         let previews = diff_preview_lines(report, theme);
         if previews.is_empty() {
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 "No file diffs: the dry-run returned none for this action.",
                 theme.muted_style(),
             )));
         } else {
-            let total = previews.len();
-            let budget = rows
-                .saturating_sub(lines.len() + tail + usize::from(total > 0))
-                .max(1);
-            let scroll = rewind.preview_scroll.min(total.saturating_sub(1));
-            let end = (scroll + budget).min(total);
-            lines.extend(previews.into_iter().skip(scroll).take(budget));
-            if total > budget {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "… lines {}–{} of {total} · PgUp/PgDn scroll",
-                        scroll + 1,
-                        end
-                    ),
-                    theme.dim_style(),
-                )));
-            }
-        }
-    } else {
-        // Keep the options and keys on screen in a short window: the body is
-        // cut from the top of the middle, below the target line.
-        while lines.len() + tail > rows && lines.len() > 3 {
-            lines.remove(2);
+            body.extend(previews);
         }
     }
 
+    let status = rewind
+        .error
+        .as_deref()
+        .or(rewind.pending.then_some("Applying the rewind…"));
+    let budget = rows.saturating_sub(lines.len() + 3 + usize::from(status.is_some()));
+    if body.len() > budget && budget > 0 {
+        let page = budget.saturating_sub(1).max(1);
+        let scroll = rewind.preview_scroll.min(body.len().saturating_sub(page));
+        let total = body.len();
+        lines.extend(body.into_iter().skip(scroll).take(page));
+        if budget > 1 {
+            lines.push(Line::styled(
+                format!(
+                    "… lines {}–{} of {total} · PgUp/PgDn scroll",
+                    scroll + 1,
+                    scroll + page
+                ),
+                theme.dim_style(),
+            ));
+        }
+    } else if budget > 0 {
+        if body.len() + 2 <= budget {
+            lines.push(Line::from(""));
+            lines.extend(body);
+            lines.push(Line::from(""));
+        } else {
+            lines.extend(body);
+        }
+    }
     if rewind.pending {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
+        lines.push(Line::styled(
             "Applying the rewind…",
             Style::default().fg(theme.warning),
-        )));
+        ));
     }
-    lines.push(Line::from(""));
     let apply_detail = if rewind.pending {
         "waiting for the runtime…"
     } else {

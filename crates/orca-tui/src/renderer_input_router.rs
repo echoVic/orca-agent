@@ -1379,6 +1379,22 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_a_frame_without_the_confirmation_action_does_not_confirm() {
+        let mut fixture = surface_fixture(2);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Restore files?".into(),
+            body: vec!["Use the selected checkpoint.".into()],
+            confirm_label: "Restore".into(),
+            action: UserAction::Submit("confirmed".into()).into(),
+        });
+        let frame = draw_surface_fixture(&mut fixture, 80, 4);
+        assert!(!frame.contains("  Restore  "), "{frame}");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.state.confirm.is_some());
+        assert!(fixture.action_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn confirm_label_and_hints_stay_visible_at_twelve_rows() {
         let mut fixture = surface_fixture(2);
         fixture.state.confirm = Some(ConfirmRequest {

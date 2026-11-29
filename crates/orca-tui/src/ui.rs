@@ -329,11 +329,10 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
 
     if state.blocking_layer() == Some(BlockingLayer::Confirm) {
         if state.rewind.is_some() {
-            crate::rewind_panel::render_rewind_dialog(frame, state, theme);
-            state.confirm_visible = frame.area().width >= 8 && frame.area().height >= 8;
+            state.confirm_visible = crate::rewind_panel::render_rewind_dialog(frame, state, theme);
         } else if let Some(confirm) = &state.confirm {
-            surface_view::render_confirm(frame, confirm, theme);
-            state.confirm_visible = true;
+            state.confirm_visible =
+                surface_view::render_confirm(frame, confirm, state.confirm_body_scroll, theme);
         }
     }
     if let Some(viewer) = state.image_viewer.clone() {

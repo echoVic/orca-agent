@@ -84,6 +84,7 @@ pub(crate) fn handle_command_surface_key(
         SurfaceOutcome::Confirm(request) => {
             state.confirm = Some(request);
             state.confirm_visible = false;
+            state.confirm_body_scroll = 0;
         }
         SurfaceOutcome::Notice(notice) => surface.notice = Some(notice),
     }
@@ -356,10 +357,16 @@ pub(crate) fn handle_confirm_key(
         KeyCode::Esc => {
             state.confirm = None;
             state.confirm_visible = false;
+            state.confirm_body_scroll = 0;
+        }
+        KeyCode::PageUp => state.confirm_body_scroll = state.confirm_body_scroll.saturating_sub(1),
+        KeyCode::PageDown => {
+            state.confirm_body_scroll = state.confirm_body_scroll.saturating_add(1)
         }
         KeyCode::Enter if key.modifiers.is_empty() && state.confirm_visible => {
             if let Some(confirm) = state.confirm.take() {
                 state.confirm_visible = false;
+                state.confirm_body_scroll = 0;
                 match confirm.action {
                     ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, action),
                     ConfirmAction::RemoveMcp { dir, name } => {

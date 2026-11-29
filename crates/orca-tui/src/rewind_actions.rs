@@ -8,7 +8,6 @@ use crate::protocol::UserAction;
 use crate::types::AppState;
 
 pub(crate) const REWIND_PREVIEW_FILES: usize = 3;
-const REWIND_PREVIEW_PAGE: usize = 10;
 
 /// What the menu calls `mode`.
 pub(crate) fn rewind_mode_label(mode: RewindMode) -> &'static str {
@@ -67,17 +66,20 @@ pub(crate) fn handle_rewind_key(
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let page = state
+        .viewport
+        .frame_area
+        .map_or(1, |area| usize::from(area.height.saturating_sub(10)).max(1));
     match key.code {
         KeyCode::Esc | KeyCode::Char('n') if plain => state.rewind = None,
-        KeyCode::Tab => rewind.show_preview = !rewind.show_preview,
-        KeyCode::PageUp if rewind.show_preview => {
-            rewind.preview_scroll = rewind.preview_scroll.saturating_sub(REWIND_PREVIEW_PAGE)
+        KeyCode::Tab => {
+            rewind.show_preview = !rewind.show_preview;
+            rewind.preview_scroll = 0;
         }
-        KeyCode::PageDown if rewind.show_preview => {
-            rewind.preview_scroll = rewind.preview_scroll.saturating_add(REWIND_PREVIEW_PAGE)
-        }
-        KeyCode::Home if rewind.show_preview => rewind.preview_scroll = 0,
-        KeyCode::End if rewind.show_preview => rewind.preview_scroll = usize::MAX / 2,
+        KeyCode::PageUp => rewind.preview_scroll = rewind.preview_scroll.saturating_sub(page),
+        KeyCode::PageDown => rewind.preview_scroll = rewind.preview_scroll.saturating_add(page),
+        KeyCode::Home => rewind.preview_scroll = 0,
+        KeyCode::End => rewind.preview_scroll = usize::MAX / 2,
         KeyCode::Left | KeyCode::Up => rewind.selected = 0,
         KeyCode::Right | KeyCode::Down => rewind.selected = 1,
         KeyCode::Enter if rewind.selected == 1 && !rewind.pending => state.rewind = None,

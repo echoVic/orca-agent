@@ -8830,6 +8830,40 @@ fn restoring_code_still_asks_in_the_centered_dialog() {
 }
 
 #[test]
+fn rewind_arms_after_painting_apply_at_eighty_by_twelve() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    for _ in 0..2 {
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    }
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 0, true);
+    outcome.report.previews = rewind_surface_preview().report.previews;
+    state.update(TuiEvent::RewindPreviewed(outcome));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(
+        actions.try_recv().is_err(),
+        "applied before the confirmation frame"
+    );
+
+    let frame = crate::test_support::frame_string(&mut state, 80, 12);
+    assert!(frame.contains("y  Apply"), "{frame}");
+    assert!(frame.contains("Restore code and conversation"), "{frame}");
+    assert!(frame.contains("y/Enter"), "{frame}");
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
+    ));
+}
+
+#[test]
 fn golden_rewind_surface() {
     for width in [80, 120, 160] {
         for height in [24, 34] {

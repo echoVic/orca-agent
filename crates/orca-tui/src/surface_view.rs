@@ -558,21 +558,40 @@ fn render_form(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-pub(crate) fn render_confirm(frame: &mut Frame, confirm: &ConfirmRequest, theme: &Theme) {
+pub(crate) fn render_confirm(
+    frame: &mut Frame,
+    confirm: &ConfirmRequest,
+    scroll: usize,
+    theme: &Theme,
+) -> bool {
     let frame_area = frame.area();
     let width = frame_area.width.saturating_sub(4).clamp(1, 72);
     let inner_width = width.saturating_sub(4);
+    let mut lines: Vec<_> = confirm
+        .body
+        .first()
+        .map(|target| {
+            Line::styled(
+                truncate_to_display_width(target, usize::from(inner_width)),
+                Style::default().fg(theme.text),
+            )
+        })
+        .into_iter()
+        .collect();
     let mut body_lines: Vec<_> = confirm
         .body
         .iter()
+        .skip(1)
         .flat_map(|line| wrap_to_display_width(line, usize::from(inner_width)))
         .map(|line| Line::styled(line, Style::default().fg(theme.text)))
         .collect();
     let hints = chrome::hint_sentences(theme, inner_width, &["Enter to confirm", "Esc to cancel"]);
     let label_rows = usize::from(!confirm.confirm_label.is_empty());
     let available_height = usize::from(frame_area.height.saturating_sub(2));
-    let body_budget = available_height.saturating_sub(2 + label_rows + hints.len());
+    let body_budget = available_height.saturating_sub(2 + lines.len() + label_rows + hints.len());
     if body_lines.len() > body_budget {
+        let offset = scroll.min(body_lines.len() - body_budget);
+        body_lines.drain(..offset);
         body_lines.truncate(body_budget);
         if let Some(last) = body_lines.last_mut() {
             let text = last.to_string();
@@ -582,13 +601,17 @@ pub(crate) fn render_confirm(frame: &mut Frame, confirm: &ConfirmRequest, theme:
             );
         }
     }
-    let mut lines = body_lines;
+    lines.extend(body_lines);
     if !confirm.confirm_label.is_empty() {
         lines.push(
             chrome::item_lines(theme, true, None, &confirm.confirm_label, &[], inner_width)[0]
                 .clone(),
         );
     }
+    let hints_fit = !hints.is_empty()
+        && hints
+            .iter()
+            .all(|line| line.width() <= usize::from(inner_width));
     lines.extend(hints);
     let area = chrome::dialog_rect(
         frame_area,
@@ -597,8 +620,10 @@ pub(crate) fn render_confirm(frame: &mut Frame, confirm: &ConfirmRequest, theme:
         frame_area.height,
     );
     frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines).block(chrome::panel_block(theme, &confirm.title, theme.border)),
-        area,
-    );
+    let block = chrome::panel_block(theme, &confirm.title, theme.border);
+    let inner = block.inner(area);
+    let armed =
+        usize::from(inner.height) >= lines.len() && inner_width > 2 && label_rows == 1 && hints_fit;
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    armed
 }

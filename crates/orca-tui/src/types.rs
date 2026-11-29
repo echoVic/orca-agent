@@ -609,6 +609,7 @@ pub struct AppState {
     pub(crate) command_surface: Option<CommandSurface>,
     pub(crate) confirm: Option<ConfirmRequest>,
     pub(crate) confirm_visible: bool,
+    pub(crate) confirm_body_scroll: usize,
     pub(crate) surface_geometry: Option<SurfaceGeometry>,
     pub(crate) user_input_dialog: Option<UserInputDialog>,
     pub(crate) interaction: InteractionState,
@@ -827,6 +828,7 @@ impl AppState {
         self.command_surface = None;
         self.confirm = None;
         self.confirm_visible = false;
+        self.confirm_body_scroll = 0;
         self.surface_geometry = None;
     }
 
@@ -1123,6 +1125,7 @@ impl AppState {
             command_surface: None,
             confirm: None,
             confirm_visible: false,
+            confirm_body_scroll: 0,
             surface_geometry: None,
             user_input_dialog: None,
             interaction: InteractionState::default(),
