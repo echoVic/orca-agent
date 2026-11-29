@@ -12,6 +12,46 @@ use unicode_width::UnicodeWidthStr;
 use crate::display_text::truncate_to_display_width;
 use crate::theme::Theme;
 
+fn renderer_cell_width(text: &str) -> usize {
+    text.graphemes(true)
+        .map(|grapheme| {
+            let mut chars = grapheme.chars();
+            let first = chars.next();
+            if first.is_some_and(|character| ('\u{ff61}'..='\u{ff9f}').contains(&character))
+                && chars
+                    .next()
+                    .is_some_and(|character| matches!(character, '\u{ff9e}' | '\u{ff9f}'))
+            {
+                2
+            } else {
+                UnicodeWidthStr::width(grapheme)
+            }
+        })
+        .sum()
+}
+
+fn truncate_renderer_width(text: &str, max_width: usize) -> String {
+    if renderer_cell_width(text) <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let content_width = max_width.saturating_sub(1);
+    let mut output = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let width = renderer_cell_width(grapheme);
+        if used + width > content_width {
+            break;
+        }
+        output.push_str(grapheme);
+        used += width;
+    }
+    output.push('…');
+    output
+}
+
 pub(crate) const BORDER: BorderType = BorderType::Rounded;
 pub(crate) const MARK_SELECTED: &str = "›";
 pub(crate) const MARK_IDLE: &str = " ";
@@ -220,7 +260,7 @@ pub(crate) fn search_line(
         .find(|(offset, grapheme)| offset + grapheme.len() > cursor)
         .unwrap_or((query.len(), " "));
     let before = &query[..offset];
-    let cursor_width = UnicodeWidthStr::width(at_cursor).min(available);
+    let cursor_width = renderer_cell_width(at_cursor).max(1).min(available);
     let before_budget = available - cursor_width;
     let mut start = before.len();
     let mut used = 0;
@@ -235,8 +275,13 @@ pub(crate) fn search_line(
     let after_budget = before_budget.saturating_sub(UnicodeWidthStr::width(before));
     let after = query.get(offset + at_cursor.len()..).unwrap_or_default();
     spans.push(Span::styled(before.to_owned(), style));
+    let cursor_text = if renderer_cell_width(at_cursor) == 0 {
+        " ".to_owned()
+    } else {
+        truncate_renderer_width(at_cursor, cursor_width)
+    };
     spans.push(Span::styled(
-        truncate_to_display_width(at_cursor, cursor_width),
+        cursor_text,
         theme
             .selection_style()
             .fg(theme.text)
@@ -283,7 +328,7 @@ pub(crate) fn item_lines(
         spans.push(Span::raw(" "));
     }
     spans.push(Span::styled(
-        truncate_to_display_width(title, remaining),
+        truncate_renderer_width(title, remaining),
         title_style,
     ));
 
@@ -546,6 +591,23 @@ mod tests {
         assert!(title.width() <= 20);
         assert!(text(&title).starts_with(MARK_SELECTED));
         assert!(text(&title).ends_with('…'));
+    }
+
+    #[test]
+    fn item_lines_truncate_halfwidth_katakana_using_terminal_cells() {
+        let [title, _] = item_lines(&theme(), false, None, "ｶﾞX", &[], 4);
+        assert!(title.to_string().ends_with('…'), "{title:?}");
+    }
+
+    #[test]
+    fn zero_width_search_cursor_has_a_visible_cell() {
+        let line = search_line(&theme(), "\u{200b}", "Search", 0, true, 5);
+        assert!(line.to_string().contains(' '), "{line:?}");
+        assert!(
+            line.spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
     }
 
     #[test]
