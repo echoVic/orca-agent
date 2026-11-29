@@ -2284,6 +2284,78 @@ mod tests {
         assert_surface_goldens(&mut fixture, "sessions");
     }
 
+    fn empty_sessions_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            paged_sessions(&[], None, true),
+        );
+        fixture
+    }
+
+    fn show_empty_archive(fixture: &mut Fixture) {
+        crate::surfaces::sessions::with_pages([(0, paged_sessions(&[], None, true))], || {
+            surface_key(fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        });
+    }
+
+    #[test]
+    fn sessions_empty_project_offers_only_view_toggles() {
+        let mut fixture = empty_sessions_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("No saved conversations in this project. Ctrl+A shows all projects."),
+            "{frame}"
+        );
+        assert!(frame.contains(
+            "Ctrl+A to show all projects · Ctrl+T to show test sessions · Ctrl+G to show archived conversations · Esc to close"
+        ), "{frame}");
+        assert!(!frame.contains("Enter to resume"), "{frame}");
+        assert!(!frame.contains("Ctrl+Y to copy"), "{frame}");
+
+        surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("No saved conversations."), "{frame}");
+    }
+
+    #[test]
+    fn sessions_empty_archive_offers_only_view_toggles() {
+        let mut fixture = empty_sessions_fixture();
+        show_empty_archive(&mut fixture);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("No archived conversations."), "{frame}");
+        assert!(frame.contains(
+            "Ctrl+A to show all projects · Ctrl+T to show test sessions · Ctrl+G to show active conversations · Esc to close"
+        ), "{frame}");
+        assert!(!frame.contains("Ctrl+E to unarchive"), "{frame}");
+        assert!(!frame.contains("Ctrl+Y to copy"), "{frame}");
+    }
+
+    #[test]
+    fn sessions_empty_search_keeps_the_no_matches_message() {
+        let mut fixture = saved_sessions_fixture();
+        crate::surfaces::sessions::with_pages([(0, paged_sessions(&[], None, true))], || {
+            route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+        });
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("No saved conversations match."), "{frame}");
+        assert!(!frame.contains("Enter to resume"), "{frame}");
+    }
+
+    #[test]
+    fn golden_sessions_empty_views() {
+        let mut fixture = empty_sessions_fixture();
+        crate::test_support::assert_golden(
+            "surface-sessions-empty-project-120x34",
+            &draw_surface_fixture(&mut fixture, 120, 34),
+        );
+        show_empty_archive(&mut fixture);
+        crate::test_support::assert_golden(
+            "surface-sessions-empty-archived-120x34",
+            &draw_surface_fixture(&mut fixture, 120, 34),
+        );
+    }
+
     #[test]
     fn form_only_surfaces_close_on_the_first_escape() {
         for command in ["/config", "/model", "/mode"] {

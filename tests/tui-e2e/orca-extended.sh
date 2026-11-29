@@ -109,7 +109,7 @@ check "/base-url shows endpoint" tt a expect text "api.deepseek.com"
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
 
 tt a type '/resume' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 1.2
-check "/resume shows list or empty state" tt a expect text 'Session ID|No saved conversations match\.' --regex --after-text "Sessions ·"
+check "/resume shows list or empty state" tt a expect text 'Session ID|No saved conversations in this project\. Ctrl\+A shows all projects\.' --regex --after-text "Sessions ·"
 tt a key press Escape >/dev/null 2>&1; tt a key press Ctrl+u >/dev/null 2>&1; sleep 0.3
 
 tt a type '/side' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 1.0

@@ -403,7 +403,8 @@ pub(super) fn view(
             }
         })
         .collect();
-    let detail = rows.get(surface.selected).map_or_else(Vec::new, |session| {
+    let selected = rows.get(surface.selected);
+    let detail = selected.map_or_else(Vec::new, |session| {
         [
             session.title.clone(),
             session.cwd.clone(),
@@ -442,19 +443,27 @@ pub(super) fn view(
         items,
         empty_text: if !data.page.backfill_complete {
             "Saved conversations are still being indexed."
-        } else {
+        } else if !surface.query.is_empty() {
             "No saved conversations match."
+        } else if data.archived {
+            "No archived conversations."
+        } else if data.all_projects {
+            "No saved conversations."
+        } else {
+            "No saved conversations in this project. Ctrl+A shows all projects."
         }
         .into(),
         detail,
-        hints: (!data.archived)
+        hints: (!data.archived && selected.is_some())
             .then(|| "Enter to resume".into())
             .into_iter()
             .chain(
                 SHORTCUTS
                     .iter()
                     .filter(|(binding, _)| {
-                        !data.archived || matches!(binding, 'e' | 'g' | 'a' | 't' | 'y')
+                        matches!(binding, 'a' | 't' | 'g')
+                            || (selected.is_some()
+                                && (!data.archived || matches!(binding, 'e' | 'y')))
                     })
                     .map(|(binding, hint)| {
                         let hint = match (*binding, data.all_projects, data.show_test_sessions) {
