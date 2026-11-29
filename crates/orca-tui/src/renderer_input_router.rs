@@ -2227,6 +2227,117 @@ mod tests {
     }
 
     #[test]
+    fn cost_and_status_open_tabs_of_one_surface() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = Fixture::new();
+        for (command, tab) in [("/cost", 0), ("/status", 1)] {
+            submit_slash(&mut fixture, command);
+            let surface = fixture
+                .state
+                .command_surface
+                .as_ref()
+                .expect("usage and status surface");
+            assert_eq!(surface.kind, SurfaceKind::UsageStatus);
+            assert_eq!(surface.tab, tab);
+        }
+    }
+
+    #[test]
+    fn status_no_longer_writes_to_the_transcript() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = Fixture::new();
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::User(
+                "Previous message".into(),
+            ));
+        submit_slash(&mut fixture, "/status");
+        assert_eq!(fixture.state.transcript.messages.len(), 1);
+        assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Usage & status"));
+    }
+
+    fn usage_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.state = crate::test_support::golden_state();
+        fixture
+            .state
+            .update(TuiEvent::SurfaceProjectionSynced(Box::new(
+                crate::surface_projection::SurfaceProjectionState {
+                    cursor: crate::surface_projection::test_surface_cursor(1),
+                    session_id: Some("session-1".into()),
+                    title: "Release triage".into(),
+                    usage_revision: 1,
+                    usage: orca_core::cost_types::UsageTotals {
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        cache_tokens: 25,
+                        estimated_cost_usd: 0.127475,
+                        service: orca_core::cost_types::ServiceUsageTotals {
+                            cost_usd: 0.002475,
+                            deepseek_searches: 2,
+                            deepseek_fetches: 1,
+                            deepseek_ocr_pages: 1,
+                        },
+                    },
+                    context_revision: 1,
+                    context_used_tokens: 250,
+                    context_limit_tokens: 1000,
+                    workflow_tasks: vec![],
+                    current_goal: None,
+                    foreground_operation_id: None,
+                    recoverable_operation_id: None,
+                    goal_presentation: None,
+                    session_presentation: None,
+                    mcp_catalog: Default::default(),
+                },
+            )));
+        fixture.state.cwd = "/work/demo-app".into();
+        fixture.config.cwd = Some("/work/demo-app".into());
+        fixture.config.execution_profile = orca_core::capability::ExecutionProfile::ReadOnly;
+        fixture
+    }
+
+    #[test]
+    fn usage_shows_cache_hit_rate_and_tool_fees() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = usage_fixture();
+        submit_slash(&mut fixture, "/cost");
+        let surface = fixture
+            .state
+            .command_surface
+            .as_ref()
+            .expect("usage surface");
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        for (label, value) in [
+            ("Cache hit rate", "25.0%"),
+            ("Search", "2 searches · $0.001500"),
+            ("Fetch", "1 fetch · $0.000750"),
+            ("OCR", "1 page · $0.000225"),
+        ] {
+            assert_eq!(
+                view.items
+                    .iter()
+                    .find(|item| item.title == label)
+                    .unwrap()
+                    .meta[0]
+                    .text,
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn golden_usage_status_surface() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = usage_fixture();
+        submit_slash(&mut fixture, "/cost");
+        assert_surface_goldens(&mut fixture, "usage");
+        submit_slash(&mut fixture, "/status");
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        crate::test_support::assert_golden("surface-status-120x34", &frame);
+    }
+
+    #[test]
     fn golden_command_surface() {
         let mut fixture = surface_fixture(5);
         let mut state = crate::test_support::golden_state();

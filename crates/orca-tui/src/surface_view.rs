@@ -292,10 +292,19 @@ pub(crate) fn render_command_surface(
         .sum();
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
-        if let Some(note) = &view.title_note {
-            chrome::surface_title_with_note(theme, &view.title, note, area.width)
-        } else {
-            chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width)
+        match &view.title_note {
+            Some(note) if tabs.is_empty() => {
+                chrome::surface_title_with_note(theme, &view.title, note, area.width)
+            }
+            Some(note) => chrome::surface_tabs_with_note(
+                theme,
+                &view.title,
+                &tabs,
+                surface.tab,
+                note,
+                area.width,
+            ),
+            None => chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
         },
         if view.search_placeholder.is_empty() {
             Line::default()

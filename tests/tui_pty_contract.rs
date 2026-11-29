@@ -289,11 +289,11 @@ fn tui_submit_renders_and_restores_the_terminal() {
 }
 
 /// A provider-reported usage must reach the cumulative surface totals, so the
-/// status bar shows tokens and `/status` reports the turn's spend. The context
+/// status bar shows tokens and `/cost` reports the turn's spend. The context
 /// meter already came from the same provider response; the usage totals are
 /// the ones that used to stay at zero.
 #[test]
-fn tui_status_reports_usage_and_cost_after_a_priced_turn() {
+fn tui_usage_surface_reports_usage_and_cost_after_a_priced_turn() {
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "mock_usage")
@@ -319,22 +319,25 @@ fn tui_status_reports_usage_and_cost_after_a_priced_turn() {
         "the status bar did not show the turn's tokens",
     );
 
-    process.write(b"/status\r").expect("ask for session status");
+    process.write(b"/cost\r").expect("open session usage");
     assert_screen_shows(
         &process,
         &mut output,
-        "usage: 120 input, 30 output, 10 cache",
-        "/status did not report the turn's cumulative usage",
+        "120 input · 30 output · 10 cached",
+        "the usage surface did not report cumulative tokens",
     );
     let screen = reconstruct_screen(&output);
     let cost_line = screen
         .lines()
-        .find(|line| line.contains("cost: $"))
-        .expect("/status did not report a cost line");
+        .find(|line| line.trim_start().starts_with('$'))
+        .expect("the usage surface did not report a cost");
     assert!(
-        !cost_line.contains("cost: $0.000000"),
-        "/status priced the turn at zero: {cost_line}"
+        !cost_line.contains("$0.000000"),
+        "the priced turn reported zero: {cost_line}"
     );
+
+    process.write(b"\t").expect("switch to status");
+    assert_screen_shows(&process, &mut output, "Endpoint", "Tab did not open status");
 
     arm_idle_exit(&mut process, &mut output);
     let status = process.wait_for_exit(Duration::from_secs(5));

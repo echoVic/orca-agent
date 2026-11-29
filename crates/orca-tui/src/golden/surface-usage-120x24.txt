@@ -1,0 +1,24 @@
+
+  Orca  v0.4.32
+
+  model   deepseek-flash · max · auto-edit
+  cwd     /work/demo-app
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Usage & status  usage  status                                                                        DeepSeek · Off-peak
+⌕ Search usage and status
+Session usage                                                     DeepSeek pricing Off-peak
+› Estimated cost                                                  Tool fees included in cost $0.002475
+  $0.127475                                                       Search 2 searches · $0.001500
+                                                                  Fetch 1 fetch · $0.000750
+  Cache hit rate                                                  OCR 1 page · $0.000225
+  25.0%
+
+  Tokens
+  100 input · 50 output · 25 cached · 75 uncached
+
+Tab to switch tabs · Ctrl+Y to copy the value · Esc to close
+ auto-edit                         /work/demo-app                         deepseek-flash · max · ctx ◔ 25% · 150 · $0.13

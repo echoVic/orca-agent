@@ -1,0 +1,24 @@
+
+  Orca  v0.4.32
+
+  model   deepseek-flash · max · auto-edit
+  cwd     /work/demo-app
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+────────────────────────────────────────────────────────────────────────────────
+Usage & status  usage  status                                DeepSeek · Off-peak
+⌕ Search usage and status
+Session usage
+› Estimated cost
+  $0.127475
+
+  Cache hit rate
+  25.0%
+
+  Tokens
+  100 input · 50 output · 25 cached · 75 uncached
+
+Tab to switch tabs · Ctrl+Y to copy the value · Space to preview · Esc to close
+ auto-edit     /work/demo-app     deepseek-flash · max · ctx ◔ 25% · 150 · $0.13

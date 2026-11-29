@@ -80,6 +80,7 @@ impl CommandSurface {
 }
 
 pub(crate) enum SurfaceData {
+    UsageStatus(crate::surfaces::usage_status::UsageStatusState),
     Skills(crate::surfaces::skills::SkillsSurfaceState),
     Mcp(crate::surfaces::mcp::McpSurfaceState),
     ModelMode(crate::surfaces::model_mode::ModelModeState),

@@ -243,6 +243,24 @@ pub(crate) fn surface_title_with_note(
     ])
 }
 
+pub(crate) fn surface_tabs_with_note(
+    theme: &Theme,
+    title: &str,
+    tabs: &[&str],
+    active: usize,
+    note: &str,
+    width: u16,
+) -> Line<'static> {
+    let mut line = surface_title_line(theme, title, tabs, active, width);
+    let padding = usize::from(width).saturating_sub(line.width() + UnicodeWidthStr::width(note));
+    if padding >= 2 {
+        line.spans.push(Span::raw(" ".repeat(padding)));
+        line.spans
+            .push(Span::styled(note.to_owned(), theme.muted_style()));
+    }
+    line
+}
+
 pub(crate) fn search_line(
     theme: &Theme,
     query: &str,
