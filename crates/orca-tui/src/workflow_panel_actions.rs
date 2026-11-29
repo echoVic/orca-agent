@@ -1,85 +1,110 @@
-use crossbeam_channel as mpsc;
-
 use crossterm::event::KeyCode;
 use orca_core::task_types::{BackgroundTaskSummary, TaskStatus, TaskType};
 
 use crate::background_tasks::is_terminal_task_status;
+use crate::command_surface::SurfaceOutcome;
 use crate::protocol::UserAction;
-use crate::types::{AppState, PanelMode};
-use crate::workflow_panel::TaskTreeKeyResult;
+use crate::types::AppState;
+use crate::workflow_panel::{TaskTreeKeyResult, WorkflowVisibleTask};
 
-pub(crate) fn handle_workflows_panel_key(
-    key_code: KeyCode,
+#[derive(Clone, Copy)]
+pub(crate) enum WorkflowAction {
+    Approve,
+    ReadTranscript,
+    Stop,
+    Foreground,
+    Expand,
+    Collapse,
+}
+
+impl WorkflowAction {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Approve,
+        Self::ReadTranscript,
+        Self::Stop,
+        Self::Foreground,
+        Self::Expand,
+        Self::Collapse,
+    ];
+
+    pub(crate) fn key(self) -> char {
+        match self {
+            Self::Approve => 'a',
+            Self::ReadTranscript => 'r',
+            Self::Stop => 's',
+            Self::Foreground => 'f',
+            Self::Expand => 'x',
+            Self::Collapse => 'z',
+        }
+    }
+
+    pub(crate) fn available(self, row: &WorkflowVisibleTask<'_>) -> bool {
+        let task = row.task;
+        match self {
+            Self::Approve => has_approval(task),
+            Self::ReadTranscript => {
+                task.task_type == TaskType::Subagent
+                    && task.publication_revision.is_some()
+                    && !has_approval(task)
+            }
+            Self::Stop => !is_terminal_task_status(task.status),
+            Self::Foreground => {
+                task.task_type == TaskType::MainSession
+                    && task.status == TaskStatus::Running
+                    && task.is_backgrounded
+            }
+            Self::Expand => row.has_children,
+            Self::Collapse => row.expanded || row.depth > 0,
+        }
+    }
+}
+
+pub(crate) fn run(
     state: &mut AppState,
-    action_tx: &mpsc::Sender<UserAction>,
-) -> bool {
-    if state.panel_mode != PanelMode::Workflows {
-        return false;
-    }
-
-    match key_code {
-        KeyCode::Up => {
-            state.select_previous_workflow_task();
-            true
-        }
-        KeyCode::Down => {
-            state.select_next_workflow_task();
-            true
-        }
-        KeyCode::Enter => {
-            if state.open_selected_background_approval_dialog() {
-                return true;
-            }
-            match state.handle_workflow_tree_key(key_code) {
-                TaskTreeKeyResult::OpenTranscript(request) => {
-                    let _ = action_tx.send(UserAction::ReadTaskTranscript(request));
-                    true
-                }
-                TaskTreeKeyResult::Handled => true,
-                TaskTreeKeyResult::Unhandled => false,
+    task: BackgroundTaskSummary,
+    action: WorkflowAction,
+) -> (SurfaceOutcome, Option<String>) {
+    let outcome = match action {
+        WorkflowAction::Approve => {
+            if state.open_background_approval_dialog(&task) {
+                SurfaceOutcome::Close
+            } else {
+                SurfaceOutcome::Stay
             }
         }
-        KeyCode::Left | KeyCode::Right => !matches!(
-            state.handle_workflow_tree_key(key_code),
-            TaskTreeKeyResult::Unhandled
-        ),
-        KeyCode::Char('s') => {
-            let Some(task) = selected_stoppable_task(state) else {
-                return false;
+        WorkflowAction::ReadTranscript => {
+            state.workflow_panel.ensure_task_visible(&task.id);
+            state.workflow_panel.select_task_id(&task.id);
+            let TaskTreeKeyResult::OpenTranscript(request) =
+                state.handle_workflow_tree_key(KeyCode::Enter)
+            else {
+                return (SurfaceOutcome::Stay, None);
             };
-            let _ = action_tx.send(UserAction::StopTask {
-                task_id: task.id.clone(),
-            });
-            true
+            state.show_agents();
+            state.select_agent_workspace_task(&task.id);
+            state.begin_task_transcript_request(request.clone());
+            SurfaceOutcome::CloseAndDispatch(UserAction::ReadTaskTranscript(request))
         }
-        KeyCode::Char('f') => {
-            let Some(task) = selected_foregroundable_task(state) else {
-                return false;
-            };
-            let _ = action_tx.send(UserAction::ForegroundTask {
-                task_id: task.id.clone(),
-            });
-            true
+        WorkflowAction::Stop => SurfaceOutcome::Dispatch(UserAction::StopTask { task_id: task.id }),
+        WorkflowAction::Foreground => {
+            SurfaceOutcome::CloseAndDispatch(UserAction::ForegroundTask { task_id: task.id })
         }
-        _ => false,
-    }
+        WorkflowAction::Expand | WorkflowAction::Collapse => {
+            state.workflow_panel.ensure_task_visible(&task.id);
+            state.workflow_panel.select_task_id(&task.id);
+            state.handle_workflow_tree_key(match action {
+                WorkflowAction::Expand => KeyCode::Right,
+                _ => KeyCode::Left,
+            });
+            return (
+                SurfaceOutcome::Stay,
+                state.selected_workflow_task().map(|task| task.id.clone()),
+            );
+        }
+    };
+    (outcome, None)
 }
 
-fn selected_stoppable_task(state: &AppState) -> Option<&BackgroundTaskSummary> {
-    let task = state.selected_workflow_task()?;
-    if is_terminal_task_status(task.status) {
-        return None;
-    }
-    Some(task)
-}
-
-fn selected_foregroundable_task(state: &AppState) -> Option<&BackgroundTaskSummary> {
-    let task = state.selected_workflow_task()?;
-    if task.task_type != TaskType::MainSession
-        || task.status != TaskStatus::Running
-        || !task.is_backgrounded
-    {
-        return None;
-    }
-    Some(task)
+fn has_approval(task: &BackgroundTaskSummary) -> bool {
+    task.status == TaskStatus::ApprovalRequired && task.pending_tool_call.is_some()
 }

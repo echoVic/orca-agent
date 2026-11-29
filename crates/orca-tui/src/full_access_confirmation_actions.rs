@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crossbeam_channel as mpsc;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
@@ -6,7 +8,82 @@ use orca_core::config::ReasoningEffort;
 
 use crate::protocol::UserAction;
 use crate::slash_command_actions::{encode_confirmed_full_access_intent, encode_settings_intent};
+use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, FullAccessConfirmation};
+
+pub(crate) enum SettingsReceipt {
+    Model(String),
+    Mode(ApprovalMode),
+    Form {
+        model: String,
+        effort: ReasoningEffort,
+        mode: ApprovalMode,
+    },
+}
+
+pub(crate) fn next_settings_reply_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn request_settings_receipt(
+    state: &mut AppState,
+    tx: &mpsc::Sender<UserAction>,
+    receipt: SettingsReceipt,
+) {
+    let id = next_settings_reply_id();
+    let (model, mode) = match &receipt {
+        SettingsReceipt::Model(model) => (Some(model.clone()), None),
+        SettingsReceipt::Mode(mode) => (None, Some(*mode)),
+        SettingsReceipt::Form { .. } => unreachable!("forms send their changed fields"),
+    };
+    state.settings_receipts.insert(id, receipt);
+    send_settings_change(state, tx, model, None, mode, Some(id));
+}
+
+pub(crate) fn settings_reply(state: &mut AppState, id: u64, result: Result<(), String>) {
+    let Some(receipt) = state.settings_receipts.remove(&id) else {
+        return;
+    };
+    match result {
+        Ok(()) => {
+            let text = match receipt {
+                SettingsReceipt::Model(model) => format!("Model set to {model}."),
+                SettingsReceipt::Mode(mode) => {
+                    format!("Approval mode set to {}.", mode.as_str())
+                }
+                SettingsReceipt::Form {
+                    model,
+                    effort,
+                    mode,
+                } => {
+                    if crate::surfaces::model_mode::settle_form(state, id, None) {
+                        state.clear_command_surface();
+                    }
+                    format!("Model: {model} · {} · {}", effort.as_str(), mode.as_str())
+                }
+            };
+            state.push_action_receipt(&text);
+        }
+        Err(message) => {
+            if matches!(receipt, SettingsReceipt::Form { .. })
+                && crate::surfaces::model_mode::settle_form(state, id, Some(&message))
+            {
+                return;
+            }
+            state.push_message(ChatMessage::Error(message));
+        }
+    }
+}
+
+fn cancel_settings_reply(state: &mut AppState, id: u64) {
+    if matches!(
+        state.settings_receipts.remove(&id),
+        Some(SettingsReceipt::Form { .. })
+    ) {
+        crate::surfaces::model_mode::settle_form(state, id, Some("Change cancelled."));
+    }
+}
 
 /// Routes every TUI settings change through the Full Access confirmation
 /// boundary. Returning `false` means the intent is pending user confirmation.
@@ -17,23 +94,63 @@ pub(crate) fn request_settings_change(
     reasoning_effort: Option<ReasoningEffort>,
     approval_mode: Option<ApprovalMode>,
 ) -> bool {
+    send_settings_change(
+        state,
+        action_tx,
+        model,
+        reasoning_effort,
+        approval_mode,
+        None,
+    )
+}
+
+pub(crate) fn send_settings_change(
+    state: &mut AppState,
+    action_tx: &mpsc::Sender<UserAction>,
+    model: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
+    approval_mode: Option<ApprovalMode>,
+    reply_id: Option<u64>,
+) -> bool {
     if approval_mode == Some(ApprovalMode::FullAuto)
         && state.approval_mode != ApprovalMode::FullAuto
     {
+        state.clear_command_surface();
         state.full_access_confirmation = Some(FullAccessConfirmation {
             selected: 1,
             model,
             reasoning_effort,
+            reply_id,
         });
         return false;
     }
 
-    let _ = action_tx.send(UserAction::SetModel(encode_settings_intent(
-        model.as_deref(),
-        reasoning_effort,
-        approval_mode,
+    let encoded = encode_settings_intent(model.as_deref(), reasoning_effort, approval_mode);
+    let _ = action_tx.send(UserAction::SetModel(with_reply_id(
+        encoded, reply_id, false,
     )));
     true
+}
+
+fn with_reply_id(mut encoded: String, reply_id: Option<u64>, confirmed: bool) -> String {
+    if let Some(id) = reply_id {
+        if !confirmed {
+            encoded.push_str("|-");
+        }
+        encoded.push('|');
+        encoded.push_str(&id.to_string());
+    }
+    encoded
+}
+
+fn cancel(state: &mut AppState) {
+    if let Some(id) = state
+        .full_access_confirmation
+        .take()
+        .and_then(|request| request.reply_id)
+    {
+        cancel_settings_reply(state, id);
+    }
 }
 
 pub(crate) fn handle_full_access_confirmation_key(
@@ -47,7 +164,7 @@ pub(crate) fn handle_full_access_confirmation_key(
 
     match key.code {
         KeyCode::Esc => {
-            state.full_access_confirmation = None;
+            cancel(state);
         }
         KeyCode::Up
         | KeyCode::Down
@@ -64,10 +181,17 @@ pub(crate) fn handle_full_access_confirmation_key(
                 return;
             };
             if confirmation.selected == 0 {
-                let _ = action_tx.send(UserAction::SetModel(encode_confirmed_full_access_intent(
+                let encoded = encode_confirmed_full_access_intent(
                     confirmation.model.as_deref(),
                     confirmation.reasoning_effort,
+                );
+                let _ = action_tx.send(UserAction::SetModel(with_reply_id(
+                    encoded,
+                    confirmation.reply_id,
+                    true,
                 )));
+            } else if let Some(id) = confirmation.reply_id {
+                cancel_settings_reply(state, id);
             }
         }
         _ => {}

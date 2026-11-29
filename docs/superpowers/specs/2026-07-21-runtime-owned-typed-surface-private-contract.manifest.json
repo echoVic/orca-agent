@@ -240,6 +240,7 @@
       "ForkSavedSession",
       "RenameSavedSession",
       "ArchiveSavedSession",
+      "UnarchiveSavedSession",
       "DeleteSavedSession",
       "Submit",
       "SubmitWithMentions",
@@ -4168,7 +4169,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:337",
-        "crates/orca-tui/src/session_picker_actions.rs:215",
+        "crates/orca-tui/src/surfaces/sessions.rs:365",
         "crates/orca-tui/src/hosted_controller.rs:234"
       ],
       "host_session_lifecycle_mutation",
@@ -4191,7 +4192,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:340",
-        "crates/orca-tui/src/session_picker_actions.rs:244",
+        "crates/orca-tui/src/surfaces/sessions.rs:368",
         "crates/orca-tui/src/hosted_controller.rs:248"
       ],
       "host_session_lifecycle_mutation",
@@ -4214,7 +4215,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:343",
-        "crates/orca-tui/src/session_picker_actions.rs:119",
+        "crates/orca-tui/src/surfaces/sessions.rs:323",
         "crates/orca-tui/src/hosted_controller.rs:262"
       ],
       "host_store_mutation",
@@ -4236,7 +4237,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:347",
-        "crates/orca-tui/src/session_picker_actions.rs:155",
+        "crates/orca-tui/src/surfaces/sessions.rs:391",
         "crates/orca-tui/src/hosted_controller.rs:276"
       ],
       "host_store_mutation",
@@ -4254,11 +4255,33 @@
       "none"
     ],
     [
+      "UnarchiveSavedSession",
+      "current",
+      [
+        "crates/orca-tui/src/protocol.rs:909",
+        "crates/orca-tui/src/surfaces/sessions.rs:497",
+        "crates/orca-tui/src/hosted_controller.rs:661"
+      ],
+      "host_store_mutation",
+      "UserAction::UnarchiveSavedSession{session_id}",
+      "UnarchiveSession(session_id)",
+      "RuntimeSurfaceHostHandle::unarchive_saved_session(session_id)",
+      [
+        "ManageSessionLifecycle"
+      ],
+      [
+        "SessionCatalogRevision"
+      ],
+      "TuiEvent::SavedSessionsUpdated|OperationRejected",
+      "picker refreshes only after durable mutation",
+      "none"
+    ],
+    [
       "DeleteSavedSession",
       "current",
       [
         "crates/orca-tui/src/protocol.rs:350",
-        "crates/orca-tui/src/session_picker_actions.rs:188",
+        "crates/orca-tui/src/surfaces/sessions.rs:396",
         "crates/orca-tui/src/hosted_controller.rs:290"
       ],
       "host_store_mutation",
@@ -4511,7 +4534,7 @@
       [
         "crates/orca-tui/src/protocol.rs:384",
         "crates/orca-tui/src/slash_command_actions.rs:30",
-        "crates/orca-tui/src/slash_menu_actions.rs:117"
+        "crates/orca-tui/src/surfaces/model_mode.rs:167"
       ],
       "settings_mutation",
       "UserAction::SetModel(String)",
@@ -5324,7 +5347,7 @@
         "crates/orca-tui/src/slash_command_actions.rs:84",
         "crates/orca-tui/src/key_event_actions.rs:58",
         "crates/orca-tui/src/approval_mode_actions.rs:7",
-        "crates/orca-tui/src/slash_menu_actions.rs:119-130"
+        "crates/orca-tui/src/surfaces/model_mode.rs:167"
       ],
       "settings_mutation",
       "direct_runconfig_shared_config_without_user_action",
@@ -5356,7 +5379,7 @@
       "slash.config",
       [
         "crates/orca-tui/src/slash_command_actions.rs:66-79",
-        "crates/orca-tui/src/config_dialog_actions.rs:13-108"
+        "crates/orca-tui/src/surfaces/model_mode.rs:167"
       ],
       "settings_mutation",
       "dialog_local_draft_without_user_action",
@@ -5684,7 +5707,7 @@
     [
       "session_picker_transition",
       [
-        "crates/orca-tui/src/session_picker_actions.rs:48",
+        "crates/orca-tui/src/surfaces/sessions.rs:281",
         "crates/orca-tui/src/input_event_actions.rs:232",
         "crates/orca-tui/src/hosted_session_lifecycle.rs:321",
         "crates/orca-tui/src/hosted_controller.rs:191",
@@ -7956,7 +7979,7 @@
   ],
   "phase_0a_manifest_invariants": [
     "source_facts has exactly 59 unique variants matching EventType source facts",
-    "closed_inventory.current_tui_user_actions has exactly 57 unique variants matching UserAction at baseline",
+    "closed_inventory.current_tui_user_actions has exactly 58 unique variants matching UserAction at baseline",
     "thread_commands has exactly 22 unique names matching closed_inventory.surface_commands",
     "host_commands has exactly 24 unique names matching closed_inventory.surface_host_commands including ControlJsonlTurn",
     "every row length equals its declared column count and every inventory id is unique",

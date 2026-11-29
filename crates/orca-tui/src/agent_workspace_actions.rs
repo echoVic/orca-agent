@@ -754,7 +754,7 @@ mod tests {
             },
             text: text.to_string(),
             usage: orca_runtime::recap::RecapUsage::Cached,
-            detail_open: false,
+            transcript_index: None,
         };
     }
 
@@ -827,12 +827,12 @@ mod tests {
                 MouseFlow::OpenAgent("worker".to_string())
             );
         }
-        assert!(!state.recap_detail_open());
+        let messages = state.transcript.messages.len();
         assert_eq!(
             click(&mut state, (strip.x + 3, strip.y)),
             MouseFlow::Handled
         );
-        assert!(state.recap_detail_open());
+        assert_eq!(state.transcript.messages.len(), messages + 1);
     }
 
     #[test]
@@ -1071,11 +1071,11 @@ mod tests {
     }
 
     #[test]
-    fn the_shortcuts_overlay_keeps_the_dock_from_taking_a_click() {
+    fn the_help_surface_keeps_the_dock_from_taking_a_click() {
         let (mut state, _rx) = conversation_with(vec![task("worker", 1_000)]);
         render_once(&mut state);
         let rows = clicks_on(&state, &AgentHitTarget::DockAgent("worker".to_string()));
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
 
         assert_ne!(
             click(&mut state, rows[0]),

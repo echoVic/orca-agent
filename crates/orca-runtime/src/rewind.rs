@@ -125,7 +125,7 @@ impl RewindSettings {
 }
 
 /// Whether file checkpointing is on for the workspace at `cwd`.
-pub(crate) fn is_rewind_enabled(cwd: &Path) -> bool {
+pub fn is_rewind_enabled(cwd: &Path) -> bool {
     RewindSettings::load(cwd).enabled
 }
 

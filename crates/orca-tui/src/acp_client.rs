@@ -1037,6 +1037,16 @@ fn reject_action(client: &TuiClient, action: UserAction, message: &str) {
         // An ACP agent gives no recap. The one the TUI asks for on its own
         // when focus returns is dropped; `/recap` says it is unavailable here
         // instead of waiting for a summary that never comes.
+        UserAction::SetModel(encoded) => {
+            if let Some(id) = crate::hosted_settings::QueuedSettings::reply_id(&encoded) {
+                let _ = client.events.send(TuiEvent::SettingsReply {
+                    id,
+                    result: Err(message.into()),
+                });
+            } else {
+                client.reject_operation(message.into());
+            }
+        }
         UserAction::RequestAutomaticRecap { .. } => {}
         UserAction::RequestRecap => {
             // It answers the `/recap` still only requested, which no request
@@ -1102,32 +1112,42 @@ async fn control_request(
     tokio::time::timeout(CONTROL_TIMEOUT, async {
         match action {
             UserAction::SetModel(value) => {
-                let (model, effort) = match crate::slash_command_actions::decode_settings_intent(
-                    &value,
-                ) {
-                    Some(intent) if intent.approval_mode.is_none() => (
-                        intent
-                            .model
-                            .ok_or_else(|| "Select a model for the ACP attachment".to_string())?,
-                        intent.reasoning_effort,
-                    ),
-                    Some(_) => return Err(
-                        "Approval mode and plan changes are not available on this ACP attachment"
-                            .into(),
-                    ),
-                    None => {
-                        orca_core::model::validate_model(&value)
-                            .map_err(|error| error.to_string())?;
-                        (
-                            orca_core::model::canonical_model_name(&value).to_string(),
-                            None,
-                        )
-                    }
-                };
-                agent
-                    .set_session_model(SetSessionModelRequest::new(session.clone(), model))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let (model, effort, mode) =
+                    match crate::slash_command_actions::decode_settings_intent(&value) {
+                        Some(intent)
+                            if intent.approval_mode != Some(ApprovalMode::FullAuto)
+                                || intent.full_access_confirmed =>
+                        {
+                            (intent.model, intent.reasoning_effort, intent.approval_mode)
+                        }
+                        Some(_) => return Err("Full Access requires confirmation.".into()),
+                        None => {
+                            orca_core::model::validate_model(&value)
+                                .map_err(|error| error.to_string())?;
+                            (
+                                Some(orca_core::model::canonical_model_name(&value).to_string()),
+                                None,
+                                None,
+                            )
+                        }
+                    };
+                if let Some(mode) = mode {
+                    agent
+                        .set_session_config_option(SetSessionConfigOptionRequest::new(
+                            session.clone(),
+                            "mode",
+                            mode.as_str(),
+                        ))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let model_changed = model.is_some();
+                if let Some(model) = model {
+                    agent
+                        .set_session_model(SetSessionModelRequest::new(session.clone(), model))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
                 if let Some(effort) = effort {
                     agent
                         .set_session_config_option(SetSessionConfigOptionRequest::new(
@@ -1137,7 +1157,11 @@ async fn control_request(
                         ))
                         .await
                         .map_err(|error| {
-                            format!("ACP model changed, but reasoning update failed: {error}")
+                            if model_changed {
+                                format!("ACP model changed, but reasoning update failed: {error}")
+                            } else {
+                                format!("ACP reasoning update failed: {error}")
+                            }
                         })?;
                 }
                 Ok(())
@@ -1224,6 +1248,7 @@ pub(crate) fn run(
             let connected_at = tokio::time::Instant::now();
             let mut prompt: Option<PendingPrompt> = None;
             let mut control: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
+            let mut settings_reply = None;
             loop {
                 if connected_at.elapsed() >= Duration::from_secs(10) {
                     attempts = 0;
@@ -1238,6 +1263,9 @@ pub(crate) fn run(
                 if connection.is_closed() || client.reload.get() {
                     client.disconnect(&mut prompt);
                     if let Some(control) = control.take() { control.abort(); }
+                    if let Some(id) = settings_reply.take() {
+                        let _ = events.send(TuiEvent::SettingsReply { id, result: Err("ACP disconnected during the settings change.".into()) });
+                    }
                     let Some(delay) = retry_delay(&mut attempts) else {
                         client.reject_operation("ACP reconnect limit reached; attach again explicitly".into());
                         return Err(io::Error::other("ACP reconnect limit reached"));
@@ -1256,10 +1284,14 @@ pub(crate) fn run(
                     finish_prompt(&client, pending.submission, pending.task.await);
                 }
                 if control.as_ref().is_some_and(|task| task.is_finished()) {
-                    match control.take().expect("finished control").await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => client.reject_operation(error),
-                        Err(error) => client.reject_operation(format!("ACP control task failed: {error}")),
+                    let result = control.take().expect("finished control").await
+                        .map_err(|error| format!("ACP control task failed: {error}"))
+                        .and_then(|result| result);
+                    client.flush();
+                    if let Some(id) = settings_reply.take() {
+                        let _ = events.send(TuiEvent::SettingsReply { id, result });
+                    } else if let Err(error) = result {
+                        client.reject_operation(error);
                     }
                 }
                 while let Ok(action) = actions.try_recv() {
@@ -1278,12 +1310,16 @@ pub(crate) fn run(
                             submit(&connection, &id, Submission { text, bindings, images, queued_id: None }, &mut prompt, &client),
                         action @ (UserAction::SetModel(_) | UserAction::Interrupt) => {
                             if control.is_some() {
-                                client.reject_operation("An ACP settings/cancel request is already pending".into());
+                                reject_action(&client, action, "An ACP settings/cancel request is already pending");
                                 continue;
                             }
                             if matches!(action, UserAction::Interrupt) {
                                 client.cancel_permissions("ACP permission cancelled by user");
                             }
+                            settings_reply = match &action {
+                                UserAction::SetModel(encoded) => crate::hosted_settings::QueuedSettings::reply_id(encoded),
+                                _ => None,
+                            };
                             let agent = connection.agent.clone();
                             let session = id.clone();
                             control = Some(tokio::task::spawn_local(async move {
@@ -2665,20 +2701,48 @@ mod tests {
                 assert_eq!(reasoning["params"]["configId"], "reasoning");
                 assert_eq!(reasoning["params"]["value"], "high");
                 peer.send(json!({"jsonrpc": "2.0", "id": reasoning["id"], "result": {"configOptions": []}})).await;
+                let effort_only = peer.recv().await;
+                assert_eq!(effort_only["method"], "session/set_config_option");
+                assert_eq!(effort_only["params"]["configId"], "reasoning");
+                assert_eq!(effort_only["params"]["value"], "low");
+                peer.send(json!({"jsonrpc": "2.0", "id": effort_only["id"], "result": {"configOptions": []}})).await;
                 let denied = peer.recv().await;
                 assert_eq!(denied["method"], "session/set_model");
                 assert_eq!(denied["params"]["modelId"], orca_core::model::FLASH_MODEL);
                 peer.send(json!({"jsonrpc": "2.0", "id": denied["id"],
                     "error": agent_client_protocol::Error::invalid_request().data("settings lease denied")
                 })).await;
+                let mode = peer.recv().await;
+                assert_eq!(mode["method"], "session/set_config_option");
+                assert_eq!(mode["params"]["configId"], "mode");
+                assert_eq!(mode["params"]["value"], "full-auto");
+                peer.send(json!({"jsonrpc": "2.0", "id": mode["id"],
+                    "error": agent_client_protocol::Error::invalid_request().data("mode denied by the peer")
+                })).await;
             });
             let (client, events, _) = client();
             let connection = Connection::connect(&path, client.clone(), ClientCapabilities::new()).await.unwrap();
-            let intent = crate::slash_command_actions::encode_settings_intent(
-                Some("deepseek-v4-pro"), Some(ReasoningEffort::High), None,
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let reply_id = |action: &UserAction| match action {
+                UserAction::SetModel(encoded) => crate::hosted_settings::QueuedSettings::reply_id(encoded).unwrap(),
+                _ => panic!("expected a settings request"),
+            };
+            let mut state = crate::types::AppState::new(tx.clone(), "test".into(), orca_core::model::FLASH_MODEL.into(), "/tmp".into());
+            crate::full_access_confirmation_actions::request_settings_receipt(
+                &mut state, &tx, crate::full_access_confirmation_actions::SettingsReceipt::Model("deepseek-v4-pro".into()),
             );
+            let action = rx.try_recv().unwrap();
+            let id = reply_id(&action);
+            let result = control_request(&connection.agent, SessionId::new(SESSION), action).await;
+            state.update(TuiEvent::SettingsReply { id, result });
+            let model_receipt = matches!(&state.transcript.messages[..], [crate::transcript_state::ChatMessage::System { text, .. }] if text == "Model set to deepseek-v4-pro.");
+            assert_eq!(state.model_name, orca_core::model::FLASH_MODEL);
+            state.clear_messages();
+            let intent = crate::slash_command_actions::encode_settings_intent(None, Some(ReasoningEffort::High), None);
             control_request(&connection.agent, SessionId::new(SESSION),
                 UserAction::SetModel(intent)).await.unwrap();
+            let effort = crate::slash_command_actions::encode_settings_intent(None, Some(ReasoningEffort::Low), None);
+            control_request(&connection.agent, SessionId::new(SESSION), UserAction::SetModel(effort)).await.unwrap();
             let error = control_request(&connection.agent, SessionId::new(SESSION),
                 UserAction::SetModel(orca_core::model::LEGACY_FLASH_MODEL.into())).await.unwrap_err();
             assert!(error.contains("settings lease denied"));
@@ -2688,9 +2752,22 @@ mod tests {
             renderer.drain(&events);
             assert_eq!(renderer.state.status, crate::types::AppStatus::Idle);
             assert_eq!(renderer.state.model_name, "mock", "denial must not publish optimistic settings");
-            let mode = crate::slash_command_actions::encode_settings_intent(None, None, Some(ApprovalMode::Plan));
-            assert!(control_request(&connection.agent, SessionId::new(SESSION),
-                UserAction::SetModel(mode)).await.unwrap_err().contains("not available"));
+            state.approval_mode = ApprovalMode::AutoEdit;
+            crate::surfaces::model_mode::open(&mut state, 2);
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            for code in [KeyCode::Right, KeyCode::Enter] {
+                crate::command_surface_actions::handle_command_surface_key(&mut state, KeyEvent::new(code, KeyModifiers::NONE), &tx);
+            }
+            for code in [KeyCode::Up, KeyCode::Enter] {
+                crate::full_access_confirmation_actions::handle_full_access_confirmation_key(&KeyEvent::new(code, KeyModifiers::NONE), &mut state, &tx);
+            }
+            state.clear_command_surface();
+            let action = rx.try_recv().unwrap();
+            let id = reply_id(&action);
+            let result = control_request(&connection.agent, SessionId::new(SESSION), action).await;
+            state.update(TuiEvent::SettingsReply { id, result });
+            assert!(matches!(&state.transcript.messages[..], [crate::transcript_state::ChatMessage::Error(text)] if text.contains("mode denied by the peer")), "{:?}", state.transcript.messages);
+            assert!(model_receipt, "receipt used the previous model before the settings update");
             peer.await.unwrap();
         }).await;
     }

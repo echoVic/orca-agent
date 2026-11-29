@@ -29,6 +29,12 @@ Options:
 - `--model <name>` — Model override
 - `--base-url <url>` — API base URL override
 
+## Interactive command surfaces
+
+`/resume` searches saved conversations. In Sessions, `Ctrl+E` asks before archiving. `Ctrl+G` switches to archived conversations, where `Ctrl+E` restores the selection immediately. `/config` opens model, reasoning effort, and approval mode. `/mode` starts on the approval mode field. `/mcp` shows servers, tools, and prompts. Choose **Add a server** to save stdio or HTTP settings to the user configuration. Saved settings take effect the next time Orca attaches a runtime to a new, resumed, forked, or side conversation.
+
+Type to search a surface, use arrows to select, and use `Tab` to switch tabs or fields. Press `Space` with an empty search to toggle a preview on narrow terminals. `Esc` backs out of the form, search, narrow preview, and surface in order. Open Help with `?`, `F1`, or `Ctrl+K` and search its `keys` and `commands` tabs.
+
 ## Embedded Server Protocol
 
 ```sh
@@ -394,9 +400,10 @@ it) and `post_sha256` the digest after the last successful write:
 user message: files from the recorded pre-images and/or the conversation
 truncated to before the message.
 The interactive TUI exposes the same operation as `/rewind` (alias
-`/checkpoint`). File restores are applied atomically with a crash journal; a
-conversation rewind appends a `session.rewind` record that the transcript
-loader folds in:
+`/checkpoint`). During an active turn it shows “Rewind is available when the
+turn finishes.” An open surface loads its checkpoints when the turn ends.
+File restores are applied atomically with a crash journal. A conversation
+rewind appends a `session.rewind` record that the transcript loader folds in:
 
 ```json
 {"type":"session.rewind","schema_version":1,"session_id":"...",

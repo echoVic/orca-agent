@@ -30,6 +30,12 @@
   ],
   "foundation_exceptions": [
     [
+      "skill-preview-nonblocking-open",
+      "crates/orca-tools/src/skills.rs",
+      "unix_libc_process",
+      1
+    ],
+    [
       "apply-patch-unix-path-and-fixtures",
       "crates/orca-tools/src/apply_patch.rs",
       "unix_std_api",
@@ -151,6 +157,20 @@
     ]
   ],
   "deferred_boundaries": [
+    [
+      "skills-user-link-fixture",
+      "crates/orca-tools/src/skills.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "skills-preview-link-fixture",
+      "crates/orca-tui/src/renderer_input_router.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
     [
       "fork-history-owner-only-mode-fixture",
       "crates/orca-runtime/src/agent_continuation.rs",

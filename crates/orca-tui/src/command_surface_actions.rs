@@ -1,0 +1,406 @@
+use crossbeam_channel::Sender;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::command_surface::{
+    ChoiceLayout, CommandSurface, ConfirmAction, FormFieldKind, SurfaceForm, SurfaceOutcome,
+    single_line,
+};
+use crate::protocol::UserAction;
+use crate::surface_view::{
+    DETAIL_MIN_WIDTH, has_selected_detail, preview_replaces_list, surface_hit_index,
+};
+use crate::surfaces::{self, SurfaceCommand};
+use crate::types::AppState;
+
+pub(crate) fn handle_command_surface_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    action_tx: &Sender<UserAction>,
+) -> Option<String> {
+    let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
+    let mut surface = state.command_surface.take()?;
+    let width = state.viewport.frame_area.map_or(0, |area| area.width);
+    let previous_query = surface.query.clone();
+    let previous_id = scrolled_item_id(state, &surface, width);
+    let command = if key.code == KeyCode::Esc {
+        if surface.kind == crate::command_surface::SurfaceKind::ModelMode {
+            state.surface_geometry = None;
+            return None;
+        } else if surface.form.take().is_some() {
+            None
+        } else if !surface.query.is_empty() {
+            surface.clear_query();
+            None
+        } else if width < DETAIL_MIN_WIDTH
+            && surface.detail_open
+            && has_selected_detail(&surfaces::view(state, &surface, width), &surface)
+        {
+            surface.detail_open = false;
+            None
+        } else {
+            state.surface_geometry = None;
+            return None;
+        }
+    } else if key.modifiers.contains(KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        && let Some(geometry) = state.surface_geometry.as_ref()
+        && geometry.has_detail()
+    {
+        let page = geometry.detail_page();
+        let max = geometry.detail_max_scroll();
+        surface.detail_scroll = match key.code {
+            KeyCode::PageUp => surface.detail_scroll.saturating_sub(page),
+            KeyCode::PageDown => surface.detail_scroll.saturating_add(page).min(max),
+            _ => surface.detail_scroll,
+        };
+        None
+    } else if surfaces::rewind::confirmation_pending(&surface) {
+        None
+    } else if let Some(form) = &mut surface.form {
+        handle_form_key(form, key)
+    } else {
+        handle_list_key(state, &mut surface, key, width)
+    };
+    if previous_query != surface.query {
+        surfaces::sessions::reload(&mut surface);
+        navigate(state, &mut surface, width, 0);
+    }
+    if command.is_none() {
+        surfaces::mcp::sync_add_form(&mut surface);
+    }
+    let outcome = command.map_or(SurfaceOutcome::Stay, |command| {
+        surfaces::on_command(state, &mut surface, command)
+    });
+    match outcome {
+        SurfaceOutcome::Stay => {}
+        SurfaceOutcome::Close => {
+            state.surface_geometry = None;
+            return None;
+        }
+        SurfaceOutcome::CloseAndPrefill(text) => {
+            state.surface_geometry = None;
+            return Some(text);
+        }
+        SurfaceOutcome::Dispatch(action) => {
+            dispatch_surface_action(action_tx, action);
+        }
+        SurfaceOutcome::CloseAndDispatch(action) => {
+            state.surface_geometry = None;
+            dispatch_surface_action(action_tx, action);
+            return None;
+        }
+        SurfaceOutcome::Confirm(request) => {
+            state.confirm = Some(request);
+            state.confirm_visible = false;
+            state.confirm_body_scroll = 0;
+        }
+        SurfaceOutcome::Notice(notice) => surface.notice = Some(notice),
+    }
+    reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
+    state.command_surface = Some(surface);
+    surfaces::rewind::request_preview(state);
+    state.surface_geometry = None;
+    None
+}
+
+fn handle_list_key(
+    state: &AppState,
+    surface: &mut CommandSurface,
+    key: KeyEvent,
+    width: u16,
+) -> Option<SurfaceCommand> {
+    let ctrl = key.modifiers == KeyModifiers::CONTROL;
+    let page = state
+        .surface_geometry
+        .as_ref()
+        .map_or(1, |geometry| geometry.visible_items().max(1)) as isize;
+    let step = match (key.code, ctrl) {
+        (KeyCode::Up, _) | (KeyCode::Char('p'), true) => Some(-1),
+        (KeyCode::Down, _) | (KeyCode::Char('n'), true) => Some(1),
+        (KeyCode::PageUp, _) => Some(-page),
+        (KeyCode::PageDown, _) => Some(page),
+        (KeyCode::Home, _) => Some(isize::MIN),
+        (KeyCode::End, _) => Some(isize::MAX),
+        _ => None,
+    };
+    if let Some(step) = step {
+        navigate(state, surface, width, step);
+        return None;
+    }
+    match (key.code, ctrl) {
+        (KeyCode::Enter, false) => return Some(SurfaceCommand::Primary),
+        (KeyCode::Char('o'), true) => {}
+        (KeyCode::Char('u'), true) => surface.clear_query(),
+        (KeyCode::Char(key), true) if key.is_ascii_alphabetic() => {
+            return Some(SurfaceCommand::Shortcut(key.to_ascii_lowercase()));
+        }
+        (KeyCode::Tab | KeyCode::BackTab, false) => {
+            let tabs = surfaces::view(state, surface, width).tabs.len();
+            if tabs > 1 {
+                surface.tab = adjacent(surface.tab, tabs, key);
+                surface.reset_selection();
+                surface.detail_open = false;
+            }
+        }
+        (KeyCode::Char(' '), false)
+            if printable(key)
+                && surface.query.is_empty()
+                && width < DETAIL_MIN_WIDTH
+                && has_selected_detail(&surfaces::view(state, surface, width), surface) =>
+        {
+            surface.detail_open = !surface.detail_open;
+        }
+        (KeyCode::Char(' '), false) if surface.query.is_empty() => {}
+        (KeyCode::Backspace, false) => {
+            let previous = previous_boundary(&surface.query, surface.query_cursor);
+            if previous != surface.query_cursor {
+                surface.query.drain(previous..surface.query_cursor);
+                surface.query_cursor = previous;
+                surface.reset_selection();
+            }
+        }
+        (KeyCode::Left, false) => {
+            surface.query_cursor = previous_boundary(&surface.query, surface.query_cursor)
+        }
+        (KeyCode::Right, false) => {
+            surface.query_cursor += surface.query[surface.query_cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len);
+        }
+        (KeyCode::Char(character), false) if printable(key) => {
+            surface.insert_query(character.encode_utf8(&mut [0; 4]))
+        }
+        _ => {}
+    }
+    None
+}
+
+fn previous_boundary(text: &str, cursor: usize) -> usize {
+    text[..cursor]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(index, _)| index)
+}
+
+fn printable(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(character) if !character.is_control())
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+}
+
+fn adjacent(current: usize, len: usize, key: KeyEvent) -> usize {
+    let current = current.min(len - 1);
+    if matches!(key.code, KeyCode::BackTab | KeyCode::Left | KeyCode::Up)
+        || key.modifiers.contains(KeyModifiers::SHIFT)
+    {
+        (current + len - 1) % len
+    } else {
+        (current + 1) % len
+    }
+}
+
+fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceCommand> {
+    match key.code {
+        KeyCode::Enter => return Some(SurfaceCommand::SubmitForm),
+        KeyCode::Tab | KeyCode::BackTab if !form.fields.is_empty() => {
+            form.focus = adjacent(form.focus, form.fields.len(), key);
+            return None;
+        }
+        _ => {}
+    }
+    let field = form.fields.get_mut(form.focus)?;
+    match &mut field.kind {
+        FormFieldKind::Text { value, .. } => match key.code {
+            KeyCode::Backspace => value.truncate(previous_boundary(value, value.len())),
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => value.clear(),
+            KeyCode::Char(character) if printable(key) => value.push(character),
+            _ => {}
+        },
+        FormFieldKind::Choice {
+            options,
+            selected,
+            layout,
+        } if !options.is_empty()
+            && (matches!(key.code, KeyCode::Left | KeyCode::Right)
+                || (*layout != ChoiceLayout::Inline
+                    && matches!(key.code, KeyCode::Up | KeyCode::Down))) =>
+        {
+            *selected = adjacent(*selected, options.len(), key);
+        }
+        FormFieldKind::Toggle { on }
+            if matches!(key.code, KeyCode::Char(' ')) && printable(key) =>
+        {
+            *on = !*on
+        }
+        _ => {}
+    }
+    None
+}
+
+fn scrolled_item_id(state: &AppState, surface: &CommandSurface, width: u16) -> Option<String> {
+    if surface.detail_scroll == 0 {
+        return None;
+    }
+    surfaces::view(state, surface, width)
+        .items
+        .get(surface.selected)
+        .map(|item| item.id.clone())
+}
+
+fn reset_detail_if_selection_changed(
+    state: &AppState,
+    surface: &mut CommandSurface,
+    width: u16,
+    previous_id: Option<String>,
+) {
+    if !surface.detail_open && previous_id.is_none() {
+        return;
+    }
+    let view = surfaces::view(state, surface, width);
+    let selected = view.items.get(surface.selected);
+    if selected.is_none() {
+        surface.detail_open = false;
+    }
+    if previous_id
+        .as_deref()
+        .is_some_and(|id| selected.is_none_or(|item| item.id != id))
+    {
+        surface.detail_scroll = 0;
+    }
+}
+
+fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: isize) {
+    surfaces::sessions::ensure_matches(state, surface, step);
+    let view = surfaces::view(state, surface, width);
+    surface.selected = surface
+        .selected
+        .saturating_add_signed(step)
+        .min(view.items.len().saturating_sub(1));
+    if view.items.is_empty() {
+        surface.detail_open = false;
+    }
+}
+
+pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
+    state.surface_geometry = None;
+    if let Some(mut surface) = state.command_surface.take() {
+        let pasted = single_line(pasted);
+        if let Some(form) = &mut surface.form {
+            if let Some(field) = form.fields.get_mut(form.focus)
+                && let FormFieldKind::Text { value, .. } = &mut field.kind
+            {
+                value.push_str(&pasted);
+            }
+        } else {
+            surface.insert_query(&pasted);
+            surfaces::sessions::reload(&mut surface);
+            let width = state.viewport.frame_area.map_or(0, |area| area.width);
+            navigate(state, &mut surface, width, 0);
+        }
+        state.command_surface = Some(surface);
+        surfaces::rewind::request_preview(state);
+    }
+}
+
+pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
+    if let Some(mut surface) = state.command_surface.take() {
+        let width = state.viewport.frame_area.map_or(0, |area| area.width);
+        let view = surfaces::view(state, &surface, width);
+        if surface.form.is_none() && !preview_replaces_list(width, &view, &surface) {
+            let previous_id = scrolled_item_id(state, &surface, width);
+            navigate(state, &mut surface, width, step);
+            reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
+            surface.scroll = surface
+                .scroll
+                .saturating_add_signed(step)
+                .min(surface.selected);
+            state.surface_geometry = None;
+        }
+        state.command_surface = Some(surface);
+        surfaces::rewind::request_preview(state);
+    }
+}
+
+pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16) -> bool {
+    if let Some(tab) = state
+        .surface_geometry
+        .as_ref()
+        .and_then(|geometry| crate::surface_view::surface_tab_hit(geometry, column, row))
+        && let Some(surface) = state.command_surface.as_mut()
+    {
+        surface.tab = tab;
+        surface.reset_selection();
+        surface.detail_open = false;
+        state.surface_geometry = None;
+        return false;
+    }
+    let geometry_id = state.surface_geometry.as_ref().and_then(|geometry| {
+        surface_hit_index(geometry, column, row).map(|index| (geometry, index))
+    });
+    if let Some((geometry, index)) = geometry_id
+        && let Some(surface) = state.command_surface.as_ref()
+    {
+        let view = surfaces::view(
+            state,
+            surface,
+            state.viewport.frame_area.map_or(0, |area| area.width),
+        );
+        if crate::surface_view::surface_item_id(geometry, index)
+            != view.items.get(index).map(|item| item.id.as_str())
+        {
+            state.surface_geometry = None;
+            return false;
+        }
+    }
+    if let Some((_, index)) = geometry_id
+        && let Some(surface) = state.command_surface.as_mut()
+    {
+        let accept = index == surface.selected;
+        if !accept {
+            surface.detail_scroll = 0;
+        }
+        surface.selected = index;
+        surfaces::rewind::request_preview(state);
+        return accept;
+    }
+    false
+}
+
+pub(crate) fn handle_confirm_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    action_tx: &Sender<UserAction>,
+) {
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            state.confirm = None;
+            state.confirm_visible = false;
+            state.confirm_body_scroll = 0;
+        }
+        KeyCode::PageUp => state.confirm_body_scroll = state.confirm_body_scroll.saturating_sub(1),
+        KeyCode::PageDown => {
+            state.confirm_body_scroll = state.confirm_body_scroll.saturating_add(1)
+        }
+        KeyCode::Enter if key.modifiers.is_empty() && state.confirm_visible => {
+            if let Some(confirm) = state.confirm.take() {
+                state.confirm_visible = false;
+                state.confirm_body_scroll = 0;
+                match confirm.action {
+                    ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, *action),
+                    ConfirmAction::RemoveMcp { dir, name } => {
+                        surfaces::mcp::remove_confirmed(state, &dir, &name)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dispatch_surface_action(action_tx: &Sender<UserAction>, action: UserAction) {
+    let _ = action_tx.send(action);
+}

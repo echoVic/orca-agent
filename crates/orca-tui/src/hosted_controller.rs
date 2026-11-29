@@ -658,9 +658,21 @@ pub(crate) fn hosted_tui_controller_loop(
                     &control,
                 );
             }
-            Ok(UserAction::ArchiveSavedSession { session_id }) => {
+            Ok(
+                action @ (UserAction::ArchiveSavedSession { .. }
+                | UserAction::UnarchiveSavedSession { .. }),
+            ) => {
+                let action = match action {
+                    UserAction::ArchiveSavedSession { session_id } => {
+                        HostedSessionAction::ArchiveSaved { session_id }
+                    }
+                    UserAction::UnarchiveSavedSession { session_id } => {
+                        HostedSessionAction::UnarchiveSaved { session_id }
+                    }
+                    _ => unreachable!(),
+                };
                 handle_hosted_session_action(
-                    HostedSessionAction::ArchiveSaved { session_id },
+                    action,
                     &mut thread,
                     &host,
                     &config,
@@ -1289,6 +1301,7 @@ pub(crate) fn restricted_command(
                 | UserAction::ForkSavedSession { .. }
                 | UserAction::RenameSavedSession { .. }
                 | UserAction::ArchiveSavedSession { .. }
+                | UserAction::UnarchiveSavedSession { .. }
                 | UserAction::DeleteSavedSession { .. }
                 | UserAction::SetModel(_)
                 | UserAction::Remember { .. }

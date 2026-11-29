@@ -57,6 +57,7 @@ pub struct McpCatalogView {
     pub(crate) servers: Vec<McpServerView>,
     pub(crate) tools: Vec<McpToolView>,
     pub(crate) prompts: Vec<McpPromptView>,
+    pub(crate) attachment_configs: Option<crate::protocol::McpAttachmentConfigs>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,6 +103,7 @@ pub(crate) struct McpPromptView {
 impl McpCatalogView {
     pub(crate) fn from_surface(catalog: &SurfaceMcpCatalogSnapshot) -> Self {
         Self {
+            attachment_configs: None,
             servers: catalog
                 .servers
                 .iter()
@@ -1057,6 +1059,13 @@ impl SurfaceProjectionState {
             session_presentation: None,
             mcp_catalog: McpCatalogView::from_surface(&snapshot.mcp_catalog),
         }
+    }
+
+    pub(crate) fn with_local_mcp_configs(mut self, registry: &orca_mcp::McpRegistry) -> Self {
+        self.mcp_catalog.attachment_configs = Some(crate::protocol::McpAttachmentConfigs(
+            registry.server_configs(),
+        ));
+        self
     }
 
     pub(crate) fn with_goal_presentation(
@@ -3537,6 +3546,7 @@ mod tests {
         assert_eq!(
             state.mcp_catalog,
             McpCatalogView {
+                attachment_configs: None,
                 servers: vec![
                     server("docs", McpServerStatusView::Connected),
                     server(

@@ -1,6 +1,7 @@
 mod assets;
 mod live_thread;
 mod local;
+pub(crate) use local::unarchive_session;
 mod pagination;
 mod projection;
 mod reader;
@@ -8,7 +9,7 @@ mod retention;
 #[cfg(test)]
 mod rewind_records_tests;
 #[cfg_attr(test, allow(dead_code))]
-mod session_index;
+pub(crate) mod session_index;
 pub(crate) mod spill;
 #[cfg(test)]
 mod storage_tests;

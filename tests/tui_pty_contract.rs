@@ -289,11 +289,11 @@ fn tui_submit_renders_and_restores_the_terminal() {
 }
 
 /// A provider-reported usage must reach the cumulative surface totals, so the
-/// status bar shows tokens and `/status` reports the turn's spend. The context
+/// status bar shows tokens and `/cost` reports the turn's spend. The context
 /// meter already came from the same provider response; the usage totals are
 /// the ones that used to stay at zero.
 #[test]
-fn tui_status_reports_usage_and_cost_after_a_priced_turn() {
+fn tui_usage_surface_reports_usage_and_cost_after_a_priced_turn() {
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "mock_usage")
@@ -319,22 +319,30 @@ fn tui_status_reports_usage_and_cost_after_a_priced_turn() {
         "the status bar did not show the turn's tokens",
     );
 
-    process.write(b"/status\r").expect("ask for session status");
+    process.write(b"/cost\r").expect("open session usage");
     assert_screen_shows(
         &process,
         &mut output,
-        "usage: 120 input, 30 output, 10 cache",
-        "/status did not report the turn's cumulative usage",
+        "120 input · 30 output · 10 cached",
+        "the usage surface did not report cumulative tokens",
     );
     let screen = reconstruct_screen(&output);
     let cost_line = screen
         .lines()
-        .find(|line| line.contains("cost: $"))
-        .expect("/status did not report a cost line");
+        .find(|line| line.trim_start().starts_with('$'))
+        .expect("the usage surface did not report a cost");
+    let cost = cost_line
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_start_matches('$');
     assert!(
-        !cost_line.contains("cost: $0.000000"),
-        "/status priced the turn at zero: {cost_line}"
+        cost.parse::<f64>().unwrap() > 0.0,
+        "the priced turn reported zero: {cost_line}"
     );
+
+    process.write(b"\t").expect("switch to status");
+    assert_screen_shows(&process, &mut output, "Endpoint", "Tab did not open status");
 
     arm_idle_exit(&mut process, &mut output);
     let status = process.wait_for_exit(Duration::from_secs(5));
@@ -2076,65 +2084,27 @@ fn tui_side_toggle_keeps_transcripts_visible_without_resubmitting() {
 // not re-print them — checking only the post-switch delta would miss content
 // that is genuinely on screen. Rebuilding the grid reflects what the user sees.
 #[test]
-fn tui_recap_command_draws_the_strip_and_detail_and_esc_closes_the_detail() {
-    let home = tempfile::tempdir().expect("temporary ORCA_HOME");
-    let cwd = tempfile::tempdir().expect("temporary workspace");
-    let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "recap pty seed")
-        .expect("spawn recap TUI in PTY");
-    let mut output = Vec::new();
-    accept_new_workspace(&mut process, &mut output);
-    receive_until(
+fn tui_recap_keeps_its_strip_and_collapses_in_the_conversation() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(Some("recap pty seed"));
+    process.write(b"/recap\r").unwrap();
+    wait_for_screen(
         &process,
         &mut output,
-        ASSISTANT_SENTINEL,
-        Duration::from_secs(10),
-        "TUI did not finish the seed turn",
+        |screen| screen.contains("ℹ Recap") && screen.contains("↳ Recap"),
+        "recap transcript and activity strip",
     );
-
-    process.write(b"/recap\r").expect("request a recap");
-    // An explicit /recap opens the full text over the transcript, and the
-    // strip under it carries the same recap.
+    process.write(&[15]).unwrap();
     assert_screen_shows(
         &process,
         &mut output,
-        "Recap Mock runtime completed the headless harness contract. Esc close",
-        "TUI did not open the recap detail",
+        "click or ctrl+o to expand",
+        "collapsed recap transcript",
     );
-    assert_screen_shows(
-        &process,
-        &mut output,
-        "↳ Recap",
-        "TUI did not draw the recap strip",
-    );
-
-    process
-        .write(&[0x1b])
-        .expect("close the recap detail with Esc");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while screen_contains(&output, "Esc close") {
-        assert!(
-            Instant::now() < deadline,
-            "Esc did not close the recap detail; reconstructed screen=\n{}",
-            reconstruct_screen(&output)
-        );
-        if let Some(chunk) = process.receive_output(Duration::from_millis(250)) {
-            output.extend_from_slice(&chunk);
-        }
-    }
+    let screen = reconstruct_screen(&output);
     assert!(
-        screen_contains(&output, "↳ Recap"),
-        "closing the detail must keep the strip; reconstructed screen=\n{}",
-        reconstruct_screen(&output)
+        screen.contains("↳ Recap") && !screen.contains("╭ Recap"),
+        "{screen}"
     );
-    assert!(
-        process.try_wait().expect("poll TUI after Esc").is_none(),
-        "Esc on the recap detail must not end the session"
-    );
-
-    arm_idle_exit(&mut process, &mut output);
-    let status = process.wait_for_exit(Duration::from_secs(5));
-    process.close_io_and_join();
-    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
 
 #[test]
@@ -3387,6 +3357,201 @@ fn reconstruct_screen(output: &[u8]) -> String {
     lines.join("\n")
 }
 
+fn surface_terminal(
+    prompt: Option<&str>,
+) -> (PtyProcess, Vec<u8>, tempfile::TempDir, tempfile::TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut process = match prompt {
+        Some(prompt) => PtyProcess::spawn_with_prompt(home.path(), cwd.path(), prompt),
+        None => PtyProcess::spawn_without_prompt(home.path(), cwd.path()),
+    }
+    .unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let ready = if prompt.is_some() {
+        ASSISTANT_SENTINEL
+    } else {
+        "Message Orca"
+    };
+    assert_screen_shows(&process, &mut output, ready, "composer ready");
+    (process, output, home, cwd)
+}
+
+#[test]
+fn tui_resume_surface_searches_and_esc_restores_the_draft() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    for title in ["Parser checkpoint", "Release checklist"] {
+        let meta = orca_runtime::history::create_meta(cwd.path(), "deepseek", None, title);
+        let path = catalog.join(format!("{}.jsonl", meta.session_id));
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        std::fs::write(path, format!("{record}\n")).unwrap();
+    }
+    process.write(b"/resume\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Release checklist",
+        "initial saved conversations",
+    );
+    process.write(b"Parser").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("⌕ Parser")
+                && screen.contains("Parser checkpoint")
+                && !screen.contains("Release checklist")
+        },
+        "search filters saved conversations",
+    );
+    process.write(&[0x1b]).unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Release checklist",
+        "first Esc clears search",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("Search saved conversations")
+                && screen.contains("Message Orca")
+                && !screen.contains("⌕ Parser")
+        },
+        "second Esc returns to the empty draft",
+    );
+    process.write(b"continue writing").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "continue writing",
+        "composer accepts text after Esc",
+    );
+}
+
+#[test]
+fn tui_mode_command_runs_mode_not_model() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.write(b"/mode\r").unwrap();
+    let before = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.trim_start().starts_with("› mode"))
+        },
+        "approval mode has focus",
+    );
+    let mode = if before.contains("● auto-edit") {
+        "suggest"
+    } else if before.contains("● full-auto") {
+        "auto-edit"
+    } else if before.contains("● plan") {
+        "full-auto"
+    } else {
+        "plan"
+    };
+    process.write(b"\x1b[D").unwrap();
+    if mode == "full-auto" {
+        // Avoid testing a second confirmation flow in the command routing test.
+        process.write(b"\x1b[D").unwrap();
+    }
+    let mode = if mode == "full-auto" {
+        "auto-edit"
+    } else {
+        mode
+    };
+    assert_screen_shows(
+        &process,
+        &mut output,
+        &format!("● {mode}"),
+        "the approval choice changes",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Model & mode") && screen.contains(&format!("⇧Tab {mode}")),
+        "Enter applies the approval mode",
+    );
+}
+
+#[test]
+fn tui_mcp_surface_adds_a_server_to_the_user_config() {
+    let (mut process, mut output, home, _cwd) = surface_terminal(None);
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(&process, &mut output, "Add a server", "MCP add row");
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Tab to move between fields",
+        "MCP add form",
+    );
+    process
+        .write(b"docs_fixture\t\t/bin/echo\tfixture\r")
+        .unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("docs_fixture")
+                && screen.contains("Takes effect in new sessions.")
+                && screen.contains("Search MCP")
+        },
+        "MCP save notice and updated server list",
+    );
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    let config: toml::Value = toml::from_str(&config).unwrap();
+    let server = &config["mcp_servers"][0];
+    assert_eq!(server["name"].as_str(), Some("docs_fixture"));
+    assert_eq!(server["command"].as_str(), Some("/bin/echo"));
+    assert_eq!(server["args"][0].as_str(), Some("fixture"));
+}
+
+#[test]
+fn tui_rewind_empty_state_is_a_sentence() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.write(b"/rewind\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "No checkpoints yet. They appear after Orca edits files.",
+        "rewind empty state",
+    );
+    for forbidden in ["Runtime error", "runtime.failed"] {
+        assert!(!contains_rendered_text(&output, forbidden));
+    }
+}
+
+#[test]
+fn tui_help_surface_finds_a_command() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.write(&[11]).unwrap();
+    assert_screen_shows(&process, &mut output, "Search shortcuts", "Help keys tab");
+    process.write(b"\t").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Search commands",
+        "Help commands tab",
+    );
+    process.write(b"rewind").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("⌕ rewind") && screen.contains("› /rewind"),
+        "Help command search",
+    );
+}
+
 #[test]
 fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
@@ -3403,16 +3568,32 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
         "TUI did not complete the seed turn before /rewind",
     );
 
-    // `/rewind` lists the conversation's checkpoints in their own dialog.
+    process
+        .write(b"/resume\r")
+        .expect("open the sessions surface");
+    assert_screen_shows(&process, &mut output, "Sessions", "sessions surface title");
+    process.write(&[0x1b]).expect("close the sessions surface");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while screen_contains(&output, "Search saved conversations") {
+        assert!(
+            Instant::now() < deadline,
+            "Esc did not close the sessions surface"
+        );
+        if let Some(chunk) = process.receive_output(Duration::from_millis(250)) {
+            output.extend_from_slice(&chunk);
+        }
+    }
+
+    // `/rewind` lists the conversation's checkpoints in the rewind surface.
     process.write(b"/rewind\r").expect("open the rewind picker");
     receive_until(
         &process,
         &mut output,
-        "Enter choose",
+        "Enter to choose a restore action",
         Duration::from_secs(5),
         "TUI did not open the /rewind picker",
     );
-    assert_screen_shows(&process, &mut output, "Rewind", "rewind dialog title");
+    assert_screen_shows(&process, &mut output, "Rewind", "rewind surface title");
 
     // Esc closes it without rewinding: the composer takes the next prompt.
     // A lone ESC byte is only delivered as `Esc` if nothing follows it
@@ -3420,7 +3601,7 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     // typing into the composer again.
     process.write(&[0x1b]).expect("close the rewind picker");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while screen_contains(&output, "Enter choose") {
+    while screen_contains(&output, "Enter to choose a restore action") {
         assert!(
             Instant::now() < deadline,
             "Esc did not close the /rewind picker; reconstructed screen=\n{}",
@@ -3448,6 +3629,225 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+fn complete_setup(home: &std::path::Path, cwd: &std::path::Path) {
+    let mut process = PtyProcess::spawn_without_prompt(home, cwd).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+fn launch_resume_picker(home: &std::path::Path, cwd: &std::path::Path) -> PtyProcess {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd)
+        .arg("--resume");
+    PtyProcess::spawn_command(command, home).unwrap()
+}
+
+#[test]
+fn tui_launch_resume_empty_catalog_leaves_the_welcome_composer_ready() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    complete_setup(home.path(), cwd.path());
+    let mut process = launch_resume_picker(home.path(), cwd.path());
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Message Orca",
+        "empty catalog welcome composer",
+    );
+    process.write(b"welcome composer prompt\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        "welcome composer accepted a prompt",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+#[test]
+fn tui_launch_resume_finds_the_current_project_and_resumes_the_confirmed_id() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    complete_setup(home.path(), cwd.path());
+    let workspace = cwd.path();
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let mut selected = String::new();
+    for index in 0..21 {
+        let (path, title) = if index == 0 {
+            (workspace, "Chosen project session")
+        } else {
+            (
+                std::path::Path::new("/other-project"),
+                "Other project session",
+            )
+        };
+        let meta = orca_runtime::history::create_meta(path, "deepseek", None, title);
+        let id = meta.session_id.clone();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        let path = catalog.join(format!("session-{index:02}-{id}.jsonl"));
+        std::fs::write(&path, format!("{record}\n")).unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(
+            std::time::SystemTime::now() - Duration::from_secs((22 - index) as u64 * 60),
+        )
+        .unwrap();
+        if index == 0 {
+            selected = id;
+        }
+    }
+    let mut process = launch_resume_picker(home.path(), cwd.path());
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Chosen project session",
+        "current project session below the first catalog page",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Resumed saved conversation.",
+        "resume completed",
+    );
+    process.write(b"/status\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        &selected,
+        "the confirmed session ID was resumed",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface did not close",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+#[test]
+fn tui_saved_mcp_server_changes_only_the_next_conversations_offered_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let history = home.path().join("sessions");
+    let offered = |process: &mut PtyProcess, output: &mut Vec<u8>| {
+        let start = output.len();
+        process.write(b"mock_offered_tools\r").unwrap();
+        receive_until_after(
+            process,
+            output,
+            "Mock offered tools:",
+            start,
+            Duration::from_secs(10),
+            "provider did not report the offered tools",
+        );
+    };
+    offered(&mut process, &mut output);
+    assert!(!session_contains(&history, "mcp__docs__search"));
+
+    let server = home.path().join("docs.sh");
+    std::fs::write(&server, r#"while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"docs","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"search","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+  esac
+done
+"#).unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[[mcp_servers]]\nname = 'docs'\ndisabled = true\ncommand = '/bin/sh'\nargs = [{:?}]\n",
+            server.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(&process, &mut output, "docs", "saved docs server");
+    process.write(&[5]).unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Takes effect in new sessions.",
+        "MCP save notice",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Takes effect in new sessions."),
+        "MCP surface did not close",
+    );
+    offered(&mut process, &mut output);
+    assert!(!session_contains(&history, "mcp__docs__search"));
+
+    process.write(b"/new\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Message Orca") && !screen.contains("mock_offered_tools"),
+        "new conversation composer",
+    );
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "connected",
+        "new conversation's docs connection",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Add a server"),
+        "MCP surface did not close",
+    );
+    offered(&mut process, &mut output);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session_contains(&history, "mcp__docs__search") {
+        assert!(
+            Instant::now() < deadline,
+            "docs search was missing from the next conversation's request"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
 }
 
 struct PtyProcess {

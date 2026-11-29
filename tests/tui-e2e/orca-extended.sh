@@ -69,11 +69,13 @@ tt a key press Ctrl+u >/dev/null 2>&1; sleep 0.4
 check "draft-clear hint shown"   tt a expect text "Draft cleared"
 
 tt a key press Ctrl+k >/dev/null 2>&1; sleep 0.6
-check "ctrl+k opens help"        tt a expect text "find in transcript"
+check "ctrl+k opens help"        tt a expect text "Help keys commands" --whitespace normalize
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
+check "Esc after Ctrl+K restores composer" tt a expect text "Message Orca"
 tt a key press F1 >/dev/null 2>&1; sleep 0.6
-check "F1 opens help"            tt a expect text "cycle approval mode"
+check "F1 opens help"            tt a expect text "Help keys commands" --whitespace normalize
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
+check "Esc after F1 restores composer" tt a expect text "Message Orca"
 
 # approval mode cycle
 check "mode starts full-auto"    tt a expect text "⇧Tab full-auto"
@@ -96,8 +98,10 @@ check "ctrl+l keeps status bar"  tt a expect text "? help"
 
 # pickers
 tt a type '/model' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 0.8
-check "/model picker options"    tt a expect text "deepseek-v4-pro"
-check "/model auto option"       tt a expect text "auto (pro + flash for aux)"
+check "/model opens Model & mode" tt a expect text "Model & mode"
+check "/model lists DeepSeek Pro" tt a expect text "deepseek-v4-pro"
+check "/model auto option"       tt a expect text "auto deepseek-flash for the main conversation" --whitespace normalize
+check "/model lists approval modes" tt a expect text 'mode.*suggest.*auto-edit.*full-auto.*plan' --regex
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
 
 tt a type '/base-url' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 0.8
@@ -105,20 +109,16 @@ check "/base-url shows endpoint" tt a expect text "api.deepseek.com"
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
 
 tt a type '/resume' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 1.2
-if tt a text 2>/dev/null | grep -qE 'No saved conversations|type to filter'; then
-  ok "/resume shows list or empty state"
-else
-  no "/resume shows list or empty state"
-fi
+check "/resume shows list or empty state" tt a expect text 'Session ID|No saved conversations in this project\. Ctrl\+A shows all projects\.' --regex --after-text "Sessions ·"
 tt a key press Escape >/dev/null 2>&1; tt a key press Ctrl+u >/dev/null 2>&1; sleep 0.3
 
 tt a type '/side' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 1.0
 check "side before conversation errors" tt a expect text "start the main conversation"
 
-# /rewind with no recorded prompts has nothing to pick: it reports the empty
-# list instead of opening a dialog, and Esc keys the composer back to normal.
+# /rewind shows an empty state when there are no checkpoints.
 tt a type '/rewind' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 1.0
-check "/rewind reports no checkpoints" tt a expect text "no rewindable checkpoints"
+check "/rewind reports no checkpoints" tt a expect text "No checkpoints yet. They appear after Orca edits files." --whitespace normalize
+check "/rewind has no runtime error" tt a expect text "Runtime error" --not
 tt a screenshot -o "$SHOT/17-rewind-empty.png" >/dev/null 2>&1
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
 tt a type 'composer alive' >/dev/null 2>&1; sleep 0.3
@@ -136,12 +136,16 @@ tt a type '/trust' >/dev/null 2>&1; sleep 0.6
 check "/trust palette entry"     tt a expect text "Manage folder trust"
 tt a key press Escape >/dev/null 2>&1; tt a key press Ctrl+u >/dev/null 2>&1; sleep 0.3
 
-# /status names the security boundary the approval modes gate on; the card
-# opens expanded so the rows are visible without Ctrl+O.
+# Search the Status tab for both Safety rows after returning to the main session.
 tt a type '/status' >/dev/null 2>&1; sleep 0.5; tt a key press Enter >/dev/null 2>&1; sleep 1.0
-check "/status names folder trust"  tt a expect text "folder trust: untrusted"
-check "/status names capability profile" tt a expect text "capability profile:"
+tt a type 'Folder trust' >/dev/null 2>&1
+check "/status names folder trust"  tt a expect text 'Folder trust\s+untrusted' --regex --after-text "Safety"
+tt a key press Ctrl+u >/dev/null 2>&1
+tt a type 'Capability profile' >/dev/null 2>&1
+check "/status names capability profile" tt a expect text 'Capability profile\s+workspace' --regex --after-text "Safety"
 tt a screenshot -o "$SHOT/16-status.png" >/dev/null 2>&1
+tt a key press Ctrl+u >/dev/null 2>&1
+tt a key press Escape >/dev/null 2>&1
 
 # unicode + narrow layout
 tt a type '你好世界 🐋' >/dev/null 2>&1; sleep 0.5
@@ -213,16 +217,19 @@ if [ "${LIVE:-0}" = "1" ]; then
   tt l screenshot -o "$SHOT/14-live.png" >/dev/null 2>&1
   # /copy puts the assistant response on the clipboard
   tt l type '/copy' >/dev/null 2>&1; sleep 0.5; tt l key press Enter >/dev/null 2>&1; sleep 1.2
-  check "live: /copy toast"         tt l expect text "copied"
+  check "live: /copy receipt"       tt l expect text "Copied response"
   if tt l get clipboard 2>/dev/null | grep -qi 'pong'; then ok "live: /copy fills clipboard"; else no "live: /copy fills clipboard"; fi
   # Escape on an empty composer backtracks to the previous prompt
   tt l key press Escape >/dev/null 2>&1; sleep 1.0
   check "live: esc backtracks prompt" tt l expect text "Backtracked to previous prompt"
   tt l key press Ctrl+u >/dev/null 2>&1; sleep 0.4
   tt l type '/status' >/dev/null 2>&1; sleep 0.5; tt l key press Enter >/dev/null 2>&1; sleep 1.0
-  tt l key press Ctrl+o >/dev/null 2>&1; sleep 0.6
-  check "live: conversation title"  tt l expect text "title: Reply with the four-letter"
-  check "live: status shows usage"  tt l expect text "usage:"
+  check "live: conversation title" tt l expect text "Title Reply with the four-letter" --whitespace normalize
+  tt l key press Tab >/dev/null 2>&1
+  tt l type 'Tokens' >/dev/null 2>&1
+  check "live: status shows usage" tt l expect text '[1-9][0-9,]* input.*[1-9][0-9,]* output' --regex --after-text "Session usage"
+  tt l key press Ctrl+u >/dev/null 2>&1
+  tt l key press Escape >/dev/null 2>&1
   # interrupt a running turn
   tt l type 'Count slowly from 1 to 200, one number per line' >/dev/null 2>&1
   tt l key press Enter >/dev/null 2>&1; sleep 2.5

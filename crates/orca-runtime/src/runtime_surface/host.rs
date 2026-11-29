@@ -55,12 +55,24 @@ impl RuntimeSurfaceHostHandle {
         crate::history::list_sessions(limit)
     }
 
+    pub fn wait_for_saved_session_index() -> std::io::Result<()> {
+        crate::thread_store::session_index::ensure_backfill_complete()
+    }
+
     pub fn list_saved_session_page(
         offset: usize,
         limit: usize,
         search_term: Option<&str>,
     ) -> std::io::Result<crate::history::SessionSummaryPage> {
         crate::history::list_session_page(offset, limit, false, search_term)
+    }
+
+    pub fn list_saved_session_page_with_archived(
+        offset: usize,
+        limit: usize,
+        search_term: Option<&str>,
+    ) -> std::io::Result<crate::history::SessionSummaryPage> {
+        crate::history::list_session_page(offset, limit, true, search_term)
     }
 
     /// Like [`Self::list_saved_session_page`], counting only sessions whose
@@ -85,6 +97,10 @@ impl RuntimeSurfaceHostHandle {
 
     pub fn archive_saved_session(selector: &str) -> std::io::Result<PathBuf> {
         crate::history::archive_session(selector)
+    }
+
+    pub fn unarchive_saved_session(selector: &str) -> std::io::Result<PathBuf> {
+        crate::thread_store::unarchive_session(selector)
     }
 
     pub fn delete_saved_session(selector: &str) -> std::io::Result<PathBuf> {

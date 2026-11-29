@@ -11,8 +11,6 @@ use crate::theme::Theme;
 use crate::types::AppState;
 use crate::vim::VimState;
 
-const MENTION_PAGE_SIZE: usize = 12;
-
 pub(crate) fn handle_mention_menu_key(
     ev: &Event,
     key: &KeyEvent,
@@ -39,17 +37,15 @@ pub(crate) fn handle_mention_menu_key(
             true
         }
         KeyCode::PageUp => {
-            state.mention.selected = state.mention.selected.saturating_sub(MENTION_PAGE_SIZE);
+            let page_size = crate::ui::mention_menu_page_size(state);
+            state.mention.selected = state.mention.selected.saturating_sub(page_size);
             mark_manual_selection(state);
             true
         }
         KeyCode::PageDown => {
+            let page_size = crate::ui::mention_menu_page_size(state);
             let max = state.mention.candidates.len().saturating_sub(1);
-            state.mention.selected = state
-                .mention
-                .selected
-                .saturating_add(MENTION_PAGE_SIZE)
-                .min(max);
+            state.mention.selected = state.mention.selected.saturating_add(page_size).min(max);
             mark_manual_selection(state);
             true
         }
@@ -260,7 +256,9 @@ mod tests {
     fn skill_picker_supports_page_and_boundary_navigation() {
         let mut state = state();
         state.mention.sigil = Some(MentionSigil::Dollar);
-        state.mention.candidates = (0..30)
+        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, 80, 24));
+        state.viewport.input_area = Some(ratatui::layout::Rect::new(0, 20, 80, 4));
+        state.mention.candidates = (0..20)
             .map(|index| MentionCandidate {
                 id: format!("skill:skill-{index:02}"),
                 kind: MentionKind::Skill,
@@ -278,13 +276,14 @@ mod tests {
         let vim_state = VimState::new(false);
         let mut textarea = make_textarea_with_text("$", &vim_state, &theme);
 
+        let page = crate::ui::mention_menu_page_size(&state);
+        assert!(page < 12, "the page must reflect the rendered popup rows");
         for (code, expected) in [
-            (KeyCode::PageDown, 12),
-            (KeyCode::PageDown, 24),
-            (KeyCode::PageDown, 29),
-            (KeyCode::PageUp, 17),
+            (KeyCode::PageDown, page),
+            (KeyCode::PageDown, page * 2),
+            (KeyCode::PageUp, page),
             (KeyCode::Home, 0),
-            (KeyCode::End, 29),
+            (KeyCode::End, 19),
         ] {
             let key = KeyEvent::new(code, KeyModifiers::NONE);
             assert!(handle_mention_menu_key(

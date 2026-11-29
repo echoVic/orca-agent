@@ -24,6 +24,27 @@ use crate::protocol::TuiEvent;
 use crate::surface_actions::{TuiHostActions, TuiSurfaceActions};
 use crate::surface_projection::{SessionProjectionPresentation, SurfaceProjectionState};
 
+pub(crate) fn config_for_attachment(
+    config: &Mutex<RunConfig>,
+    control: &TuiSurfaceTaskControl,
+) -> RunConfig {
+    let mut next = config.lock().unwrap().clone();
+    if let Some(dir) = control.user_config_dir() {
+        let mut last_valid = control.last_valid_mcp.lock().unwrap();
+        if let Ok(saved) = orca_core::config::user_edit::list_user_mcp_servers_in(dir)
+            && saved.invalid.is_empty()
+        {
+            next.mcp_servers = saved.servers;
+            *last_valid = Some(crate::protocol::McpAttachmentConfigs(
+                next.mcp_servers.clone(),
+            ));
+        } else if let Some(saved) = last_valid.as_ref() {
+            next.mcp_servers.clone_from(&saved.0);
+        }
+    }
+    next
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_hosted_thread(
     thread: &mut Option<RuntimeThreadHandle>,
@@ -35,10 +56,11 @@ pub(crate) fn ensure_hosted_thread(
     control: &TuiSurfaceTaskControl,
 ) -> Result<(), String> {
     if thread.is_none() {
-        let mut next_config = config.lock().unwrap().clone();
+        let mut next_config = config_for_attachment(config, control);
         let request = offer_prestarted_mcp(
             RuntimeThreadStartRequest::new(next_config.clone(), title),
             control,
+            &next_config.mcp_servers,
         );
         #[cfg(test)]
         let request = if let Some(transcript) = _preloaded.lock().unwrap().clone() {
@@ -101,13 +123,14 @@ pub(crate) fn start_new_hosted_session(
 ) -> Result<SurfaceProjectionState, String> {
     ensure_current_session_switchable(thread.as_ref())?;
 
-    let mut next_config = config.lock().unwrap().clone();
+    let mut next_config = config_for_attachment(config, control);
     next_config.history_mode = HistoryMode::Record;
     next_config.prompt.clear();
     next_config.show_session_picker = false;
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(next_config.clone(), NEW_CONVERSATION_TITLE),
         control,
+        &next_config.mcp_servers,
     );
     let started = host
         .start_thread_with_request(request)
@@ -202,7 +225,10 @@ pub(crate) fn preflight_started_session(
 ) -> Result<(RuntimeThreadHandle, SurfaceProjectionState), String> {
     let projection = TuiSurfaceActions::new(started.typed_surface())
         .read_snapshot()
-        .map(|snapshot| SurfaceProjectionState::from_surface_snapshot(&snapshot))
+        .map(|snapshot| {
+            SurfaceProjectionState::from_surface_snapshot(&snapshot)
+                .with_local_mcp_configs(&started.mcp_registry())
+        })
         .map_err(|error| format!("failed to project conversation before {operation}: {error}"));
     match projection {
         Ok(projection) if projection.session_id.as_deref() == started.session_id() => {
@@ -283,13 +309,14 @@ pub(crate) fn start_forked_hosted_session(
         .to_string();
     let mode = HistoryMode::Fork(source_id);
     let fork_title = title.unwrap_or_else(|| "Forked conversation".to_string());
-    let mut next_config = config.lock().unwrap().clone();
+    let mut next_config = config_for_attachment(config, control);
     next_config.history_mode = mode.clone();
     next_config.prompt.clear();
     next_config.show_session_picker = false;
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(next_config.clone(), fork_title.clone()),
         control,
+        &next_config.mcp_servers,
     );
     let started = host
         .start_thread_with_request(request)
@@ -336,7 +363,7 @@ pub(crate) fn switch_saved_hosted_session(
         HistoryMode::Fork(_) => format!("Fork of {}", transcript.meta.title),
         HistoryMode::Record | HistoryMode::Disabled => unreachable!(),
     });
-    let mut next_config = config.lock().unwrap().clone();
+    let mut next_config = config_for_attachment(config, control);
     next_config.history_mode = mode.clone();
     next_config.prompt.clear();
     next_config.show_session_picker = false;
@@ -344,6 +371,7 @@ pub(crate) fn switch_saved_hosted_session(
         RuntimeThreadStartRequest::new(next_config.clone(), switch_title)
             .with_preloaded(transcript),
         control,
+        &next_config.mcp_servers,
     );
     let started = host
         .start_thread_with_request(request)
@@ -392,6 +420,7 @@ pub(crate) enum HostedSessionAction {
     ForkSaved { session_id: String },
     RenameSaved { session_id: String, title: String },
     ArchiveSaved { session_id: String },
+    UnarchiveSaved { session_id: String },
     DeleteSaved { session_id: String },
 }
 
@@ -621,6 +650,19 @@ pub(crate) fn handle_hosted_session_action(
                 }
             }
         }
+        HostedSessionAction::UnarchiveSaved { session_id } => {
+            match RuntimeSurfaceHostHandle::unarchive_saved_session(&session_id) {
+                Ok(_) => refresh_saved_session_picker(
+                    root_event_tx,
+                    "Unarchived saved conversation.".into(),
+                ),
+                Err(error) => {
+                    let _ = root_event_tx.send(TuiEvent::SavedSessionActionFailed(format!(
+                        "failed to unarchive conversation: {error}"
+                    )));
+                }
+            }
+        }
         HostedSessionAction::DeleteSaved { session_id } => {
             if thread
                 .as_ref()
@@ -682,11 +724,12 @@ pub(crate) fn resume_latest_active_goal_hosted(
             return;
         }
     };
-    let mut cfg = config.lock().unwrap().clone();
+    let mut cfg = config_for_attachment(config, control);
     cfg.history_mode = HistoryMode::Resume(goal.session_id.clone());
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(cfg.clone(), &goal.objective).with_preloaded(transcript),
         control,
+        &cfg.mcp_servers,
     );
     let resumed = match host.start_thread_with_request(request) {
         Ok(thread) => thread,

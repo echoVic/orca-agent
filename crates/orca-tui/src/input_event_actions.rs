@@ -12,13 +12,13 @@ use crate::composer_image_actions::begin_image_paste;
 use crate::composer_input_actions::refresh_input_menus;
 use crate::composer_textarea::{insert_composer_paste, insert_pasted_text};
 use crate::selection::{SelectionGranularity, TranscriptSelection};
-use crate::session_picker_actions::load_next_session_page;
 use crate::terminal_presentation::TerminalPresentation;
-use crate::types::{AppState, AppStatus, PanelMode, SessionPickerPhase};
+use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum BatchedInputEvent {
     ScrollLines(i32),
+    ScrollAt { lines: i32, column: u16, row: u16 },
     Event(Event),
 }
 
@@ -229,10 +229,14 @@ mod running_paste_tests {
 /// captured under the old width no longer describe the same text. Drop the
 /// selection rather than let it highlight (and copy) unrelated rows.
 pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
-    if !matches!(ev, Event::Resize(..)) {
+    let Event::Resize(width, height) = *ev else {
         return false;
-    }
+    };
     state.invalidate_selection();
+    if state.command_surface.is_some() {
+        state.surface_geometry = None;
+        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, height));
+    }
     true
 }
 
@@ -242,10 +246,20 @@ pub(crate) fn coalesce_input_events(
 ) -> Vec<BatchedInputEvent> {
     let mut batched = Vec::new();
     let mut pending_scroll = 0i32;
+    let mut pending_position = None;
 
-    let flush_scroll = |batched: &mut Vec<BatchedInputEvent>, pending: &mut i32| {
+    let flush_scroll = |batched: &mut Vec<BatchedInputEvent>,
+                        pending: &mut i32,
+                        position: &mut Option<(u16, u16)>| {
         if *pending != 0 {
-            batched.push(BatchedInputEvent::ScrollLines(*pending));
+            batched.push(match position.take() {
+                Some((column, row)) => BatchedInputEvent::ScrollAt {
+                    lines: *pending,
+                    column,
+                    row,
+                },
+                None => BatchedInputEvent::ScrollLines(*pending),
+            });
             *pending = 0;
         }
     };
@@ -254,23 +268,25 @@ pub(crate) fn coalesce_input_events(
         match event {
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
                 if pending_scroll > 0 {
-                    flush_scroll(&mut batched, &mut pending_scroll);
+                    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 }
                 pending_scroll = pending_scroll.saturating_sub(wheel_step);
+                pending_position = Some((mouse.column, mouse.row));
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
                 if pending_scroll < 0 {
-                    flush_scroll(&mut batched, &mut pending_scroll);
+                    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 }
                 pending_scroll = pending_scroll.saturating_add(wheel_step);
+                pending_position = Some((mouse.column, mouse.row));
             }
             event => {
-                flush_scroll(&mut batched, &mut pending_scroll);
+                flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 batched.push(BatchedInputEvent::Event(event));
             }
         }
     }
-    flush_scroll(&mut batched, &mut pending_scroll);
+    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
     batched
 }
 
@@ -278,60 +294,47 @@ pub(crate) fn handle_scroll_lines(state: &mut AppState, lines: i32, now: Instant
     let steps = ((lines.unsigned_abs() as usize) / 3).max(1);
     let upward = lines < 0;
 
-    // The wheel drives whichever list currently has focus: the help panel
-    // drawn over everything, the session picker, an open popup menu, the
-    // workflows panel — or the transcript.
-    if state.show_shortcuts {
-        let max = crate::ui::shortcuts_max_scroll(state);
-        state.shortcuts_scroll = state
-            .shortcuts_scroll
-            .saturating_add_signed(lines as isize)
-            .min(max);
-        return;
-    }
-    if state.plan_approval_dialog.is_some() {
-        if upward {
-            state.scroll_up(steps);
-        } else {
-            state.scroll_down(steps);
-        }
-        return;
-    }
-    if state.status == AppStatus::SessionPicker {
-        if state.session_picker_phase != SessionPickerPhase::Browsing {
-            return;
-        }
-        if !upward
-            && state.visible_session_order().last().copied() == Some(state.session_picker_selected)
-        {
-            load_next_session_page(state);
-        }
-        for _ in 0..steps {
-            if upward {
-                state.select_previous_session();
-            } else {
-                state.select_next_session();
+    // The wheel goes to the open layer before any conversation content.
+    match state.blocking_layer() {
+        Some(BlockingLayer::ImageViewer) => {
+            if let Some(viewer) = state.image_viewer.as_mut() {
+                for _ in 0..steps {
+                    if upward {
+                        viewer.zoom_in();
+                    } else {
+                        viewer.zoom_out();
+                    }
+                }
             }
         }
-        return;
+        Some(BlockingLayer::CommandSurface) => {
+            let steps = steps as isize;
+            crate::command_surface_actions::scroll_command_surface(
+                state,
+                if upward { -steps } else { steps },
+            );
+        }
+        Some(BlockingLayer::PlanApproval) => {
+            if upward {
+                state.scroll_up(steps);
+            } else {
+                state.scroll_down(steps);
+            }
+        }
+        Some(_) => {}
+        None => scroll_conversation(state, lines, now),
     }
+}
+
+pub(crate) fn scroll_conversation(state: &mut AppState, lines: i32, now: Instant) {
+    let steps = ((lines.unsigned_abs() as usize) / 3).max(1);
+    let upward = lines < 0;
     if let Some(menu) = state.slash_menu.as_mut() {
         for _ in 0..steps {
-            match menu.sub_menu.as_mut() {
-                Some(sub) => {
-                    if upward {
-                        sub.selected = sub.selected.saturating_sub(1);
-                    } else if sub.selected + 1 < sub.items.len() {
-                        sub.selected += 1;
-                    }
-                }
-                None => {
-                    if upward {
-                        menu.selected = menu.selected.saturating_sub(1);
-                    } else if menu.selected + 1 < menu.items.len() {
-                        menu.selected += 1;
-                    }
-                }
+            if upward {
+                menu.selected = menu.selected.saturating_sub(1);
+            } else if menu.selected + 1 < menu.items.len() {
+                menu.selected += 1;
             }
         }
         return;
@@ -351,15 +354,6 @@ pub(crate) fn handle_scroll_lines(state: &mut AppState, lines: i32, now: Instant
         return;
     }
     match state.panel_mode {
-        PanelMode::Workflows => {
-            for _ in 0..steps {
-                if upward {
-                    state.select_previous_workflow_task();
-                } else {
-                    state.select_next_workflow_task();
-                }
-            }
-        }
         PanelMode::Agents => {
             for _ in 0..steps {
                 if upward {
@@ -392,14 +386,25 @@ pub(crate) fn handle_paste_event(
     let Event::Paste(pasted) = ev else {
         return false;
     };
-    if state.config_dialog.is_some()
-        || state.mcp_dialog.is_some()
-        || state.full_access_confirmation.is_some()
-    {
-        return true;
-    }
-    if let Some(dialog) = state.user_input_dialog.as_mut() {
-        return dialog.insert_paste(pasted);
+    match state.blocking_layer() {
+        Some(BlockingLayer::Setup) if state.setup_step == 1 => {
+            insert_pasted_text(textarea, pasted);
+            return true;
+        }
+        Some(BlockingLayer::CommandSurface) => {
+            crate::command_surface_actions::paste_into_command_surface(state, pasted);
+            return true;
+        }
+        Some(BlockingLayer::Questionnaire) => {
+            return state
+                .user_input_dialog
+                .as_mut()
+                .is_some_and(|dialog| dialog.insert_paste(pasted));
+        }
+        Some(BlockingLayer::FullAccess | BlockingLayer::Confirm) => {
+            return true;
+        }
+        _ => {}
     }
     if state.transcript.search.open {
         state.transcript.search.insert_paste(pasted);
@@ -407,9 +412,6 @@ pub(crate) fn handle_paste_event(
         return true;
     }
     match state.status {
-        AppStatus::Setup if state.setup_step == 1 => {
-            insert_pasted_text(textarea, pasted);
-        }
         AppStatus::Idle | AppStatus::Running => {
             if let Some(paths) = image_paths_from_paste(pasted) {
                 return begin_image_paste(state, action_tx, ImagePasteRequest::Paths(paths));
@@ -456,22 +458,53 @@ pub(crate) fn handle_mouse_event(
     let Event::Mouse(mouse) = ev else {
         return MouseFlow::NotMouse;
     };
-    if let Some(viewer) = state.image_viewer.as_mut() {
+    let layer = state.blocking_layer();
+    if layer == Some(BlockingLayer::CommandSurface) {
         match mouse.kind {
-            MouseEventKind::ScrollUp => viewer.zoom_in(),
-            MouseEventKind::ScrollDown => viewer.zoom_out(),
+            MouseEventKind::Down(MouseButton::Left)
+                if crate::command_surface_actions::click_command_surface(
+                    state,
+                    mouse.column,
+                    mouse.row,
+                ) =>
+            {
+                return MouseFlow::SyntheticEnter;
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let inside = state.surface_geometry.as_ref().is_some_and(|geometry| {
+                    geometry
+                        .area
+                        .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                });
+                if inside {
+                    handle_scroll_lines(
+                        state,
+                        if mouse.kind == MouseEventKind::ScrollUp {
+                            -3
+                        } else {
+                            3
+                        },
+                        now,
+                    );
+                }
+            }
             _ => {}
         }
-        state.viewport.selection = None;
         return MouseFlow::Handled;
     }
-    if state.config_dialog.is_some()
-        || state.mcp_dialog.is_some()
-        || state.full_access_confirmation.is_some()
-        || state.user_input_dialog.is_some()
-    {
+    if let Some(layer) = layer {
         state.viewport.selection = None;
-        return MouseFlow::Handled;
+        state.viewport.drag_edge_scroll = None;
+        state.viewport.composer_mouse_selecting = false;
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
+            MouseEventKind::Down(MouseButton::Left)
+                if matches!(
+                    layer,
+                    BlockingLayer::PlanApproval | BlockingLayer::Approval | BlockingLayer::Recovery
+                ) => {}
+            _ => return MouseFlow::Handled,
+        }
     }
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -486,11 +519,8 @@ pub(crate) fn handle_mouse_event(
             const MULTI_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
             state.viewport.drag_edge_scroll = None;
 
-            if !state.show_shortcuts
-                && state.plan_approval_dialog.is_none()
-                && state.status != AppStatus::WaitingApproval
+            if layer.is_none()
                 && state.panel_mode == PanelMode::Conversation
-                && state.viewport.recap_detail_area.is_none()
                 && !crate::ui::composer_popup_contains(state, mouse.column, mouse.row)
                 && let Some(image) = state
                     .image_hit_areas
@@ -521,7 +551,7 @@ pub(crate) fn handle_mouse_event(
                 return MouseFlow::Handled;
             }
 
-            if state.plan_approval_dialog.is_some() {
+            if layer == Some(BlockingLayer::PlanApproval) {
                 state.viewport.selection = None;
                 if let Some(index) =
                     crate::ui::plan_approval_option_hit_index(state, mouse.column, mouse.row)
@@ -538,7 +568,7 @@ pub(crate) fn handle_mouse_event(
             // Modal approval dialog: clicks select options, a click on the
             // already-selected option confirms it, anywhere else is inert.
             // (Two-step so a stray click can never approve a command.)
-            if state.status == AppStatus::WaitingApproval {
+            if layer == Some(BlockingLayer::Approval) {
                 state.viewport.selection = None;
                 if let Some(index) =
                     crate::ui::approval_option_hit_index(state, mouse.column, mouse.row)
@@ -552,20 +582,6 @@ pub(crate) fn handle_mouse_event(
                 return MouseFlow::Handled;
             }
 
-            // Session picker: click selects, click on the selection resumes.
-            if state.status == AppStatus::SessionPicker {
-                if state.session_picker_phase != SessionPickerPhase::Browsing {
-                    return MouseFlow::Handled;
-                }
-                if let Some(index) = crate::ui::session_picker_hit_index(state, mouse.row) {
-                    if state.session_picker_selected == index {
-                        return MouseFlow::SyntheticEnter;
-                    }
-                    state.session_picker_selected = index;
-                }
-                return MouseFlow::Handled;
-            }
-
             // Popup menus over the composer: click selects, click on the
             // selection accepts. Clicks outside their popups fall through.
             // (The hit-tests are mutually exclusive: the mention popup only
@@ -574,18 +590,8 @@ pub(crate) fn handle_mouse_event(
                 && let Some(index) = crate::ui::slash_menu_hit_index(state, mouse.column, mouse.row)
             {
                 let menu = state.slash_menu.as_mut().expect("checked above");
-                let selected = match menu.sub_menu.as_mut() {
-                    Some(sub) => {
-                        let confirm = sub.selected == index;
-                        sub.selected = index;
-                        confirm
-                    }
-                    None => {
-                        let confirm = menu.selected == index;
-                        menu.selected = index;
-                        confirm
-                    }
-                };
+                let selected = menu.selected == index;
+                menu.selected = index;
                 if selected {
                     return MouseFlow::SyntheticEnter;
                 }
@@ -611,17 +617,6 @@ pub(crate) fn handle_mouse_event(
                 return MouseFlow::Handled;
             }
 
-            // The recap detail floats over the transcript, below the modal
-            // and composer popups above: a click inside it does nothing, one
-            // outside closes it, and neither reaches what lies underneath.
-            if let Some(detail) = state.viewport.recap_detail_area {
-                if !detail.contains(ratatui::layout::Position::new(mouse.column, mouse.row)) {
-                    state.set_recap_detail_open(false);
-                }
-                state.viewport.selection = None;
-                state.viewport.last_left_click = None;
-                return MouseFlow::Handled;
-            }
             // A click on the recap strip opens the full text.
             if matches!(
                 state.visible_recap(),
@@ -629,7 +624,7 @@ pub(crate) fn handle_mouse_event(
             ) && state.viewport.recap_strip_area.is_some_and(|area| {
                 area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
             }) {
-                state.set_recap_detail_open(true);
+                state.show_recap_in_transcript();
                 state.viewport.selection = None;
                 state.viewport.last_left_click = None;
                 return MouseFlow::Handled;
@@ -674,9 +669,7 @@ pub(crate) fn handle_mouse_event(
             // is selected by the first click and opened by the next, and
             // Main leads back to the main conversation. Barred while a
             // decision is on screen, like the transcript's click targets.
-            if !state.show_shortcuts
-                && state.plan_approval_dialog.is_none()
-                && state.status != AppStatus::WaitingApproval
+            if layer.is_none()
                 && let Some(target) = state
                     .agent_hit_areas
                     .iter()
@@ -759,20 +752,8 @@ pub(crate) fn handle_mouse_event(
             // so a click outside it (or outside `PanelMode::Conversation`
             // entirely) can never resolve to a message here.
             //
-            // Same guard as the image hit-area click below. The shortcuts
-            // overlay and the plan-approval dialog draw on top of a
-            // still-rendered transcript instead of replacing it (both use a
-            // floating `Clear`-then-redraw popup over `frame.area()`), so
-            // the hit areas underneath stay live unless a click is
-            // explicitly barred from reaching them. `WaitingApproval`
-            // doesn't share that rendering quirk — `render_approval_panel`
-            // replaces the composer chunk, not the transcript — but is
-            // barred too, matching the image click's existing precedent of
-            // deferring every click to a pending decision.
             if count == 1
-                && !state.show_shortcuts
-                && state.plan_approval_dialog.is_none()
-                && state.status != AppStatus::WaitingApproval
+                && layer.is_none()
                 && state.panel_mode == PanelMode::Conversation
                 && let Some(area) = state
                     .collapsible_hit_areas
@@ -1092,21 +1073,17 @@ mod tests {
         state.viewport.frame_area = Some(Rect::new(0, 0, 90, 20));
         render_once(&mut state, 90, 20);
         let transcript_offset = state.viewport.scroll_offset;
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
 
         handle_scroll_lines(&mut state, 3, Instant::now());
-        assert_eq!(state.shortcuts_scroll, 3);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
         handle_scroll_lines(&mut state, -6, Instant::now());
-        assert_eq!(state.shortcuts_scroll, 0);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
         assert_eq!(state.viewport.scroll_offset, transcript_offset);
     }
 
     #[test]
-    fn a_click_while_the_shortcuts_overlay_is_open_does_not_toggle_a_collapsible_row_underneath() {
-        // `render_shortcuts` (ui.rs) draws the help overlay on top of a
-        // still-rendered transcript, so `collapsible_hit_areas` stays
-        // populated underneath it. The overlay owns the click, same as it
-        // already owns Esc (`key_event_actions.rs`'s `show_shortcuts` guard).
+    fn a_click_with_help_open_does_not_toggle_a_transcript_row() {
         let mut state = test_state();
         state.push_message(tool_call(
             "bash",
@@ -1117,7 +1094,7 @@ mod tests {
         ));
         render_once(&mut state, 100, 30);
         let area = state.collapsible_hit_areas[0];
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
 
         click_at(&mut state, area.rect.x + 2, area.rect.y);
 
@@ -1129,9 +1106,9 @@ mod tests {
                     ..
                 }
             ),
-            "the shortcuts overlay must own the click, not the row underneath it"
+            "the Help surface owns the click"
         );
-        assert!(state.show_shortcuts, "the overlay itself stays open");
+        assert!(state.command_surface.is_some());
     }
 
     #[test]
@@ -1625,36 +1602,43 @@ mod tests {
             },
             text: text.to_string(),
             usage: orca_runtime::recap::RecapUsage::Cached,
-            detail_open: false,
+            transcript_index: None,
         };
     }
 
     #[test]
-    fn a_click_on_the_drawn_recap_strip_opens_the_detail_and_one_outside_it_closes_it() {
+    fn the_recap_strip_reveals_a_single_collapsible_system_message() {
         let mut state = state_with_transcript();
-        ready_recap(&mut state, "Fixed the relay drain; next: tag the release.");
+        ready_recap(&mut state, "Fixed the relay drain. Next, tag the release.");
         render_once(&mut state, 80, 24);
         let strip = state.viewport.recap_strip_area.expect("drawn recap strip");
-        assert!(state.viewport.recap_detail_area.is_none());
-
         assert!(click_at(&mut state, strip.x + 4, strip.y));
-        assert!(state.recap_detail_open());
+        let index = state.transcript.messages.len() - 1;
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System { expanded: true, .. }
+        ));
         render_once(&mut state, 80, 24);
-        let detail = state
-            .viewport
-            .recap_detail_area
-            .expect("drawn recap detail");
-
-        // Inside the panel a click stays there; it neither closes the panel
-        // nor starts a transcript selection underneath.
-        assert!(click_at(&mut state, detail.x + 2, detail.y + 1));
-        assert!(state.recap_detail_open());
-        assert!(state.viewport.selection.is_none());
-
-        assert!(click_at(&mut state, 0, 0));
-        assert!(!state.recap_detail_open());
-        render_once(&mut state, 80, 24);
-        assert!(state.viewport.recap_detail_area.is_none());
+        let area = state
+            .collapsible_hit_areas
+            .iter()
+            .find(|area| area.message_index == index)
+            .unwrap()
+            .rect;
+        assert!(click_at(&mut state, area.x + 2, area.y));
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System {
+                expanded: false,
+                ..
+            }
+        ));
+        assert!(click_at(&mut state, strip.x + 4, strip.y));
+        assert_eq!(state.transcript.messages.len() - 1, index);
+        assert!(matches!(
+            &state.transcript.messages[index],
+            ChatMessage::System { expanded: true, .. }
+        ));
     }
 
     #[test]
@@ -1664,10 +1648,9 @@ mod tests {
         state.active_session_attachment = Some(SessionAttachmentId::new(2));
         render_once(&mut state, 80, 24);
         assert!(state.viewport.recap_strip_area.is_none());
-        state.set_recap_detail_open(true);
+        state.show_recap_in_transcript();
         render_once(&mut state, 80, 24);
-        assert!(state.viewport.recap_detail_area.is_none());
-        assert!(!state.recap_detail_open());
+        assert!(!state.transcript.messages.iter().any(|message| matches!(message, ChatMessage::System { text, .. } if text.starts_with("Recap\n"))));
     }
 
     #[test]
@@ -1681,8 +1664,16 @@ mod tests {
         assert_eq!(
             coalesce_input_events(events, 3),
             vec![
-                BatchedInputEvent::ScrollLines(-6),
-                BatchedInputEvent::ScrollLines(3),
+                BatchedInputEvent::ScrollAt {
+                    lines: -6,
+                    column: 4,
+                    row: 5
+                },
+                BatchedInputEvent::ScrollAt {
+                    lines: 3,
+                    column: 4,
+                    row: 5
+                },
             ]
         );
     }
@@ -1701,9 +1692,17 @@ mod tests {
         assert_eq!(
             coalesce_input_events(events, 3),
             vec![
-                BatchedInputEvent::ScrollLines(-3),
+                BatchedInputEvent::ScrollAt {
+                    lines: -3,
+                    column: 4,
+                    row: 5
+                },
                 BatchedInputEvent::Event(resize),
-                BatchedInputEvent::ScrollLines(3),
+                BatchedInputEvent::ScrollAt {
+                    lines: 3,
+                    column: 4,
+                    row: 5
+                },
                 BatchedInputEvent::Event(key),
             ]
         );
@@ -1950,6 +1949,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wheel_routes_to_the_focused_list() {
+        let mut state = state_with_transcript();
+        let now = Instant::now();
+
+        // The Workflows surface owns the wheel while it is open.
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        state.replace_workflow_tasks_for_test(vec![
+            test_workflow_task("a"),
+            test_workflow_task("b"),
+            test_workflow_task("c"),
+        ]);
+        state.select_workflow_index_for_test(0);
+        handle_scroll_lines(&mut state, 3, now);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+        handle_scroll_lines(&mut state, -3, now);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+
+        state.clear_command_surface();
+
+        // Agents panel: wheel moves the stable agent selection.
+        let mut first_agent = test_workflow_task("agent-a");
+        first_agent.task_type = orca_core::task_types::TaskType::Subagent;
+        first_agent.created_at_ms = 1_000;
+        let mut second_agent = test_workflow_task("agent-b");
+        second_agent.task_type = orca_core::task_types::TaskType::Subagent;
+        second_agent.created_at_ms = 2_000;
+        state.replace_workflow_tasks_for_test(vec![first_agent, second_agent]);
+        state.show_agents();
+        handle_scroll_lines(&mut state, 3, now);
+        assert_eq!(state.agent_selected_index(), 1);
+        handle_scroll_lines(&mut state, -3, now);
+        assert_eq!(state.agent_selected_index(), 0);
+    }
+
     fn test_workflow_task(id: &str) -> orca_core::task_types::BackgroundTaskSummary {
         orca_core::task_types::BackgroundTaskSummary {
             id: id.to_string(),
@@ -1996,116 +2030,6 @@ mod tests {
     }
 
     #[test]
-    fn wheel_routes_to_the_focused_list() {
-        let mut state = state_with_transcript();
-        let now = Instant::now();
-
-        // Workflows panel: wheel moves the task selection.
-        state.panel_mode = crate::types::PanelMode::Workflows;
-        state.replace_workflow_tasks_for_test(vec![
-            test_workflow_task("a"),
-            test_workflow_task("b"),
-            test_workflow_task("c"),
-        ]);
-        state.select_workflow_index_for_test(0);
-        handle_scroll_lines(&mut state, 3, now);
-        assert_eq!(state.workflow_selected_index(), 1);
-        handle_scroll_lines(&mut state, -3, now);
-        assert_eq!(state.workflow_selected_index(), 0);
-
-        // Agents panel: wheel moves the stable agent selection.
-        let mut first_agent = test_workflow_task("agent-a");
-        first_agent.task_type = orca_core::task_types::TaskType::Subagent;
-        first_agent.created_at_ms = 1_000;
-        let mut second_agent = test_workflow_task("agent-b");
-        second_agent.task_type = orca_core::task_types::TaskType::Subagent;
-        second_agent.created_at_ms = 2_000;
-        state.replace_workflow_tasks_for_test(vec![first_agent, second_agent]);
-        state.show_agents();
-        handle_scroll_lines(&mut state, 3, now);
-        assert_eq!(state.agent_selected_index(), 1);
-        handle_scroll_lines(&mut state, -3, now);
-        assert_eq!(state.agent_selected_index(), 0);
-
-        // Session picker: wheel moves the session selection.
-        state.panel_mode = crate::types::PanelMode::Conversation;
-        state.status = AppStatus::SessionPicker;
-        // Pages arrive newest first, which is also the order the picker draws.
-        let a = test_session_summary("a");
-        let mut b = test_session_summary("b");
-        b.updated_at = a.updated_at - chrono::Duration::minutes(1);
-        state.session_picker_sessions = vec![a, b];
-        state.session_picker_selected = 0;
-        handle_scroll_lines(&mut state, 3, now);
-        assert_eq!(state.session_picker_selected, 1);
-    }
-
-    fn test_session_summary(title: &str) -> orca_runtime::history::SessionSummary {
-        orca_runtime::history::SessionSummary {
-            session_id: title.to_string(),
-            title: title.to_string(),
-            cwd: ".".to_string(),
-            provider: "deepseek".to_string(),
-            model: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            path: std::path::PathBuf::new(),
-            archived: false,
-            parent_id: None,
-            forked: false,
-            approval_mode: None,
-            active_permission_profile: None,
-            runtime_workspace_roots: Vec::new(),
-            permission_rule_count: 0,
-            additional_working_directories: Vec::new(),
-            network_domain_permissions: Default::default(),
-            health: orca_runtime::history::StoredSessionHealth::Healthy,
-            health_issue: None,
-            source_fingerprint: None,
-            storage_identity: title.to_string(),
-        }
-    }
-
-    #[test]
-    fn session_picker_click_selects_then_resumes() {
-        let mut state = state_with_transcript();
-        state.status = AppStatus::SessionPicker;
-        state.viewport.frame_area = Some(Rect::new(0, 0, 80, 24));
-        // Same cwd, so both land in one picker group; pin distinct
-        // `updated_at` values (rather than relying on two back-to-back
-        // `Utc::now()` calls to land in call order) so "beta" deterministically
-        // sorts newest-first ahead of "alpha".
-        let mut alpha = test_session_summary("alpha");
-        let mut beta = test_session_summary("beta");
-        let reference_time = chrono::Utc::now();
-        alpha.updated_at = reference_time - chrono::Duration::minutes(10);
-        beta.updated_at = reference_time;
-        state.session_picker_sessions = vec![alpha, beta];
-        state.session_picker_selected = 0;
-        let now = Instant::now();
-
-        // Rows: border(0), query(1), hints(2), blank(3), group header(4),
-        // beta [newest] (5), alpha (6).
-        assert_eq!(
-            handle_mouse_event(
-                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 5),
-                &mut state,
-                now,
-            ),
-            MouseFlow::Handled
-        );
-        assert_eq!(state.session_picker_selected, 1);
-        assert_eq!(
-            handle_mouse_event(
-                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 5),
-                &mut state,
-                now,
-            ),
-            MouseFlow::SyntheticEnter
-        );
-    }
-
-    #[test]
     fn a_click_on_a_popups_border_or_hint_row_stays_in_the_popup() {
         // Only item rows were hit-tested; a click on the border or the hint
         // row fell through to the transcript row drawn underneath.
@@ -2132,14 +2056,12 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         state.viewport.frame_area = Some(Rect::new(0, 0, 60, 24));
         state.viewport.input_area = Some(Rect::new(0, 20, 60, 3));
 
-        // The popup spans rows 15..20: its top border is row 15, its hint
-        // row 18, and a transcript row lies under each.
-        for row in [15, 18] {
+        // The header rule and hint both cover transcript rows.
+        for row in [10, 19] {
             click_at(&mut state, 5, row);
         }
 
@@ -2173,16 +2095,10 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         let now = Instant::now();
 
-        // Popup: 2 items + hint row + border = height 5, sits at rows
-        // 15..20; content rows 16 (item 0), 17 (item 1), 18 (hint row).
-        // `popup_geometry`'s `show_status` reserves that hint row whenever
-        // the renderer does (see the whole-branch review's C1), so the hit
-        // test and `render_slash_menu` must agree on it or a click lands on
-        // the row above the one the user clicked.
+        // The second command title sits two rows above the footer.
         assert_eq!(
             handle_mouse_event(
                 &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 17),
@@ -2223,15 +2139,13 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         let now = Instant::now();
 
-        // Row 18 is the hint row (see the geometry note above): clicking it
-        // must not change the selection or accept anything.
+        // The hint row consumes the click without changing the selection.
         assert_eq!(
             handle_mouse_event(
-                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 18),
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 19),
                 &mut state,
                 now,
             ),

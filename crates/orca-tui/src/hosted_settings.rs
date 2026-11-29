@@ -21,6 +21,14 @@ pub(crate) struct QueuedSettings {
 }
 
 impl QueuedSettings {
+    pub(crate) fn reply_id(encoded: &str) -> Option<u64> {
+        let queued = Self::decode(encoded);
+        let encoded = queued
+            .as_ref()
+            .map_or(encoded, |queued| queued.encoded.as_str());
+        crate::slash_command_actions::decode_settings_intent(encoded)?.reply_id
+    }
+
     pub(crate) fn encode(&self) -> String {
         format!(
             "{QUEUED_SETTINGS_PREFIX}{}",
@@ -47,6 +55,7 @@ impl HostedSettingsOrder {
         mut patches: Vec<RuntimeSettingsPatch>,
         queued: Option<&QueuedSettings>,
     ) -> bool {
+        let reply_id = queued.and_then(|queued| QueuedSettings::reply_id(&queued.encoded));
         let thread_id = thread.map(RuntimeThreadHandle::thread_id);
         if let Some(queued) = queued {
             if queued
@@ -58,6 +67,7 @@ impl HostedSettingsOrder {
                     thread,
                     event_tx,
                     "settings target is no longer in view".into(),
+                    reply_id,
                 );
                 return false;
             }
@@ -76,7 +86,7 @@ impl HostedSettingsOrder {
             }
         }
         let confirms_full_access = patches.contains(&RuntimeSettingsPatch::EnableFullAccess);
-        let applied = apply_hosted_settings_action(thread, config, event_tx, patches);
+        let applied = apply_settings_and_reply(thread, config, event_tx, patches, reply_id);
         if applied
             && confirms_full_access
             && let (Some(thread_id), Some(queued)) = (thread_id, queued)
@@ -189,15 +199,52 @@ pub(crate) fn settings_updated_from_surface(
     })
 }
 
-pub(crate) fn apply_hosted_settings_action(
+#[cfg(test)]
+fn apply_hosted_settings_action(
+    thread: Option<&RuntimeThreadHandle>,
+    config: &Arc<Mutex<RunConfig>>,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    patches: Vec<RuntimeSettingsPatch>,
+) -> bool {
+    apply_settings_and_reply(thread, config, event_tx, patches, None)
+}
+
+fn apply_settings_and_reply(
+    thread: Option<&RuntimeThreadHandle>,
+    config: &Arc<Mutex<RunConfig>>,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    patches: Vec<RuntimeSettingsPatch>,
+    reply_id: Option<u64>,
+) -> bool {
+    if patches.is_empty() {
+        if let Some(id) = reply_id {
+            let _ = event_tx.send(TuiEvent::SettingsReply {
+                id,
+                result: Err("There are no settings changes to apply.".into()),
+            });
+        }
+        return false;
+    }
+    match apply_hosted_settings(thread, config, event_tx, patches) {
+        Ok(()) => {
+            if let Some(id) = reply_id {
+                let _ = event_tx.send(TuiEvent::SettingsReply { id, result: Ok(()) });
+            }
+            true
+        }
+        Err(message) => {
+            report_settings_rejection(thread, event_tx, message, reply_id);
+            false
+        }
+    }
+}
+
+fn apply_hosted_settings(
     thread: Option<&RuntimeThreadHandle>,
     config: &Arc<Mutex<RunConfig>>,
     event_tx: &mpsc::Sender<TuiEvent>,
     patches: Vec<orca_runtime::surface::RuntimeSettingsPatch>,
-) -> bool {
-    if patches.is_empty() {
-        return false;
-    }
+) -> Result<(), String> {
     let unconfirmed_full_access = patches.iter().any(|patch| {
         matches!(
             patch,
@@ -210,12 +257,7 @@ pub(crate) fn apply_hosted_settings_action(
         .map(|config| config.approval_mode != orca_core::approval_types::ApprovalMode::FullAuto)
         .unwrap_or(true);
     if unconfirmed_full_access {
-        report_settings_rejection(
-            thread,
-            event_tx,
-            "Full Access requires explicit confirmation".to_string(),
-        );
-        return false;
+        return Err("Full Access requires explicit confirmation".into());
     }
     let persist_model = patches
         .iter()
@@ -227,25 +269,13 @@ pub(crate) fn apply_hosted_settings_action(
         .iter()
         .any(|patch| matches!(patch, RuntimeSettingsPatch::EnableFullAccess));
     if let Some(thread) = thread {
-        let patches = match orca_runtime::surface::NonEmptyVec::try_new(patches) {
-            Ok(patches) => patches,
-            Err(_) => return false,
-        };
+        let patches = orca_runtime::surface::NonEmptyVec::try_new(patches)
+            .map_err(|error| error.to_string())?;
         let actions = TuiSurfaceActions::new(thread.typed_surface());
-        let settings = match actions.update_settings(patches) {
-            Ok(settings) => settings,
-            Err(error) => {
-                report_settings_rejection(Some(thread), event_tx, error.to_string());
-                return false;
-            }
-        };
-        let settings_event = match settings_updated_from_surface(&settings.effective) {
-            Ok(event) => event,
-            Err(error) => {
-                report_settings_rejection(Some(thread), event_tx, error);
-                return false;
-            }
-        };
+        let settings = actions
+            .update_settings(patches)
+            .map_err(|error| error.to_string())?;
+        let settings_event = settings_updated_from_surface(&settings.effective)?;
         let TuiEvent::SettingsUpdated {
             model,
             reasoning_effort,
@@ -274,7 +304,7 @@ pub(crate) fn apply_hosted_settings_action(
             persist_effort.then_some(reasoning_effort),
             event_tx,
         );
-        return true;
+        return Ok(());
     }
 
     let mut cfg = config
@@ -337,14 +367,22 @@ pub(crate) fn apply_hosted_settings_action(
     let model = persist_model.then(|| cfg.model.display_name().to_string());
     let effort = persist_effort.then_some(cfg.reasoning_effort);
     persist_user_settings_values(model.as_deref(), effort, event_tx);
-    true
+    Ok(())
 }
 
-fn report_settings_rejection(
+pub(crate) fn report_settings_rejection(
     thread: Option<&RuntimeThreadHandle>,
     event_tx: &mpsc::Sender<TuiEvent>,
     message: String,
+    reply_id: Option<u64>,
 ) {
+    if let Some(id) = reply_id {
+        let _ = event_tx.send(TuiEvent::SettingsReply {
+            id,
+            result: Err(message),
+        });
+        return;
+    }
     // A rejected settings mutation does not end the active turn or answer
     // its pending interaction. OperationRejected would reset the UI to Idle.
     let event = if thread.is_some_and(RuntimeThreadHandle::is_busy) {
@@ -394,6 +432,7 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::High),
             approval_mode: Some(ApprovalMode::Plan),
             full_access_confirmed: false,
+            reply_id: None,
         });
 
         assert!(matches!(
@@ -417,6 +456,7 @@ mod tests {
             reasoning_effort: None,
             approval_mode: Some(ApprovalMode::FullAuto),
             full_access_confirmed: true,
+            reply_id: None,
         });
 
         assert_eq!(patches, vec![RuntimeSettingsPatch::EnableFullAccess]);
@@ -429,6 +469,7 @@ mod tests {
             reasoning_effort: None,
             approval_mode: Some(ApprovalMode::FullAuto),
             full_access_confirmed: false,
+            reply_id: None,
         });
 
         assert!(patches.is_empty());

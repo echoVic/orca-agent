@@ -1,0 +1,855 @@
+<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>TUI command surfaces mock</title>
+<style>
+:root { --bg-primary:#1d1d1f; --bg-secondary:#2d2d2f; --border:#424245; --text-primary:#f5f5f7; --text-secondary:#a1a1a6; }
+body { background:var(--bg-primary); color:var(--text-primary); font-family:-apple-system,"PingFang SC","Segoe UI",sans-serif; margin:0; padding:32px 40px; }
+h1 { font-size:26px; } section { margin-bottom:56px; } .subtitle { color:var(--text-secondary); }
+.options { display:flex; flex-direction:column; gap:.75rem; }
+.option { background:var(--bg-secondary); border:2px solid var(--border); border-radius:12px; padding:1rem 1.25rem; display:flex; gap:1rem; }
+.option .letter { width:28px; height:28px; border-radius:6px; background:#3d3d3f; display:flex; align-items:center; justify-content:center; font-weight:600; }
+.option h3 { margin:0 0 4px; } .option p { margin:0; color:var(--text-secondary); }
+hr.part { border:none; border-top:1px solid var(--border); margin:40px 0; }
+</style></head><body>
+<h1>Orca TUI 命令界面重做：草图</h1>
+<p class="subtitle">配合 2026-11-29-tui-command-surfaces-design.md 阅读。三部分按决定的先后倒序排列：最上面是最终确认的控制台。</p>
+<hr class="part"><section><h1>第三部分：控制台（Codex 桌面版风格，已确认）</h1>
+<style>
+  .tui { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.45;
+         background: #0e1016; color: #d6d9e0; border-radius: 10px; padding: 12px 14px; border: 1px solid #262b38; }
+  .tui .row { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+  .tui .muted { color: #8b93a7; } .tui .dim { color: #4f5566; } .tui .acc { color: #4d6bfe; } .tui .teal { color: #40aaaa; }
+  .tui .amber { color: #d8b04a; } .tui .green { color: #3fb37f; } .tui .red { color: #d65151; } .tui .hi { color: #e8ecf6; }
+  .tui .add { color: #3fb37f; } .tui .del { color: #d65151; }
+  .tui .sel { background: #1d2a66; color: #e8ecf6; border-left: 2px solid #4d6bfe; }
+  .tui .col { border: 1px solid #2c3346; border-radius: 7px; padding: 6px 10px 8px; position: relative; margin-top: 12px; }
+  .tui .col.focus { border-color: #4d6bfe; }
+  .tui .ptitle { position: absolute; top: -10px; left: 10px; background: #0e1016; padding: 0 6px; color: #e8ecf6; font-weight: 600; }
+  .tui .ptitle-r { position: absolute; top: -10px; right: 10px; background: #0e1016; padding: 0 6px; }
+  .tui .sec { color: #8b93a7; margin-top: 6px; font-size: 11.5px; letter-spacing: .05em; }
+  .tui .foot { color: #8b93a7; margin-top: 8px; white-space: pre; font-style: italic; }
+  .tui .grid3 { display: grid; grid-template-columns: 0.95fr 1.85fr 1.35fr; gap: 10px; }
+  .tui .top { display: flex; justify-content: space-between; white-space: pre; border-bottom: 1px solid #2c3346; padding-bottom: 6px; }
+  .tui .btn { border: 1px solid #2c3346; border-radius: 4px; padding: 0 6px; }
+  .tui .composer { border: 1px solid #2c3346; border-radius: 6px; padding: 4px 8px; margin-top: 8px; }
+  .tui .chips { color: #8b93a7; margin-top: 2px; white-space: pre; }
+  .tui .term { border-top: 1px dashed #2c3346; margin-top: 8px; padding-top: 4px; }
+  .note { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 10px; padding: 10px 16px; margin: 8px 0 18px; font-size: 14px; }
+  .note li { margin: 3px 0; }
+</style>
+
+<h2>控制台 v2：照 Codex 桌面版</h2>
+<p class="subtitle">左边按项目列出会话，中间是选中的会话，右边是改动审阅；顶栏放项目、分支和 git 操作；底部可以拉出终端。这是控制台展开后的样子，浮窗还是 Claude Code /resume 那种。</p>
+<div class="note">
+  <b>和 v1 的区别</b>
+  <ul>
+    <li>左栏按项目分组列出会话，最上面是“新会话”，子代理挂在它所属的会话下面；底部是 Goals 和 Workflows（相当于 Codex 的 Automations）、Skills、MCP、Settings。</li>
+    <li>右栏是 Review：改动的文件列表和 diff，可以暂存、提交、推送，可以对某一段 diff 留评论让 Orca 去改。</li>
+    <li>顶栏是项目、分支或 worktree、改动统计，以及 Commit 按钮。中栏输入框下面有模型、思考强度、审批模式、工作位置这几个选项。</li>
+    <li>中栏底部可以拉出终端，看后台命令的输出。</li>
+  </ul>
+</div>
+
+<div class="tui">
+  <div class="top"><span><span class="acc" style="font-weight:700">ORCA</span>   <span class="hi">demo-app</span> <span class="muted">▾</span>   <span class="muted">⑂</span> main <span class="muted">▾</span>   <span class="add">+6</span> <span class="del">−0</span></span><span><span class="green">● running</span> <span class="muted">·</span> $0.004 <span class="muted">· cache 81% ·</span> <span class="green">off-peak ½</span>   <span class="btn">c Commit</span></span></div>
+  <div class="grid3">
+    <div class="col"><span class="ptitle">Threads</span>
+      <div class="row acc"> + New thread        n</div>
+      <div class="row muted">⌕ search</div>
+      <div class="sec">DEMO-APP</div>
+      <div class="row sel"> <span class="green">●</span> suggest one more test</div>
+      <div class="row">    <span class="amber">◐</span> explorer   <span class="muted">running</span></div>
+      <div class="row">    <span class="green">✓</span> reviewer   <span class="muted">done</span></div>
+      <div class="row">   list the files       <span class="muted">1h</span></div>
+      <div class="row">   explain complete()   <span class="muted">1h</span></div>
+      <div class="sec">BLADE-DEEPSEEK</div>
+      <div class="row muted">   41 threads ▸</div>
+      <div class="sec" style="margin-top:10px">—</div>
+      <div class="row">   Goals · Workflows</div>
+      <div class="row">   Skills 1 · MCP 3</div>
+      <div class="row">   Settings</div>
+    </div>
+    <div class="col focus"><span class="ptitle">suggest one more test case</span><span class="ptitle-r muted">4 turns</span>
+      <div class="row"><span class="acc">›</span> <span class="hi">Read tests/test_todo.py and suggest one more test case.</span></div>
+      <div class="row muted">  ◆ read_file tests/test_todo.py</div>
+      <div class="row muted">  ◆ edit tests/test_todo.py  <span class="add">+6</span></div>
+      <div class="row">  Added a test that completing a finished todo keeps</div>
+      <div class="row">  it done.</div>
+      <div class="row"><span class="acc">›</span> <span class="hi">run it</span></div>
+      <div class="row muted">  ◆ bash pytest -q   <span class="amber">running 3s</span></div>
+      <div class="composer"><span class="acc">›</span> <span class="muted">Ask Orca anything…</span>
+        <div class="chips">flash ▾ · high ▾ · full-auto ▾ · local ▾          ⏎ send</div>
+      </div>
+      <div class="term"><span class="muted">▾ terminal</span>  <span class="hi">pytest -q</span>
+        <div class="row muted">  ..s.                                   [100%]</div>
+      </div>
+    </div>
+    <div class="col"><span class="ptitle">Review</span><span class="ptitle-r muted">1 file</span>
+      <div class="row sel"> M tests/test_todo.py      <span class="add">+6</span> <span class="del">−0</span></div>
+      <div class="row muted">  @@ -5,3 +5,9 @@</div>
+      <div class="row add">  + def test_complete_twice():</div>
+      <div class="row add">  +     todo = complete(Todo("a"))</div>
+      <div class="row add">  +     assert complete(todo).done</div>
+      <div class="row muted" style="margin-top:6px">  ✎ comment on this hunk…</div>
+      <div class="foot">s stage · c commit · p push · ↵ comment · o open in $EDITOR</div>
+    </div>
+  </div>
+  <div class="foot">ctrl+o back to the panel · tab next column · n new thread · ` terminal · esc</div>
+</div>
+
+</section>
+<hr class="part"><section><h1>第二部分：三种统一做法（选了 3）</h1>
+<style>
+  .tui { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.45;
+         background: #0e1016; color: #d6d9e0; border-radius: 10px; padding: 14px 16px; border: 1px solid #262b38; }
+  .tui .row { white-space: pre; overflow: hidden; }
+  .tui .muted { color: #8b93a7; } .tui .dim { color: #4f5566; } .tui .acc { color: #4d6bfe; } .tui .teal { color: #40aaaa; }
+  .tui .amber { color: #d8b04a; } .tui .green { color: #3fb37f; } .tui .red { color: #d65151; } .tui .hi { color: #e8ecf6; }
+  .tui .sel { background: #1d2a66; color: #e8ecf6; border-left: 2px solid #4d6bfe; }
+  .tui .pane { border: 1px solid #2c3346; border-radius: 7px; padding: 6px 10px 8px; position: relative; margin-top: 12px; }
+  .tui .pane.focus { border-color: #4d6bfe; }
+  .tui .ptitle { position: absolute; top: -10px; left: 10px; background: #0e1016; padding: 0 6px; color: #e8ecf6; font-weight: 600; }
+  .tui .ptitle-r { position: absolute; top: -10px; right: 10px; background: #0e1016; padding: 0 6px; }
+  .tui .foot { color: #8b93a7; margin-top: 8px; white-space: pre; }
+  .tui .grid { display: grid; gap: 12px; }
+  .tui .vsep { border-left: 1px solid #2c3346; padding-left: 10px; }
+  .tui .composer { border-top: 1px solid #2c3346; border-bottom: 1px solid #2c3346; padding: 3px 0; margin-top: 10px; white-space: pre; }
+  .tui .status { color: #8b93a7; white-space: pre; margin-top: 3px; }
+  .tui .field { border-bottom: 1px solid #4d6bfe; color: #e8ecf6; padding: 0 2px; }
+  .tui .tab-on { color: #e8ecf6; border-bottom: 2px solid #4d6bfe; } .tui .tab { color: #8b93a7; }
+  .agreed { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 10px; padding: 10px 16px; margin: 8px 0 18px; font-size: 14px; }
+  .agreed li { margin: 3px 0; }
+  .tradeoff { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; font-size: 13px; margin-top: 10px; }
+  .tradeoff div { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+  .tradeoff b { display: block; margin-bottom: 4px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .cap { font-size: 12.5px; color: var(--text-secondary); margin: 6px 0 0; }
+</style>
+
+<h2>统一的命令界面：三种做法</h2>
+<p class="subtitle">你已经定下的两条写在下面。三种做法都用同样的例子：/resume 选会话，/mcp 管理服务器并新增一个。点选你要的那种，想法回终端告诉我。</p>
+<div class="agreed">
+  <b>已定</b>
+  <ul>
+    <li>居中弹窗只留给非用不可的地方：首次运行的信任确认、切换到 Full Access、不可撤销的操作（删会话、/rewind 回退代码）。</li>
+    <li>其余命令用同一种交互：同一套外观、同一套按键、同一种结构（标题和分页、搜索、列表、详情、底部按键提示）。</li>
+  </ul>
+</div>
+
+<div class="options">
+
+  <div class="option" data-choice="panel" >
+    <div class="letter">1</div>
+    <div class="content">
+      <h3>输入框浮窗，像 Claude Code</h3>
+      <p>命令从输入框往上展开成一块浮窗，对话还露在上面。输入框里的文字直接当搜索框用，比如输入 <code>/resume todo</code> 就是在会话里搜“todo”。浮窗里可以分页、搜索、看详情、填表单，像 /mcp 新增服务器这种多步操作也在浮窗里完成。</p>
+    </div>
+  </div>
+  <div class="pair">
+    <div>
+      <div class="tui">
+        <div class="row dim">› Read src/todo.py and explain in two sentences what complete() does.</div>
+        <div class="row dim">  complete() returns a new Todo with the same title and done set to true.</div>
+        <div class="pane focus"><span class="ptitle">Resume</span><span class="ptitle-r"><span class="tab-on">this project</span> <span class="tab">all</span></span>
+          <div class="grid" style="grid-template-columns: 1.25fr 1fr">
+            <div>
+              <div class="row sel"> ● suggest one more test case  4 turns</div>
+              <div class="row"> ○ list the files in this pro… 2 turns</div>
+              <div class="row"> ○ explain what complete() does 2 turns</div>
+            </div>
+            <div class="vsep">
+              <div class="row"><span class="acc">›</span> Read tests/test_todo.py…</div>
+              <div class="row muted">◆ read_file tests/test_todo.py</div>
+              <div class="row">Add a test that completing a</div>
+              <div class="row">finished todo keeps it done.</div>
+              <div class="row muted">1m · $0.0011 · cache 84%</div>
+            </div>
+          </div>
+          <div class="foot">↑↓ choose · ↵ resume · f fork · r rename · tab scope · esc</div>
+        </div>
+        <div class="composer"> <span class="acc">›</span> /resume todo<span class="acc">▏</span></div>
+        <div class="status"> ⇧Tab full-auto   ~/demo-app · git:main   flash · high · <span class="green">off-peak</span></div>
+      </div>
+      <p class="cap">/resume：对话还在上面，预览在浮窗右侧。</p>
+    </div>
+    <div>
+      <div class="tui">
+        <div class="row dim">  complete() returns a new Todo with the same title and done set to true.</div>
+        <div class="pane focus"><span class="ptitle">MCP</span><span class="ptitle-r"><span class="tab-on">servers</span> <span class="tab">tools</span> <span class="tab">prompts</span></span>
+          <div class="grid" style="grid-template-columns: 1fr 1.3fr">
+            <div>
+              <div class="row"> <span class="green">●</span> github    12 tools</div>
+              <div class="row"> <span class="amber">●</span> postgres  log in</div>
+              <div class="row"> <span class="muted">○</span> figma     off</div>
+              <div class="row sel"> + add a server</div>
+            </div>
+            <div class="vsep">
+              <div class="row">name       <span class="field">linear▏</span></div>
+              <div class="row">transport  <span class="acc">● http</span> <span class="muted">○ stdio</span></div>
+              <div class="row">url        <span class="field">https://mcp.linear.app</span></div>
+              <div class="row">sign in    <span class="acc">● OAuth</span> <span class="muted">○ token</span></div>
+              <div class="row">tools      <span class="acc">● on demand</span> <span class="muted">○ all</span></div>
+            </div>
+          </div>
+          <div class="foot">tab next field · ↵ save and connect · esc cancel</div>
+        </div>
+        <div class="composer"> <span class="acc">›</span> /mcp</div>
+        <div class="status"> ⇧Tab full-auto   ~/demo-app · git:main   flash · high · <span class="green">off-peak</span></div>
+      </div>
+      <p class="cap">/mcp：在浮窗里填表新增服务器，不用退出去敲命令行。</p>
+    </div>
+  </div>
+  <div class="tradeoff">
+    <div><b>好处</b>上手最快，用过 Claude Code 的人一看就会；对话一直看得见；/model、/mode 这类小命令一两下就完成。</div>
+    <div><b>代价</b>高度有限，几十个会话、几十个 MCP 工具、/rewind 的文件 diff 要翻页；样子和 Claude Code 很像，拉开差距主要靠内容（价格、缓存、高峰低峰）。</div>
+  </div>
+
+  <div class="option" data-choice="console"  style="margin-top:28px">
+    <div class="letter">2</div>
+    <div class="content">
+      <h3>控制台</h3>
+      <p>所有命令都是控制台里的一页。一个键整屏切到控制台，左边是分区，中间是列表，右边是详情和操作，底部是实时用量。斜杠命令直接打开对应的页，比如 <code>/mcp</code> 打开 MCP 页。Esc 回到对话。</p>
+    </div>
+  </div>
+  <div class="tui">
+    <div class="row"><span class="acc" style="font-weight:700">ORCA</span> <span class="muted">▸ console ▸ MCP</span>                                            <span class="muted">flash · high ·</span> <span class="green">off-peak ½ price</span></div>
+    <div class="grid" style="grid-template-columns: 0.62fr 1.1fr 1.6fr">
+      <div class="pane"><span class="ptitle">Orca</span>
+        <div class="row"> Sessions     3</div>
+        <div class="row"> Agents       0</div>
+        <div class="row sel"> MCP          3</div>
+        <div class="row"> Skills       1</div>
+        <div class="row"> Rewind       —</div>
+        <div class="row"> Settings</div>
+        <div class="row"> Usage  $0.004</div>
+      </div>
+      <div class="pane focus"><span class="ptitle">Servers</span>
+        <div class="row"> <span class="green">●</span> github    12 tools · http</div>
+        <div class="row"> <span class="amber">●</span> postgres  needs login</div>
+        <div class="row"> <span class="muted">○</span> figma     off</div>
+        <div class="row sel"> + add a server</div>
+      </div>
+      <div class="pane"><span class="ptitle">Add a server</span>
+        <div class="row">name       <span class="field">linear▏</span></div>
+        <div class="row">transport  <span class="acc">● http</span>  <span class="muted">○ stdio</span></div>
+        <div class="row">url        <span class="field">https://mcp.linear.app</span></div>
+        <div class="row">sign in    <span class="acc">● OAuth</span>  <span class="muted">○ token from env</span></div>
+        <div class="row">tools      <span class="acc">● load on demand</span>  <span class="muted">○ all</span></div>
+        <div class="foot">tab next field · ↵ save and connect</div>
+      </div>
+    </div>
+    <div class="pane"><span class="ptitle">Today</span>
+      <div class="row">cache hit <span class="hi">81%</span> <span class="acc">██████████████████████▍</span><span class="dim">░░░░░</span>  <span class="hi">$0.004</span> <span class="muted">· peak 09–12, 14–18 ·</span> <span class="green">now off-peak</span></div>
+    </div>
+    <div class="foot">tab next pane · 1–7 jump · / search · esc back to the conversation</div>
+  </div>
+  <div class="tradeoff">
+    <div><b>好处</b>地方最大，信息最全；同类工具都没有，最能拉开差距；会话、MCP、用量、回退都在一处管理。</div>
+    <div><b>代价</b>要离开对话去另一个画面；/model、/mode 这种小事也要整屏切换，偏重；做的量最大。</div>
+  </div>
+
+  <div class="option" data-choice="both"  style="margin-top:28px">
+    <div class="letter">3</div>
+    <div class="content">
+      <h3>一个组件，两种尺寸（我推荐）</h3>
+      <p>所有命令都先以输入框浮窗打开，也就是做法 1。同一块浮窗按 <code>ctrl+o</code> 就放大成整屏控制台，也就是做法 2，内容、选中项、按键都不变，再按一次缩回。小命令在浮窗里一两下完成；会话很多、MCP 工具很多、看用量、看 /rewind 的 diff，就放大来看。</p>
+    </div>
+  </div>
+  <div class="pair">
+    <div>
+      <div class="tui">
+        <div class="row dim">  complete() returns a new Todo with the same title…</div>
+        <div class="pane focus"><span class="ptitle">Resume</span><span class="ptitle-r muted">⤢ ctrl+o</span>
+          <div class="row sel"> ● suggest one more test case    4 turns</div>
+          <div class="row"> ○ list the files in this project 2 turns</div>
+          <div class="row"> ○ explain what complete() does   2 turns</div>
+          <div class="foot">↑↓ · ↵ resume · ctrl+o expand · esc</div>
+        </div>
+        <div class="composer"> <span class="acc">›</span> /resume</div>
+      </div>
+      <p class="cap">浮窗：对话还在上面。</p>
+    </div>
+    <div>
+      <div class="tui">
+        <div class="row"><span class="acc" style="font-weight:700">ORCA</span> <span class="muted">▸ Sessions</span>              <span class="muted">⤡ ctrl+o</span></div>
+        <div class="grid" style="grid-template-columns: 0.7fr 1.2fr 1.2fr">
+          <div class="pane"><span class="ptitle">Orca</span>
+            <div class="row sel"> Sessions</div><div class="row"> Agents</div><div class="row"> MCP</div><div class="row"> Usage</div>
+          </div>
+          <div class="pane focus"><span class="ptitle">demo-app</span>
+            <div class="row sel"> ● suggest one more…</div><div class="row"> ○ list the files…</div><div class="row"> ○ explain complete()</div>
+          </div>
+          <div class="pane"><span class="ptitle">Preview</span>
+            <div class="row"><span class="acc">›</span> Read tests/test_todo…</div><div class="row">Add a test that…</div><div class="row muted">$0.0011 · cache 84%</div>
+          </div>
+        </div>
+      </div>
+      <p class="cap">放大：同一个列表、同一个选中项，多出分区和预览。</p>
+    </div>
+  </div>
+  <div class="tradeoff">
+    <div><b>好处</b>只有一个组件、一套按键，统一；平时像 Claude Code 一样顺手，需要时放大成别家没有的控制台；可以先做浮窗，再做放大。</div>
+    <div><b>代价</b>比单做 1 多一层“放大后的布局”；每个命令都要设计两种尺寸下的样子。</div>
+  </div>
+</div>
+
+</section>
+<hr class="part"><section><h1>第一部分：最初的三个方向与 v0.5.26 真实截图</h1>
+<style>
+  .tui { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.45;
+         background: #0e1016; color: #d6d9e0; border-radius: 10px; padding: 14px 16px; border: 1px solid #262b38; }
+  .tui .row { white-space: pre; }
+  .tui .muted { color: #8b93a7; } .tui .acc { color: #4d6bfe; } .tui .teal { color: #40aaaa; }
+  .tui .amber { color: #d8b04a; } .tui .green { color: #3fb37f; } .tui .red { color: #d65151; } .tui .hi { color: #e8ecf6; }
+  .tui .sel { background: #1d2a66; color: #e8ecf6; border-left: 2px solid #4d6bfe; }
+  .tui .pane { border: 1px solid #2c3346; border-radius: 7px; padding: 6px 10px 8px; position: relative; margin-top: 10px; }
+  .tui .pane.focus { border-color: #4d6bfe; }
+  .tui .ptitle { position: absolute; top: -10px; left: 10px; background: #0e1016; padding: 0 6px; color: #e8ecf6; font-weight: 600; }
+  .tui .ptitle-r { position: absolute; top: -10px; right: 10px; background: #0e1016; padding: 0 6px; }
+  .tui .foot { color: #8b93a7; margin-top: 8px; white-space: pre; }
+  .tui .grid { display: grid; gap: 10px; }
+  .tui .chip { border: 1px solid #2c3346; border-radius: 4px; padding: 0 5px; }
+  .tui .bar { color: #4d6bfe; } .tui .bar2 { color: #2c3346; }
+  .shot pre { margin: 0; font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 9.2px; line-height: 1.22;
+              background: #0e1016; color: #d6d9e0; padding: 8px; border-radius: 8px; border: 1px solid #262b38; overflow: hidden; }
+  .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(620px, 1fr)); gap: 18px; }
+  .shot h4 { margin: 0 0 6px; font-size: 13px; } .shot p { margin: 6px 0 0; font-size: 12.5px; color: var(--text-secondary); }
+  .dir { margin: 26px 0 8px; } .dir h3 { margin-bottom: 4px; } .dir .subtitle { margin-top: 0; }
+  .tradeoff { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; font-size: 13px; margin-top: 10px; }
+  .tradeoff div { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+  .tradeoff b { display: block; margin-bottom: 4px; }
+</style>
+
+<h2>执行之外的命令：现在的样子，和三个改法</h2>
+<p class="subtitle">上半部分是三个方向的草图。点选你觉得对的那个，可以多选；具体想法回终端告诉我。下半部分是 Orca 0.5.26 的真实截图：120×34 终端，每条命令单独启动后拍下。</p>
+
+<div class="options" data-multiselect>
+
+  <div class="option" data-choice="a" >
+    <div class="letter">A</div>
+    <div class="content">
+      <h3>一个入口，一种面板</h3>
+      <p>所有命令都从同一个可搜索的面板进去，左边是分好组的命令，右边实时预览。选中的命令会从底部升起一块“面板”，所有命令共用同一套样子和按键。模型面板顺便把 DeepSeek 的价格、缓存价和高峰、低峰时段摆出来。</p>
+    </div>
+  </div>
+  <div class="tui">
+    <div class="pane focus"><span class="ptitle">Commands</span><span class="ptitle-r muted">session · settings · tools · tasks</span>
+      <div class="row"><span class="acc">⌕</span> <span class="hi">res</span><span class="acc">▏</span></div>
+      <div class="grid" style="grid-template-columns: 1fr 1.25fr; margin-top:6px">
+        <div>
+          <div class="row muted">SESSION</div>
+          <div class="row sel"> ⟲ resume    continue a saved chat   ↵</div>
+          <div class="row"> ↶ rewind    restore a checkpoint</div>
+          <div class="row"> ⑂ fork      branch this conversation</div>
+          <div class="row muted" style="margin-top:4px">SETTINGS</div>
+          <div class="row"> ◐ effort    how hard the model thinks</div>
+        </div>
+        <div style="border-left:1px solid #2c3346; padding-left:10px">
+          <div class="row hi">Continue where you left off</div>
+          <div class="row muted">demo-app · today</div>
+          <div class="row"><span class="acc">●</span> suggest one more test case   <span class="muted">1m · 4 turns</span></div>
+          <div class="row"><span class="muted">○</span> list the files in this project <span class="muted">1m · 2 turns</span></div>
+          <div class="row"><span class="muted">○</span> explain what complete() does  <span class="muted">1m · 2 turns</span></div>
+        </div>
+      </div>
+      <div class="foot">↑↓ move · ↵ open · → preview · esc close</div>
+    </div>
+    <div class="pane"><span class="ptitle">Model</span><span class="ptitle-r"><span class="green">● off-peak</span> <span class="muted">· half price until 09:00</span></span>
+      <div class="row sel"> ● auto      pro for your turn, flash for helpers                 <span class="teal">recommended</span></div>
+      <div class="row"> ○ flash     $0.15/M in · <span class="green">$0.003 cached</span> · $0.60/M out      fast, cheap</div>
+      <div class="row"> ○ v4-pro    $0.66/M in · <span class="green">$0.022 cached</span> · $1.98/M out      strongest</div>
+      <div class="row" style="margin-top:4px"> effort   <span class="muted">○ low  ○ medium</span>  <span class="acc">● high</span>  <span class="muted">○ max</span></div>
+      <div class="foot">↑↓ model · ←→ effort · ↵ this session · ⇧↵ save as default · esc</div>
+    </div>
+  </div>
+  <div class="tradeoff">
+    <div><b>好处</b>所有命令长得一样、用法一样，最快消掉“丑且不友好”；搜索框让人不用记命令。改动中等，可以一个命令一个命令地迁过来。</div>
+    <div><b>代价</b>差异化中等：命令面板在编辑器里很常见，在 agent 终端里少见，但谈不上独一份。</div>
+  </div>
+
+  <div class="option" data-choice="b"  style="margin-top:28px">
+    <div class="letter">B</div>
+    <div class="content">
+      <h3>Orca 控制台</h3>
+      <p>一个键把整屏切到 Orca 自己的控制台，像 lazygit、k9s 那样：左边是分区，中间是列表，右边是预览和可做的操作，底部是实时用量。斜杠命令变成直达控制台某一页的快捷方式，比如 /mcp 直接打开工具页。Orca 是全屏重绘，所以做得了这种布局；Claude Code、Codex 写进终端滚动记录，做不了。</p>
+    </div>
+  </div>
+  <div class="tui">
+    <div class="row"><span class="acc" style="font-weight:700">ORCA</span> <span class="muted">▸ console</span>                                       <span class="muted">deepseek-flash · high ·</span> <span class="green">off-peak ½ price</span></div>
+    <div class="grid" style="grid-template-columns: 0.72fr 1.5fr 1.3fr">
+      <div class="pane"><span class="ptitle">Orca</span>
+        <div class="row sel"> Sessions      3</div>
+        <div class="row"> Agents        0</div>
+        <div class="row muted"> Tools</div>
+        <div class="row">   MCP         <span class="muted">0</span></div>
+        <div class="row">   Skills      1</div>
+        <div class="row">   Scripts     <span class="muted">0</span></div>
+        <div class="row"> Rewind       <span class="muted">—</span></div>
+        <div class="row"> Settings</div>
+        <div class="row"> Usage   <span class="hi">$0.004</span></div>
+      </div>
+      <div class="pane focus"><span class="ptitle">Sessions</span><span class="ptitle-r muted">demo-app · 3</span>
+        <div class="row muted">⌕ filter</div>
+        <div class="row sel"> <span class="acc">●</span> suggest one more test case    1m · 4 turns</div>
+        <div class="row"> <span class="muted">○</span> list the files in this project 1m · 2 turns</div>
+        <div class="row"> <span class="muted">○</span> explain what complete() does  1m · 2 turns</div>
+        <div class="row muted" style="margin-top:6px">other projects</div>
+        <div class="row muted"> ○ blade-deepseek · 41 sessions</div>
+      </div>
+      <div class="pane"><span class="ptitle">Preview</span>
+        <div class="row"><span class="acc">›</span> Read tests/test_todo.py and…</div>
+        <div class="row muted">  ◆ read_file tests/test_todo.py</div>
+        <div class="row">  Add a test that completing a</div>
+        <div class="row">  finished todo keeps it done.</div>
+        <div class="row muted" style="margin-top:6px">  $0.0011 · cache 84% · 4 turns</div>
+        <div class="foot">↵ resume · f fork · r rename · d delete</div>
+      </div>
+    </div>
+    <div class="pane"><span class="ptitle">Today</span>
+      <div class="row">cache hit <span class="hi">81%</span> <span class="bar">█████████████████████████▍</span><span class="bar2">░░░░░░</span>  <span class="hi">$0.004</span> <span class="muted">· peak 09–12, 14–18 ·</span> <span class="green">now off-peak</span></div>
+    </div>
+    <div class="foot">tab next pane · / search · 1–8 jump · esc back to the conversation</div>
+  </div>
+  <div class="tradeoff">
+    <div><b>好处</b>最大胆，同类工具都没有；信息最丰富，用量、缓存、MCP 状态、会话预览一屏可见；所有管理类命令集中在一处。</div>
+    <div><b>代价</b>工作量最大，要重新设计按键。另一个会话正在做 /agents 面板和子代理卡片，Agents 页要和它协调。</div>
+  </div>
+
+  <div class="option" data-choice="c"  style="margin-top:28px">
+    <div class="letter">C</div>
+    <div class="content">
+      <h3>命令即卡片</h3>
+      <p>命令的结果作为可操作的卡片出现在对话里，有点像 notebook 的输出：/cost 是一张带柱状图的卡片，/model 是一张能直接选的卡片。用完之后卡片收成一行，比如“已切到 v4-pro · high”，留在记录里。</p>
+    </div>
+  </div>
+  <div class="tui">
+    <div class="row"><span class="acc">›</span> <span class="hi">/cost</span></div>
+    <div class="pane focus" style="margin-left:2ch"><span class="ptitle">This session</span><span class="ptitle-r hi">$0.0041</span>
+      <div class="row">turn 1  <span class="bar">███████████▌</span>    <span class="hi">$0.0018</span>   <span class="muted">cache</span> 74%</div>
+      <div class="row">turn 2  <span class="bar">█████▊</span>          <span class="hi">$0.0009</span>   <span class="muted">cache</span> 88%</div>
+      <div class="row">turn 3  <span class="bar">████████▉</span>       <span class="hi">$0.0014</span>   <span class="muted">cache</span> 81%</div>
+      <div class="row muted" style="margin-top:4px"><span class="green">● off-peak</span> · half price until 09:00 · peak doubles every price</div>
+      <div class="foot">c copy · e export · esc fold</div>
+    </div>
+    <div class="row" style="margin-top:10px"><span class="acc">›</span> <span class="hi">/model</span></div>
+    <div class="row muted">  ↳ switched to <span class="hi">deepseek-v4-pro · high</span> for this session   <span class="muted">(the card folded to this line)</span></div>
+  </div>
+  <div class="tradeoff">
+    <div><b>好处</b>不离开对话，做过什么都留在记录里；短小的命令（/cost、/model、/mode、/status）很顺手。</div>
+    <div><b>代价</b>长列表放不下，比如 /resume 的几十个会话、/mcp 的工具。卡片和执行显示共用对话的渲染，会碰到你说不动的那一块，也会碰到另一个会话的子代理视图。</div>
+  </div>
+</div>
+
+<h2 style="margin-top:44px">现在的样子（真实截图）</h2>
+<p class="subtitle">四种做法混在一起：有的往对话里倒文字，有的是居中弹窗，有的从底部弹出，有的占满全屏。</p>
+<div class="shots">
+<div class="shot"><h4>/ 命令菜单</h4><pre>
+<span style="color:#40aaaa">               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶             </span>
+<span style="color:#40aaaa">             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋             </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">   ___                </span>
+<span style="color:#4d6bfe">                   ⣿⣿                 </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  / _ \ _ __ ___ __ _ </span>
+<span style="color:#4d6bfe">                 ⢀⣀⣿⣿⡀    ⢠⡄          </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | | | | &#x27;__/ __/ _` |</span>
+<span style="color:#4d6bfe">      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | |_| | | | (_| (_| |</span>
+<span style="color:#4d6bfe">    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  \___/|_|  \___\__,_|</span><span style="color:#8b93a7">  v0.5.26</span>
+<span style="color:#4d6bfe">  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀ ⠙⠻⣿⣿⣿⣿⣿⠿⠟⠁ </span>
+<span style="color:#4d6bfe">  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠻⢿⣿⣿⣷⣦⣼⣿⣿⣿      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">model   </span><span style="color:#e8ecf6">deepseek-flash</span><span style="color:#8b93a7"> · max · </span><span style="color:#d65151">full-auto</span>
+<span style="color:#4d6bfe">  ⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿⣹⡆ ⠙⢿⣿⣿⣿⣿⣿⠏      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">cwd     </span><span style="color:#e8ecf6">/private/tmp/orca-tui-capture/work/demo-app</span><span style="color:#8b93a7"> · git:main</span>
+<span style="color:#4d6bfe">  ⢸⣿⣿⣆          ⠈⠻⣿⣿⣿⣿⣿⣦⣤⣴⣿⣿⣿⣿⡟       </span>
+<span style="color:#4d6bfe">   ⠻⣿⣿⣧⡀          ⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋        </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">› </span><span style="color:#8b93a7">/resume</span><span style="color:#e8ecf6"> to continue a saved conversation</span>
+<span style="color:#4d6bfe">    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙⢿⣿⣿⣿⣿⣿⣟⠁         </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">› </span><span style="color:#8b93a7">? </span><span style="color:#e8ecf6">keys · </span><span style="color:#8b93a7">/ </span><span style="color:#e8ecf6">commands · </span><span style="color:#8b93a7">@ </span><span style="color:#e8ecf6">files · </span><span style="color:#8b93a7">$ </span><span style="color:#e8ecf6">skills</span>
+<span style="color:#4d6bfe">      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤⣤⣬⣿⠿⠿⣿⣿⣿⡷⠆       </span>
+<span style="color:#4d6bfe">         ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉               </span>
+<span style="color:#4d6bfe">╭</span><span style="color:#4d6bfe;font-weight:700"> Commands </span><span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">› </span><span style="color:#e8ecf6;background:#2e3e84;font-weight:700">/new             </span><span style="color:#8b93a7">  Start a new conversation</span><span style="color:#d6d9e0">                                                                        </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/model           </span><span style="color:#8b93a7">  Switch model and reasoning effort</span><span style="color:#d6d9e0">                                                               </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/base-url        </span><span style="color:#8b93a7">  Show or change the provider base URL</span><span style="color:#d6d9e0">                                                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/compact         </span><span style="color:#8b93a7">  Compress conversation context</span><span style="color:#d6d9e0">                                                                   </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/recap           </span><span style="color:#8b93a7">  Recap what this conversation has done so far</span><span style="color:#d6d9e0">                                                    </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/resume          </span><span style="color:#8b93a7">  Resume a saved conversation</span><span style="color:#d6d9e0">                                                                     </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/rewind          </span><span style="color:#8b93a7">  List checkpoints and restore code/conversation</span><span style="color:#d6d9e0">                                                  </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/fork            </span><span style="color:#8b93a7">  Fork this conversation</span><span style="color:#d6d9e0">                                                                          </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/side            </span><span style="color:#8b93a7">  Ask without disrupting the main conversation</span><span style="color:#d6d9e0">                                                    </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/rename          </span><span style="color:#8b93a7">  Rename this conversation</span><span style="color:#d6d9e0">                                                                        </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/status          </span><span style="color:#8b93a7">  Show session status</span><span style="color:#d6d9e0">                                                                             </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">/scripts         </span><span style="color:#8b93a7">  Show what the model is told about run_script</span><span style="color:#d6d9e0">                                                    </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">↑↓</span><span style="color:#8b93a7"> move · </span><span style="color:#4d6bfe">Enter</span><span style="color:#8b93a7"> run · </span><span style="color:#4d6bfe">Esc</span><span style="color:#8b93a7"> close</span><span style="color:#d6d9e0">                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#d6d9e0">/</span><span style="color:#0e1016;background:#4d6bfe"> </span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">          </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">           </span><span style="color:#8b93a7">deepseek-flash · max · ? help</span></pre><p>一长串纯文字，没有分组，一屏只看得到一部分。</p></div>
+<div class="shot"><h4>/config</h4><pre>
+<span style="color:#40aaaa">               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶             </span>
+<span style="color:#40aaaa">             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋             </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">   ___                </span>
+<span style="color:#4d6bfe">                   ⣿⣿                 </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  / _ \ _ __ ___ __ _ </span>
+<span style="color:#4d6bfe">                 ⢀⣀⣿⣿⡀    ⢠⡄          </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | | | | &#x27;__/ __/ _` |</span>
+<span style="color:#4d6bfe">      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | |_| | | | (_| (_| |</span>
+<span style="color:#4d6bfe">    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  \___/|_|  \___\__,_|</span><span style="color:#8b93a7">  v0.5.26</span>
+<span style="color:#4d6bfe">  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀ ⠙⠻⣿⣿⣿⣿⣿⠿⠟⠁ </span>
+<span style="color:#4d6bfe">  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠻⢿⣿⣿⣷⣦⣼⣿⣿⣿      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">model   </span><span style="color:#e8ecf6">deepseek-flash</span><span style="color:#8b93a7"> · max · </span><span style="color:#d65151">full-auto</span>
+<span style="color:#4d6bfe">  ⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿⣹⡆ ⠙⢿⣿⣿⣿⣿⣿⠏      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">cwd     </span><span style="color:#e8ecf6">/private/tmp/orca-tui-capture/work/demo-app</span><span style="color:#8b93a7"> · git:main</span>
+<span style="color:#4d6bfe">  ⢸⣿⣿⣆          ⠈⠻⣿⣿⣿⣿⣿⣦⣤⣴⣿⣿⣿⣿⡟       </span>
+<span style="color:#4d6bfe">   ⠻⣿⣿⣧⡀          ⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋        </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">› </span><span style="color:#8b93a7">/resume</span><span style="color:#e8ecf6"> to continue a saved conversation</span>
+<span style="color:#4d6bfe">    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙⢿⣿⣿╭</span><span style="color:#4d6bfe;font-weight:700"> Runtime settings </span><span style="color:#4d6bfe">────────────────────────────────────────────────────╮</span>
+<span style="color:#4d6bfe">      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤⣤⣬⣿│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">Changes apply to the current session.</span><span style="color:#d6d9e0">                                </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">         ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉ │</span><span style="color:#d6d9e0">                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                        </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">› </span><span style="color:#e8ecf6;background:#2e3e84;font-weight:700">Model             </span><span style="color:#8b93a7">  ‹ auto ›</span><span style="color:#d6d9e0">                                       </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                        </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">Reasoning effort  </span><span style="color:#8b93a7">  max</span><span style="color:#d6d9e0">                                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                        </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">Approval mode     </span><span style="color:#8b93a7">  full-auto</span><span style="color:#d6d9e0">                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                        </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                        </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">↑↓</span><span style="color:#8b93a7"> move · </span><span style="color:#4d6bfe">←→</span><span style="color:#8b93a7"> change · </span><span style="color:#4d6bfe">Enter</span><span style="color:#8b93a7"> apply · </span><span style="color:#4d6bfe">Esc</span><span style="color:#8b93a7"> cancel</span><span style="color:#d6d9e0">                       </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                        </span><span style="color:#4d6bfe">╰──────────────────────────────────────────────────────────────────────╯</span>
+
+
+
+
+
+
+
+
+
+<span style="color:#8b93a7;opacity:.6">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#8b93a7;opacity:.6"> › </span><span style="color:#0e1016;background:#4d6bfe"> </span><span style="color:#5c6270">Message Orca…  / commands · @ files · $ skills</span>
+<span style="color:#8b93a7;opacity:.6">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">          </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">           </span><span style="color:#8b93a7">deepseek-flash · max · ? help</span></pre><p>居中弹窗里只有 3 项，用 ← → 改值，看不出还有哪些选项。</p></div>
+<div class="shot"><h4>/model</h4><pre>
+<span style="color:#40aaaa">               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶             </span>
+<span style="color:#40aaaa">             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋             </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">   ___                </span>
+<span style="color:#4d6bfe">                   ⣿⣿                 </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  / _ \ _ __ ___ __ _ </span>
+<span style="color:#4d6bfe">                 ⢀⣀⣿⣿⡀    ⢠⡄          </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | | | | &#x27;__/ __/ _` |</span>
+<span style="color:#4d6bfe">      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | |_| | | | (_| (_| |</span>
+<span style="color:#4d6bfe">    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  \___/|_|  \___\__,_|</span><span style="color:#8b93a7">  v0.5.26</span>
+<span style="color:#4d6bfe">  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀ ⠙⠻⣿⣿⣿⣿⣿⠿⠟⠁ </span>
+<span style="color:#4d6bfe">  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠻⢿⣿⣿⣷⣦⣼⣿⣿⣿      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">model   </span><span style="color:#e8ecf6">deepseek-flash</span><span style="color:#8b93a7"> · max · </span><span style="color:#d65151">full-auto</span>
+<span style="color:#4d6bfe">  ⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿⣹⡆ ⠙⢿⣿⣿⣿⣿⣿⠏      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">cwd     </span><span style="color:#e8ecf6">/private/tmp/orca-tui-capture/work/demo-app</span><span style="color:#8b93a7"> · git:main</span>
+<span style="color:#4d6bfe">  ⢸⣿⣿⣆          ⠈⠻⣿⣿⣿⣿⣿⣦⣤⣴⣿⣿⣿⣿⡟       </span>
+<span style="color:#4d6bfe">   ⠻⣿⣿⣧⡀          ⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋        </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">› </span><span style="color:#8b93a7">/resume</span><span style="color:#e8ecf6"> to continue a saved conversation</span>
+<span style="color:#4d6bfe">    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙⢿⣿⣿⣿⣿⣿⣟⠁         </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">› </span><span style="color:#8b93a7">? </span><span style="color:#e8ecf6">keys · </span><span style="color:#8b93a7">/ </span><span style="color:#e8ecf6">commands · </span><span style="color:#8b93a7">@ </span><span style="color:#e8ecf6">files · </span><span style="color:#8b93a7">$ </span><span style="color:#e8ecf6">skills</span>
+<span style="color:#4d6bfe">      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤⣤⣬⣿⠿⠿⣿⣿⣿⡷⠆       </span>
+<span style="color:#4d6bfe">         ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉               </span>
+
+
+
+
+
+
+
+
+
+<span style="color:#4d6bfe">╭</span><span style="color:#4d6bfe;font-weight:700"> /model </span><span style="color:#4d6bfe">──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">› </span><span style="color:#e8ecf6;background:#2e3e84;font-weight:700">auto (pro + flash for aux)</span><span style="color:#8b93a7">  </span><span style="color:#d6d9e0">                                                                                       </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">deepseek-flash            </span><span style="color:#8b93a7">  </span><span style="color:#d6d9e0">                                                                                       </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">deepseek-v4-pro           </span><span style="color:#8b93a7">  </span><span style="color:#d6d9e0">                                                                                       </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">↑↓</span><span style="color:#8b93a7"> move · </span><span style="color:#4d6bfe">Enter</span><span style="color:#8b93a7"> run · </span><span style="color:#4d6bfe">Esc</span><span style="color:#8b93a7"> close</span><span style="color:#d6d9e0">                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#d6d9e0">/model</span><span style="color:#0e1016;background:#4d6bfe"> </span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">          </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">           </span><span style="color:#8b93a7">deepseek-flash · max · ? help</span></pre><p>从底部弹出，样子和 /config 不一样，也看不到价格、快慢的区别。输入 /mode 回车，打开的也是它，因为菜单的前缀匹配抢走了回车。</p></div>
+<div class="shot"><h4>/resume</h4><pre><span style="color:#4d6bfe">╭</span><span style="color:#4d6bfe;font-weight:700"> Resume </span><span style="color:#4d6bfe">──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">⌕ </span><span style="color:#8b93a7">type to filter…    4 sessions</span><span style="color:#d6d9e0">                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">↑↓</span><span style="color:#8b93a7"> move · </span><span style="color:#4d6bfe">Enter</span><span style="color:#8b93a7"> resume · </span><span style="color:#4d6bfe">Tab</span><span style="color:#8b93a7"> actions · </span><span style="color:#4d6bfe">Ctrl+T</span><span style="color:#8b93a7"> show/hide test sessions · </span><span style="color:#4d6bfe">Esc</span><span style="color:#8b93a7"> back</span><span style="color:#d6d9e0">                                     </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6;font-weight:700">demo-app</span><span style="color:#8b93a7">   current project</span><span style="color:#d6d9e0">                                                                                           </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">› </span><span style="color:#e8ecf6;background:#2e3e84;font-weight:700">Rewind checkpoints                                </span><span style="color:#8b93a7">  1 min ago · deepseek</span><span style="color:#d6d9e0">                                           </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6;font-weight:700">demo-app</span><span style="color:#d6d9e0">                                                                                                             </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">Read tests/test_todo.py and suggest one more test…</span><span style="color:#8b93a7">  3 min ago · deepseek</span><span style="color:#d6d9e0">                                           </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">List the files in this project and say in one lin…</span><span style="color:#8b93a7">  3 min ago · deepseek</span><span style="color:#d6d9e0">                                           </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">Read src/todo.py and explain in two sentences wha…</span><span style="color:#8b93a7">  3 min ago · deepseek</span><span style="color:#d6d9e0">                                           </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span></pre><p>占满全屏的边框，下面一大片空白，没有预览。</p></div>
+<div class="shot"><h4>/skills</h4><pre>
+<span style="color:#40aaaa">               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶             </span>
+<span style="color:#40aaaa">             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋             </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">   ___                </span>
+<span style="color:#4d6bfe">                   ⣿⣿                 </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  / _ \ _ __ ___ __ _ </span>
+<span style="color:#4d6bfe">                 ⢀⣀⣿⣿⡀    ⢠⡄          </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | | | | &#x27;__/ __/ _` |</span>
+<span style="color:#4d6bfe">      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe"> | |_| | | | (_| (_| |</span>
+<span style="color:#4d6bfe">    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">  \___/|_|  \___\__,_|</span><span style="color:#8b93a7">  v0.5.26</span>
+<span style="color:#4d6bfe">  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀ ⠙⠻⣿⣿⣿⣿⣿⠿⠟⠁ </span>
+<span style="color:#4d6bfe">  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠻⢿⣿⣿⣷⣦⣼⣿⣿⣿      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">model   </span><span style="color:#e8ecf6">deepseek-flash</span><span style="color:#8b93a7"> · max · </span><span style="color:#d65151">full-auto</span>
+<span style="color:#4d6bfe">  ⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿⣹⡆ ⠙⢿⣿⣿⣿⣿⣿⠏      </span><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">cwd     </span><span style="color:#e8ecf6">/private/tmp/orca-tui-capture/work/demo-app</span><span style="color:#8b93a7"> · git:main</span>
+<span style="color:#4d6bfe">  ⢸⣿⣿⣆          ⠈⠻⣿⣿⣿⣿⣿⣦⣤⣴⣿⣿⣿⣿⡟       </span>
+<span style="color:#4d6bfe">   ⠻⣿⣿⣧⡀          ⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋        </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">› </span><span style="color:#8b93a7">/resume</span><span style="color:#e8ecf6"> to continue a saved conversation</span>
+<span style="color:#4d6bfe">    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙⢿⣿⣿⣿⣿⣿⣟⠁         </span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">› </span><span style="color:#8b93a7">? </span><span style="color:#e8ecf6">keys · </span><span style="color:#8b93a7">/ </span><span style="color:#e8ecf6">commands · </span><span style="color:#8b93a7">@ </span><span style="color:#e8ecf6">files · </span><span style="color:#8b93a7">$ </span><span style="color:#e8ecf6">skills</span>
+<span style="color:#4d6bfe">      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤⣤⣬⣿⠿⠿⣿⣿⣿⡷⠆       </span>
+<span style="color:#4d6bfe">         ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉               </span>
+
+
+
+
+
+
+
+
+
+
+
+<span style="color:#4d6bfe">╭</span><span style="color:#4d6bfe;font-weight:700"> Skills </span><span style="color:#4d6bfe">──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">› </span><span style="color:#d9a441">skill   </span><span style="color:#4d6bfe;font-weight:700">release-notes</span><span style="color:#8b93a7">  release-notes — Draft release notes from merged changes since the last tag.</span><span style="color:#d6d9e0">                 </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7;opacity:.6">⋯ 1/1 · ↑↓ select · PgUp/PgDn page · Home/End · Enter insert · Esc close</span><span style="color:#d6d9e0">                                             </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#d6d9e0">$</span><span style="color:#0e1016;background:#4d6bfe"> </span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">          </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">           </span><span style="color:#8b93a7">deepseek-flash · max · ? help</span></pre><p>其实是 $ 选择器，技能名字重复了两遍。</p></div>
+<div class="shot"><h4>/status</h4><pre><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">ℹ Resumed saved conversation.</span>
+
+<span style="color:#d6d9e0">    </span><span style="color:#8b93a7">ℹ Session status</span>
+<span style="color:#8b93a7">      title: Rewind checkpoints</span>
+<span style="color:#8b93a7">      id: 17859ad0-8776-4659-9c25-3a4ba871b4f3</span>
+<span style="color:#8b93a7">      model: auto (max)</span>
+<span style="color:#8b93a7">      endpoint: default: https://api.deepseek.com</span>
+<span style="color:#8b93a7">      mode: full-auto</span>
+<span style="color:#8b93a7">      folder trust: trusted</span>
+<span style="color:#8b93a7">      capability profile: trusted-host</span>
+<span style="color:#8b93a7">      shell sandbox: danger-full-access (full-auto bypasses the folder-trust gate)</span>
+<span style="color:#8b93a7">      active permission profile: -</span>
+<span style="color:#8b93a7">      cwd: /private/tmp/orca-tui-capture/work/demo-app</span>
+<span style="color:#8b93a7">      context: 768928 left before compaction (compacts at 768928)</span>
+<span style="color:#8b93a7">      usage: 0 input, 0 output, 0 cache</span>
+<span style="color:#8b93a7">      cost: $0.000000</span>
+<span style="color:#8b93a7">      goal: -</span>
+<span style="color:#8b93a7">      active tasks: 0</span>
+<span style="color:#8b93a7">      recoverable: no</span>
+
+
+
+
+
+
+
+
+
+
+
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#0e1016;background:#4d6bfe"> </span><span style="color:#5c6270">Message Orca…  / commands · @ files · $ skills</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">     </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">     </span><span style="color:#8b93a7">deepseek-flash · max</span><span style="color:#2fb170"> · ctx ○ 0%</span><span style="color:#8b93a7"> · ? help</span></pre><p>17 行“键: 值”直接倒进对话，只能读，不能点。</p></div>
+<div class="shot"><h4>/cost</h4><pre><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">ℹ Resumed saved conversation.</span>
+
+<span style="color:#d6d9e0">    </span><span style="color:#8b93a7">ℹ Session usage: 0 input, 0 output, 0 cache tokens, estimated $0.000000.</span>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#0e1016;background:#4d6bfe"> </span><span style="color:#5c6270">Message Orca…  / commands · @ files · $ skills</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">     </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">     </span><span style="color:#8b93a7">deepseek-flash · max</span><span style="color:#2fb170"> · ctx ○ 0%</span><span style="color:#8b93a7"> · ? help</span></pre><p>一行数字。</p></div>
+<div class="shot"><h4>/rewind（还没有检查点时）</h4><pre><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">ℹ Resumed saved conversation.</span>
+
+<span style="color:#d6d9e0">    </span><span style="color:#d65151">✗ </span><span style="color:#d65151;font-weight:700">Runtime error</span><span style="color:#8b93a7;opacity:.6">  [runtime.failed]</span>
+<span style="color:#8b93a7;opacity:.6">      cause  </span><span style="color:#8b93a7">no rewindable checkpoints in this session</span>
+<span style="color:#8b93a7;opacity:.6">      next   </span><span style="color:#8b93a7">Retry once. If it happens again, run `/status` and `orca doctor`, then report this diagnostic.</span>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#0e1016;background:#4d6bfe"> </span><span style="color:#5c6270">Message Orca…  / commands · @ files · $ skills</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">     </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">     </span><span style="color:#8b93a7">deepseek-flash · max</span><span style="color:#2fb170"> · ctx ○ 0%</span><span style="color:#8b93a7"> · ? help</span></pre><p>一个普通的空状态，却显示成红色 Runtime error，还让你去报 bug。</p></div>
+<div class="shot"><h4>/mcp（还没有服务器时）</h4><pre><span style="color:#d6d9e0">    </span><span style="color:#8b93a7">ℹ No MCP servers. Add one with &#x27;orca mcp add&#x27;.</span>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#0e1016;background:#4d6bfe"> </span><span style="color:#5c6270">Message Orca…  / commands · @ files · $ skills</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">          </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">           </span><span style="color:#8b93a7">deepseek-flash · max · ? help</span></pre><p>只有一句话，让你退出 TUI 去用命令行。</p></div>
+<div class="shot"><h4>/agents</h4><pre>
+
+
+
+
+
+
+
+
+
+
+
+<span style="color:#d6d9e0">                            </span><span style="color:#4d6bfe">╭</span><span style="color:#4d6bfe;font-weight:700"> Tasks Workspace </span><span style="color:#4d6bfe">─────────────────────────────────────────────╮</span>
+<span style="color:#d6d9e0">                            </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                              </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                            </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">  </span><span style="color:#8b93a7">No tasks yet · they appear here when background work starts</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                            </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                           </span><span style="color:#8b93a7">Esc back</span><span style="color:#d6d9e0">                           </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                            </span><span style="color:#4d6bfe">╰──────────────────────────────────────────────────────────────╯</span>
+
+
+
+
+
+
+
+
+
+
+
+
+
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#4d6bfe"> › </span><span style="color:#0e1016;background:#4d6bfe"> </span><span style="color:#5c6270">Message Orca…  / commands · @ files · $ skills</span>
+<span style="color:#4d6bfe">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">          </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">           </span><span style="color:#8b93a7">deepseek-flash · max · ? help</span></pre><p>居中的一个空框。</p></div>
+<div class="shot"><h4>帮助（Ctrl+K 或 ?）</h4><pre>
+<span style="color:#40aaaa">               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶             </span>
+<span style="color:#40aaaa">             ⡠⠾⠿⠿⢿⣿⠻⠿</span><span style="color:#4d6bfe">╭</span><span style="color:#4d6bfe;font-weight:700"> Help </span><span style="color:#4d6bfe">──────────────────────────────────────────────────────────────────────╮</span>
+<span style="color:#4d6bfe">                   ⣿⣿│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">Global</span><span style="color:#d6d9e0">                                                                     </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">                 ⢀⣀⣿⣿│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+/                    </span><span style="color:#8b93a7">open or return from side conversation</span><span style="color:#d6d9e0">          </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+f                    </span><span style="color:#8b93a7">find in transcript when input is empty</span><span style="color:#d6d9e0">         </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ? / F1 / ctrl+k           </span><span style="color:#8b93a7">show this help (input must be empty)</span><span style="color:#d6d9e0">           </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+c                    </span><span style="color:#8b93a7">cancel and quit</span><span style="color:#d6d9e0">                                </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+home/end             </span><span style="color:#8b93a7">jump to top or bottom</span><span style="color:#d6d9e0">                          </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">  ⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+l                    </span><span style="color:#8b93a7">clear screen</span><span style="color:#d6d9e0">                                   </span><span style="color:#4d6bfe">│</span><span style="color:#8b93a7">:main</span>
+<span style="color:#4d6bfe">  ⢸⣿⣿⣆          ⠈⠻⣿⣿⣿│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  shift+tab                 </span><span style="color:#8b93a7">cycle approval mode</span><span style="color:#d6d9e0">                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">   ⠻⣿⣿⣧⡀          ⠙⢿⣿│</span><span style="color:#d6d9e0">                                                                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">Editor</span><span style="color:#d6d9e0">                                                                     </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+a/e                  </span><span style="color:#8b93a7">move to line start or end</span><span style="color:#d6d9e0">                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#4d6bfe">         ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+b/f / alt+b/f        </span><span style="color:#8b93a7">move by character or word</span><span style="color:#d6d9e0">                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+w/d/k/u              </span><span style="color:#8b93a7">delete word, character, line end, or clear</span><span style="color:#d6d9e0">     </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                             </span><span style="color:#8b93a7">input</span><span style="color:#d6d9e0">                                          </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+v / win alt+v        </span><span style="color:#8b93a7">attach image from clipboard</span><span style="color:#d6d9e0">                    </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  enter on image            </span><span style="color:#8b93a7">open image preview</span><span style="color:#d6d9e0">                             </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">Composer</span><span style="color:#d6d9e0">                                                                   </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  enter                     </span><span style="color:#8b93a7">send message</span><span style="color:#d6d9e0">                                   </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  alt+enter / shift+enter   </span><span style="color:#8b93a7">insert newline</span><span style="color:#d6d9e0">                                 </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  alt+up                    </span><span style="color:#8b93a7">edit latest queued message</span><span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  up/down / ctrl+p/ctrl+n   </span><span style="color:#8b93a7">history when empty; otherwise edit input</span><span style="color:#d6d9e0">       </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  pgup/pgdn                 </span><span style="color:#8b93a7">scroll one page</span><span style="color:#d6d9e0">                                </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+u                    </span><span style="color:#8b93a7">clear input, or scroll half page when empty</span><span style="color:#d6d9e0">    </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  ctrl+d                    </span><span style="color:#8b93a7">delete forward, or scroll when input is empty</span><span style="color:#d6d9e0">  </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">  esc                       </span><span style="color:#8b93a7">clear draft (up restores it); else backtrack</span><span style="color:#d6d9e0">   </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#8b93a7;opacity:.6">─────────────────────</span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">↑↓</span><span style="color:#8b93a7"> scroll · </span><span style="color:#4d6bfe">?</span><span style="color:#8b93a7"> or Esc close</span><span style="color:#d6d9e0">                                                 </span><span style="color:#4d6bfe">│</span><span style="color:#8b93a7;opacity:.6">─────────────────────</span>
+<span style="color:#8b93a7;opacity:.6"> › </span><span style="color:#0e1016;background:#4d6bfe"> </span><span style="color:#5c6270">Message Orca…  / </span><span style="color:#4d6bfe">╰────────────────────────────────────────────────────────────────────────────╯</span>
+<span style="color:#8b93a7;opacity:.6">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</span>
+<span style="color:#d6d9e0"> </span><span style="color:#d65151;font-weight:700">⇧Tab full-auto</span><span style="color:#d6d9e0">          </span><span style="color:#8b93a7">/private/tmp/orca-tui-capture/work/demo-app · git:main</span><span style="color:#d6d9e0">           </span><span style="color:#8b93a7">deepseek-flash · max · ? help</span></pre><p>一张盖在对话上的长表。</p></div>
+<div class="shot"><h4>首次运行</h4><pre>
+
+
+
+
+
+
+
+
+
+
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">╭</span><span style="color:#4d6bfe;font-weight:700"> Welcome </span><span style="color:#4d6bfe">───────────────────────────────────────────────────────────────────╮</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">Before the first run, review this workspace security boundary.</span><span style="color:#d6d9e0">             </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">Workspace: /private/tmp/orca-tui-capture/work/demo-app</span><span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">Auth file: /private/tmp/orca-tui-capture/home/.orca/auth.json</span><span style="color:#d6d9e0">              </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#d9a441">Folder trust: trusted</span><span style="color:#d6d9e0">                                                      </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#e8ecf6">Generated tools remain sandboxed and may request explicit access.</span><span style="color:#d6d9e0">          </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">Local doctor checks: 5 pass, 1 warn, 0 fail</span><span style="color:#d6d9e0">                                </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe;font-weight:700">› </span><span style="color:#e8ecf6;font-weight:700">T  </span><span style="color:#e8ecf6;background:#2e3e84;font-weight:700">Trust workspace     </span><span style="color:#8b93a7">  </span><span style="color:#d6d9e0">                                                </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">U  Continue untrusted  </span><span style="color:#8b93a7">  </span><span style="color:#d6d9e0">                                                </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#8b93a7">  </span><span style="color:#e8ecf6">E  Exit                </span><span style="color:#8b93a7">  </span><span style="color:#d6d9e0">                                                </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0">                                                                            </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">│</span><span style="color:#d6d9e0"> </span><span style="color:#4d6bfe">↑↓</span><span style="color:#8b93a7"> move · </span><span style="color:#4d6bfe">Enter</span><span style="color:#8b93a7"> select · </span><span style="color:#4d6bfe">Esc</span><span style="color:#8b93a7"> exit</span><span style="color:#d6d9e0">                                          </span><span style="color:#4d6bfe">│</span>
+<span style="color:#d6d9e0">                     </span><span style="color:#4d6bfe">╰────────────────────────────────────────────────────────────────────────────╯</span>
+
+
+
+
+
+
+
+
+</pre><p>安全提示弹窗。</p></div>
+</div>
+
+</section>
+</body></html>

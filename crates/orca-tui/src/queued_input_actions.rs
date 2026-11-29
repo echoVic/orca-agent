@@ -24,7 +24,6 @@ use crate::slash_command_actions::{SlashOutcome, handle_composer_slash_command};
 use crate::theme::Theme;
 use crate::types::{AppState, AppStatus, PanelMode};
 use crate::vim::VimState;
-use crate::workflow_panel_actions::handle_workflows_panel_key;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,7 +202,7 @@ pub(crate) fn restore_latest_queued_message(
     if state.panel_mode != PanelMode::Conversation
         || !matches!(state.status, AppStatus::Idle | AppStatus::Running)
         || state.transcript.search.open
-        || state.show_shortcuts
+        || state.blocking_layer().is_some()
         || state.slash_menu.is_some()
         || state.mention.phase.is_some()
     {
@@ -263,15 +262,6 @@ pub(crate) fn handle_running_key(
     vim_state: &mut VimState,
     theme: &Theme,
 ) -> bool {
-    if state.show_shortcuts {
-        return true;
-    }
-    if state.panel_mode == PanelMode::Workflows
-        && handle_workflows_panel_key(key.code, state, action_tx)
-    {
-        vim_state.cancel_pending_command();
-        return true;
-    }
     if state.panel_mode == PanelMode::Conversation
         && (!state.mention.candidates.is_empty()
             || (state.mention.phase.is_some() && key.code == KeyCode::Esc))
@@ -894,7 +884,7 @@ mod tests {
     fn non_conversation_running_enter_never_queues_composer_text() {
         let (action_tx, action_rx) = mpsc::unbounded();
         let mut state = state();
-        state.panel_mode = PanelMode::Workflows;
+        state.panel_mode = PanelMode::Agents;
         let mut config = crate::test_support::test_run_config();
         let shared_config = Arc::new(Mutex::new(config.clone()));
         let theme = theme();
@@ -919,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn workflows_command_opens_panel_while_running() {
+    fn workflows_command_opens_surface_while_running() {
         let (action_tx, action_rx) = mpsc::unbounded();
         let mut state = state();
         let mut config = crate::test_support::test_run_config();
@@ -940,7 +930,10 @@ mod tests {
             &mut vim,
             &theme,
         ));
-        assert_eq!(state.panel_mode, PanelMode::Workflows);
+        assert_eq!(
+            state.command_surface.as_ref().unwrap().kind,
+            crate::command_surface::SurfaceKind::GoalsWorkflows
+        );
         assert!(state.queued_pending_visible_text().is_empty());
         assert_eq!(textarea_text(&textarea), "");
         assert!(action_rx.try_recv().is_err());
@@ -975,39 +968,6 @@ mod tests {
                 if diagnostic.code() == "input.invalid"
                     && diagnostic.detail().contains("unknown slash command")
         ));
-        assert!(action_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn shortcuts_overlay_blocks_running_composer_edit_and_submit() {
-        let (action_tx, action_rx) = mpsc::unbounded();
-        let mut state = state();
-        state.show_shortcuts = true;
-        let mut config = crate::test_support::test_run_config();
-        let shared_config = Arc::new(Mutex::new(config.clone()));
-        let theme = theme();
-        let mut vim = VimState::new(false);
-        let mut textarea = make_textarea_with_text("draft", &vim, &theme);
-
-        for key in [
-            KeyEvent::new(KeyCode::Char('x'), crossterm::event::KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
-        ] {
-            assert!(handle_running_key(
-                &Event::Key(key),
-                &key,
-                &mut state,
-                &mut config,
-                &shared_config,
-                &action_tx,
-                &mut textarea,
-                &mut vim,
-                &theme,
-            ));
-        }
-
-        assert_eq!(textarea_text(&textarea), "draft");
-        assert!(state.queued_pending_visible_text().is_empty());
         assert!(action_rx.try_recv().is_err());
     }
 }

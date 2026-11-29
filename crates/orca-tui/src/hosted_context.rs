@@ -77,10 +77,10 @@ pub(crate) fn handle_hosted_context_action(
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 match actions.remember(scope, &cwd, &note) {
                     Ok(path) => {
-                        let _ = event_tx.send(TuiEvent::Notice(format!(
-                            "Remembered in {}.",
-                            path.display()
-                        )));
+                        let _ =
+                            event_tx.send(TuiEvent::Notice(crate::command_surface::single_line(
+                                &format!("Remembered in {}.", path.display()),
+                            )));
                         if let Err(error) = actions.add_pinned_context(&context) {
                             let _ = event_tx.send(TuiEvent::Error(format!(
                                 "memory was saved but could not be pinned: {error}"
@@ -96,7 +96,14 @@ pub(crate) fn handle_hosted_context_action(
         }
         HostedContextAction::Compact => {
             let Some(runtime_thread) = thread.as_ref() else {
-                let _ = event_tx.send(TuiEvent::Error("nothing to compact".to_string()));
+                let _ = event_tx.send(TuiEvent::Compacted {
+                    before_messages: 0,
+                    after_messages: 0,
+                    reason: "manual".into(),
+                    strategy: "none".into(),
+                    collapsed_messages: 0,
+                    status_text: String::new(),
+                });
                 return;
             };
             let actions = TuiSurfaceActions::new(runtime_thread.typed_surface());
@@ -126,6 +133,20 @@ pub(crate) fn handle_hosted_context_action(
             }
         }
         HostedContextAction::ListRewindCheckpoints => {
+            let cwd = config
+                .lock()
+                .expect("run config")
+                .cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            if !orca_runtime::is_rewind_enabled(&cwd) {
+                let _ = event_tx.send(TuiEvent::RewindDisabled);
+                return;
+            }
+            if thread.is_none() && preloaded.lock().expect("preloaded history").is_none() {
+                let _ = event_tx.send(TuiEvent::RewindCheckpoints(Vec::new()));
+                return;
+            }
             // A conversation resumed at launch has its history, but no thread
             // yet; the checkpoints belong to that history, so start it first.
             let thread_was_missing = thread.is_none();
@@ -157,9 +178,7 @@ pub(crate) fn handle_hosted_context_action(
                     let _ = event_tx.send(TuiEvent::RewindCheckpoints(checkpoints));
                 }
                 Ok(None) => {
-                    let _ = event_tx.send(TuiEvent::Error(
-                        "no rewindable checkpoints in this session".to_string(),
-                    ));
+                    let _ = event_tx.send(TuiEvent::RewindCheckpoints(Vec::new()));
                 }
                 Err(error) => {
                     let _ = event_tx.send(TuiEvent::Error(format!(
@@ -187,13 +206,20 @@ pub(crate) fn handle_hosted_context_action(
                 Ok(Some(outcome)) => {
                     let _ = event_tx.send(TuiEvent::RewindCompleted(outcome));
                 }
-                Ok(None) => {
-                    let _ = event_tx.send(TuiEvent::RewindFailed(
-                        "no active conversation to rewind".to_string(),
-                    ));
-                }
-                Err(error) => {
-                    let _ = event_tx.send(TuiEvent::RewindFailed(error));
+                failure => {
+                    let message = failure
+                        .err()
+                        .unwrap_or_else(|| "no active conversation to rewind".into());
+                    let event = if dry_run {
+                        TuiEvent::RewindPreviewFailed {
+                            target,
+                            mode,
+                            message,
+                        }
+                    } else {
+                        TuiEvent::RewindFailed(message)
+                    };
+                    let _ = event_tx.send(event);
                 }
             }
         }
@@ -239,7 +265,11 @@ mod tests {
 
         assert!(matches!(
             event_rx.try_recv(),
-            Ok(TuiEvent::Error(message)) if message == "nothing to compact"
+            Ok(TuiEvent::Compacted {
+                before_messages: 0,
+                after_messages: 0,
+                ..
+            })
         ));
         assert!(matches!(
             event_rx.try_recv(),

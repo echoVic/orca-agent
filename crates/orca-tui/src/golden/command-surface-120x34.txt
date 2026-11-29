@@ -1,0 +1,34 @@
+ ›  Find a saved session
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Sessions  Workspace  All
+⌕ Search sessions
+Workspace                                                         Preview for 0
+› ● First thread
+  Today
+
+  ● Session 01
+  Today
+
+  ● Session 02
+  Today
+
+  ● Session 03
+  Today
+
+  ● Session 04
+  Today
+Enter to select · Esc to close
+ auto-edit                        /Users/dev/Documents/GitHub/blade-deepseek                        deepseek-flash · max

@@ -487,7 +487,8 @@ pub(crate) fn announce_runtime_ready(
                 }
             }
             let _ = event_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(
-                SurfaceProjectionState::from_surface_snapshot(&snapshot),
+                SurfaceProjectionState::from_surface_snapshot(&snapshot)
+                    .with_local_mcp_configs(&thread.mcp_registry()),
             )));
             for warning in thread.startup_warnings() {
                 let _ = event_tx.send(TuiEvent::StartupWarning(warning.clone()));
@@ -598,7 +599,8 @@ pub(crate) fn hosted_projection_batch_from_snapshot(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
     target: HistoryTarget,
 ) -> (SurfaceProjectionState, HostedConversation) {
-    let projection = SurfaceProjectionState::from_surface_snapshot(snapshot);
+    let projection = SurfaceProjectionState::from_surface_snapshot(snapshot)
+        .with_local_mcp_configs(&thread.mcp_registry());
     let mut conversation = HostedConversation::from_snapshot(snapshot, target, &projection);
     if let Some(session_id) = thread.session_id()
         && let Ok(transcript) = load_saved_history_fallback(session_id)

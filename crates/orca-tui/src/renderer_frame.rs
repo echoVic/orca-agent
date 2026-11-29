@@ -36,8 +36,14 @@ impl RendererFrameOwner {
         state: &mut AppState,
         presentation: &mut TerminalPresentation,
     ) -> Duration {
-        if state.poll_edit_highlight_results() {
+        if state.finish_response_copy() | state.poll_edit_highlight_results() {
             self.scheduler.mark_dirty();
+        }
+        if !state.terminal_lost {
+            state
+                .viewport
+                .response_copies
+                .start(crate::clipboard::write_confirmed_text);
         }
 
         // Compute demand before clearing an expired notice so this iteration
@@ -48,6 +54,7 @@ impl RendererFrameOwner {
                 .iter()
                 .any(|task| task.status.is_active())
             || state.viewport.copy_notice.is_some()
+            || state.viewport.response_copies.is_active()
             || state.viewport.drag_edge_scroll.is_some()
             || state.edit_highlight_needs_tick()
             // Keeps the loop waking while a turn hold may need ending.

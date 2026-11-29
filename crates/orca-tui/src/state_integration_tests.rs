@@ -293,8 +293,11 @@ fn a_manual_recap_opens_in_full_and_an_automatic_one_stays_in_the_strip() {
             text: "done".to_string(),
             usage: orca_runtime::recap::RecapUsage::Cached,
         });
-        assert_eq!(state.recap_detail_open(), opened, "{trigger:?}");
-        assert!(state.transcript.messages.is_empty());
+        assert_eq!(
+            state.transcript.messages.len(),
+            usize::from(opened),
+            "{trigger:?}"
+        );
     }
 }
 
@@ -671,7 +674,9 @@ fn new_session_started_resets_conversation_state_and_preserves_runtime_settings(
     )));
     state.update(TuiEvent::NewSessionStarted);
 
-    assert!(state.transcript.messages.is_empty());
+    assert!(
+        matches!(state.transcript.messages.as_slice(), [ChatMessage::System { text, expanded: false }] if text == "Started a new conversation.")
+    );
     assert!(state.current_plan().is_none());
     assert_eq!(state.usage(), &UsageTotals::default());
     assert_eq!(state.context_used_tokens(), 0);
@@ -719,33 +724,6 @@ fn surface_session_projection_updates_current_identity() {
 
     assert_eq!(state.current_session_id(), Some("session-1"));
     assert_eq!(state.current_session_title(), Some("Auth investigation"));
-}
-
-fn session(id: &str, title: &str) -> SessionSummary {
-    use chrono::Utc;
-    SessionSummary {
-        session_id: id.to_string(),
-        title: title.to_string(),
-        cwd: "/tmp".to_string(),
-        provider: "deepseek".to_string(),
-        model: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        path: std::env::temp_dir(),
-        archived: false,
-        parent_id: None,
-        forked: false,
-        approval_mode: None,
-        active_permission_profile: None,
-        runtime_workspace_roots: Vec::new(),
-        permission_rule_count: 0,
-        additional_working_directories: Vec::new(),
-        network_domain_permissions: Default::default(),
-        health: orca_runtime::history::StoredSessionHealth::Healthy,
-        health_issue: None,
-        source_fingerprint: None,
-        storage_identity: id.to_string(),
-    }
 }
 
 fn workflow_task_summary(id: &str, name: &str) -> BackgroundTaskSummary {
@@ -1248,7 +1226,7 @@ mod agent_visit {
                 frame.contains("main_archive") && !frame.contains("child_archive"),
                 "{frame}"
             );
-            state.mcp_dialog = None;
+            state.clear_command_surface();
         }
     }
 
@@ -2006,44 +1984,6 @@ fn surface_projection_announces_group_once_without_inline_child_messages() {
             .all(|message| matches!(message, ChatMessage::System { .. }))
     );
     assert_eq!(state.workflow_tasks().len(), 4);
-}
-
-#[test]
-fn session_search_filters_by_title_and_keeps_selection_valid() {
-    let mut state = state();
-    state.session_picker_sessions = vec![
-        session("a", "fix the failing auth test"),
-        session("b", "add JWT auth middleware"),
-        session("c", "refactor parser entrypoint"),
-    ];
-    // Pages arrive newest first, which is also the order the picker draws.
-    let newest = state.session_picker_sessions[0].updated_at;
-    for (age, session) in state.session_picker_sessions.iter_mut().enumerate() {
-        session.updated_at = newest - chrono::Duration::minutes(age as i64);
-    }
-    state.session_picker_selected = 0;
-
-    // No query → all match.
-    assert_eq!(state.filtered_session_indices(), vec![0, 1, 2]);
-
-    // Typing "auth" keeps only the two auth sessions and snaps selection
-    // to the first match.
-    for ch in "auth".chars() {
-        state.session_query_push(ch);
-    }
-    assert_eq!(state.filtered_session_indices(), vec![0, 1]);
-    assert_eq!(state.session_picker_selected, 0);
-
-    // Down moves within the filtered set, not the raw list.
-    state.select_next_session();
-    assert_eq!(state.session_picker_selected, 1);
-    state.select_next_session();
-    assert_eq!(state.session_picker_selected, 1); // clamped to last match
-
-    // Backspace widens the filter again.
-    state.session_query_pop();
-    assert_eq!(state.session_picker_query, "aut");
-    assert_eq!(state.filtered_session_indices(), vec![0, 1]);
 }
 
 #[test]
@@ -3484,6 +3424,19 @@ fn operation_rejection_reports_error_and_returns_idle() {
 #[test]
 fn recovery_projection_is_not_overwritten_by_lifecycle_events() {
     let mut state = state();
+    crate::command_surface::open_surface(
+        &mut state,
+        crate::command_surface::SurfaceKind::Sessions,
+        0,
+        "",
+        crate::command_surface::SurfaceData::Fixture(vec![]),
+    );
+    state.confirm = Some(crate::command_surface::ConfirmRequest {
+        title: "Old action?".into(),
+        body: Vec::new(),
+        confirm_label: "Run".into(),
+        action: UserAction::GoalShow.into(),
+    });
     let operation_id = SurfaceOperationId::try_from_bytes([
         0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,
     ])
@@ -3515,6 +3468,9 @@ fn recovery_projection_is_not_overwritten_by_lifecycle_events() {
     ))));
     assert_eq!(state.recoverable_operation_id(), Some(&operation_id));
     assert!(state.recovery_prompt_visible);
+    assert!(state.command_surface.is_none());
+    assert!(state.confirm.is_none());
+    assert!(state.surface_geometry.is_none());
 
     state.update(TuiEvent::TurnStarted {
         started_at_ms: None,
@@ -5680,9 +5636,9 @@ fn show_workflows_preserves_available_selection() {
     ]);
     state.select_workflow_index_for_test(1);
 
-    state.show_workflows();
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
 
-    assert_eq!(state.panel_mode, PanelMode::Workflows);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
     assert_eq!(state.workflow_selected_index(), 1);
 }
 
@@ -6161,7 +6117,7 @@ fn workflow_task_update_preserves_owner_selection() {
     completed.completed_at_ms = Some(9_000);
     completed.last_activity_at_ms = Some(9_000);
     state.apply_workflow_tasks_for_test(vec![running.clone(), completed.clone()]);
-    state.show_workflows();
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
     state.select_next_workflow_task();
     assert_eq!(
         state.selected_workflow_task().map(|task| task.id.as_str()),
@@ -6361,7 +6317,7 @@ fn foregrounded_main_session_task_update_clears_output_suppression() {
 #[test]
 fn background_output_attach_clears_suppression_before_replayed_delta() {
     let mut state = state();
-    state.panel_mode = PanelMode::Workflows;
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
     state.suppress_background_main_session_output = true;
 
     state.update(TuiEvent::BackgroundTaskOutputAttached {
@@ -9140,4 +9096,86 @@ fn an_agent_that_finishes_on_screen_becomes_read_only() {
 #[test]
 fn a_finished_agent_returns_to_running_main_with_only_its_own_reader() {
     crate::hosted_child::tests::check_finished_return();
+}
+
+#[test]
+fn help_leaves_an_open_plan_proposal_in_control() {
+    let mut state = state();
+    state.plan_approval_dialog = Some(crate::types::PlanApprovalDialog {
+        plan: "A plan".into(),
+        selected: 0,
+    });
+    crate::surfaces::help::open(&mut state);
+    assert!(state.command_surface.is_none());
+    assert_eq!(
+        state.blocking_layer(),
+        Some(crate::types::BlockingLayer::PlanApproval)
+    );
+}
+
+#[test]
+fn rewind_dialog_blocks_globals_like_other_dialogs() {
+    let mut state = state();
+    state.rewind = Some(RewindState::new(None));
+    assert_layer_suppresses_global_shortcuts("rewind", state);
+}
+
+fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (actions, _) = mpsc::unbounded();
+    let mut vim = crate::vim::VimState::new(false);
+    let config = crate::test_support::test_run_config();
+    let original_mode = state.approval_mode;
+    let original_surface = state.command_surface.as_ref().map(|surface| surface.kind);
+    let mut cleared = false;
+    for (code, modifiers) in [
+        (KeyCode::Char('?'), KeyModifiers::NONE),
+        (KeyCode::Char('f'), KeyModifiers::CONTROL),
+        (KeyCode::Char('l'), KeyModifiers::CONTROL),
+        (KeyCode::BackTab, KeyModifiers::SHIFT),
+    ] {
+        crate::key_event_actions::handle_key_event_preflight(
+            KeyEvent::new(code, modifiers),
+            &mut state,
+            &config,
+            &actions,
+            &mut vim,
+            false,
+            || {
+                cleared = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        state.command_surface.as_ref().map(|surface| surface.kind),
+        original_surface,
+        "{name}"
+    );
+    assert!(!state.transcript.search.open, "{name}");
+    assert!(!cleared, "{name}");
+    assert_eq!(state.approval_mode, original_mode, "{name}");
+}
+
+#[test]
+fn every_blocking_layer_is_an_allowed_kind() {
+    use crate::types::BlockingLayer;
+    for (name, state) in crate::test_support::blocking_layer_states() {
+        match state
+            .blocking_layer()
+            .unwrap_or_else(|| panic!("missing layer for {name}"))
+        {
+            BlockingLayer::FullAccess
+            | BlockingLayer::Confirm
+            | BlockingLayer::Setup
+            | BlockingLayer::Approval
+            | BlockingLayer::Questionnaire
+            | BlockingLayer::PlanApproval
+            | BlockingLayer::Recovery
+            | BlockingLayer::ImageViewer
+            | BlockingLayer::CommandSurface => {}
+        }
+    }
 }

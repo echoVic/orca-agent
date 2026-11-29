@@ -1,15 +1,13 @@
-use chrono::{DateTime, Utc};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, HorizontalAlignment, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui_textarea::{DataCursor, TextArea};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -21,7 +19,6 @@ use orca_core::workflow_types::{
     WorkflowAgentStatus, WorkflowDraft, WorkflowRunStatus, WorkflowSourceMutationRisk,
 };
 use orca_file_search::SearchPhase;
-use orca_runtime::history::{SessionSummary, StoredSessionHealth};
 use orca_runtime::surface::{TaskTranscriptItem, TaskTranscriptToolStatus};
 
 use crate::agent_workspace::{AgentHitArea, AgentHitTarget, AgentWorkspaceRow};
@@ -32,18 +29,13 @@ use crate::protocol::TaskTranscriptResult;
 use crate::queued_input::QueuedPreviewSnapshot;
 use crate::recap_view;
 use crate::selection::{TranscriptSelection, apply_style_to_line_range};
-use crate::session_picker::SessionPickerRow;
-use crate::session_picker_actions::available_session_actions_with_health;
-use crate::shortcuts::{self, ShortcutScope};
+use crate::surface_view;
 use crate::syntax_highlight::highlight_code;
 use crate::theme::Theme;
 use crate::transcript_search::TranscriptSearchState;
 use crate::transcript_state::ChatMessage;
 use crate::transcript_view::{TranscriptRenderContext, viewport_paragraph};
-use crate::types::{
-    AppState, AppStatus, ApprovalDialog, ApprovalOption, ConfigDialog, PanelMode,
-    SessionPickerPhase,
-};
+use crate::types::{AppState, AppStatus, ApprovalDialog, ApprovalOption, BlockingLayer, PanelMode};
 use crate::user_input_dialog::{UserInputDialog, UserInputDialogMode};
 use crate::workspace_status::{GitIdentity, compact_cwd};
 
@@ -63,17 +55,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     state.viewport.jump_to_bottom_area = None;
     state.viewport.frame_area = Some(frame.area());
     state.viewport.input_area = None;
+    state.surface_geometry = None;
+    state.painted_surface_area = None;
+    state.confirm_visible = false;
     state.viewport.search_area = None;
     state.viewport.recap_strip_area = None;
-    state.viewport.recap_detail_area = None;
     state.agent_hit_areas = Vec::new();
     state.begin_image_render_frame();
     if state.status == AppStatus::Setup {
         render_setup(frame, state, textarea, theme);
-        return;
-    }
-    if state.status == AppStatus::SessionPicker {
-        render_session_picker(frame, state, theme);
         return;
     }
 
@@ -83,8 +73,18 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         main_composer_hardware_cursor_visible(state) && search_height == 0;
     let composer_layout = (input_region == InputRegion::Composer)
         .then(|| composer_visual_layout(frame.area().width, textarea, theme));
-    let input_height = match input_region {
+    let surface_view = (input_region == InputRegion::Surface).then(|| {
+        let surface = state.command_surface.as_ref().expect("surface is open");
+        crate::surfaces::view_with_theme(state, surface, frame.area().width, Some(theme))
+    });
+    let mut input_height = match input_region {
         InputRegion::Hidden => 0,
+        InputRegion::Surface => surface_view::surface_height(
+            frame.area().height,
+            surface_view.as_ref().expect("surface view is ready"),
+            state.command_surface.as_ref().expect("surface is open"),
+            frame.area().width,
+        ),
         InputRegion::Composer => composer_layout
             .as_ref()
             .map(composer_input_height)
@@ -102,8 +102,17 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     }
     .min(frame.area().height.saturating_sub(3));
 
-    let plan_height = plan_panel_height(state);
     let goal_height: u16 = if state.current_goal().is_some() { 3 } else { 0 };
+    let plan_height = if input_region == InputRegion::Surface {
+        plan_panel_height(state).min(
+            frame
+                .area()
+                .height
+                .saturating_sub(goal_height + input_height + 2),
+        )
+    } else {
+        plan_panel_height(state)
+    };
     // Live child work is visible from the conversation view. Keep the stack bounded so
     // a large fan-out cannot displace the transcript and composer entirely.
     let (activity_lines, activity_targets): (Vec<_>, Vec<_>) =
@@ -112,6 +121,24 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
             .unzip();
     let queue_preview_lines = queued_preview_lines(state, frame.area().width, theme);
     let queue_preview_height = queue_preview_lines.len().min(3) as u16;
+    if input_region == InputRegion::Surface {
+        let surface = state.command_surface.as_ref().expect("surface is open");
+        let view = surface_view.as_ref().expect("surface view is ready");
+        let budget = frame
+            .area()
+            .height
+            .saturating_sub(goal_height)
+            .saturating_sub(plan_height)
+            .saturating_sub(queue_preview_height)
+            .saturating_sub(search_height)
+            .saturating_sub(2); // transcript + status
+        input_height = surface_view::surface_height(
+            budget.saturating_add(2),
+            view,
+            surface,
+            frame.area().width,
+        );
+    }
     let available_activity_height = frame
         .area()
         .height
@@ -158,7 +185,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     }
     match state.panel_mode {
         PanelMode::Conversation => render_live_messages(frame, chunks[1], state, theme),
-        PanelMode::Workflows => render_workflows_panel(frame, chunks[1], state, theme),
         PanelMode::Agents => render_agents_panel(frame, chunks[1], state, theme),
     }
     if plan_height > 0 {
@@ -206,6 +232,21 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     }
     match input_region {
         InputRegion::Hidden => {}
+        InputRegion::Surface => {
+            let surface_focused = state.confirm.is_none();
+            let surface = state.command_surface.as_mut().expect("surface is open");
+            let geometry = surface_view::render_command_surface(
+                frame,
+                chunks[6],
+                surface_view.as_ref().expect("surface view is ready"),
+                surface,
+                theme,
+                surface_focused,
+            );
+            surface.scroll = geometry.first_item;
+            state.painted_surface_area = Some(geometry.area);
+            state.surface_geometry = Some(geometry);
+        }
         InputRegion::Composer => {
             state.viewport.input_area = Some(chunks[6]);
             render_composer(
@@ -241,23 +282,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         render_jump_to_bottom_pill(frame, state, theme);
     }
     render_status(frame, chunks[7], state, theme);
-    if state.panel_mode == PanelMode::Conversation {
-        state.viewport.recap_detail_area =
-            recap_view::render_detail(frame, frame.area(), state.visible_recap(), theme);
-    }
 
-    if state.user_input_dialog.is_none()
-        && state.approval_dialog.is_none()
-        && state.full_access_confirmation.is_none()
+    if state.blocking_layer().is_none()
         && !state.transcript.search.open
         && state.slash_menu.is_some()
     {
         render_slash_menu(frame, chunks[6], state, theme);
     }
 
-    if state.user_input_dialog.is_none()
-        && state.approval_dialog.is_none()
-        && state.full_access_confirmation.is_none()
+    if state.blocking_layer().is_none()
         && !state.transcript.search.open
         && state.mention.phase.is_some()
         && state.slash_menu.is_none()
@@ -267,13 +300,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
 
     if composer_visible(state)
         && state.panel_mode == PanelMode::Conversation
-        && state.image_viewer.is_none()
-        && state.user_input_dialog.is_none()
-        && state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.plan_approval_dialog.is_none()
-        && !state.show_shortcuts
+        && state.blocking_layer().is_none()
         && state.slash_menu.is_none()
         && state.mention.phase.is_none()
         && let Some(image) = state.composer_images.preview_at_cursor(
@@ -298,24 +325,17 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         render_recovery_prompt(frame, state, theme);
     }
 
-    if state.config_dialog.is_some() {
-        render_config_dialog(frame, state, theme);
-    }
-
-    if state.mcp_dialog.is_some() {
-        crate::mcp_panel::render_mcp_dialog(frame, state, theme);
-    }
-
-    if state.rewind.is_some() {
-        crate::rewind_panel::render_rewind_dialog(frame, state, theme);
-    }
-
     if state.full_access_confirmation.is_some() {
         render_full_access_confirmation(frame, state, theme);
     }
 
-    if state.show_shortcuts {
-        render_shortcuts(frame, state, theme);
+    if state.blocking_layer() == Some(BlockingLayer::Confirm) {
+        if state.rewind.is_some() {
+            state.confirm_visible = crate::rewind_panel::render_rewind_dialog(frame, state, theme);
+        } else if let Some(confirm) = &state.confirm {
+            state.confirm_visible =
+                surface_view::render_confirm(frame, confirm, state.confirm_body_scroll, theme);
+        }
     }
     if let Some(viewer) = state.image_viewer.clone() {
         crate::image_preview::render_viewer(frame, &viewer, &mut state.image_renderer, theme);
@@ -417,6 +437,7 @@ enum InputRegion {
     Composer,
     Interaction,
     Approval,
+    Surface,
 }
 
 fn input_region(state: &AppState) -> InputRegion {
@@ -427,6 +448,13 @@ fn input_region(state: &AppState) -> InputRegion {
         InputRegion::Approval
     } else if state.user_input_dialog.is_some() {
         InputRegion::Interaction
+    } else if state.command_surface.is_some()
+        && matches!(
+            state.blocking_layer(),
+            Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+        )
+    {
+        InputRegion::Surface
     } else {
         InputRegion::Composer
     }
@@ -437,23 +465,12 @@ fn composer_visible(state: &AppState) -> bool {
 }
 
 fn main_composer_hardware_cursor_visible(state: &AppState) -> bool {
-    composer_visible(state)
-        && !state.show_shortcuts
-        && state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.user_input_dialog.is_none()
-        && state.image_viewer.is_none()
+    composer_visible(state) && state.blocking_layer().is_none()
 }
 
 fn search_visible(state: &AppState) -> bool {
     state.transcript.search.open
-        && state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.user_input_dialog.is_none()
-        && state.plan_approval_dialog.is_none()
-        && state.image_viewer.is_none()
+        && state.blocking_layer().is_none()
         && state.panel_mode == PanelMode::Conversation
         && matches!(
             state.status,
@@ -855,55 +872,6 @@ fn render_user_input_unanswered_confirmation(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_config_dialog(frame: &mut Frame, state: &AppState, theme: &Theme) {
-    let Some(dialog) = state.config_dialog.as_ref() else {
-        return;
-    };
-    let popup = crate::chrome::dialog_rect(frame.area(), 72, 7, 12);
-    frame.render_widget(Clear, popup);
-    let inner_width = usize::from(popup.width.saturating_sub(4));
-
-    let rows = [
-        ("Model", dialog.model.as_str()),
-        ("Reasoning effort", dialog.reasoning_effort.as_str()),
-        ("Approval mode", dialog.approval_mode.as_str()),
-    ];
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "Changes apply to the current session.",
-            theme.muted_style(),
-        )),
-        Line::from(""),
-    ];
-    for (index, (label, value)) in rows.into_iter().enumerate() {
-        lines.push(config_dialog_row(
-            dialog,
-            index,
-            label,
-            value,
-            18,
-            theme,
-            inner_width,
-        ));
-    }
-    lines.extend([
-        Line::from(""),
-        crate::chrome::hint_line(
-            theme,
-            inner_width,
-            &[
-                ("↑↓", "move"),
-                ("←→", "change"),
-                ("Enter", "apply"),
-                ("Esc", "cancel"),
-            ],
-        ),
-    ]);
-
-    let block = crate::chrome::panel_block(theme, "Runtime settings", theme.border);
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
-}
-
 fn render_full_access_confirmation(frame: &mut Frame, state: &AppState, theme: &Theme) {
     let Some(confirmation) = state.full_access_confirmation.as_ref() else {
         return;
@@ -993,24 +961,6 @@ fn render_full_access_confirmation(frame: &mut Frame, state: &AppState, theme: &
     frame.render_widget(Clear, popup);
     let block = crate::chrome::panel_block(theme, "Enable Full Access?", theme.error);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
-}
-
-fn config_dialog_row(
-    dialog: &ConfigDialog,
-    index: usize,
-    label: &str,
-    value: &str,
-    label_width: usize,
-    theme: &Theme,
-    width: usize,
-) -> Line<'static> {
-    let selected = dialog.selected == index;
-    let value_text = if selected {
-        format!("‹ {value} ›")
-    } else {
-        value.to_string()
-    };
-    crate::chrome::option_line(theme, selected, "", label, label_width, &value_text, width)
 }
 
 fn queued_preview_lines(state: &AppState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
@@ -1174,461 +1124,6 @@ fn render_goal_banner(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
     frame.render_widget(paragraph, inner);
 }
 
-/// Human-friendly age of `updated_at` relative to `now`: `just now` under a
-/// minute, minutes and hours out to a day, `yesterday` for the next day, and
-/// whole days after that. `now` is a parameter so the mapping stays
-/// deterministic under test; the renderer always passes `Utc::now()`.
-fn relative_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let seconds = (now - updated_at).num_seconds();
-    if seconds < 60 {
-        "just now".to_string()
-    } else if seconds < 60 * 60 {
-        format!("{} min ago", seconds / 60)
-    } else if seconds < 24 * 60 * 60 {
-        format!("{} h ago", seconds / 3600)
-    } else if seconds < 48 * 60 * 60 {
-        "yesterday".to_string()
-    } else {
-        format!("{} d ago", seconds / 86_400)
-    }
-}
-
-fn render_session_picker(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
-    let area = frame.area();
-    let block = crate::chrome::panel_block(theme, "Resume", theme.border);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let inner_width = usize::from(inner.width);
-    let filtered = state.filtered_session_indices();
-    let loaded = state.session_picker_sessions.len();
-    let hidden = state.hidden_test_session_count();
-
-    let mut lines = Vec::new();
-
-    // Search field: live query + match count.
-    let query_display = if state.session_picker_query.is_empty() {
-        Span::styled("type to filter…", theme.muted_style())
-    } else {
-        Span::styled(
-            state.session_picker_query.clone(),
-            Style::default().fg(theme.text),
-        )
-    };
-    let hidden_suffix = if hidden > 0 {
-        format!(
-            " · {} hidden",
-            counted(hidden, "test session", "test sessions")
-        )
-    } else {
-        String::new()
-    };
-    let count_text = if state.session_picker_backfill_complete {
-        format!(
-            "{}{hidden_suffix}",
-            counted(filtered.len(), "session", "sessions")
-        )
-    } else {
-        format!(
-            "{} of {loaded} · indexing history…{hidden_suffix}",
-            filtered.len()
-        )
-    };
-    lines.push(Line::from(vec![
-        Span::styled("⌕ ", theme.accent_style()),
-        query_display,
-        Span::styled(format!("    {count_text}"), theme.muted_style()),
-    ]));
-    let hints: &[(&str, &str)] = match state.session_picker_phase {
-        SessionPickerPhase::Browsing => &[
-            ("↑↓", "move"),
-            ("Enter", "resume"),
-            ("Tab", "actions"),
-            ("Ctrl+T", "show/hide test sessions"),
-            ("Esc", "back"),
-        ],
-        SessionPickerPhase::Actions { .. } => &[
-            ("↑↓", "select action"),
-            ("Enter", "choose"),
-            ("Esc", "sessions"),
-        ],
-        SessionPickerPhase::Renaming { .. } => &[("Enter", "rename"), ("Esc", "actions")],
-        SessionPickerPhase::ConfirmArchive { .. } | SessionPickerPhase::ConfirmDelete { .. } => {
-            &[("←→", "choose"), ("Enter", "confirm"), ("Esc", "cancel")]
-        }
-    };
-    lines.push(crate::chrome::hint_line(theme, inner_width, hints));
-    lines.push(Line::from(""));
-
-    if filtered.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No sessions match this filter.",
-            theme.muted_style(),
-        )));
-    }
-
-    let rows = state.session_picker_rows();
-    let browsing = state.session_picker_phase == SessionPickerPhase::Browsing;
-    let selected_index = state.session_picker_selected;
-    let query = state.session_picker_query.to_lowercase();
-    let visible_rows: Vec<&SessionPickerRow> = if browsing {
-        rows.iter().collect()
-    } else {
-        rows.iter()
-            .filter(
-                |row| matches!(row, SessionPickerRow::Session(index) if *index == selected_index),
-            )
-            .collect()
-    };
-
-    let title_width = visible_rows
-        .iter()
-        .filter_map(|row| match row {
-            SessionPickerRow::Session(index) => Some(UnicodeWidthStr::width(
-                state.session_picker_sessions[*index].title.as_str(),
-            )),
-            SessionPickerRow::Group { .. } => None,
-        })
-        .max()
-        .unwrap_or(0)
-        .min(50);
-
-    let now = Utc::now();
-    let mut selected_line_offset: u16 = lines.len() as u16;
-    for row in &visible_rows {
-        match row {
-            SessionPickerRow::Group { label, current } => {
-                let mut spans = vec![Span::styled(
-                    label.clone(),
-                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                )];
-                if *current {
-                    spans.push(Span::styled("   current project", theme.muted_style()));
-                }
-                lines.push(Line::from(spans));
-            }
-            SessionPickerRow::Session(index) => {
-                let index = *index;
-                let session = &state.session_picker_sessions[index];
-                let selected = index == state.session_picker_selected;
-                let title = if UnicodeWidthStr::width(session.title.as_str()) > title_width {
-                    truncate_to_display_width(&session.title, title_width)
-                } else {
-                    session.title.clone()
-                };
-                let detail = format!(
-                    "{} · {}",
-                    relative_time(session.updated_at, now),
-                    session.provider
-                );
-                let mut line = if query.is_empty() {
-                    crate::chrome::option_line(
-                        theme,
-                        selected,
-                        "",
-                        &title,
-                        title_width,
-                        &detail,
-                        inner_width,
-                    )
-                } else {
-                    session_row_with_highlight(
-                        theme,
-                        selected,
-                        &title,
-                        &query,
-                        title_width,
-                        &detail,
-                        inner_width,
-                    )
-                };
-                if session.health != StoredSessionHealth::Healthy {
-                    let label = match session.health {
-                        StoredSessionHealth::NewerVersion => "  [Newer version]".to_string(),
-                        health => format!("  [{health:?}]"),
-                    };
-                    line.spans
-                        .push(Span::styled(label, Style::default().fg(theme.error)));
-                }
-                lines.push(line);
-
-                if let Some(metadata) = session_permission_metadata_label(session) {
-                    lines.push(Line::from(vec![
-                        Span::styled("    ", Style::default()),
-                        Span::styled(metadata, theme.muted_style()),
-                    ]));
-                }
-                if selected {
-                    selected_line_offset = lines.len() as u16;
-                }
-            }
-        }
-    }
-
-    if let Some(error) = state.session_picker_error.as_deref() {
-        lines.push(Line::from(""));
-        append_diagnostic_lines(
-            &mut lines,
-            &TuiDiagnostic::from_message(DiagnosticContext::Operation, error),
-            theme,
-        );
-    }
-
-    match &state.session_picker_phase {
-        SessionPickerPhase::Browsing => {}
-        SessionPickerPhase::Actions {
-            session_id,
-            selected,
-        } => {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "Session actions",
-                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-            )));
-            let session = state.session_picker_sessions.iter().find(|session| {
-                session.session_id == *session_id || session.storage_identity == *session_id
-            });
-            let health = session
-                .map(|session| session.health)
-                .unwrap_or(StoredSessionHealth::Healthy);
-            for (index, action) in available_session_actions_with_health(
-                state.current_session_id(),
-                session
-                    .map(|session| session.session_id.as_str())
-                    .unwrap_or(session_id),
-                health,
-            )
-            .into_iter()
-            .enumerate()
-            {
-                let style = if index == *selected {
-                    Style::default()
-                        .fg(theme.border)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{} {}",
-                        if index == *selected { ">" } else { " " },
-                        action.label()
-                    ),
-                    style,
-                )));
-            }
-        }
-        SessionPickerPhase::Renaming { value, .. } => {
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled("New title: ", Style::default().fg(theme.muted)),
-                Span::styled(format!("{value}_"), Style::default().fg(theme.text)),
-            ]));
-        }
-        SessionPickerPhase::ConfirmArchive {
-            title, selected, ..
-        } => {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                format!("Archive \"{title}\"?"),
-                Style::default().fg(theme.text),
-            )));
-            lines.push(confirmation_line(*selected, "Archive", theme));
-        }
-        SessionPickerPhase::ConfirmDelete {
-            title, selected, ..
-        } => {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                format!("Permanently delete \"{title}\"?"),
-                Style::default().fg(theme.error),
-            )));
-            lines.push(confirmation_line(*selected, "Delete", theme));
-        }
-    }
-
-    let available_height = inner.height as u16;
-    let scroll_offset = if selected_line_offset + 1 >= available_height {
-        (selected_line_offset + 1).saturating_sub(available_height)
-    } else {
-        0
-    };
-
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_offset, 0));
-    frame.render_widget(paragraph, inner);
-}
-
-/// Same geometry and styling as `chrome::option_line` called with an empty
-/// key, but the label is `title` with the first case-insensitive occurrence
-/// of `needle` highlighted (via `highlight_match`) instead of one plain span.
-/// Used instead of `option_line` only while a search query is active, so the
-/// match stays visible; kept in lock-step with `option_line`'s width math so
-/// the detail column lines up whether or not a query is active.
-fn session_row_with_highlight(
-    theme: &Theme,
-    selected: bool,
-    title: &str,
-    needle: &str,
-    title_width: usize,
-    detail: &str,
-    width: usize,
-) -> Line<'static> {
-    let marker = if selected {
-        crate::chrome::MARK_SELECTED
-    } else {
-        crate::chrome::MARK_IDLE
-    };
-    let marker_style = if selected {
-        theme.accent_style().add_modifier(Modifier::BOLD)
-    } else {
-        theme.muted_style()
-    };
-    let label_style = if selected {
-        theme
-            .selection_style()
-            .fg(theme.text)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.text)
-    };
-    // Mirrors option_line's `used` math: marker (1) + trailing space (1) +
-    // an empty key cell (0) + the padded label (title_width) + "  " (2).
-    let used = UnicodeWidthStr::width(marker) + 1 + title_width + 2;
-    let detail = truncate_to_display_width(detail, width.saturating_sub(used));
-
-    let mut spans = vec![Span::styled(format!("{marker} "), marker_style)];
-    spans.extend(highlight_match(title, needle, label_style, theme));
-    let padding = title_width.saturating_sub(UnicodeWidthStr::width(title));
-    if padding > 0 {
-        // Padding shares the label style so a selected row's highlight
-        // background still fills the column, matching `option_line`.
-        spans.push(Span::styled(" ".repeat(padding), label_style));
-    }
-    spans.push(Span::styled(format!("  {detail}"), theme.muted_style()));
-    Line::from(spans)
-}
-
-/// Split `text` into styled spans, highlighting the first case-insensitive
-/// occurrence of `needle` with the theme warning color. Empty needle returns
-/// the whole text in `base` style.
-fn highlight_match(text: &str, needle: &str, base: Style, theme: &Theme) -> Vec<Span<'static>> {
-    if needle.is_empty() {
-        return vec![Span::styled(text.to_string(), base)];
-    }
-    let Some(range) = crate::transcript_search::case_insensitive_ranges(text, needle)
-        .into_iter()
-        .next()
-    else {
-        return vec![Span::styled(text.to_string(), base)];
-    };
-    let (start, end) = (range.start, range.end);
-    let hl = base.fg(theme.warning).add_modifier(Modifier::BOLD);
-    let mut spans = Vec::new();
-    if start > 0 {
-        spans.push(Span::styled(text[..start].to_string(), base));
-    }
-    spans.push(Span::styled(text[start..end].to_string(), hl));
-    if end < text.len() {
-        spans.push(Span::styled(text[end..].to_string(), base));
-    }
-    spans
-}
-
-fn confirmation_line<'a>(selected: usize, confirm_label: &'a str, theme: &Theme) -> Line<'a> {
-    let cancel = if selected == 0 {
-        Style::default()
-            .fg(theme.border)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.text)
-    };
-    let confirm = if selected == 1 {
-        Style::default()
-            .fg(theme.error)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.muted)
-    };
-    Line::from(vec![
-        Span::styled(
-            if selected == 0 {
-                "> Cancel"
-            } else {
-                "  Cancel"
-            },
-            cancel,
-        ),
-        Span::raw("    "),
-        Span::styled(
-            format!("{} {confirm_label}", if selected == 1 { ">" } else { " " }),
-            confirm,
-        ),
-    ])
-}
-
-fn session_permission_metadata_label(session: &SessionSummary) -> Option<String> {
-    let mut parts = Vec::new();
-
-    if let Some(profile) = &session.active_permission_profile {
-        parts.push(format!("profile {}", profile.id));
-    }
-    if session.permission_rule_count > 0 {
-        parts.push(format!(
-            "{} rule{}",
-            session.permission_rule_count,
-            if session.permission_rule_count == 1 {
-                ""
-            } else {
-                "s"
-            }
-        ));
-    }
-    if !session.additional_working_directories.is_empty() {
-        let labels = session
-            .additional_working_directories
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{} {}",
-                    entry.source,
-                    workspace_relative_path_label(&entry.path, &session.runtime_workspace_roots)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        parts.push(format!("dirs {labels}"));
-    }
-
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("  "))
-    }
-}
-
-fn workspace_relative_path_label(path: &Path, runtime_workspace_roots: &[PathBuf]) -> String {
-    let Some(root) = runtime_workspace_roots
-        .iter()
-        .filter(|root| path == root.as_path() || path.starts_with(root))
-        .max_by_key(|root| root.components().count())
-    else {
-        return path.display().to_string();
-    };
-
-    match path.strip_prefix(root) {
-        Ok(relative) if relative.as_os_str().is_empty() => ":workspace_roots".to_string(),
-        Ok(relative) => format!(":workspace_roots/{}", relative.display()),
-        Err(_) => path.display().to_string(),
-    }
-}
-
-/// Render the transcript messages into `area` with no border. While `auto_scroll` is on
-/// the newest content is pinned to the bottom of `area`; once the user scrolls up
-/// (PageUp, k/j, etc.) `auto_scroll` clears and the pane honours `scroll_offset`.
-/// Overlay the mouse selection on materialized transcript rows. The render
-/// caches stay selection-agnostic so highlighting never invalidates them.
 fn apply_transcript_overlays(
     mut lines: Vec<ratatui::text::Line<'static>>,
     search: &TranscriptSearchState,
@@ -2011,187 +1506,6 @@ fn render_empty_tasks_notice(frame: &mut Frame, area: Rect, theme: &Theme, title
     );
 }
 
-fn render_workflows_panel(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
-    let selected_index = state.workflow_selected_index();
-    let task_rows = state.workflow_visible_tasks();
-
-    if task_rows.is_empty() {
-        render_empty_tasks_notice(frame, area, theme, "Tasks");
-        return;
-    }
-
-    let block = crate::chrome::panel_block(theme, "Tasks", theme.border);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    // One hint row + one header row + task rows. The selected workflow expands into
-    // phase and per-agent rows so the panel can act as a lightweight dashboard.
-    let hint_h: u16 = 1;
-    let header_h: u16 = 1;
-    let row_h: u16 = 2;
-    let mut constraints = vec![Constraint::Length(hint_h), Constraint::Length(header_h)];
-    constraints.extend(task_rows.iter().enumerate().map(|(index, row)| {
-        let task = row.task;
-        let detail_rows = if index == selected_index {
-            workflow_metadata_row_count(task)
-                + workflow_phase_detail_rows(task).len() as u16
-                + workflow_agent_row_count(task)
-        } else {
-            0
-        };
-        Constraint::Length(row_h.saturating_add(detail_rows))
-    }));
-    constraints.push(Constraint::Min(0));
-    let rows = Layout::vertical(constraints).split(inner);
-
-    let selected_task = state.selected_workflow_task();
-    frame.render_widget(
-        Paragraph::new(workflow_panel_action_hint(selected_task, theme)),
-        rows[0],
-    );
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(" Name", Style::default().fg(theme.muted)),
-        Span::styled("   Type", Style::default().fg(theme.muted)),
-        Span::styled("       Status", Style::default().fg(theme.muted)),
-        Span::styled("      Detail", Style::default().fg(theme.muted)),
-    ]));
-    frame.render_widget(header, rows[1]);
-
-    for (index, row) in task_rows.iter().enumerate() {
-        let task = row.task;
-        let row_area = rows[index + 2];
-        let selected = index == selected_index;
-        let marker = if selected { ">" } else { " " };
-        let tree_indent = "  ".repeat(row.depth);
-        let tree_marker = match (row.has_children, row.expanded) {
-            (true, true) => "v ",
-            (true, false) => "> ",
-            (false, _) => "  ",
-        };
-        let name = task.name.as_deref().unwrap_or(task.description.as_str());
-        let task_type = task_type_label(task);
-        let status = task_status_label(task.status);
-        let status_color = task_status_color(task.status, theme);
-        let detail = task_detail_label(task);
-        let name_style = if selected {
-            Style::default()
-                .fg(theme.border)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.text)
-        };
-
-        // Split the row into a label line, a gauge line, and optional agent rows.
-        let mut row_constraints = vec![Constraint::Length(1), Constraint::Length(1)];
-        let metadata_rows = if selected {
-            workflow_metadata_rows(task, theme)
-        } else {
-            Vec::new()
-        };
-        if selected {
-            row_constraints.extend(metadata_rows.iter().map(|_| Constraint::Length(1)));
-            row_constraints.extend(
-                workflow_phase_detail_rows(task)
-                    .iter()
-                    .map(|_| Constraint::Length(1)),
-            );
-            for _agent in &task.workflow_agents {
-                row_constraints.push(Constraint::Length(1));
-            }
-        }
-        let parts = Layout::vertical(row_constraints).split(row_area);
-
-        let label = Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("{marker} {tree_indent}{tree_marker}{name}"),
-                name_style,
-            ),
-            Span::styled("  ", Style::default()),
-            Span::styled(task_type, Style::default().fg(theme.muted)),
-            Span::styled("  ", Style::default()),
-            Span::styled(status.to_string(), Style::default().fg(status_color)),
-            Span::styled(format!("  {detail}"), Style::default().fg(theme.muted)),
-        ]));
-        frame.render_widget(label, parts[0]);
-
-        // Gauge ratio reflects lifecycle, not fabricated progress: terminal
-        // states fill the bar, queued/paused stay empty, and a running task
-        // shows a tick-driven activity pulse. The status word stays in the
-        // label so a moving bar can't be misread as a real percentage.
-        let ratio = workflow_gauge_ratio(task.status, state.tick);
-        let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(status_color).bg(theme.muted))
-            .ratio(ratio)
-            .label(Span::styled(
-                workflow_gauge_label(task.status),
-                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(gauge, parts[1]);
-
-        if selected {
-            let phase_rows = workflow_phase_detail_rows(task);
-            for (metadata_index, line) in metadata_rows.iter().enumerate() {
-                frame.render_widget(Paragraph::new(line.clone()), parts[metadata_index + 2]);
-            }
-            let detail_offset = metadata_rows.len() + 2;
-            for (phase_index, phase) in phase_rows.iter().enumerate() {
-                let line = Paragraph::new(workflow_phase_row_label(phase, theme));
-                frame.render_widget(line, parts[detail_offset + phase_index]);
-            }
-            let mut agent_row_index = detail_offset + phase_rows.len();
-            for agent in &task.workflow_agents {
-                let line = Paragraph::new(agent_row_label(agent, theme));
-                frame.render_widget(line, parts[agent_row_index]);
-                agent_row_index += 1;
-            }
-        }
-    }
-}
-
-fn workflow_panel_action_hint<'a>(
-    selected_task: Option<&BackgroundTaskSummary>,
-    theme: &Theme,
-) -> Line<'a> {
-    let mut spans = vec![Span::styled(
-        " ↑↓ select · ← collapse · → expand",
-        Style::default().fg(theme.muted),
-    )];
-    if selected_task.is_some_and(is_approval_actionable_task) {
-        spans.push(Span::styled(
-            " · Enter approve",
-            Style::default().fg(theme.muted),
-        ));
-    } else if selected_task.is_some_and(is_transcript_readable_task) {
-        spans.push(Span::styled(
-            " · Enter transcript",
-            Style::default().fg(theme.muted),
-        ));
-    }
-    if selected_task.is_some_and(is_stoppable_task) {
-        spans.push(Span::styled(" · s stop", Style::default().fg(theme.muted)));
-    }
-    if selected_task.is_some_and(is_foregroundable_task) {
-        spans.push(Span::styled(
-            " · f foreground",
-            Style::default().fg(theme.muted),
-        ));
-    }
-    spans.push(Span::styled(
-        " · Esc close",
-        Style::default().fg(theme.muted),
-    ));
-    Line::from(spans)
-}
-
-fn is_approval_actionable_task(task: &BackgroundTaskSummary) -> bool {
-    task.status == TaskStatus::ApprovalRequired && task.pending_tool_call.is_some()
-}
-
-fn is_transcript_readable_task(task: &BackgroundTaskSummary) -> bool {
-    task.task_type == TaskType::Subagent && task.publication_revision.is_some()
-}
-
 fn is_stoppable_task(task: &BackgroundTaskSummary) -> bool {
     !matches!(
         task.status,
@@ -2201,12 +1515,6 @@ fn is_stoppable_task(task: &BackgroundTaskSummary) -> bool {
             | TaskStatus::Cancelled
             | TaskStatus::Stopped
     )
-}
-
-fn is_foregroundable_task(task: &BackgroundTaskSummary) -> bool {
-    task.task_type == TaskType::MainSession
-        && task.status == TaskStatus::Running
-        && task.is_backgrounded
 }
 
 fn render_agents_panel(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
@@ -2770,85 +2078,42 @@ fn workflow_phase_detail_rows(
 const TASK_DETAIL_MAX_LINES: usize = 3;
 const TASK_DETAIL_MAX_CHARS: usize = 120;
 
-fn workflow_metadata_row_count(task: &BackgroundTaskSummary) -> u16 {
-    u16::from(task.workflow_run_id.is_some())
-        + u16::from(task.workflow_script_path.is_some())
-        + u16::from(task.workflow_launch_input.is_some())
-        + u16::from(task.workflow_failure_count > 0)
-        + u16::from(task.workflow_final_summary.is_some())
-        + task
-            .result
-            .as_deref()
-            .map(task_detail_line_count)
-            .unwrap_or_default() as u16
-        + visible_task_error(task)
-            .map(task_detail_line_count)
-            .unwrap_or_default() as u16
-}
-
-fn workflow_agent_row_count(task: &BackgroundTaskSummary) -> u16 {
-    task.workflow_agents.len().min(u16::MAX as usize) as u16
-}
-
-fn workflow_metadata_rows<'a>(task: &BackgroundTaskSummary, theme: &Theme) -> Vec<Line<'a>> {
-    let mut rows = Vec::new();
-    if let Some(run_id) = &task.workflow_run_id {
-        rows.push(Line::from(vec![
-            Span::styled("    run ", Style::default().fg(theme.muted)),
-            Span::styled(run_id.clone(), Style::default().fg(theme.text)),
-        ]));
+pub(crate) fn workflow_surface_detail(task: &BackgroundTaskSummary) -> Vec<Line<'static>> {
+    let mut rows = vec![Line::from(task_detail_label(task))];
+    for (label, value) in [
+        ("run", task.workflow_run_id.clone()),
+        ("script", task.workflow_script_path.clone()),
+        (
+            "launch",
+            task.workflow_launch_input
+                .as_ref()
+                .map(workflow_launch_input_label),
+        ),
+        (
+            "failures",
+            (task.workflow_failure_count > 0).then(|| task.workflow_failure_count.to_string()),
+        ),
+        ("final", task.workflow_final_summary.clone()),
+    ] {
+        if let Some(value) = value {
+            rows.push(Line::from(format!("{label} {value}")));
+        }
     }
-    if let Some(script_path) = &task.workflow_script_path {
-        rows.push(Line::from(vec![
-            Span::styled("    script ", Style::default().fg(theme.muted)),
-            Span::styled(script_path.clone(), Style::default().fg(theme.text)),
-        ]));
+    for (label, text) in [
+        ("result", task.result.as_deref()),
+        ("error", visible_task_error(task)),
+    ] {
+        if let Some(text) = text {
+            rows.extend(task_detail_text_rows(label, text));
+        }
     }
-    if let Some(launch_input) = &task.workflow_launch_input {
-        rows.push(Line::from(vec![
-            Span::styled("    launch ", Style::default().fg(theme.muted)),
-            Span::styled(
-                workflow_launch_input_label(launch_input),
-                Style::default().fg(theme.text),
-            ),
-        ]));
-    }
-    if task.workflow_failure_count > 0 {
-        rows.push(Line::from(vec![
-            Span::styled("    failures ", Style::default().fg(theme.muted)),
-            Span::styled(
-                task.workflow_failure_count.to_string(),
-                Style::default().fg(theme.error),
-            ),
-        ]));
-    }
-    if let Some(summary) = &task.workflow_final_summary {
-        rows.push(Line::from(vec![
-            Span::styled("    final ", Style::default().fg(theme.muted)),
-            Span::styled(summary.clone(), Style::default().fg(theme.text)),
-        ]));
-    }
-    if let Some(result) = &task.result {
-        rows.extend(task_detail_text_rows(
-            "result",
-            result,
-            Style::default().fg(theme.success),
-            Style::default().fg(theme.text),
-        ));
-    }
-    if let Some(error) = visible_task_error(task) {
-        rows.extend(task_detail_text_rows(
-            "error",
-            error,
-            Style::default().fg(theme.error),
-            Style::default().fg(theme.error),
-        ));
-    }
+    rows.extend(
+        workflow_phase_detail_rows(task)
+            .into_iter()
+            .map(workflow_phase_row_label),
+    );
+    rows.extend(task.workflow_agents.iter().map(agent_row_label));
     rows
-}
-
-fn task_detail_line_count(text: &str) -> usize {
-    text.lines().count().max(1).min(TASK_DETAIL_MAX_LINES)
 }
 
 fn visible_task_error(task: &BackgroundTaskSummary) -> Option<&str> {
@@ -2857,40 +2122,21 @@ fn visible_task_error(task: &BackgroundTaskSummary) -> Option<&str> {
         .filter(|_| task.task_type != TaskType::Subagent || task.status != TaskStatus::Cancelled)
 }
 
-fn task_detail_text_rows<'a>(
-    label: &str,
-    text: &str,
-    label_style: Style,
-    text_style: Style,
-) -> Vec<Line<'a>> {
-    let mut lines = text.lines().collect::<Vec<_>>();
-    if lines.is_empty() {
-        lines.push("");
-    }
-    let truncated = lines.len() > TASK_DETAIL_MAX_LINES;
-    lines.truncate(TASK_DETAIL_MAX_LINES);
-
-    let prefix = format!("    {label} ");
-    let continuation_prefix = " ".repeat(prefix.chars().count());
-    let last_index = lines.len().saturating_sub(1);
-
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let prefix_text = if index == 0 {
-                prefix.clone()
-            } else {
-                continuation_prefix.clone()
-            };
-            let mut detail = clamp_label(line, TASK_DETAIL_MAX_CHARS);
-            if truncated && index == last_index && !detail.ends_with('…') {
+fn task_detail_text_rows(label: &str, text: &str) -> Vec<Line<'static>> {
+    let mut lines = text.lines().peekable();
+    let prefix = format!("{label} ");
+    let indent = " ".repeat(prefix.len());
+    (0..TASK_DETAIL_MAX_LINES)
+        .map_while(|index| {
+            let mut detail = clamp_label(lines.next()?, TASK_DETAIL_MAX_CHARS);
+            if index + 1 == TASK_DETAIL_MAX_LINES
+                && lines.peek().is_some()
+                && !detail.ends_with('…')
+            {
                 detail.push('…');
             }
-            Line::from(vec![
-                Span::styled(prefix_text, label_style),
-                Span::styled(detail, text_style),
-            ])
+            let lead = if index == 0 { &prefix } else { &indent };
+            Some(Line::from(format!("{lead}{detail}")))
         })
         .collect()
 }
@@ -2919,49 +2165,7 @@ fn workflow_launch_input_label(input: &orca_core::workflow_types::WorkflowInput)
     }
 }
 
-/// Truthful gauge fill for a workflow lifecycle state.
-///
-/// We don't have a completed-phase count in the task model, so we never
-/// invent a percentage. Terminal states fill the bar; queued/paused are
-/// empty; running animates a bounded pulse from the UI tick.
-fn workflow_gauge_ratio(status: TaskStatus, tick: u64) -> f64 {
-    match status {
-        TaskStatus::Completed => 1.0,
-        TaskStatus::Failed | TaskStatus::Blocked | TaskStatus::Cancelled => 1.0,
-        TaskStatus::Queued
-        | TaskStatus::Paused
-        | TaskStatus::Stopped
-        | TaskStatus::ApprovalRequired => 0.0,
-        TaskStatus::Running | TaskStatus::Stopping => {
-            // Triangle wave in [0.15, 0.85] so the bar visibly breathes.
-            let period = 20u64;
-            let phase = (tick % period) as f64 / period as f64;
-            let tri = if phase < 0.5 {
-                phase * 2.0
-            } else {
-                2.0 - phase * 2.0
-            };
-            0.15 + tri * 0.7
-        }
-    }
-}
-
-fn workflow_gauge_label(status: TaskStatus) -> String {
-    match status {
-        TaskStatus::Completed => "done".to_string(),
-        TaskStatus::Blocked => "blocked".to_string(),
-        TaskStatus::Failed => "failed".to_string(),
-        TaskStatus::ApprovalRequired => "approval required".to_string(),
-        TaskStatus::Cancelled => "cancelled".to_string(),
-        TaskStatus::Queued => "queued".to_string(),
-        TaskStatus::Paused => "paused".to_string(),
-        TaskStatus::Stopped => "stopped".to_string(),
-        TaskStatus::Running => "running…".to_string(),
-        TaskStatus::Stopping => "stopping…".to_string(),
-    }
-}
-
-fn task_type_label(task: &BackgroundTaskSummary) -> &'static str {
+pub(crate) fn task_type_label(task: &BackgroundTaskSummary) -> &'static str {
     match task.task_type {
         TaskType::MainSession => "session",
         TaskType::Workflow => "workflow",
@@ -2971,7 +2175,7 @@ fn task_type_label(task: &BackgroundTaskSummary) -> &'static str {
     }
 }
 
-fn task_detail_label(task: &BackgroundTaskSummary) -> String {
+pub(crate) fn task_detail_label(task: &BackgroundTaskSummary) -> String {
     let detail = match task.task_type {
         TaskType::Workflow => workflow_progress_label(task),
         TaskType::Subagent => subagent_progress_label(task),
@@ -3038,9 +2242,8 @@ fn workflow_progress_label(task: &BackgroundTaskSummary) -> String {
     parts.join(", ")
 }
 
-fn agent_row_label<'a>(agent: &WorkflowAgentTaskSummary, theme: &Theme) -> Line<'a> {
+fn agent_row_label(agent: &WorkflowAgentTaskSummary) -> Line<'static> {
     let status = workflow_agent_status_label(agent.status);
-    let status_color = workflow_agent_status_color(agent.status, theme);
     let attempt = format!("attempt {}/{}", agent.attempt, agent.max_attempts);
     let retry = if agent.previous_errors.is_empty() {
         "retry errors 0".to_string()
@@ -3071,26 +2274,16 @@ fn agent_row_label<'a>(agent: &WorkflowAgentTaskSummary, theme: &Theme) -> Line<
         .or_else(|| agent.previous_errors.last().map(String::as_str));
     let detail = error.map(|error| format!("  {error}")).unwrap_or_default();
 
-    Line::from(vec![
-        Span::styled("    ", Style::default()),
-        Span::styled(agent.call_path.clone(), Style::default().fg(theme.text)),
-        Span::styled("  ", Style::default()),
-        Span::styled(status, Style::default().fg(status_color)),
-        Span::styled(team, Style::default().fg(theme.muted)),
-        Span::styled(format!("  {attempt}"), Style::default().fg(theme.muted)),
-        Span::styled(format!("  {retry}"), Style::default().fg(theme.muted)),
-        Span::styled(elapsed, Style::default().fg(theme.muted)),
-        Span::styled(usage, Style::default().fg(theme.muted)),
-        Span::styled(detail, Style::default().fg(theme.error)),
-    ])
+    Line::from(format!(
+        "{}  {status}{team}  {attempt}  {retry}{elapsed}{usage}{detail}",
+        agent.call_path
+    ))
 }
 
-fn workflow_phase_row_label<'a>(
+fn workflow_phase_row_label(
     phase: &orca_core::task_types::WorkflowPhaseTaskSummary,
-    theme: &Theme,
-) -> Line<'a> {
-    let status = task_status_from_workflow_status(phase.status);
-    let status_color = task_status_color(status, theme);
+) -> Line<'static> {
+    let status = workflow_run_status_label(phase.status);
     let fallback = phase
         .fallback
         .as_deref()
@@ -3101,22 +2294,10 @@ fn workflow_phase_row_label<'a>(
         .as_deref()
         .map(|error| format!("  {error}"))
         .unwrap_or_default();
-
-    Line::from(vec![
-        Span::styled("    phase ", Style::default().fg(theme.muted)),
-        Span::styled(phase.name.clone(), Style::default().fg(theme.text)),
-        Span::styled("  ", Style::default()),
-        Span::styled(
-            workflow_run_status_label(phase.status),
-            Style::default().fg(status_color),
-        ),
-        Span::styled(
-            format!("  agents {}", phase.agent_count),
-            Style::default().fg(theme.muted),
-        ),
-        Span::styled(fallback, Style::default().fg(theme.muted)),
-        Span::styled(error, Style::default().fg(theme.error)),
-    ])
+    Line::from(format!(
+        "phase {}  {status}  agents {}{fallback}{error}",
+        phase.name, phase.agent_count
+    ))
 }
 
 fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
@@ -3130,19 +2311,6 @@ fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
         WorkflowRunStatus::Completed => "completed",
         WorkflowRunStatus::Failed => "failed",
         WorkflowRunStatus::Cancelled => "cancelled",
-    }
-}
-
-fn task_status_from_workflow_status(status: WorkflowRunStatus) -> TaskStatus {
-    match status {
-        WorkflowRunStatus::Queued => TaskStatus::Queued,
-        WorkflowRunStatus::Running | WorkflowRunStatus::AsyncLaunched => TaskStatus::Running,
-        WorkflowRunStatus::Paused => TaskStatus::Paused,
-        WorkflowRunStatus::Stopping => TaskStatus::Stopping,
-        WorkflowRunStatus::Stopped => TaskStatus::Stopped,
-        WorkflowRunStatus::Completed => TaskStatus::Completed,
-        WorkflowRunStatus::Failed => TaskStatus::Failed,
-        WorkflowRunStatus::Cancelled => TaskStatus::Cancelled,
     }
 }
 
@@ -3971,7 +3139,7 @@ fn append_system_lines(
 ) {
     let notice = system_notice_lines(text, theme.muted_style());
     let rows = notice_rows(&notice, width);
-    if rows <= 2 || expanded || force_expand {
+    if (rows <= 2 && !text.starts_with(recap_view::TRANSCRIPT_HEADER)) || expanded || force_expand {
         lines.extend(notice);
         return;
     }
@@ -3986,7 +3154,7 @@ fn append_system_lines(
             theme.muted_style(),
         ),
     ]));
-    let hidden = rows - 1;
+    let hidden = rows.saturating_sub(1);
     lines.push(Line::from(vec![
         Span::styled(TAIL_ROW.to_string(), theme.dim_style()),
         Span::styled(
@@ -4447,7 +3615,7 @@ fn spinner_frame(tick: u64) -> &'static str {
     SPINNER_FRAMES[((tick / 2) as usize) % SPINNER_FRAMES.len()]
 }
 
-fn task_status_label(status: TaskStatus) -> &'static str {
+pub(crate) fn task_status_label(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Queued => "queued",
         TaskStatus::Running => "running",
@@ -4492,13 +3660,7 @@ pub(crate) fn composer_inner(area: Rect) -> Rect {
 /// The composer owns the keyboard (and so draws its accent rule) whenever no
 /// other surface is modal over it.
 fn composer_focused(state: &AppState) -> bool {
-    state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.plan_approval_dialog.is_none()
-        && !state.show_shortcuts
-        && state.image_viewer.is_none()
-        && !state.transcript.search.open
+    state.blocking_layer().is_none() && !state.transcript.search.open
 }
 
 /// Draws the composer as two horizontal rules around a `›` prompt and the
@@ -4617,9 +3779,7 @@ fn render_search_bar(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         &textarea,
         None,
         theme,
-        !state.show_shortcuts
-            && state.status != AppStatus::WaitingApproval
-            && state.plan_approval_dialog.is_none(),
+        state.blocking_layer().is_none(),
     );
 }
 
@@ -5326,6 +4486,11 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
         ));
     }
     let separator = " · ";
+    let shortcuts_owned = state.rewind.is_none()
+        && matches!(
+            state.blocking_layer(),
+            Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+        );
     // Left zone: mode chip (or side-conversation label) plus vim mode.
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     if state.side_conversation_active()
@@ -5337,7 +4502,11 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
         ));
     } else {
         left.push(Span::styled(
-            format!("⇧Tab {}", state.approval_mode.as_str()),
+            if shortcuts_owned {
+                state.approval_mode.as_str().to_owned()
+            } else {
+                format!("⇧Tab {}", state.approval_mode.as_str())
+            },
             Style::default()
                 .fg(approval_mode_color(state.approval_mode, theme))
                 .add_modifier(Modifier::BOLD),
@@ -5385,7 +4554,11 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
         .as_ref()
         .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
         .unwrap_or(0);
-    let help_text = format!("{separator}? help ");
+    let help_text = if shortcuts_owned {
+        String::new()
+    } else {
+        format!("{separator}? help ")
+    };
     let help_width = UnicodeWidthStr::width(help_text.as_str());
 
     let span_width = |spans: &[Span<'static>]| -> usize {
@@ -5409,7 +4582,7 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
     const MODEL_MIN_WIDTH: usize = 8;
     let mut has_context = context_span.is_some();
     let mut has_usage = usage_span.is_some();
-    let mut has_help = true;
+    let mut has_help = !shortcuts_owned;
     let mut has_model = true;
     let mut model_width = UnicodeWidthStr::width(model_text.as_str());
 
@@ -5663,7 +4836,7 @@ fn main_behind_child_line(state: &AppState, theme: &Theme) -> Option<Line<'stati
 fn foreground_activity_line(state: &AppState, theme: &Theme) -> Option<Line<'static>> {
     let spinner = spinner_frame(state.tick);
     match &state.status {
-        AppStatus::Idle | AppStatus::Setup | AppStatus::SessionPicker => None,
+        AppStatus::Idle | AppStatus::Setup => None,
         AppStatus::Running => {
             let live_elapsed = state
                 .running_started_at
@@ -6029,412 +5202,282 @@ fn context_ring(percent: u32) -> &'static str {
 }
 
 /// The help panel's rows and how many of them fit in `area`.
-fn shortcuts_layout(
-    state: &AppState,
-    theme: &Theme,
-    area: Rect,
-) -> (u16, usize, Vec<Line<'static>>, usize) {
-    let width = 78u16.min(area.width.saturating_sub(4));
-    // The true content width inside the panel's left/right border-and-padding
-    // cells; `shortcut_lines` sizes its wrapped action column to fit exactly.
-    let inner_width = usize::from(width.saturating_sub(4));
-    let scopes = active_shortcut_scopes(state);
-    let body = shortcuts::shortcut_lines(&scopes, theme, inner_width);
-    // Borders take two rows; a blank row and the hint row follow the body.
-    let visible = usize::from(area.height.saturating_sub(4))
-        .saturating_sub(4)
-        .min(body.len());
-    (width, inner_width, body, visible)
+struct ComposerPopup {
+    title: String,
+    items: Vec<crate::command_surface::SurfaceItem>,
+    selected: usize,
+    status: Option<String>,
+    hints: &'static [&'static str],
 }
 
-/// The furthest the help panel scrolls in the current window.
-pub(crate) fn shortcuts_max_scroll(state: &AppState) -> usize {
-    let area = state.viewport.frame_area.unwrap_or_default();
-    let (_, _, body, visible) = shortcuts_layout(
-        state,
-        &Theme::named(orca_core::config::ThemeName::Dark),
-        area,
-    );
-    body.len().saturating_sub(visible)
-}
-
-fn render_shortcuts(frame: &mut Frame, state: &AppState, theme: &Theme) {
-    let area = frame.area();
-    let (width, inner_width, body, visible) = shortcuts_layout(state, theme, area);
-    let overflow = body.len() > visible;
-    let scroll = state
-        .shortcuts_scroll
-        .min(body.len().saturating_sub(visible));
-    let mut lines: Vec<Line<'static>> = body.into_iter().skip(scroll).take(visible).collect();
-    lines.push(Line::from(""));
-    let hints: &[(&str, &str)] = if overflow {
-        &[("↑↓", "scroll"), ("?", "or Esc close")]
-    } else {
-        &[("?", "or Esc close")]
-    };
-    lines.push(crate::chrome::hint_line(theme, inner_width, hints));
-    let popup = crate::chrome::dialog_rect(
-        area,
-        width,
-        lines.len() as u16,
-        area.height.saturating_sub(4),
-    );
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(lines).block(crate::chrome::panel_block(theme, "Help", theme.border)),
-        popup,
-    );
-}
-
-fn active_shortcut_scopes(state: &AppState) -> Vec<ShortcutScope> {
-    let mut scopes = match state.status {
-        AppStatus::Idle => vec![
-            ShortcutScope::Global,
-            ShortcutScope::Editor,
-            ShortcutScope::Idle,
-        ],
-        AppStatus::Running | AppStatus::Compacting => {
-            vec![
-                ShortcutScope::Global,
-                ShortcutScope::Editor,
-                ShortcutScope::Running,
-            ]
+impl ComposerPopup {
+    fn slash(menu: &crate::types::SlashMenu) -> Self {
+        Self {
+            title: "Commands".into(),
+            items: menu
+                .items
+                .iter()
+                .map(|item| {
+                    popup_item(
+                        &item.command,
+                        &item.description,
+                        Some(crate::commands::command_group(&item.command)),
+                    )
+                })
+                .collect(),
+            selected: menu.selected,
+            status: None,
+            hints: &["Enter to run", "Tab to complete", "Esc to close"],
         }
-        AppStatus::WaitingApproval => vec![ShortcutScope::Global, ShortcutScope::Approval],
-        AppStatus::WaitingUserInput => vec![
-            ShortcutScope::Global,
-            ShortcutScope::Editor,
-            ShortcutScope::Idle,
-        ],
-        AppStatus::Setup | AppStatus::SessionPicker => vec![ShortcutScope::Global],
-    };
-    if state.image_viewer.is_some() {
-        scopes.push(ShortcutScope::ImageViewer);
     }
-    scopes
+
+    fn mentions(state: &AppState) -> Option<Self> {
+        let phase = state.mention.phase.as_ref()?;
+        let candidates = &state.mention.candidates;
+        let skills = state.mention.sigil == Some(orca_runtime::mentions::MentionSigil::Dollar);
+        let status = if skills {
+            Some(if candidates.is_empty() {
+                "No matching skills.".to_string()
+            } else {
+                format!(
+                    "{}/{}",
+                    state.mention.selected.saturating_add(1),
+                    candidates.len()
+                )
+            })
+        } else {
+            mention_status_text(
+                phase,
+                state.mention.progress.scanned_paths,
+                candidates.is_empty(),
+            )
+        };
+        Some(Self {
+            title: if skills { "Skills" } else { "Mentions" }.into(),
+            items: candidates
+                .iter()
+                .map(|candidate| {
+                    use orca_runtime::mentions::MentionKind;
+                    let description = candidate.description.as_str();
+                    let description = if candidate.kind == MentionKind::Skill {
+                        // The catalog supplies a display name followed by the skill description.
+                        description.split_once(" — ").map_or_else(
+                            || {
+                                if description == candidate.display {
+                                    ""
+                                } else {
+                                    description
+                                }
+                            },
+                            |(_, detail)| detail,
+                        )
+                    } else {
+                        description
+                    };
+                    let metadata = if skills {
+                        description.to_owned()
+                    } else if description.is_empty() {
+                        candidate.kind.label().to_owned()
+                    } else {
+                        format!(
+                            "{}{separator}{description}",
+                            candidate.kind.label(),
+                            separator = crate::chrome::HINT_SEPARATOR
+                        )
+                    };
+                    popup_item(&candidate.display, &metadata, None)
+                })
+                .collect(),
+            selected: state.mention.selected,
+            status,
+            hints: &["Enter to insert", "PgUp/PgDn to page", "Esc to close"],
+        })
+    }
 }
 
-/// The scrolled item window both popup menus (slash, mention) use: the
-/// selected row stays visible, pinned to the window's bottom while moving
-/// down.
-fn popup_window(len: usize, selected: usize, max_visible: usize) -> (usize, usize) {
-    let visible_count = len.min(12).min(max_visible);
-    let max_start = len.saturating_sub(visible_count);
-    let start = selected
-        .saturating_sub(visible_count.saturating_sub(1))
-        .min(max_start);
-    (start, (start + visible_count).min(len))
+fn popup_item(
+    title: &str,
+    description: &str,
+    group: Option<&str>,
+) -> crate::command_surface::SurfaceItem {
+    crate::command_surface::SurfaceItem {
+        id: String::new(),
+        title: title.to_owned(),
+        meta: vec![crate::chrome::MetaField {
+            text: description.to_owned(),
+            priority: 1,
+        }],
+        marker: None,
+        group: group.map(str::to_owned),
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PopupGeometry {
     area: Rect,
-    start: usize,
-    end: usize,
+    rows: Vec<surface_view::ListRow>,
     show_status: bool,
+    hint_rows: usize,
 }
 
-fn popup_geometry(
-    frame_area: Rect,
-    input_area: Rect,
-    len: usize,
-    selected: usize,
-    wants_status: bool,
-) -> Option<PopupGeometry> {
-    let left = input_area.x.max(frame_area.x);
-    let right = input_area.right().min(frame_area.right());
-    let width = right.checked_sub(left)?;
-    let bottom = input_area.y.clamp(frame_area.y, frame_area.bottom());
-    let available_height = bottom.saturating_sub(frame_area.y);
-    if width == 0 || available_height < 2 {
+impl PopupGeometry {
+    fn hit(&self, column: u16, row: u16) -> Option<usize> {
+        let relative = row.checked_sub(self.area.y + 2)?;
+        if !self.area.contains(Position::new(column, row)) {
+            return None;
+        }
+        self.rows.iter().find_map(|entry| match *entry {
+            surface_view::ListRow::Item { item, row }
+                if (row..entry.bottom()).contains(&relative) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        })
+    }
+}
+
+fn popup_geometry(frame: Rect, input: Rect, popup: &ComposerPopup) -> Option<PopupGeometry> {
+    let left = input.x.max(frame.x);
+    let width = input.right().min(frame.right()).checked_sub(left)?;
+    let bottom = input.y.clamp(frame.y, frame.bottom());
+    let available = bottom.saturating_sub(frame.y).checked_sub(2)?;
+    if width == 0 {
         return None;
     }
 
-    let max_content_rows = available_height.saturating_sub(2) as usize;
-    let show_status = wants_status && max_content_rows > 0 && (len == 0 || max_content_rows >= 2);
-    let max_items = max_content_rows.saturating_sub(usize::from(show_status));
-    let (start, end) = popup_window(len, selected, max_items);
-    let height = (end - start)
-        .saturating_add(usize::from(show_status))
-        .saturating_add(2)
-        .min(available_height as usize) as u16;
-
+    let status_space = available.saturating_sub(if popup.items.is_empty() { 0 } else { 2 });
+    let show_status = popup.status.is_some() && status_space > 0;
+    let hint_rows = crate::chrome::wrap_hint_sentences(width, popup.hints)
+        .len()
+        .min(usize::from(status_space - u16::from(show_status)));
+    let list_height = available - u16::from(show_status) - hint_rows as u16;
+    let (_, rows) = surface_view::list_window(&popup.items, popup.selected, 0, list_height, 12);
+    let height =
+        2 + rows.last().map_or(0, |row| row.bottom()) + u16::from(show_status) + hint_rows as u16;
     Some(PopupGeometry {
         area: Rect::new(left, bottom - height, width, height),
-        start,
-        end,
+        rows,
         show_status,
+        hint_rows,
     })
 }
 
-/// Which slash-menu item (of the active list — sub-menu when open) a click
-/// lands on.
+fn composer_popup_geometry(state: &AppState, popup: &ComposerPopup) -> Option<PopupGeometry> {
+    if state.blocking_layer().is_some() || state.transcript.search.open {
+        return None;
+    }
+    popup_geometry(
+        state.viewport.frame_area?,
+        state.viewport.input_area?,
+        popup,
+    )
+}
+
 pub(crate) fn slash_menu_hit_index(state: &AppState, column: u16, row: u16) -> Option<usize> {
-    let menu = state.slash_menu.as_ref()?;
-    let frame_area = state.viewport.frame_area?;
-    let input_area = state.viewport.input_area?;
-    let (len, selected) = match &menu.sub_menu {
-        Some(sub) => (sub.items.len(), sub.selected),
-        None => (menu.items.len(), menu.selected),
-    };
-    // Must match `render_slash_menu`'s `wants_status` (always `true`: the
-    // menu always reserves a hint row) or the hit test's popup geometry
-    // drifts from what's on screen — see the whole-branch review's C1.
-    let geometry = popup_geometry(frame_area, input_area, len, selected, true)?;
-    hit_bordered_list_row(geometry.area, column, row).and_then(|offset| {
-        let index = geometry.start + offset;
-        (index < geometry.end).then_some(index)
-    })
+    let popup = ComposerPopup::slash(state.slash_menu.as_ref()?);
+    composer_popup_geometry(state, &popup)?.hit(column, row)
 }
 
-/// Which mention candidate a click lands on, replicating
-/// `render_mention_candidates` geometry. The trailing status row (if any)
-/// is not a candidate and reports `None`.
 pub(crate) fn mention_menu_hit_index(state: &AppState, column: u16, row: u16) -> Option<usize> {
-    // The mention popup only renders while no slash menu is open; the
-    // hit-test must honor the same gate.
     if state.slash_menu.is_some() {
         return None;
     }
-    state.mention.phase.as_ref()?;
-    let frame_area = state.viewport.frame_area?;
-    let input_area = state.viewport.input_area?;
-    let candidates = &state.mention.candidates;
-    let status = mention_popup_status(state);
-    let geometry = popup_geometry(
-        frame_area,
-        input_area,
-        candidates.len(),
-        state.mention.selected,
-        status.is_some(),
-    )?;
-    hit_bordered_list_row(geometry.area, column, row).and_then(|offset| {
-        let index = geometry.start + offset;
-        (index < geometry.end).then_some(index)
-    })
+    composer_popup_geometry(state, &ComposerPopup::mentions(state)?)?.hit(column, row)
 }
 
-/// Whether `column`/`row` land anywhere on the popup over the composer (the
-/// slash menu, or else the mention popup), border and hint row included.
-pub(crate) fn composer_popup_contains(state: &AppState, column: u16, row: u16) -> bool {
-    let (Some(frame_area), Some(input_area)) =
-        (state.viewport.frame_area, state.viewport.input_area)
-    else {
-        return false;
+pub(crate) fn mention_menu_page_size(state: &AppState) -> usize {
+    let Some(popup) = ComposerPopup::mentions(state) else {
+        return 1;
     };
-    let geometry = if let Some(menu) = state.slash_menu.as_ref() {
-        let (len, selected) = match &menu.sub_menu {
-            Some(sub) => (sub.items.len(), sub.selected),
-            None => (menu.items.len(), menu.selected),
-        };
-        popup_geometry(frame_area, input_area, len, selected, true)
-    } else if state.mention.phase.is_some() {
-        popup_geometry(
-            frame_area,
-            input_area,
-            state.mention.candidates.len(),
-            state.mention.selected,
-            mention_popup_status(state).is_some(),
-        )
-    } else {
-        None
-    };
-    geometry.is_some_and(|geometry| geometry.area.contains(Position::new(column, row)))
-}
-
-/// Row offset within a bordered single-column list popup, if `column`/`row`
-/// land inside its content area.
-fn hit_bordered_list_row(popup: Rect, column: u16, row: u16) -> Option<usize> {
-    if popup.width < 3 || popup.height < 3 {
-        return None;
-    }
-    let content_left = popup.x + 1;
-    let content_right = popup.x + popup.width - 1;
-    let content_top = popup.y + 1;
-    let content_bottom = popup.y + popup.height - 1;
-    (column >= content_left && column < content_right && row >= content_top && row < content_bottom)
-        .then(|| (row - content_top) as usize)
-}
-
-fn render_slash_menu(frame: &mut Frame, input_area: Rect, state: &AppState, theme: &Theme) {
-    let menu = match &state.slash_menu {
-        Some(m) => m,
-        None => return,
-    };
-
-    // Determine items and title based on sub-menu state
-    let (items, selected, title): (Vec<(&str, &str)>, usize, &str) =
-        if let Some(sub) = &menu.sub_menu {
-            let items: Vec<(&str, &str)> = sub.items.iter().map(|s| (s.as_str(), "")).collect();
-            (items, sub.selected, sub.title.as_str())
-        } else {
-            let items: Vec<(&str, &str)> = menu
-                .items
+    composer_popup_geometry(state, &popup)
+        .map(|geometry| {
+            geometry
+                .rows
                 .iter()
-                .map(|i| (i.command.as_str(), i.description.as_str()))
-                .collect();
-            (items, menu.selected, "Commands")
-        };
+                .filter(|row| matches!(row, surface_view::ListRow::Item { .. }))
+                .count()
+                .max(1)
+        })
+        .unwrap_or(1)
+}
 
-    let Some(geometry) = popup_geometry(frame.area(), input_area, items.len(), selected, true)
-    else {
+pub(crate) fn composer_popup_contains(state: &AppState, column: u16, row: u16) -> bool {
+    let popup = state
+        .slash_menu
+        .as_ref()
+        .map(ComposerPopup::slash)
+        .or_else(|| ComposerPopup::mentions(state));
+    popup
+        .and_then(|popup| composer_popup_geometry(state, &popup))
+        .is_some_and(|geometry| geometry.area.contains(Position::new(column, row)))
+}
+
+fn render_slash_menu(frame: &mut Frame, input: Rect, state: &AppState, theme: &Theme) {
+    if let Some(menu) = &state.slash_menu {
+        render_composer_popup(frame, input, &ComposerPopup::slash(menu), &[], theme);
+    }
+}
+
+fn render_mention_candidates(frame: &mut Frame, input: Rect, state: &AppState, theme: &Theme) {
+    if let Some(popup) = ComposerPopup::mentions(state) {
+        render_composer_popup(frame, input, &popup, &state.mention.candidates, theme);
+    }
+}
+
+fn render_composer_popup(
+    frame: &mut Frame,
+    input: Rect,
+    popup: &ComposerPopup,
+    matches: &[orca_runtime::mentions::MentionCandidate],
+    theme: &Theme,
+) {
+    let Some(geometry) = popup_geometry(frame.area(), input, popup) else {
         return;
     };
-
-    frame.render_widget(Clear, geometry.area);
-    let inner_width = usize::from(geometry.area.width.saturating_sub(4));
-    let command_width = items
-        .iter()
-        .map(|(cmd, _)| UnicodeWidthStr::width(*cmd))
-        .max()
-        .unwrap_or(0);
-
-    let mut lines: Vec<Line> = items[geometry.start..geometry.end]
-        .iter()
-        .enumerate()
-        .map(|(i, (cmd, desc))| {
-            let item_index = geometry.start + i;
-            crate::chrome::option_line(
-                theme,
-                item_index == selected,
-                "",
-                cmd,
-                command_width,
-                desc,
-                inner_width,
-            )
-        })
-        .collect();
-    if geometry.show_status {
-        lines.push(crate::chrome::hint_line(
-            theme,
-            inner_width,
-            &[("↑↓", "move"), ("Enter", "run"), ("Esc", "close")],
+    let area = geometry.area;
+    frame.render_widget(Clear, area);
+    let mut lines = vec![
+        crate::chrome::surface_rule(theme, area.width),
+        crate::chrome::surface_title_line(theme, &popup.title, &[], 0, area.width),
+    ];
+    for entry in geometry.rows {
+        match entry {
+            surface_view::ListRow::Group { item, row } => {
+                lines.resize(usize::from(row) + 2, Line::default());
+                lines.push(crate::chrome::group_line(
+                    theme,
+                    popup.items[item].group.as_deref().unwrap_or_default(),
+                ));
+            }
+            surface_view::ListRow::Item { item, row } => {
+                lines.resize(usize::from(row) + 2, Line::default());
+                let [mut title, metadata] = surface_view::surface_item_lines(
+                    theme,
+                    &popup.items[item],
+                    item == popup.selected,
+                    area.width,
+                );
+                if let Some(candidate) = matches.get(item) {
+                    crate::chrome::highlight_item_matches(theme, &mut title, &candidate.indices);
+                }
+                lines.extend([title, metadata]);
+            }
+        }
+    }
+    if geometry.show_status
+        && let Some(status) = &popup.status
+    {
+        lines.push(Line::styled(
+            truncate_to_display_width(status, usize::from(area.width)),
+            theme.muted_style(),
         ));
     }
-
-    let block = crate::chrome::panel_block(theme, title, theme.border);
-    let paragraph = Paragraph::new(lines).block(block);
-    frame.render_widget(paragraph, geometry.area);
-}
-
-/// Kind column every mention row starts with: a fixed width so the display
-/// text lines up regardless of `file`/`skill`/`plugin`/`resource`.
-const MENTION_KIND_WIDTH: usize = 8;
-
-fn render_mention_candidates(frame: &mut Frame, input_area: Rect, state: &AppState, theme: &Theme) {
-    let candidates = &state.mention.candidates;
-    if state.mention.phase.is_none() {
-        return;
-    }
-
-    let skills_only = state.mention.sigil == Some(orca_runtime::mentions::MentionSigil::Dollar);
-    let status = mention_popup_status(state);
-    let Some(geometry) = popup_geometry(
-        frame.area(),
-        input_area,
-        candidates.len(),
-        state.mention.selected,
-        status.is_some(),
-    ) else {
-        return;
-    };
-
-    frame.render_widget(Clear, geometry.area);
-    let inner_width = usize::from(geometry.area.width.saturating_sub(4));
-
-    let mut lines: Vec<Line> = candidates
-        .iter()
-        .enumerate()
-        .skip(geometry.start)
-        .take(geometry.end.saturating_sub(geometry.start))
-        .map(|(i, candidate)| {
-            let selected = i == state.mention.selected;
-            let marker = if selected {
-                crate::chrome::MARK_SELECTED
-            } else {
-                crate::chrome::MARK_IDLE
-            };
-            let style = if selected {
-                Style::default()
-                    .fg(theme.border)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
-            let kind_color = match candidate.kind {
-                orca_runtime::mentions::MentionKind::File => theme.plan_mode,
-                orca_runtime::mentions::MentionKind::Skill => theme.warning,
-                orca_runtime::mentions::MentionKind::Plugin
-                | orca_runtime::mentions::MentionKind::Resource => theme.approval,
-            };
-            let mut spans = vec![
-                Span::styled(format!("{marker} "), style),
-                Span::styled(
-                    format!("{:<MENTION_KIND_WIDTH$}", candidate.kind.label()),
-                    Style::default().fg(kind_color),
-                ),
-            ];
-            for (index, ch) in candidate.display.chars().enumerate() {
-                let matched = candidate.indices.binary_search(&(index as u32)).is_ok();
-                let char_style = if matched {
-                    Style::default()
-                        .fg(theme.warning)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    style
-                };
-                spans.push(Span::styled(ch.to_string(), char_style));
-            }
-            let used = UnicodeWidthStr::width(marker)
-                + 1
-                + MENTION_KIND_WIDTH
-                + UnicodeWidthStr::width(candidate.display.as_str())
-                + 2;
-            let description =
-                truncate_to_display_width(&candidate.description, inner_width.saturating_sub(used));
-            spans.push(Span::styled(
-                format!("  {description}"),
-                theme.muted_style(),
-            ));
-            Line::from(spans)
-        })
-        .collect();
-    if geometry.show_status
-        && let Some(text) = status
-    {
-        lines.push(Line::from(Span::styled(text, theme.dim_style())));
-    }
-
-    let block = crate::chrome::panel_block(
-        theme,
-        if skills_only { "Skills" } else { "Mentions" },
-        theme.border,
+    lines.extend(
+        crate::chrome::hint_sentences(theme, area.width, popup.hints)
+            .into_iter()
+            .take(geometry.hint_rows),
     );
-    let paragraph = Paragraph::new(lines).block(block);
-    frame.render_widget(paragraph, geometry.area);
-}
-
-fn mention_popup_status(state: &AppState) -> Option<String> {
-    let candidates = &state.mention.candidates;
-    if state.mention.sigil == Some(orca_runtime::mentions::MentionSigil::Dollar) {
-        Some(if candidates.is_empty() {
-            "⋯ No matching skills".to_string()
-        } else {
-            format!(
-                "⋯ {}/{} · ↑↓ select · PgUp/PgDn page · Home/End · Enter insert · Esc close",
-                state.mention.selected.saturating_add(1),
-                candidates.len()
-            )
-        })
-    } else {
-        let phase = state.mention.phase.as_ref()?;
-        mention_status_text(
-            phase,
-            state.mention.progress.scanned_paths,
-            candidates.is_empty(),
-        )
-    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Text for the trailing status row in the mention popup; always rendered in
@@ -6861,44 +5904,6 @@ fn approval_option_detail(
         }
         ApprovalOption::Deny => "ask Orca for another way",
     }
-}
-
-/// Which session (index into `session_picker_sessions`) a click lands on,
-/// replicating `render_session_picker`'s line layout: three header lines,
-/// then one title line per filtered session plus an optional metadata line.
-/// Long wrapped titles can shift rows below them; the mapping is then off by
-/// the wrapped amount, which degrades to selecting a neighbour.
-pub(crate) fn session_picker_hit_index(state: &AppState, row: u16) -> Option<usize> {
-    let area = state.viewport.frame_area?;
-    if area.width < 3 || area.height < 3 {
-        return None;
-    }
-    let inner_top = area.y + 1;
-    let inner_bottom = area.y + area.height - 1;
-    if row < inner_top + 3 || row >= inner_bottom {
-        return None;
-    }
-    let mut current = inner_top + 3;
-    for picker_row in state.session_picker_rows() {
-        let rows = match picker_row {
-            SessionPickerRow::Group { .. } => 1,
-            SessionPickerRow::Session(index) => {
-                let session = &state.session_picker_sessions[index];
-                1 + u16::from(session_permission_metadata_label(session).is_some())
-            }
-        };
-        if row >= current && row < current + rows {
-            return match picker_row {
-                SessionPickerRow::Group { .. } => None,
-                SessionPickerRow::Session(index) => Some(index),
-            };
-        }
-        current = current.saturating_add(rows);
-        if current >= inner_bottom {
-            break;
-        }
-    }
-    None
 }
 
 /// Map a click inside the composer to a `(row, col)` cursor position in the
@@ -7731,17 +6736,13 @@ mod tests {
     use super::*;
     use crate::protocol::{TuiEvent, TuiInteractionKey, TuiInteractionKind};
     use crate::surface_projection::SurfaceProjectionState;
-    use crate::test_support::frame_string;
-    use crate::types::{
-        ApprovalDialog, PlanApprovalDialog, RewindPhase, RewindState, SlashMenu, SlashMenuItem,
-    };
-    use chrono::Utc;
+    use crate::test_support::{assert_golden, frame_string, golden_state, test_state};
+    use crate::types::{ApprovalDialog, PlanApprovalDialog, RewindState, SlashMenu, SlashMenuItem};
     use crossbeam_channel as mpsc;
-    use orca_core::config::{AdditionalWorkingDirectory, ThemeName};
+    use orca_core::config::ThemeName;
     use orca_core::goal_types::{ThreadGoal, ThreadGoalStatus};
     use orca_core::plan_types::{PlanItem, PlanStatus};
     use orca_core::task_types::TaskLifetime;
-    use orca_runtime::history::SessionSummary;
     use ratatui::backend::Backend;
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
@@ -8231,7 +7232,6 @@ mod tests {
             (AppStatus::WaitingUserInput, PanelMode::Conversation, false),
             (AppStatus::WaitingApproval, PanelMode::Conversation, false),
             (AppStatus::Compacting, PanelMode::Conversation, false),
-            (AppStatus::Idle, PanelMode::Workflows, false),
             (AppStatus::Idle, PanelMode::Agents, false),
         ] {
             state.status = status;
@@ -8563,73 +7563,24 @@ mod tests {
     }
 
     #[test]
-    fn config_dialog_renders_runtime_settings_and_hides_composer_cursor() {
+    fn help_in_a_short_window_keeps_its_search_and_navigation_hint() {
         let mut state = test_state();
-        state.config_dialog = Some(ConfigDialog {
-            selected: 1,
-            model: "deepseek-v4-pro".to_string(),
-            reasoning_effort: orca_core::config::ReasoningEffort::High,
-            approval_mode: ApprovalMode::AutoEdit,
-        });
-        let theme = Theme::named(ThemeName::Dark);
-        let textarea = TextArea::from(["/config"]);
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20))
-            .expect("test backend");
-
-        terminal
-            .draw(|frame| render(frame, &mut state, &textarea, &theme))
-            .expect("draw");
-
-        let rendered = format!("{:?}", terminal.backend().buffer());
-        assert!(rendered.contains("Runtime settings"));
-        assert!(rendered.contains("deepseek-v4-pro"));
-        assert!(rendered.contains("Reasoning effort"));
-        assert!(rendered.contains("auto-edit"));
-        assert!(
-            !terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .any(|cell| { cell.modifier.contains(Modifier::REVERSED) && cell.symbol() == " " })
+        crate::surfaces::help::open(&mut state);
+        let top = frame_string(&mut state, 90, 20);
+        assert!(top.contains("Search shortcuts"), "{top}");
+        assert!(top.contains("Esc to close"), "{top}");
+        let tx = state.event_tx.clone();
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::End,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &tx,
         );
-    }
-
-    fn help_screen(state: &mut AppState, width: u16, height: u16) -> String {
-        let theme = Theme::named(ThemeName::Dark);
-        let textarea = TextArea::from([""]);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-                .expect("test backend");
-        terminal
-            .draw(|frame| render(frame, state, &textarea, &theme))
-            .expect("draw");
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .chunks(usize::from(width))
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn help_in_a_short_window_scrolls_and_keeps_its_close_hint() {
-        // Under ~36 rows the panel was clipped: the last shortcuts and the
-        // way to close it were off screen, with no way to scroll.
-        let mut state = test_state();
-        state.show_shortcuts = true;
-
-        let top = help_screen(&mut state, 90, 20);
-        assert!(top.contains("Esc close"), "{top}");
-        assert!(top.contains("scroll"), "{top}");
-        assert!(!top.contains("ctrl+shift+o"), "{top}");
-
-        state.shortcuts_scroll = usize::MAX;
-        let bottom = help_screen(&mut state, 90, 20);
+        let bottom = frame_string(&mut state, 90, 20);
         assert!(bottom.contains("ctrl+shift+o"), "{bottom}");
-        assert!(bottom.contains("Esc close"), "{bottom}");
+        assert!(bottom.contains("Esc to close"), "{bottom}");
     }
 
     #[test]
@@ -8638,6 +7589,7 @@ mod tests {
         // its keys, leaving "Continue with Full Access" alone on screen.
         let mut state = test_state();
         state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
             selected: 1,
             model: None,
             reasoning_effort: None,
@@ -8659,6 +7611,7 @@ mod tests {
     fn full_access_confirmation_renders_risk_and_defaults_to_cancel() {
         let mut state = test_state();
         state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
             selected: 1,
             model: None,
             reasoning_effort: None,
@@ -9075,19 +8028,9 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_and_approval_hide_search_hardware_cursor() {
+    fn approval_hides_search_hardware_cursor() {
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let textarea = TextArea::default();
-        let mut shortcuts = test_state();
-        shortcuts.open_transcript_search();
-        shortcuts.show_shortcuts = true;
-        let (backend, events) = RecordingBackend::new(50, 12);
-        let mut terminal = ratatui::Terminal::new(backend).expect("test backend");
-        terminal
-            .draw(|frame| render(frame, &mut shortcuts, &textarea, &theme))
-            .expect("shortcuts draw");
-        assert_eq!(take_cursor_events(&events), [CursorEvent::Hide]);
-
         let mut approval = test_state();
         approval.open_transcript_search();
         approval.set_status(AppStatus::WaitingApproval);
@@ -9638,7 +8581,6 @@ mod tests {
                 description: "Configure".to_string(),
             }],
             selected: 0,
-            sub_menu: None,
         });
         state.update(TuiEvent::ApprovalNeeded {
             key: interaction_key(TuiInteractionKind::Approval, "approval-1"),
@@ -9696,7 +8638,6 @@ mod tests {
                 description: "Configure".to_string(),
             }],
             selected: 0,
-            sub_menu: None,
         });
         let frame = frame_string(&mut state, 100, 30);
         assert!(frame.contains("Approve · bash"), "{frame}");
@@ -9723,25 +8664,6 @@ mod tests {
         let frame = frame_string(&mut state, 100, 30);
         assert!(frame.contains("Approve · bash"), "{frame}");
         assert!(!frame.contains("mention-target.rs"), "{frame}");
-    }
-
-    #[test]
-    fn config_dialog_height_fits_its_rows() {
-        let mut state = test_state();
-        state.config_dialog = Some(ConfigDialog {
-            selected: 0,
-            model: "deepseek-flash".into(),
-            reasoning_effort: orca_core::config::ReasoningEffort::Max,
-            approval_mode: ApprovalMode::AutoEdit,
-        });
-        let frame = frame_string(&mut state, 100, 30);
-        let box_rows = frame.lines().filter(|line| line.contains('│')).count();
-        assert_eq!(box_rows, 7, "{frame}");
-        assert!(frame.contains("› Model"), "{frame}");
-        assert!(
-            frame.contains("↑↓ move · ←→ change · Enter apply · Esc cancel"),
-            "{frame}"
-        );
     }
 
     #[test]
@@ -11287,16 +10209,6 @@ mod tests {
         assert!(!rendered.contains("(completed)"));
     }
 
-    fn test_state() -> AppState {
-        let (tx, _rx) = mpsc::unbounded();
-        AppState::new(
-            tx,
-            "0.0.0".to_string(),
-            "deepseek".to_string(),
-            "/tmp".to_string(),
-        )
-    }
-
     #[test]
     fn main_behind_child_line_says_main_runs_without_offering_to_send() {
         let theme = Theme::named(ThemeName::Dark);
@@ -11395,6 +10307,56 @@ mod tests {
     }
 
     #[test]
+    fn surface_layout_keeps_goal_queue_status_and_a_transcript_row_at_eighty_by_twelve() {
+        let mut state = test_state();
+        state.replace_current_goal_for_test(Some(goal_with_elapsed(ThreadGoalStatus::Active, 1)));
+        state
+            .enqueue_user_message(
+                crate::queued_input::QueuedUserMessage::from_composer(
+                    "queued preview".into(),
+                    Vec::new(),
+                    orca_runtime::mentions::MentionBindings::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.push_message(ChatMessage::System {
+            text: "Transcript remains visible".into(),
+            expanded: false,
+        });
+        crate::command_surface::open_surface(
+            &mut state,
+            crate::command_surface::SurfaceKind::Sessions,
+            0,
+            "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
+        );
+        state.command_surface.as_mut().unwrap().data =
+            crate::command_surface::SurfaceData::Fixture(vec![
+                crate::command_surface::SurfaceItem {
+                    id: "one".into(),
+                    title: "First thread".into(),
+                    meta: Vec::new(),
+                    marker: None,
+                    group: None,
+                },
+            ]);
+
+        let frame = frame_string(&mut state, 80, 12);
+
+        assert!(frame.contains("finish the migration"), "{frame}");
+        assert!(frame.contains("queued preview"), "{frame}");
+        assert!(frame.contains("First thread"), "{frame}");
+        assert!(frame.contains("Transcript remains visible"), "{frame}");
+        assert!(
+            frame
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains("auto-edit"))
+        );
+    }
+
+    #[test]
     fn long_goal_objective_keeps_status_visible_on_one_line() {
         let mut state = test_state();
         let mut goal = goal_with_elapsed(ThreadGoalStatus::Active, 13 * 60);
@@ -11420,502 +10382,6 @@ mod tests {
         assert!(content_row.contains("● active"));
         assert!(content_row.contains("auto-continue"));
         assert!(!content_row.contains("monorepomonorepo"));
-    }
-
-    fn session_summary(id: &str, title: &str) -> SessionSummary {
-        SessionSummary {
-            session_id: id.to_string(),
-            title: title.to_string(),
-            cwd: "/workspace/project".to_string(),
-            provider: "deepseek".to_string(),
-            model: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            path: "/tmp/session.jsonl".into(),
-            archived: false,
-            parent_id: None,
-            forked: false,
-            approval_mode: None,
-            active_permission_profile: None,
-            runtime_workspace_roots: Vec::new(),
-            permission_rule_count: 0,
-            additional_working_directories: Vec::new(),
-            network_domain_permissions: Default::default(),
-            health: orca_runtime::history::StoredSessionHealth::Healthy,
-            health_issue: None,
-            source_fingerprint: None,
-            storage_identity: id.to_string(),
-        }
-    }
-
-    #[test]
-    fn relative_time_buckets_elapsed_seconds_into_human_labels() {
-        let now = Utc::now();
-        assert_eq!(relative_time(now, now), "just now");
-        assert_eq!(
-            relative_time(now - chrono::Duration::seconds(59), now),
-            "just now"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::minutes(1), now),
-            "1 min ago"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::minutes(59), now),
-            "59 min ago"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::hours(1), now),
-            "1 h ago"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::hours(23), now),
-            "23 h ago"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::hours(24), now),
-            "yesterday"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::hours(47), now),
-            "yesterday"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::hours(48), now),
-            "2 d ago"
-        );
-        assert_eq!(
-            relative_time(now - chrono::Duration::days(5), now),
-            "5 d ago"
-        );
-    }
-
-    #[test]
-    fn session_picker_renders_project_groups_and_hidden_test_count() {
-        let mut state = test_state();
-        let mut current_project_session = session_summary("session-1", "Current project session");
-        current_project_session.cwd = "/tmp".to_string();
-        let mut other_project_session = session_summary("session-2", "Other project session");
-        other_project_session.cwd = "/workspace/other".to_string();
-        let mut hidden_session = session_summary("session-3", "Hidden test session");
-        hidden_session.cwd = "/tmp".to_string();
-        hidden_session.provider = "mock".to_string();
-        state.status = AppStatus::SessionPicker;
-        state.session_picker_sessions = vec![
-            current_project_session,
-            other_project_session,
-            hidden_session,
-        ];
-
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 16))
-            .expect("test backend");
-
-        terminal
-            .draw(|frame| render(frame, &mut state, &textarea, &theme))
-            .expect("draw");
-        let rendered = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-
-        assert!(rendered.contains("2 sessions · 1 test session hidden"));
-        assert!(rendered.contains("Ctrl+T"));
-        // The current project ("tmp", from cwd "/tmp") groups first and is
-        // labeled, ahead of the other project's group.
-        let current_group_pos = rendered.find("tmp").expect("current project group label");
-        let other_group_pos = rendered.find("other").expect("other project group label");
-        assert!(current_group_pos < other_group_pos);
-        assert!(rendered.contains("current project"));
-    }
-
-    #[test]
-    fn session_picker_selects_the_first_visible_row_when_session_zero_is_a_hidden_mock() {
-        let mut state = test_state();
-        state.status = AppStatus::SessionPicker;
-        let mut mock_first = session_summary("mock-id", "Hidden fixture");
-        mock_first.provider = "mock".to_string();
-        state.session_picker_sessions =
-            vec![mock_first, session_summary("real-id", "Deploy pipeline")];
-        // Mirrors what open_session_picker / reload_session_picker / Ctrl+T
-        // all do after the session list or the test-session filter changes.
-        state.reset_session_selection_to_first_match();
-        assert_eq!(state.session_picker_selected, 1);
-
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-            .expect("test backend");
-        terminal
-            .draw(|frame| render(frame, &mut state, &textarea, &theme))
-            .expect("draw");
-        let buffer = terminal.backend().buffer();
-        let rendered: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-        assert!(
-            !rendered.contains("Hidden fixture"),
-            "the hidden mock session must never render"
-        );
-
-        // Rows: border(0), query(1), hints(2), blank(3), group header(4),
-        // the one visible session (5).
-        let row: String = (0..buffer.area.width)
-            .map(|x| buffer[(x, 5)].symbol())
-            .collect();
-        let marker_pos = row
-            .find('›')
-            .expect("selection marker present on the visible row");
-        let title_pos = row
-            .find("Deploy pipeline")
-            .expect("visible session's title present");
-        assert!(
-            marker_pos < title_pos,
-            "marker must precede the visible title: {row:?}"
-        );
-    }
-
-    #[test]
-    fn session_picker_header_reports_indexing_until_backfill_completes() {
-        let mut state = test_state();
-        state.status = AppStatus::SessionPicker;
-        state.session_picker_sessions = vec![session_summary("session-1", "One")];
-        state.session_picker_backfill_complete = false;
-
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-        let render_header = |state: &mut AppState| -> String {
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-                .expect("test backend");
-            terminal
-                .draw(|frame| render(frame, state, &textarea, &theme))
-                .expect("draw");
-            terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>()
-        };
-
-        let indexing = render_header(&mut state);
-        assert!(indexing.contains("1 of 1 · indexing history…"));
-
-        state.session_picker_backfill_complete = true;
-        let complete = render_header(&mut state);
-        assert!(!complete.contains("indexing history…"));
-        assert!(complete.contains("1 session"));
-        assert!(!complete.contains("1 sessions"));
-    }
-
-    /// Cells for one row of a rendered session-picker frame, used to compare
-    /// column geometry and per-cell style without depending on byte offsets
-    /// (several glyphs the picker uses, e.g. `›` and `·`, are multi-byte).
-    fn session_picker_row_cells(
-        state: &mut AppState,
-        theme: &Theme,
-        textarea: &TextArea,
-        row: u16,
-    ) -> Vec<ratatui::buffer::Cell> {
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-            .expect("test backend");
-        terminal
-            .draw(|frame| render(frame, state, textarea, theme))
-            .expect("draw");
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.width)
-            .map(|x| buffer[(x, row)].clone())
-            .collect()
-    }
-
-    fn find_cell_column(cells: &[ratatui::buffer::Cell], needle: &str) -> usize {
-        let needle_symbols: Vec<String> = needle.chars().map(|ch| ch.to_string()).collect();
-        cells
-            .windows(needle_symbols.len())
-            .position(|window| {
-                window
-                    .iter()
-                    .zip(needle_symbols.iter())
-                    .all(|(cell, symbol)| cell.symbol() == symbol)
-            })
-            .unwrap_or_else(|| panic!("{needle:?} not found in row"))
-    }
-
-    #[test]
-    fn session_picker_query_highlight_keeps_the_same_column_geometry_as_plain_rows() {
-        let mut state = test_state();
-        state.status = AppStatus::SessionPicker;
-        state.session_picker_sessions = vec![session_summary("session-1", "Deploy pipeline fix")];
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-
-        // Rows: border(0), query(1), hints(2), blank(3), group header(4),
-        // the one session (5).
-        let plain_cells = session_picker_row_cells(&mut state, &theme, &textarea, 5);
-        state.session_picker_query = "pipeline".to_string();
-        let highlighted_cells = session_picker_row_cells(&mut state, &theme, &textarea, 5);
-
-        let plain_col = find_cell_column(&plain_cells, "deepseek");
-        let highlighted_col = find_cell_column(&highlighted_cells, "deepseek");
-        assert_eq!(
-            plain_col, highlighted_col,
-            "the provider/time column must start at the same place whether or not a query is active"
-        );
-    }
-
-    #[test]
-    fn a_title_whose_lowercase_changes_length_highlights_without_panicking() {
-        let theme = Theme::named(ThemeName::Dark);
-        let base = Style::default();
-        let highlighted = |title: &str, needle: &str| {
-            let spans = highlight_match(title, needle, base, &theme);
-            let whole: String = spans.iter().map(|span| span.content.as_ref()).collect();
-            assert_eq!(whole, title, "the title is drawn whole");
-            spans
-                .iter()
-                .find(|span| span.style != base)
-                .map(|span| span.content.to_string())
-        };
-        // "İ" lowercases to two characters, "ẞ" and the Kelvin sign to
-        // shorter ones: each shifts the byte offsets of what follows.
-        assert_eq!(
-            highlighted("İİİ plan the trip", "trip").as_deref(),
-            Some("trip")
-        );
-        assert_eq!(
-            highlighted("ẞtraße notes", "notes").as_deref(),
-            Some("notes")
-        );
-        assert_eq!(
-            highlighted("100 \u{212a} run", "k run").as_deref(),
-            Some("\u{212a} run")
-        );
-        assert_eq!(
-            highlighted("İstanbul trip", "i̇stanbul").as_deref(),
-            Some("İstanbul")
-        );
-    }
-
-    #[test]
-    fn session_picker_query_match_is_highlighted_in_the_warning_style() {
-        let mut state = test_state();
-        state.status = AppStatus::SessionPicker;
-        state.session_picker_sessions = vec![session_summary("session-1", "Deploy pipeline fix")];
-        state.session_picker_query = "pipeline".to_string();
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-
-        let cells = session_picker_row_cells(&mut state, &theme, &textarea, 5);
-        let match_col = find_cell_column(&cells, "pipeline");
-        for offset in 0.."pipeline".len() {
-            assert_eq!(
-                cells[match_col + offset].fg,
-                theme.warning,
-                "column {} (inside the match) should carry the highlight color",
-                match_col + offset
-            );
-        }
-        // The title text right before the match keeps the plain title style.
-        assert_ne!(cells[match_col - 1].fg, theme.warning);
-    }
-
-    #[test]
-    fn session_picker_labels_additional_directories_under_runtime_workspace_roots() {
-        let mut state = test_state();
-        state.status = AppStatus::SessionPicker;
-        let mut session = session_summary("session-1", "workspace permissions");
-        session.runtime_workspace_roots = vec!["/workspace/project".into()];
-        session.additional_working_directories = vec![AdditionalWorkingDirectory::new(
-            "/workspace/project/docs",
-            "session",
-        )];
-        state.session_picker_sessions = vec![session];
-
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12))
-            .expect("test backend");
-
-        terminal
-            .draw(|frame| render(frame, &mut state, &textarea, &theme))
-            .expect("draw");
-        let rendered = format!("{:?}", terminal.backend().buffer());
-
-        assert!(rendered.contains(":workspace_roots/docs"));
-        assert!(rendered.contains("session"));
-    }
-
-    #[test]
-    fn current_session_picker_actions_hide_destructive_commands() {
-        let mut state = test_state();
-        state.status = AppStatus::SessionPicker;
-        state.replace_session_identity_for_test(
-            Some("session-1".to_string()),
-            Some("Current session".to_string()),
-        );
-        state.session_picker_sessions = vec![session_summary("session-1", "Current session")];
-        state.session_picker_phase = SessionPickerPhase::Actions {
-            session_id: "session-1".to_string(),
-            selected: 0,
-        };
-
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 16))
-            .expect("test backend");
-
-        terminal
-            .draw(|frame| render(frame, &mut state, &textarea, &theme))
-            .expect("draw");
-        let rendered = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-
-        assert!(rendered.contains("Resume"));
-        assert!(rendered.contains("Copy session ID"));
-        assert!(!rendered.contains("Archive"));
-        assert!(!rendered.contains("Delete"));
-    }
-
-    #[test]
-    fn session_picker_phases_and_terminal_statuses_render_in_bounded_frames() {
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
-        let textarea = TextArea::default();
-        let phases = [
-            (SessionPickerPhase::Browsing, "Current session"),
-            (
-                SessionPickerPhase::Actions {
-                    session_id: "session-1".to_string(),
-                    selected: 0,
-                },
-                "Session actions",
-            ),
-            (
-                SessionPickerPhase::Renaming {
-                    session_id: "session-1".to_string(),
-                    value: "new title".to_string(),
-                },
-                "New title:",
-            ),
-            (
-                SessionPickerPhase::ConfirmArchive {
-                    session_id: "session-1".to_string(),
-                    title: "Current session".to_string(),
-                    selected: 0,
-                },
-                "Archive \"Current session\"?",
-            ),
-            (
-                SessionPickerPhase::ConfirmDelete {
-                    session_id: "session-1".to_string(),
-                    title: "Current session".to_string(),
-                    selected: 0,
-                },
-                // Shorter than the full sentence on purpose: at the 40-wide
-                // frame below, the confirmation line's real width (36, after
-                // the panel's border and padding) is one cell narrower than
-                // the full phrase, so `Paragraph`'s word-wrap legitimately
-                // (and correctly) breaks it across two rows. The raw
-                // cell-concatenated `rendered` string below has no row
-                // separators, so a phrase spanning a wrap point wouldn't be
-                // found as one substring even though it's fully visible on
-                // screen; a substring guaranteed to land on the first row
-                // still confirms this phase renders.
-                "Permanently delete",
-            ),
-        ];
-
-        for (width, height) in [(80, 24), (40, 12)] {
-            for (phase, expected) in &phases {
-                let mut state = test_state();
-                state.status = AppStatus::SessionPicker;
-                state.session_picker_sessions =
-                    vec![session_summary("session-1", "Current session")];
-                state.session_picker_phase = phase.clone();
-                let mut terminal =
-                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-                        .expect("test backend");
-
-                terminal
-                    .draw(|frame| render(frame, &mut state, &textarea, &theme))
-                    .expect("draw picker phase");
-                let rendered = terminal
-                    .backend()
-                    .buffer()
-                    .content()
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect::<String>();
-                assert!(
-                    rendered.contains(expected),
-                    "missing {expected:?} for {phase:?} at {width}x{height}"
-                );
-                assert_eq!(
-                    terminal.backend().buffer().content().len(),
-                    usize::from(width) * usize::from(height)
-                );
-            }
-
-            for (status, expected) in [
-                ("completed", "✓ deploy"),
-                ("indeterminate", "· state unknown"),
-            ] {
-                let mut state = test_state();
-                state.transcript.messages.push(ChatMessage::ToolCall {
-                    id: status.to_string(),
-                    name: "deploy".to_string(),
-                    target: None,
-                    status: status.to_string(),
-                    output: Some("terminal result".to_string()),
-                    diff: None,
-                    kind: Some("result".to_string()),
-                    expanded: false,
-                });
-                let mut terminal =
-                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-                        .expect("test backend");
-
-                terminal
-                    .draw(|frame| render(frame, &mut state, &textarea, &theme))
-                    .expect("draw terminal status");
-                let rendered = terminal
-                    .backend()
-                    .buffer()
-                    .content()
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect::<String>();
-                assert!(
-                    rendered.contains(expected),
-                    "missing {expected:?} at {width}x{height}: {rendered}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn workspace_relative_path_label_prefers_longest_matching_runtime_root() {
-        let roots = vec!["/workspace".into(), "/workspace/project".into()];
-
-        assert_eq!(
-            workspace_relative_path_label(Path::new("/workspace/project"), &roots),
-            ":workspace_roots"
-        );
-        assert_eq!(
-            workspace_relative_path_label(Path::new("/workspace/project/docs"), &roots),
-            ":workspace_roots/docs"
-        );
-        assert_eq!(
-            workspace_relative_path_label(Path::new("/var/tmp/cache"), &roots),
-            "/var/tmp/cache"
-        );
     }
 
     #[test]
@@ -12186,7 +10652,6 @@ mod tests {
                 })
                 .collect(),
             selected: 19,
-            sub_menu: None,
         });
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20))
             .expect("test backend");
@@ -12196,7 +10661,7 @@ mod tests {
             })
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
-        assert!(rendered.contains("/command-08"));
+        assert!(rendered.contains("/command-15"));
         assert!(rendered.contains("› /command-19"));
         assert!(!rendered.contains("/command-00"));
 
@@ -12222,29 +10687,13 @@ mod tests {
             })
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
-        assert!(rendered.contains("file-08.rs"));
-        assert!(rendered.contains("› file    file-19.rs"));
+        assert!(rendered.contains("file-15.rs"));
+        assert!(rendered.contains("› file-19.rs"));
         assert!(!rendered.contains("file-00.rs"));
     }
 
     #[test]
-    fn help_panel_is_wide_enough_for_its_longest_key_and_hints_the_alias() {
-        let mut state = test_state();
-        state.show_shortcuts = true;
-        // Tall enough that the panel's own height ceiling (`render_shortcuts`
-        // caps at `area.height - 4`) isn't what clips the footer — this test
-        // is about the *width* budget, matching `golden_help_panel`'s frame.
-        let frame = frame_string(&mut state, 110, 40);
-        assert!(frame.contains("╭ Help"), "{frame}");
-        assert!(
-            !frame.contains("alt+b/fmove"),
-            "key column must not run into the action: {frame}"
-        );
-        assert!(frame.contains("? or Esc close"), "{frame}");
-    }
-
-    #[test]
-    fn slash_menu_aligns_descriptions_in_a_column() {
+    fn slash_menu_aligns_descriptions_under_the_titles() {
         let mut state = test_state();
         state.slash_menu = Some(SlashMenu {
             items: vec![
@@ -12258,24 +10707,18 @@ mod tests {
                 },
             ],
             selected: 0,
-            sub_menu: None,
         });
         let frame = frame_string(&mut state, 100, 30);
-        let new_row = frame.lines().find(|l| l.contains("/new")).unwrap();
-        let compact_row = frame.lines().find(|l| l.contains("/compact")).unwrap();
-        // Compare display columns, not byte offsets: the selected row's `›`
-        // marker is a 3-byte UTF-8 char while the idle rows' space is 1 byte,
-        // so `str::find` alone would report misaligned columns for a layout
-        // that is visually aligned.
-        let new_col = UnicodeWidthStr::width(&new_row[..new_row.find("Start").unwrap()]);
-        let compact_col =
-            UnicodeWidthStr::width(&compact_row[..compact_row.find("Compress").unwrap()]);
-        assert_eq!(new_col, compact_col, "{frame}");
+        let rows: Vec<_> = frame.lines().collect();
+        for (command, desc) in [("/new", "Start"), ("/compact", "Compress")] {
+            let index = rows.iter().position(|row| row.contains(command)).unwrap();
+            assert!(rows[index + 1].starts_with(&format!("  {desc}")), "{frame}");
+        }
         assert!(frame.contains("› /new"), "{frame}");
     }
 
     #[test]
-    fn mention_popup_shows_kind_column_and_truncates_with_an_ellipsis() {
+    fn mention_popup_shows_kind_in_metadata_and_truncates_with_an_ellipsis() {
         let mut state = test_state();
         state.mention.phase = Some(SearchPhase::Complete);
         state.mention.sigil = Some(orca_runtime::mentions::MentionSigil::At);
@@ -12294,10 +10737,17 @@ mod tests {
             },
         }];
         let frame = frame_string(&mut state, 80, 20);
-        let row = frame.lines().find(|l| l.contains("brainstorming")).unwrap();
-        assert!(row.contains("skill   brainstorming"), "{row}");
-        // One cell of padding sits inside the right border (I2).
-        assert!(row.trim_end().ends_with("… │"), "{row}");
+        let rows: Vec<_> = frame.lines().collect();
+        let index = rows
+            .iter()
+            .position(|row| row.contains("brainstorming"))
+            .unwrap();
+        let metadata = rows[index + 1];
+        assert!(
+            metadata.trim_start().starts_with("skill · You MUST"),
+            "{frame}"
+        );
+        assert!(metadata.ends_with('…'), "{frame}");
     }
 
     #[test]
@@ -12338,10 +10788,10 @@ mod tests {
             .collect::<String>();
 
         assert!(rendered.contains("Skills"));
-        assert!(rendered.contains("› skill   skill-12"));
+        assert!(rendered.contains("› skill-12"));
         assert!(rendered.contains("Skill description 12"));
         assert!(rendered.contains("13/25"));
-        assert!(rendered.contains("PgUp/PgDn page"));
+        assert!(rendered.contains("PgUp/PgDn to page"));
         assert!(!rendered.contains("skill-00"));
         assert!(!rendered.contains("[skill]"));
     }
@@ -12368,14 +10818,11 @@ mod tests {
         state.slash_menu = Some(SlashMenu {
             items: items.clone(),
             selected: 11,
-            sub_menu: None,
         });
         let frame = frame_string(&mut state, 40, 16);
         let rows: Vec<&str> = frame.lines().collect();
-        // `selected: 11` scrolls the window (see `popup_window`), so the
-        // popup shows items 3..12; check the first, a middle, and the last
-        // visible command all resolve from the row they actually render on.
-        for &index in &[3usize, 7, 11] {
+        // Check every visible command on both its title and description rows.
+        for index in [10usize, 11] {
             let command = items[index].command.as_str();
             let row = rows
                 .iter()
@@ -12391,7 +10838,7 @@ mod tests {
         // (this is exactly the click that used to run the wrong command).
         let hint_row = rows
             .iter()
-            .position(|line| line.contains("Enter run"))
+            .position(|line| line.contains("Enter to run"))
             .unwrap_or_else(|| panic!("hint row not rendered:\n{frame}"));
         assert_eq!(slash_menu_hit_index(&state, 5, hint_row as u16), None);
 
@@ -12413,7 +10860,7 @@ mod tests {
         state.mention.phase = Some(SearchPhase::Scanning);
         let frame = frame_string(&mut state, 40, 16);
         let rows: Vec<&str> = frame.lines().collect();
-        for &index in &[3usize, 7, 11] {
+        for index in [10usize, 11] {
             let target = format!("file-{index:02}.rs");
             let row = rows
                 .iter()
@@ -12424,6 +10871,11 @@ mod tests {
                 Some(index),
                 "clicking the row showing {target} must select item {index}\n{frame}"
             );
+            assert_eq!(
+                mention_menu_hit_index(&state, 5, row as u16 + 1),
+                Some(index),
+                "clicking its metadata row must select item {index}\n{frame}"
+            );
         }
     }
 
@@ -12432,15 +10884,18 @@ mod tests {
         let frame = Rect::new(5, 7, 10, 2);
         let input = Rect::new(0, 9, 40, 3);
 
-        let geometry = popup_geometry(frame, input, 0, 0, true).expect("border-only popup");
-
+        let popup = ComposerPopup {
+            title: "Commands".into(),
+            items: Vec::new(),
+            selected: 0,
+            status: Some("Searching…".into()),
+            hints: &[],
+        };
+        let geometry = popup_geometry(frame, input, &popup).expect("header-only popup");
         assert_eq!(geometry.area, frame);
         assert!(!geometry.show_status);
-        assert_eq!(geometry.start, geometry.end);
-        assert_eq!(
-            popup_geometry(frame, Rect::new(0, 7, 40, 3), 12, 11, false),
-            None
-        );
+        assert!(geometry.rows.is_empty());
+        assert!(popup_geometry(frame, Rect::new(0, 7, 40, 3), &popup).is_none());
     }
 
     #[test]
@@ -12982,6 +11437,35 @@ mod tests {
             line.spans[1].style.fg,
             Some(Theme::named(ThemeName::Dark).approval)
         );
+    }
+
+    #[test]
+    fn status_line_keeps_values_without_shortcut_labels_for_surface_layers() {
+        let mut state = test_state();
+        state.approval_mode = ApprovalMode::AutoEdit;
+        crate::command_surface::open_surface(
+            &mut state,
+            crate::command_surface::SurfaceKind::Sessions,
+            0,
+            "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
+        );
+        let surface = status_text(&state, 120);
+        assert!(surface.contains("auto-edit"), "{surface}");
+        assert!(!surface.contains("⇧Tab"), "{surface}");
+        assert!(!surface.contains("? help"), "{surface}");
+
+        state.command_surface = None;
+        state.confirm = Some(crate::command_surface::ConfirmRequest {
+            title: "Confirm".into(),
+            body: vec![],
+            confirm_label: "Continue".into(),
+            action: crate::protocol::UserAction::GoalShow.into(),
+        });
+        let confirmation = status_text(&state, 120);
+        assert!(confirmation.contains("auto-edit"), "{confirmation}");
+        assert!(!confirmation.contains("⇧Tab"), "{confirmation}");
+        assert!(!confirmation.contains("? help"), "{confirmation}");
     }
 
     #[test]
@@ -14289,18 +12773,18 @@ mod tests {
         let failed = kept(TaskStatus::Failed);
         let cancelled = kept(TaskStatus::Cancelled);
         assert!(
-            workflow_metadata_rows(&failed, &theme)
+            workflow_surface_detail(&failed)
                 .iter()
                 .any(|row| row.to_string().contains("error agent cancelled"))
         );
         assert!(
-            !workflow_metadata_rows(&cancelled, &theme)
+            !workflow_surface_detail(&cancelled)
                 .iter()
                 .any(|row| row.to_string().contains("agent cancelled"))
         );
         assert_eq!(
-            workflow_metadata_row_count(&failed),
-            workflow_metadata_row_count(&cancelled) + 1
+            workflow_surface_detail(&failed).len(),
+            workflow_surface_detail(&cancelled).len() + 1
         );
         assert!(ended_panel.contains("1 task · 0 active"));
         assert!(ended_panel.contains("kept agent · cancelled"));
@@ -14546,7 +13030,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_async_subagent_tasks() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-subagent".to_string(),
             parent_task_id: None,
@@ -14629,7 +13113,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_selected_workflow_agent_rows() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-workflow".to_string(),
             parent_task_id: None,
@@ -15260,7 +13744,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_selected_task_error_detail() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -15320,7 +13804,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_selected_task_multiline_error_detail() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -15381,7 +13865,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_metadata_row_count_counts_bounded_task_detail_rows() {
+    fn workflow_metadata_bounds_task_detail_rows() {
         let task = BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -15425,13 +13909,16 @@ mod tests {
             publication_revision: None,
         };
 
-        assert_eq!(workflow_metadata_row_count(&task), 3);
+        assert_eq!(
+            task_detail_text_rows("result", task.result.as_deref().unwrap()).len(),
+            3
+        );
     }
 
     #[test]
     fn workflows_panel_renders_selected_task_result_detail() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -15491,7 +13978,7 @@ mod tests {
     #[test]
     fn workflows_panel_renders_expanded_child_tasks_with_tree_indentation() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         let mut parent = workflow_task_for_agent_dashboard(
             "parent",
             "parent-agent",
@@ -15512,7 +13999,7 @@ mod tests {
 
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let textarea = TextArea::default();
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 14))
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
             .expect("test backend");
 
         terminal
@@ -15520,24 +14007,35 @@ mod tests {
             .expect("draw collapsed tree");
         let collapsed = format!("{:?}", terminal.backend().buffer());
         assert!(collapsed.contains("Parent task"));
-        assert!(!collapsed.contains("Child task"));
+        let view = crate::surfaces::view(&state, state.command_surface.as_ref().unwrap(), 120);
+        assert!(
+            !view
+                .items
+                .iter()
+                .any(|item| item.title.contains("Child task"))
+        );
 
-        assert!(matches!(
-            state.handle_workflow_tree_key(crossterm::event::KeyCode::Right),
-            crate::workflow_panel::TaskTreeKeyResult::Handled
-        ));
+        let tx = state.event_tx.clone();
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::CONTROL,
+            ),
+            &tx,
+        );
         terminal
             .draw(|frame| render(frame, &mut state, &textarea, &theme))
             .expect("draw expanded tree");
         let expanded = format!("{:?}", terminal.backend().buffer());
-        assert!(expanded.contains("v Parent task"));
-        assert!(expanded.contains("  Child task"));
+        assert!(expanded.contains("▾ Parent task"));
+        assert!(expanded.contains("Child task"));
     }
 
     #[test]
     fn workflows_panel_renders_contextual_action_hints_for_selected_task() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -15590,9 +14088,9 @@ mod tests {
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("↑↓ select"));
-        assert!(rendered.contains("s stop"));
-        assert!(rendered.contains("Esc close"));
+        assert!(rendered.contains("Tab to switch tabs"));
+        assert!(rendered.contains("Ctrl+S to stop the run"));
+        assert!(rendered.contains("Esc to close"));
 
         let mut completed_task = state.workflow_tasks()[0].clone();
         completed_task.status = TaskStatus::Completed;
@@ -15602,39 +14100,32 @@ mod tests {
             .expect("draw terminal task");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("↑↓ select"));
-        assert!(!rendered.contains("s stop"));
-        assert!(rendered.contains("Esc close"));
+        assert!(rendered.contains("Tab to switch tabs"));
+        assert!(!rendered.contains("Ctrl+S to stop the run"));
+        assert!(rendered.contains("Esc to close"));
     }
 
     #[test]
-    fn workflows_panel_shows_transcript_hint_only_for_a_revisioned_child() {
-        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+    fn workflows_surface_shows_transcript_hint_only_for_a_revisioned_child() {
+        let mut state = test_state();
         let mut child = workflow_task_for_agent_dashboard(
             "child",
             "child-agent",
             orca_core::workflow_types::WorkflowAgentStatus::Running,
         );
         child.task_type = TaskType::Subagent;
-
-        assert!(
-            !workflow_panel_action_hint(Some(&child), &theme)
-                .to_string()
-                .contains("Enter transcript")
-        );
-
+        state.replace_workflow_tasks_for_test(vec![child.clone()]);
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        assert!(!frame_string(&mut state, 120, 34).contains("Ctrl+R to read the transcript"));
         child.publication_revision = Some(7);
-        assert!(
-            workflow_panel_action_hint(Some(&child), &theme)
-                .to_string()
-                .contains("Enter transcript")
-        );
+        state.replace_workflow_tasks_for_test(vec![child]);
+        assert!(frame_string(&mut state, 120, 34).contains("Ctrl+R to read the transcript"));
     }
 
     #[test]
     fn workflows_panel_renders_foreground_action_hint_for_backgrounded_main_session() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-main".to_string(),
             parent_task_id: None,
@@ -15687,13 +14178,13 @@ mod tests {
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("f foreground"));
+        assert!(rendered.contains("Ctrl+F to bring the run to the foreground"));
     }
 
     #[test]
     fn workflows_panel_renders_approval_action_hint_for_selected_background_approval() {
         let mut state = test_state();
-        state.panel_mode = PanelMode::Workflows;
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
         state.replace_workflow_tasks_for_test(vec![BackgroundTaskSummary {
             id: "task-approval".to_string(),
             parent_task_id: None,
@@ -15752,8 +14243,8 @@ mod tests {
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
 
-        assert!(rendered.contains("Enter approve"));
-        assert!(rendered.contains("s stop"));
+        assert!(rendered.contains("Ctrl+A to review approval"));
+        assert!(rendered.contains("Ctrl+S to stop the run"));
     }
 
     fn dock_agent(id: &str, status: TaskStatus) -> BackgroundTaskSummary {
@@ -16441,7 +14932,6 @@ mod tests {
                             description: "show help".to_string(),
                         }],
                         selected: 0,
-                        sub_menu: None,
                     });
                 }
                 "mention" => {
@@ -16473,7 +14963,6 @@ mod tests {
                 })
                 .collect(),
             selected: 11,
-            sub_menu: None,
         });
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let textarea =
@@ -16492,10 +14981,10 @@ mod tests {
         assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
         let rendered = format!("{:?}", terminal.backend().buffer());
         assert!(rendered.contains("Commands"));
-        assert!(rendered.contains("/command-03"));
+        assert!(rendered.contains("/command-10"));
         assert!(rendered.contains("› /command-11"));
-        assert!(!rendered.contains("/command-02"));
-        assert!(rendered.contains("↑↓ move · Enter run · Esc close"));
+        assert!(!rendered.contains("/command-09"));
+        assert!(rendered.contains("Enter to run · Tab to complete"));
     }
 
     #[test]
@@ -16534,9 +15023,9 @@ mod tests {
         assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
         let rendered = format!("{:?}", terminal.backend().buffer());
         assert!(rendered.contains("Mentions"));
-        assert!(rendered.contains("file-03.rs"));
-        assert!(rendered.contains("› file    file-11.rs"));
-        assert!(!rendered.contains("file-02.rs"));
+        assert!(rendered.contains("file-10.rs"));
+        assert!(rendered.contains("› file-11.rs"));
+        assert!(!rendered.contains("file-09.rs"));
         assert!(rendered.contains("Scanning… 42 paths"));
     }
 
@@ -16620,20 +15109,6 @@ mod tests {
                 target: Some("query".to_string()),
                 preview: None,
             });
-        });
-    }
-
-    #[test]
-    fn session_picker_frame_hides_the_hardware_cursor_without_moving_it() {
-        assert_hidden_frame_does_not_move_composer_cursor(|state| {
-            state.status = AppStatus::SessionPicker;
-        });
-    }
-
-    #[test]
-    fn shortcuts_frame_hides_the_hardware_cursor_without_moving_it() {
-        assert_hidden_frame_does_not_move_composer_cursor(|state| {
-            state.show_shortcuts = true;
         });
     }
 
@@ -17969,6 +16444,24 @@ mod tests {
             ("chrome.rs", include_str!("chrome.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
+            ("surface_view.rs", include_str!("surface_view.rs")),
+            ("surfaces/mcp.rs", include_str!("surfaces/mcp.rs")),
+            (
+                "surfaces/model_mode.rs",
+                include_str!("surfaces/model_mode.rs"),
+            ),
+            ("surfaces/sessions.rs", include_str!("surfaces/sessions.rs")),
+            ("surfaces/skills.rs", include_str!("surfaces/skills.rs")),
+            ("surfaces/rewind.rs", include_str!("surfaces/rewind.rs")),
+            ("surfaces/help.rs", include_str!("surfaces/help.rs")),
+            (
+                "surfaces/goals_workflows.rs",
+                include_str!("surfaces/goals_workflows.rs"),
+            ),
+            (
+                "surfaces/usage_status.rs",
+                include_str!("surfaces/usage_status.rs"),
+            ),
         ] {
             // A Windows checkout has CRLF line endings; the test-module
             // marker must still end the production part.
@@ -18006,46 +16499,6 @@ mod tests {
                 "WELCOME_WHALE_ART row {index} is {width} columns wide (max {WELCOME_ART_WIDTH}): {row:?}"
             );
         }
-    }
-
-    /// Compares `actual` against `src/golden/<name>.txt`. With
-    /// `ORCA_UPDATE_GOLDEN` set, (re)writes the file instead of asserting —
-    /// run once by hand, then reviewed like any other diff. A missing golden
-    /// file with the variable unset is a hard failure rather than a silent
-    /// pass against empty text, so a first run always says how to fix itself.
-    fn assert_golden(name: &str, actual: &str) {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/golden")
-            .join(format!("{name}.txt"));
-        if std::env::var_os("ORCA_UPDATE_GOLDEN").is_some() {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, actual).expect("write golden");
-            return;
-        }
-        let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            panic!(
-                "golden `{name}` is missing at {}; rerun with ORCA_UPDATE_GOLDEN=1 set \
-                 (e.g. `ORCA_UPDATE_GOLDEN=1 cargo test -p orca-tui --lib golden_ -- --test-threads=1`) \
-                 to generate it",
-                path.display()
-            )
-        });
-        assert_eq!(
-            actual,
-            expected.trim_end_matches('\n'),
-            "golden `{name}` differs; review and rerun with ORCA_UPDATE_GOLDEN=1 to accept"
-        );
-    }
-
-    /// Fixed app identity/cwd/version and a pinned tick, so nothing in these
-    /// frames depends on the wall clock or an advancing spinner.
-    fn golden_state() -> AppState {
-        let mut state = test_state();
-        state.model_name = "auto".into();
-        state.cwd = "/Users/dev/Documents/GitHub/blade-deepseek".into();
-        state.app_version = "0.4.32".into();
-        state.tick = 0;
-        state
     }
 
     #[test]
@@ -18123,46 +16576,43 @@ mod tests {
     fn golden_rewind_confirm_dialog() {
         let mut state = golden_state();
         state.rewind = Some(RewindState {
-            phase: RewindPhase::Confirm {
-                checkpoint: 0,
-                mode: orca_core::rewind::RewindMode::Both,
-                report: orca_core::rewind::RewindReport {
-                    target_message_id: "item_0".into(),
-                    ordinal: 0,
-                    mode: "both".into(),
-                    dry_run: true,
-                    files: orca_core::rewind::RewindFilesReport {
-                        changed: 3,
-                        deleted: 1,
-                        unchanged: 5,
-                        skipped: vec![orca_core::rewind::RewindSkip {
-                            path: "assets/logo.bin".into(),
-                            reason: "blob_missing".into(),
-                        }],
-                    },
-                    stats: orca_core::rewind::RewindStats {
-                        insertions: 41,
-                        deletions: 7,
-                        omitted: false,
-                    },
-                    warnings: vec![orca_core::rewind::RewindWarning {
-                        kind: "untracked_change".into(),
-                        paths: vec!["docs/x.md".into()],
-                        detail: None,
+            mode: orca_core::rewind::RewindMode::Both,
+            report: orca_core::rewind::RewindReport {
+                target_message_id: "item_0".into(),
+                ordinal: 0,
+                mode: "both".into(),
+                dry_run: true,
+                files: orca_core::rewind::RewindFilesReport {
+                    changed: 3,
+                    deleted: 1,
+                    unchanged: 5,
+                    skipped: vec![orca_core::rewind::RewindSkip {
+                        path: "assets/logo.bin".into(),
+                        reason: "blob_missing".into(),
                     }],
-                    conversation: Some(orca_core::rewind::ConversationRewindReport {
-                        kind: "truncate".into(),
-                        kept_messages: 12,
-                    }),
-                    rewind_id: None,
-                    op_id: None,
-                    previews: Vec::new(),
                 },
-                selected: 0,
-                show_preview: false,
-                preview_scroll: 0,
+                stats: orca_core::rewind::RewindStats {
+                    insertions: 41,
+                    deletions: 7,
+                    omitted: false,
+                },
+                warnings: vec![orca_core::rewind::RewindWarning {
+                    kind: "untracked_change".into(),
+                    paths: vec!["docs/x.md".into()],
+                    detail: None,
+                }],
+                conversation: Some(orca_core::rewind::ConversationRewindReport {
+                    kind: "truncate".into(),
+                    kept_messages: 12,
+                }),
+                rewind_id: None,
+                op_id: None,
+                previews: Vec::new(),
             },
-            checkpoints: vec![orca_core::rewind::RewindCheckpointView {
+            selected: 0,
+            show_preview: false,
+            preview_scroll: 0,
+            checkpoint: Some(orca_core::rewind::RewindCheckpointView {
                 message_id: "item_0".into(),
                 ordinal: 0,
                 prompt_preview: "fix the parser".into(),
@@ -18175,7 +16625,7 @@ mod tests {
                 conversation_available: true,
                 files_available: true,
                 unavailable_reasons: Vec::new(),
-            }],
+            }),
             pending: false,
             error: None,
         });
@@ -18185,7 +16635,50 @@ mod tests {
     #[test]
     fn golden_help_panel() {
         let mut state = golden_state();
-        state.show_shortcuts = true;
-        assert_golden("help", &frame_string(&mut state, 110, 40));
+        crate::surfaces::help::open(&mut state);
+        let frame = frame_string(&mut state, 110, 40);
+        assert!(frame.contains("Search shortcuts"), "{frame}");
+        assert_golden("help", &frame);
+    }
+    #[test]
+    fn slash_list_shows_two_line_items_grouped() {
+        let mut state = test_state();
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let vim = crate::vim::VimState::new(false);
+        let textarea = crate::composer_textarea::make_textarea_with_text("/", &vim, &theme);
+        crate::slash_menu_actions::update_slash_menu(
+            &textarea,
+            &mut state,
+            &crate::test_support::test_run_config(),
+        );
+        let frame = frame_string(&mut state, 100, 40);
+        let rows: Vec<_> = frame.lines().map(str::trim).collect();
+        assert!(rows.contains(&"Session"), "{frame}");
+        assert!(rows.contains(&"Model"), "{frame}");
+        let new = rows.iter().position(|row| row.contains("› /new")).unwrap();
+        assert_eq!(rows[new + 1], "Start a new conversation");
+        assert!(frame.contains("Enter to run · Tab to complete · Esc to close"));
+    }
+
+    #[test]
+    fn skill_candidates_show_the_name_once() {
+        let mut state = test_state();
+        state.mention.phase = Some(SearchPhase::Complete);
+        state.mention.sigil = Some(orca_runtime::mentions::MentionSigil::Dollar);
+        state.mention.candidates = vec![orca_runtime::mentions::MentionCandidate {
+            id: "skill:release-notes".into(),
+            kind: orca_runtime::mentions::MentionKind::Skill,
+            display: "release-notes".into(),
+            description: "release-notes — Prepare a release summary".into(),
+            score: 1,
+            indices: vec![],
+            target: orca_runtime::mentions::MentionTarget::Skill {
+                id: "release-notes".into(),
+                path: "/skills/release-notes/SKILL.md".into(),
+            },
+        }];
+        let frame = frame_string(&mut state, 100, 24);
+        assert_eq!(frame.matches("release-notes").count(), 1, "{frame}");
+        assert!(frame.contains("Prepare a release summary"), "{frame}");
     }
 }

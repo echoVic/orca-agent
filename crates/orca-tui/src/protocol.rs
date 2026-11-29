@@ -362,6 +362,18 @@ impl TuiEvent {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct McpAttachmentConfigs(pub(crate) Vec<orca_core::mcp_types::McpServerConfig>);
+
+impl std::fmt::Debug for McpAttachmentConfigs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpAttachmentConfigs")
+            .field("server_count", &self.0.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum TuiEvent {
@@ -678,6 +690,10 @@ pub enum TuiEvent {
         collapsed_messages: usize,
         status_text: String,
     },
+    SettingsReply {
+        id: u64,
+        result: Result<(), String>,
+    },
     SettingsUpdated {
         model: String,
         reasoning_effort: orca_core::config::ReasoningEffort,
@@ -693,6 +709,12 @@ pub enum TuiEvent {
     /// The rewindable checkpoints of the conversation in view, listed when
     /// `/rewind` opens: the rewind dialog shows them, or says there are none.
     RewindCheckpoints(Vec<RewindCheckpointView>),
+    RewindDisabled,
+    RewindPreviewFailed {
+        target: String,
+        mode: RewindMode,
+        message: String,
+    },
     /// The dry-run of a rewind: what applying its mode to its target would
     /// do, for the dialog's confirm page.
     RewindPreviewed(RewindOutcome),
@@ -881,6 +903,9 @@ pub enum UserAction {
         title: String,
     },
     ArchiveSavedSession {
+        session_id: String,
+    },
+    UnarchiveSavedSession {
         session_id: String,
     },
     DeleteSavedSession {

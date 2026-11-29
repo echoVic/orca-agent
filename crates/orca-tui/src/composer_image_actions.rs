@@ -19,11 +19,7 @@ pub(crate) fn handle_image_paste_shortcut(
     }
     if state.panel_mode != PanelMode::Conversation
         || !matches!(state.status, AppStatus::Idle | AppStatus::Running)
-        || state.config_dialog.is_some()
-        || state.mcp_dialog.is_some()
-        || state.full_access_confirmation.is_some()
-        || state.plan_approval_dialog.is_some()
-        || state.user_input_dialog.is_some()
+        || state.blocking_layer().is_some()
         || state.transcript.search.open
     {
         return false;
@@ -240,6 +236,26 @@ mod tests {
             KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE),
             &mut state,
         ));
+        let view = |state: &AppState| format!("{:?}", state.image_viewer.as_ref().unwrap());
+        let zoomed = view(&state);
+        assert!(!zoomed.contains("zoom_percent: 100"));
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Char('-'),
+            KeyCode::Char('+'),
+            KeyCode::Char('0'),
+        ] {
+            let before = view(&state);
+            assert!(handle_image_viewer_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut state
+            ));
+            assert_ne!(view(&state), before, "{code:?}");
+        }
+        assert!(view(&state).contains("zoom_percent: 100, pan_x: 0, pan_y: 0"));
         assert!(handle_image_viewer_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &mut state,

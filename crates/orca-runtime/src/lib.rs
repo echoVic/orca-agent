@@ -71,6 +71,7 @@ pub mod provider_stream;
 pub mod provider_turn;
 pub mod recap;
 pub(crate) mod rewind;
+pub use rewind::is_rewind_enabled;
 #[cfg(test)]
 mod rewind_tests;
 mod runtime_actor;

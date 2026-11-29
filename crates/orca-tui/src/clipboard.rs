@@ -45,6 +45,63 @@ pub(crate) fn copy_to_clipboard(text: &str) {
     });
 }
 
+pub(crate) fn write_confirmed_text(text: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    return set_windows_clipboard_text(text, LOCAL_CLIPBOARD_TIMEOUT);
+
+    #[cfg(not(windows))]
+    if local_clipboard_best_effort(text) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the local clipboard helper could not write the response",
+        ))
+    }
+}
+
+pub(crate) struct ResponseCopies {
+    pub(crate) pending: std::collections::VecDeque<(usize, String)>,
+    active: Option<(usize, crossbeam_channel::Receiver<io::Result<()>>)>,
+}
+
+impl ResponseCopies {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pending: std::collections::VecDeque::new(),
+            active: None,
+        }
+    }
+    pub(crate) fn start(&mut self, write: fn(&str) -> io::Result<()>) {
+        if self.active.is_none()
+            && let Some((position, text)) = self.pending.pop_front()
+        {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(write(&text));
+            });
+            self.active = Some((position, rx));
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.is_some() || !self.pending.is_empty()
+    }
+
+    pub(crate) fn take_result(&mut self) -> Option<(usize, io::Result<()>)> {
+        let (position, rx) = self.active.as_ref()?;
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Err(io::Error::other("clipboard writer stopped"))
+            }
+        };
+        let position = *position;
+        self.active = None;
+        Some((position, result))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn local_clipboard_best_effort(text: &str) -> bool {
     pipe_through(&["pbcopy"], text, LOCAL_CLIPBOARD_TIMEOUT)

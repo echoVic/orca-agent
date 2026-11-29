@@ -87,6 +87,7 @@ impl WorkflowPanelState {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn selected(&self) -> usize {
         self.selected
     }
@@ -97,7 +98,14 @@ impl WorkflowPanelState {
     }
 
     pub(crate) fn visible_tasks(&self) -> Vec<WorkflowVisibleTask<'_>> {
-        self.task_tree()
+        self.visible_tasks_matching(None)
+    }
+
+    pub(crate) fn visible_tasks_matching(
+        &self,
+        matches: Option<&dyn Fn(&BackgroundTaskSummary) -> bool>,
+    ) -> Vec<WorkflowVisibleTask<'_>> {
+        self.task_tree_matching(matches)
             .rows
             .into_iter()
             .filter_map(|row| {
@@ -149,7 +157,7 @@ impl WorkflowPanelState {
         self.selected = selected.min(self.task_tree().rows.len().saturating_sub(1));
     }
 
-    fn select_task_id(&mut self, task_id: &str) {
+    pub(crate) fn select_task_id(&mut self, task_id: &str) {
         if let Some(index) = self
             .task_tree()
             .rows
@@ -218,7 +226,7 @@ impl WorkflowPanelState {
             .map(|row| row.task_index)
     }
 
-    fn ensure_task_visible(&mut self, task_id: &str) {
+    pub(crate) fn ensure_task_visible(&mut self, task_id: &str) {
         let tree = self.task_tree();
         let Some(mut current) = self.tasks.iter().position(|task| task.id == task_id) else {
             return;
@@ -230,6 +238,13 @@ impl WorkflowPanelState {
     }
 
     fn task_tree(&self) -> WorkflowTaskTree {
+        self.task_tree_matching(None)
+    }
+
+    fn task_tree_matching(
+        &self,
+        matches: Option<&dyn Fn(&BackgroundTaskSummary) -> bool>,
+    ) -> WorkflowTaskTree {
         let task_index_by_id =
             self.tasks
                 .iter()
@@ -250,8 +265,30 @@ impl WorkflowPanelState {
 
         let mut rows = Vec::with_capacity(self.tasks.len());
         let mut visited = HashSet::with_capacity(self.tasks.len());
+        let search = matches.map(|matches| {
+            let mut visible = HashSet::new();
+            for (index, task) in self.tasks.iter().enumerate() {
+                if matches(task) {
+                    let mut current = Some(index);
+                    while let Some(index) = current {
+                        if !visible.insert(index) {
+                            break;
+                        }
+                        current = parents[index];
+                    }
+                }
+            }
+            visible
+        });
         for root in (0..self.tasks.len()).filter(|index| parents[*index].is_none()) {
-            self.append_visible_tree_rows(root, 0, &children, &mut visited, &mut rows);
+            self.append_visible_tree_rows(
+                root,
+                0,
+                &children,
+                search.as_ref(),
+                &mut visited,
+                &mut rows,
+            );
         }
 
         WorkflowTaskTree {
@@ -266,13 +303,23 @@ impl WorkflowPanelState {
         task_index: usize,
         depth: usize,
         children: &[Vec<usize>],
+        search: Option<&HashSet<usize>>,
         visited: &mut HashSet<usize>,
         rows: &mut Vec<WorkflowTaskTreeRow>,
     ) {
-        if !visited.insert(task_index) {
+        if search.is_some_and(|visible| !visible.contains(&task_index))
+            || !visited.insert(task_index)
+        {
             return;
         }
-        let expanded = self.expanded_task_ids.contains(&self.tasks[task_index].id);
+        let expanded = search.map_or_else(
+            || self.expanded_task_ids.contains(&self.tasks[task_index].id),
+            |visible| {
+                children[task_index]
+                    .iter()
+                    .any(|child| visible.contains(child))
+            },
+        );
         let has_children = !children[task_index].is_empty();
         rows.push(WorkflowTaskTreeRow {
             task_index,
@@ -282,7 +329,7 @@ impl WorkflowPanelState {
         });
         if expanded {
             for child in &children[task_index] {
-                self.append_visible_tree_rows(*child, depth + 1, children, visited, rows);
+                self.append_visible_tree_rows(*child, depth + 1, children, search, visited, rows);
             }
         }
     }
@@ -334,11 +381,6 @@ fn valid_parent_index(
 }
 
 impl AppState {
-    pub fn show_workflows(&mut self) {
-        self.panel_mode = PanelMode::Workflows;
-        self.workflow_panel.clamp_selected();
-    }
-
     pub fn show_agents(&mut self) {
         self.panel_mode = PanelMode::Agents;
         self.agent_workspace.reconcile(self.workflow_panel.tasks());
@@ -448,6 +490,7 @@ impl AppState {
         self.workflow_panel.command_tasks()
     }
 
+    #[cfg(test)]
     pub(crate) fn workflow_selected_index(&self) -> usize {
         self.workflow_panel.selected()
     }
@@ -491,7 +534,7 @@ impl AppState {
         self.open_background_approval_dialog(&task)
     }
 
-    fn open_background_approval_dialog(&mut self, task: &BackgroundTaskSummary) -> bool {
+    pub(crate) fn open_background_approval_dialog(&mut self, task: &BackgroundTaskSummary) -> bool {
         if task.status != orca_core::task_types::TaskStatus::ApprovalRequired {
             return false;
         }
@@ -536,7 +579,7 @@ impl AppState {
     }
 
     /// Flip the tasks dock between collapsed and expanded. Unlike
-    /// `show_agents`/`show_workflows`, this never touches `panel_mode`: the
+    /// `show_agents`, this never touches `panel_mode`: the
     /// dock lives in the activity area above the composer and layers over
     /// the transcript instead of replacing it.
     pub fn toggle_tasks_dock(&mut self) {
@@ -687,7 +730,11 @@ impl AppState {
     }
 
     fn replace_dock_tasks(&mut self, tasks: Vec<BackgroundTaskSummary>) {
+        let selected_run = crate::surfaces::goals_workflows::selected_run(self);
         self.workflow_panel.replace_tasks(tasks);
+        if let Some(task_id) = selected_run {
+            crate::surfaces::goals_workflows::restore_run_selection(self, &task_id);
+        }
         self.agent_workspace.reconcile(self.workflow_panel.tasks());
         if self.selected_agent_dock_task().is_none() {
             self.agent_dock_selected_task_id = None;

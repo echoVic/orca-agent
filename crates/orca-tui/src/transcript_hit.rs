@@ -35,7 +35,10 @@ pub(crate) struct CollapsibleHitArea {
 pub(crate) fn is_collapsible(message: &ChatMessage, width: usize) -> bool {
     match message {
         ChatMessage::ToolCall { .. } | ChatMessage::Reasoning { .. } => true,
-        ChatMessage::System { text, .. } => crate::ui::system_notice_rows(text, width) > 2,
+        ChatMessage::System { text, .. } => {
+            text.starts_with(crate::recap_view::TRANSCRIPT_HEADER)
+                || crate::ui::system_notice_rows(text, width) > 2
+        }
         _ => false,
     }
 }

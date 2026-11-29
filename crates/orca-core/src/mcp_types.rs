@@ -45,7 +45,7 @@ impl McpToolLoading {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct McpServerConfig {
     pub name: String,
     #[serde(default)]

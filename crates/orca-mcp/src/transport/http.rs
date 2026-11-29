@@ -435,7 +435,7 @@ impl StreamableHttpTransport {
                             format_duration(timeout)
                         )
                     } else {
-                        format!("MCP SSE notify '{method}' failed: {error}")
+                        format!("MCP SSE notify '{method}' failed: {}", error.without_url())
                     }
                 })?;
             // Servers acknowledge a notification with 202 and no body; some send 200.
@@ -934,7 +934,7 @@ async fn request_sse_with_async_client(
                             format_duration(request.context.timeout)
                         )
                     } else {
-                        format!("MCP SSE request '{}' failed: {error}", request.context.method)
+                        format!("MCP SSE request '{}' failed: {}", request.context.method, error.without_url())
                     }
                 })?;
             }
@@ -1125,6 +1125,7 @@ pub(crate) fn parse_terminal_message(
         ));
     }
     if let Some(error) = response.get("error") {
+        let error = orca_core::history_redaction::redact_sensitive_text(&error.to_string());
         return Err(format!("MCP SSE request '{method}' failed: {error}"));
     }
     response
@@ -1152,7 +1153,7 @@ async fn post_sse_message(
     let response = loop {
         tokio::select! {
             result = &mut response_future => {
-                break result.map_err(|error| format!("failed to write MCP SSE response: {error}"))?;
+                break result.map_err(|error| format!("failed to write MCP SSE response: {}", error.without_url()))?;
             }
             _ = tokio::time::sleep(Duration::from_millis(25)) => {
                 if cancel.load(Ordering::Acquire) {
@@ -1233,7 +1234,7 @@ fn request_sse_with_client(
                     format_duration(context.timeout)
                 )
             } else {
-                format!("MCP SSE request '{method}' failed: {error}")
+                format!("MCP SSE request '{method}' failed: {}", error.without_url())
             }
         })?;
 
@@ -1358,7 +1359,7 @@ fn post_sse_reply(
         .timeout(timeout)
         .json(reply)
         .send()
-        .map_err(|error| format!("failed to write MCP SSE response: {error}"))?;
+        .map_err(|error| format!("failed to write MCP SSE response: {}", error.without_url()))?;
     if !response.status().is_success() {
         return Err(format!(
             "failed to write MCP SSE response: server returned {}",
@@ -1444,6 +1445,29 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn failed_connections_omit_the_configured_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let token = ["fixture", "request", "token"].join("-");
+        for kind in [McpTransportKind::Http, McpTransportKind::Sse] {
+            let transport = connect(&McpServerConfig {
+                name: "docs".into(),
+                transport: kind,
+                url: Some(format!("http://{address}/mcp?token={token}")),
+                startup_timeout_ms: Some(1_000),
+                ..Default::default()
+            })
+            .unwrap();
+            let error = transport.initialize().unwrap_err();
+            assert!(
+                !error.contains(&token),
+                "connection message included the URL token"
+            );
+        }
+    }
 
     #[test]
     fn sse_tool_call_uses_configured_tool_timeout() {

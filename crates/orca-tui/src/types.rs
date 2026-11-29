@@ -1,7 +1,7 @@
+use crate::command_surface::{CommandSurface, ConfirmRequest};
+use crate::surface_view::SurfaceGeometry;
 use crossbeam_channel as mpsc;
-#[cfg(any(test, debug_assertions))]
-use std::collections::HashMap;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,6 @@ use orca_core::rewind::{RewindCheckpointView, RewindMode, RewindReport};
 use orca_core::task_types::BackgroundTaskSummary;
 use orca_file_search::{SearchPhase, SearchProgress};
 use orca_mcp::oauth::McpLoginCancel;
-use orca_runtime::history::SessionSummary;
 use orca_runtime::mentions::{MentionBindings, MentionCandidate};
 use orca_runtime::onboarding::FirstRunState;
 use orca_runtime::runtime_permission::RuntimePermissionRequestKind;
@@ -93,7 +92,7 @@ pub(crate) enum RecapState {
         source: orca_runtime::recap::RecapSourceFence,
         text: String,
         usage: orca_runtime::recap::RecapUsage,
-        detail_open: bool,
+        transcript_index: Option<usize>,
     },
     Failed {
         attachment: SessionAttachmentId,
@@ -163,7 +162,6 @@ impl PendingWorkflowNotificationQueue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppStatus {
     Setup,
-    SessionPicker,
     Idle,
     Running,
     Compacting,
@@ -206,46 +204,15 @@ pub struct SideConversationUiState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionPickerPhase {
-    Browsing,
-    Actions {
-        session_id: String,
-        selected: usize,
-    },
-    Renaming {
-        session_id: String,
-        value: String,
-    },
-    ConfirmArchive {
-        session_id: String,
-        title: String,
-        selected: usize,
-    },
-    ConfirmDelete {
-        session_id: String,
-        title: String,
-        selected: usize,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanApprovalDialog {
     pub plan: String,
     pub selected: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigDialog {
-    pub selected: usize,
-    pub model: String,
-    pub reasoning_effort: orca_core::config::ReasoningEffort,
-    pub approval_mode: ApprovalMode,
-}
-
 /// The entry of `configs` for the MCP server the catalog names `server`:
 /// the one whose name is `server` once made canonical. `None` when no
 /// entry, or more than one, is.
-fn mcp_server_config_in<'a>(
+pub(crate) fn mcp_server_config_in<'a>(
     configs: &'a [McpServerConfig],
     server: &str,
 ) -> Option<&'a McpServerConfig> {
@@ -263,71 +230,33 @@ pub(crate) fn mcp_config_name<'a>(configs: &'a [McpServerConfig], server: &'a st
     mcp_server_config_in(configs, server).map_or(server, |config| config.name.as_str())
 }
 
-/// The `/mcp` panel: the server selected in the list, and whether that
-/// server's details show in place of the list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct McpDialog {
-    pub(crate) selected: usize,
-    pub(crate) showing_details: bool,
-}
-
-/// The `/rewind` dialog: the checkpoints of the conversation in view, and
-/// the step of the picker it is on. The renderer draws it while it is set
-/// (see `rewind_panel`); its keys are handled in `rewind_actions`.
+/// Centered confirmation for a file restore.
 #[derive(Debug, Clone)]
 pub(crate) struct RewindState {
-    pub(crate) phase: RewindPhase,
-    pub(crate) checkpoints: Vec<RewindCheckpointView>,
-    /// A runtime read the dialog waits on: the list, a dry-run on the way to
-    /// the confirm page, or the apply from it. Keys that would start another
-    /// call are ignored while it is set; Esc still closes the dialog.
+    pub(crate) checkpoint: Option<RewindCheckpointView>,
+    pub(crate) mode: RewindMode,
+    pub(crate) report: RewindReport,
+    pub(crate) selected: usize,
+    pub(crate) show_preview: bool,
+    pub(crate) preview_scroll: usize,
     pub(crate) pending: bool,
-    /// Why the last choice could not be made (an unavailable mode), shown in
-    /// the dialog until the selection changes.
     pub(crate) error: Option<String>,
 }
 
+#[cfg(test)]
 impl RewindState {
-    pub(crate) fn new(checkpoints: Vec<RewindCheckpointView>) -> Self {
+    pub(crate) fn new(checkpoint: Option<RewindCheckpointView>) -> Self {
         Self {
-            phase: RewindPhase::PickCheckpoint {
-                selected: 0,
-                scroll: 0,
-            },
-            checkpoints,
+            checkpoint,
+            mode: RewindMode::Both,
+            report: RewindReport::default(),
+            selected: 0,
+            show_preview: false,
+            preview_scroll: 0,
             pending: false,
             error: None,
         }
     }
-}
-
-/// The step of the `/rewind` picker: the checkpoint list, the mode menu of a
-/// checkpoint, or the confirm page of a rewind's dry-run.
-#[derive(Debug, Clone)]
-pub(crate) enum RewindPhase {
-    /// Choosing the checkpoint: `selected` indexes `RewindState::checkpoints`,
-    /// `scroll` is the first row the windowed list shows.
-    PickCheckpoint { selected: usize, scroll: usize },
-    /// Choosing the mode of checkpoint `checkpoint`: `selected` indexes the
-    /// action menu in [`crate::rewind_actions`], whose last entry cancels;
-    /// `show_preview` toggles the file preview.
-    PickMode {
-        checkpoint: usize,
-        selected: usize,
-        show_preview: bool,
-    },
-    /// Confirming `mode` on `checkpoint` with the report its dry-run
-    /// returned: `selected` is 0 to apply and 1 to cancel. `show_preview`
-    /// toggles the per-file unified diffs, `preview_scroll` the first line
-    /// shown of them.
-    Confirm {
-        checkpoint: usize,
-        mode: RewindMode,
-        report: RewindReport,
-        selected: usize,
-        show_preview: bool,
-        preview_scroll: usize,
-    },
 }
 
 /// A server as `/mcp` lists it.
@@ -383,6 +312,7 @@ impl McpActionInFlight {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullAccessConfirmation {
+    pub reply_id: Option<u64>,
     pub selected: usize,
     pub model: Option<String>,
     pub reasoning_effort: Option<orca_core::config::ReasoningEffort>,
@@ -576,7 +506,6 @@ impl ApprovalDialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelMode {
     Conversation,
-    Workflows,
     Agents,
 }
 
@@ -590,18 +519,6 @@ pub struct SlashMenuItem {
 pub struct SlashMenu {
     pub items: Vec<SlashMenuItem>,
     pub selected: usize,
-    pub sub_menu: Option<SubMenu>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SubMenu {
-    pub title: String,
-    pub items: Vec<String>,
-    pub selected: usize,
-    /// Carries a value chosen in an earlier step of a multi-step picker (e.g. the
-    /// model picked in step 1 of `/model`, while step 2 asks for reasoning effort).
-    /// Nothing is applied until the final step confirms, so Esc cancels cleanly.
-    pub context: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -646,6 +563,8 @@ pub struct AppState {
     pub reasoning_effort: orca_core::config::ReasoningEffort,
     pub approval_mode: ApprovalMode,
     pub pre_plan_approval_mode: Option<ApprovalMode>,
+    pub(crate) settings_receipts:
+        HashMap<u64, crate::full_access_confirmation_actions::SettingsReceipt>,
     pub cwd: String,
     /// The workspace's absolute path; `cwd` is how the status bar shows it.
     pub(crate) workspace_path: String,
@@ -659,8 +578,6 @@ pub struct AppState {
     pub event_tx: mpsc::Sender<UserAction>,
     pub approval_dialog: Option<ApprovalDialog>,
     pub plan_approval_dialog: Option<PlanApprovalDialog>,
-    pub config_dialog: Option<ConfigDialog>,
-    pub(crate) mcp_dialog: Option<McpDialog>,
     /// The `/rewind` picker, while it is open.
     pub(crate) rewind: Option<RewindState>,
     /// The MCP servers of the thread in view, with their tools and prompts,
@@ -687,6 +604,12 @@ pub struct AppState {
     /// whose MCP servers it cannot manage.
     pub(crate) attached_session: bool,
     pub full_access_confirmation: Option<FullAccessConfirmation>,
+    pub(crate) command_surface: Option<CommandSurface>,
+    pub(crate) confirm: Option<ConfirmRequest>,
+    pub(crate) confirm_visible: bool,
+    pub(crate) confirm_body_scroll: usize,
+    pub(crate) surface_geometry: Option<SurfaceGeometry>,
+    pub(crate) painted_surface_area: Option<ratatui::layout::Rect>,
     pub(crate) user_input_dialog: Option<UserInputDialog>,
     pub(crate) interaction: InteractionState,
     /// Tool / "tool\u{0}target" keys the user chose to always allow this
@@ -731,9 +654,6 @@ pub struct AppState {
     /// acknowledge it, but never mutates folder trust as a side effect.
     pub(crate) first_run: Option<FirstRunState>,
     pub(crate) first_run_error: Option<String>,
-    pub show_shortcuts: bool,
-    /// First help row shown when the panel is taller than the window.
-    pub(crate) shortcuts_scroll: usize,
     pub input_history: Vec<String>,
     pub(crate) pending_pastes: Vec<(String, String)>,
     /// The draft Esc or Ctrl+U last cleared, with its pastes, images and
@@ -746,22 +666,12 @@ pub struct AppState {
     pub draft_before_history: Option<String>,
     pub last_ctrl_c: Option<Instant>,
     pub last_completed_at: Option<Instant>,
-    pub session_picker_sessions: Vec<SessionSummary>,
-    pub session_picker_selected: usize,
-    pub session_picker_query: String,
-    pub session_picker_phase: SessionPickerPhase,
-    pub session_picker_error: Option<String>,
-    pub session_picker_next_offset: Option<usize>,
-    pub session_picker_backfill_complete: bool,
-    /// When false (the default), sessions written by the test suite
-    /// (`provider == "mock"`) are hidden from the picker. Toggled with
-    /// Ctrl+T while browsing.
-    pub session_picker_show_tests: bool,
     pub(crate) surface_metrics: SurfaceMetricsState,
     pub(crate) provider_retry: Option<orca_core::provider_types::ProviderRetry>,
     pub(crate) workflow_provider_retries:
         BTreeMap<SurfaceOperationId, orca_core::provider_types::ProviderRetry>,
     pub slash_menu: Option<SlashMenu>,
+    pub(crate) slash_menu_filter: String,
     pub mention: MentionPopupState,
     pub mention_bindings: MentionBindings,
     pub atomic_skill_tokens: MentionBindings,
@@ -851,6 +761,19 @@ impl ScrollAmount for i32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockingLayer {
+    Setup,
+    FullAccess,
+    Approval,
+    PlanApproval,
+    Recovery,
+    Questionnaire,
+    ImageViewer,
+    Confirm,
+    CommandSurface,
+}
+
 impl AppState {
     const AUTO_RECAP_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -875,18 +798,46 @@ impl AppState {
         self.recap = RecapState::Hidden;
     }
 
+    pub(crate) fn blocking_layer(&self) -> Option<BlockingLayer> {
+        // Image viewer keys run in preflight. The remaining layers follow
+        // status-key precedence.
+        use BlockingLayer::*;
+        [
+            (self.image_viewer.is_some(), ImageViewer),
+            (self.status == AppStatus::Setup, Setup),
+            (self.full_access_confirmation.is_some(), FullAccess),
+            (self.status == AppStatus::WaitingApproval, Approval),
+            (
+                self.status == AppStatus::Idle && self.plan_approval_dialog.is_some(),
+                PlanApproval,
+            ),
+            (
+                self.status == AppStatus::Idle && self.recovery_prompt_visible,
+                Recovery,
+            ),
+            (self.user_input_dialog.is_some(), Questionnaire),
+            (self.rewind.is_some() || self.confirm.is_some(), Confirm),
+            (self.command_surface.is_some(), CommandSurface),
+        ]
+        .into_iter()
+        .find_map(|(open, layer)| open.then_some(layer))
+    }
+
+    pub(crate) fn clear_command_surface(&mut self) {
+        self.command_surface = None;
+        self.confirm = None;
+        self.confirm_visible = false;
+        self.confirm_body_scroll = 0;
+        self.surface_geometry = None;
+    }
+
     /// Focus return is only an opportunity for automatic recap.  Keep the
     /// renderer-side gate conservative; the hosted controller still checks
     /// the runtime evidence count and content marker before starting a worker.
     pub(crate) fn can_request_auto_recap(&self, now: std::time::Instant) -> bool {
         self.status == AppStatus::Idle
             && self.recap == RecapState::Hidden
-            && self.approval_dialog.is_none()
-            && self.plan_approval_dialog.is_none()
-            && self.config_dialog.is_none()
-            && self.mcp_dialog.is_none()
-            && self.full_access_confirmation.is_none()
-            && self.user_input_dialog.is_none()
+            && self.blocking_layer().is_none()
             && self.task_transcript.is_none()
             && !self.side_conversation_visible
             && self.conversation_target.task_id().is_none()
@@ -921,20 +872,47 @@ impl AppState {
         }
     }
 
-    pub(crate) fn recap_detail_open(&self) -> bool {
-        matches!(
-            self.visible_recap(),
-            RecapState::Ready {
-                detail_open: true,
-                ..
+    pub(crate) fn show_recap_in_transcript(&mut self) {
+        let RecapState::Ready {
+            text,
+            transcript_index,
+            ..
+        } = self.visible_recap()
+        else {
+            return;
+        };
+        let text = format!("{}{text}", crate::recap_view::TRANSCRIPT_HEADER);
+        if let Some(index) = *transcript_index
+            && let Some(ChatMessage::System {
+                text: existing,
+                expanded,
+            }) = self.transcript.messages.get(index)
+            && *existing == text
+        {
+            if !expanded {
+                self.toggle_expandable_at(index);
             }
-        )
+        } else {
+            let index = self.transcript.messages.len();
+            self.push_message(ChatMessage::System {
+                text,
+                expanded: true,
+            });
+            if let RecapState::Ready {
+                transcript_index, ..
+            } = &mut self.recap
+            {
+                *transcript_index = Some(index);
+            }
+        }
+        self.scroll_to_bottom();
     }
 
-    pub(crate) fn set_recap_detail_open(&mut self, open: bool) {
-        if let RecapState::Ready { detail_open, .. } = &mut self.recap {
-            *detail_open = open;
-        }
+    pub(crate) fn push_action_receipt(&mut self, text: &str) {
+        self.push_message(ChatMessage::System {
+            text: crate::command_surface::single_line(text),
+            expanded: false,
+        });
     }
 
     pub(crate) fn begin_recap(
@@ -1101,14 +1079,6 @@ impl AppState {
             .collect()
     }
 
-    /// The server selected in the `/mcp` panel, while it is open.
-    pub(crate) fn selected_mcp_server(&self) -> Option<McpPanelServer> {
-        let dialog = self.mcp_dialog?;
-        let servers = self.mcp_panel_servers();
-        let selected = dialog.selected.min(servers.len().checked_sub(1)?);
-        servers.into_iter().nth(selected)
-    }
-
     pub fn new(
         event_tx: mpsc::Sender<UserAction>,
         app_version: String,
@@ -1130,6 +1100,7 @@ impl AppState {
             reasoning_effort: orca_core::config::ReasoningEffort::default(),
             approval_mode: ApprovalMode::default(),
             pre_plan_approval_mode: None,
+            settings_receipts: HashMap::new(),
             workspace_path: cwd.clone(),
             cwd,
             surface_session: SurfaceSessionProjectionState::default(),
@@ -1141,8 +1112,6 @@ impl AppState {
             event_tx,
             approval_dialog: None,
             plan_approval_dialog: None,
-            config_dialog: None,
-            mcp_dialog: None,
             rewind: None,
             mcp_catalog: McpCatalogView::default(),
             surface_mcp_catalog_applied: false,
@@ -1152,6 +1121,12 @@ impl AppState {
             next_mcp_prompt_token: 1,
             attached_session: false,
             full_access_confirmation: None,
+            command_surface: None,
+            confirm: None,
+            confirm_visible: false,
+            confirm_body_scroll: 0,
+            surface_geometry: None,
+            painted_surface_area: None,
             user_input_dialog: None,
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
@@ -1167,8 +1142,6 @@ impl AppState {
             setup_selection: 0,
             first_run: None,
             first_run_error: None,
-            show_shortcuts: false,
-            shortcuts_scroll: 0,
             input_history: load_input_history(),
             pending_pastes: Vec::new(),
             cleared_draft: None,
@@ -1178,18 +1151,11 @@ impl AppState {
             draft_before_history: None,
             last_ctrl_c: None,
             last_completed_at: None,
-            session_picker_sessions: Vec::new(),
-            session_picker_selected: 0,
-            session_picker_query: String::new(),
-            session_picker_phase: SessionPickerPhase::Browsing,
-            session_picker_error: None,
-            session_picker_next_offset: None,
-            session_picker_backfill_complete: true,
-            session_picker_show_tests: false,
             surface_metrics: SurfaceMetricsState::default(),
             provider_retry: None,
             workflow_provider_retries: BTreeMap::new(),
             slash_menu: None,
+            slash_menu_filter: String::new(),
             mention: MentionPopupState::default(),
             mention_bindings: MentionBindings::default(),
             atomic_skill_tokens: MentionBindings::default(),
@@ -1310,6 +1276,17 @@ impl AppState {
             local_only: text.len() > crate::clipboard::OSC52_MAX_TEXT_BYTES,
         });
         self.viewport.pending_clipboard_copy = Some(text);
+    }
+
+    pub(crate) fn finish_response_copy(&mut self) -> bool {
+        let Some((position, result)) = self.viewport.response_copies.take_result() else {
+            return false;
+        };
+        match result {
+            Ok(()) => self.push_action_receipt(&format!("Copied response {position}.")),
+            Err(error) => self.push_message(ChatMessage::Error(format!("Copy failed: {error}"))),
+        }
+        true
     }
 
     /// The staged copy notice while it is still fresh.
@@ -1555,6 +1532,8 @@ impl AppState {
     }
 
     pub(crate) fn reset_session_projection(&mut self) {
+        self.clear_command_surface();
+        self.settings_receipts.clear();
         self.pending_tool_image_call_id = None;
         // Queue revisions and queued turn identities belong to the thread
         // being projected, and start afresh when its session is replaced.
@@ -1579,18 +1558,11 @@ impl AppState {
         self.interaction.pending_mcp_elicitation_mode = None;
         self.interaction.pending_submission = None;
         self.approval_allowlist.clear();
-        self.session_picker_sessions.clear();
-        self.session_picker_selected = 0;
-        self.session_picker_query.clear();
-        self.session_picker_phase = SessionPickerPhase::Browsing;
-        self.session_picker_error = None;
         self.slash_menu = None;
         self.mention = MentionPopupState::default();
         self.mention_bindings.clear();
         self.atomic_skill_tokens.clear();
         self.plan_approval_dialog = None;
-        self.config_dialog = None;
-        self.mcp_dialog = None;
         self.rewind = None;
         self.full_access_confirmation = None;
         self.user_input_dialog = None;
@@ -1612,6 +1584,7 @@ impl AppState {
         self.workflow_provider_retries.clear();
         self.last_completed_at = None;
         self.viewport.pending_clipboard_copy = None;
+        self.viewport.response_copies = crate::clipboard::ResponseCopies::new();
         self.viewport.last_left_click = None;
         self.viewport.copy_notice = None;
         self.viewport.composer_mouse_selecting = false;
@@ -1782,8 +1755,6 @@ impl AppState {
 
     pub(crate) fn enter_running_at(&mut self, started_at_ms: Option<u64>) {
         self.plan_approval_dialog = None;
-        self.config_dialog = None;
-        self.mcp_dialog = None;
         self.rewind = None;
         if self.running_started_at.is_none() {
             self.turn_diagnostic_seen = false;
@@ -1802,6 +1773,7 @@ impl AppState {
     }
 
     pub fn set_status(&mut self, status: AppStatus) {
+        let became_idle = self.status != AppStatus::Idle && status == AppStatus::Idle;
         if status == AppStatus::Running {
             self.enter_running();
         } else if matches!(
@@ -1813,6 +1785,9 @@ impl AppState {
             self.status = status;
             self.running_started_at = None;
             self.turn_diagnostic_seen = false;
+        }
+        if became_idle {
+            crate::surfaces::rewind::request_list_when_idle(self);
         }
     }
 
@@ -1869,11 +1844,6 @@ impl AppState {
         self.last_completed_at.is_none_or(|completed_at| {
             now.duration_since(completed_at) >= COMPLETION_MOUSE_SCROLL_GRACE
         })
-    }
-
-    pub fn toggle_shortcuts(&mut self) {
-        self.show_shortcuts = !self.show_shortcuts;
-        self.shortcuts_scroll = 0;
     }
 
     pub fn advance_tick(&mut self) {

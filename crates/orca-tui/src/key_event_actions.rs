@@ -12,7 +12,7 @@ use crate::composer_input_actions::composer_editor_shortcut_is_active;
 use crate::global_actions::{GlobalShortcutFlow, handle_global_shortcut};
 use crate::protocol::UserAction;
 use crate::shortcuts::{GlobalShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
-use crate::types::{AppState, AppStatus, PanelMode};
+use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode};
 use crate::vim::VimState;
 
 pub(crate) enum KeyEventFlow {
@@ -234,16 +234,16 @@ mod tests {
     #[test]
     fn focused_child_esc_dismisses_the_transcript_layers_one_at_a_time() {
         let mut child = ChildKeys::new();
+        crate::surfaces::help::open(&mut child.state);
         child.state.viewport.selection =
             Some(TranscriptSelection::begin(SelectionPos { row: 0, col: 0 }));
-        child.state.show_shortcuts = true;
         child.state.open_transcript_search();
         assert!(child.state.transcript.search.open);
         child.esc();
-        assert!(!child.state.transcript.search.open && child.state.show_shortcuts);
+        assert!(child.state.transcript.search.open && child.state.command_surface.is_none());
         child.still_on_child();
         child.esc();
-        assert!(!child.state.show_shortcuts && child.state.viewport.selection.is_some());
+        assert!(!child.state.transcript.search.open && child.state.viewport.selection.is_some());
         child.still_on_child();
         child.esc();
         assert!(child.state.viewport.selection.is_none());
@@ -271,15 +271,15 @@ mod tests {
 
     #[test]
     fn focused_child_esc_closes_workspace_and_settings_layers() {
-        use crate::types::{
-            ConfigDialog, FullAccessConfirmation, McpDialog, PlanApprovalDialog, RewindState,
-        };
-        dismiss_child_layer(AppState::show_workflows, |state| {
-            state.panel_mode == PanelMode::Conversation
-        });
+        use crate::types::{FullAccessConfirmation, PlanApprovalDialog, RewindState};
+        dismiss_child_layer(
+            crate::surfaces::goals_workflows::open_workflows_for_test,
+            |state| state.command_surface.is_none(),
+        );
         dismiss_child_layer(
             |state| {
                 state.full_access_confirmation = Some(FullAccessConfirmation {
+                    reply_id: None,
                     selected: 1,
                     model: None,
                     reasoning_effort: None,
@@ -288,24 +288,8 @@ mod tests {
             |state| state.full_access_confirmation.is_none(),
         );
         dismiss_child_layer(
-            |state| {
-                state.config_dialog = Some(ConfigDialog {
-                    selected: 0,
-                    model: "mock".into(),
-                    reasoning_effort: state.reasoning_effort,
-                    approval_mode: state.approval_mode,
-                })
-            },
-            |state| state.config_dialog.is_none(),
-        );
-        dismiss_child_layer(
-            |state| {
-                state.mcp_dialog = Some(McpDialog {
-                    selected: 0,
-                    showing_details: false,
-                })
-            },
-            |state| state.mcp_dialog.is_none(),
+            |state| crate::surfaces::mcp::open(state, None, vec![]),
+            |state| state.command_surface.is_none(),
         );
         dismiss_child_layer(
             |state| {
@@ -321,38 +305,22 @@ mod tests {
             |state| !state.recovery_prompt_visible,
         );
         dismiss_child_layer(
-            |state| state.status = AppStatus::SessionPicker,
-            |state| state.status == AppStatus::Idle,
-        );
-        dismiss_child_layer(
-            |state| state.rewind = Some(RewindState::new(Vec::new())),
+            |state| state.rewind = Some(RewindState::new(None)),
             |state| state.rewind.is_none(),
         );
     }
 
     #[test]
     fn focused_child_esc_dismisses_composer_popups_but_keeps_the_draft_and_vim_mode() {
-        use crate::types::{RecapState, SlashMenu, SubMenu};
-        for sub_menu in [
-            None,
-            Some(SubMenu {
-                title: "/mode".into(),
-                items: vec!["suggest".into()],
-                selected: 0,
-                context: None,
-            }),
-        ] {
-            dismiss_child_layer(
-                |state| {
-                    state.slash_menu = Some(SlashMenu {
-                        items: Vec::new(),
-                        selected: 0,
-                        sub_menu,
-                    })
-                },
-                |state| state.slash_menu.is_none(),
-            );
-        }
+        dismiss_child_layer(
+            |state| {
+                state.slash_menu = Some(crate::types::SlashMenu {
+                    items: Vec::new(),
+                    selected: 0,
+                })
+            },
+            |state| state.slash_menu.is_none(),
+        );
         for status in [
             AppStatus::Idle,
             AppStatus::Running,
@@ -382,30 +350,6 @@ mod tests {
                 |state| state.mention.candidates.is_empty(),
             );
         }
-        dismiss_child_layer(
-            |state| {
-                let attachment = crate::protocol::SessionAttachmentId::new(1);
-                let cursor = crate::surface_projection::test_surface_cursor(2);
-                state.active_session_attachment = Some(attachment);
-                state.recap = RecapState::Ready {
-                    attachment,
-                    source: orca_runtime::recap::RecapSourceFence {
-                        cursor: cursor.clone(),
-                        marker: orca_runtime::recap::RecapContentMarker {
-                            thread_id: cursor.thread_id,
-                            incarnation: cursor.incarnation,
-                            completed_user_operations: 3,
-                            evidence_digest: orca_runtime::surface::Sha256Digest::digest("recap"),
-                        },
-                    },
-                    text: "recap".into(),
-                    usage: orca_runtime::recap::RecapUsage::Cached,
-                    detail_open: true,
-                };
-                assert!(state.recap_detail_open());
-            },
-            |state| !state.recap_detail_open(),
-        );
         for mode in [crate::vim::VimMode::Insert, crate::vim::VimMode::Normal] {
             let mut child = ChildKeys::new();
             child.vim = VimState::new(true);
@@ -660,42 +604,13 @@ mod tests {
     }
 
     #[test]
-    fn config_dialog_owns_non_cancel_global_shortcuts() {
-        let (action_tx, _action_rx) = mpsc::unbounded();
-        let mut state = state_with_search_matches();
-        state.close_transcript_search();
-        state.config_dialog = Some(crate::types::ConfigDialog {
-            selected: 0,
-            model: state.model_name.clone(),
-            reasoning_effort: state.reasoning_effort,
-            approval_mode: state.approval_mode,
-        });
-        let config = test_run_config();
-        let mut vim = crate::vim::VimState::new(false);
-
-        let flow = handle_key_event_preflight(
-            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            &mut state,
-            &config,
-            &action_tx,
-            &mut vim,
-            false,
-            || Ok(()),
-        )
-        .unwrap();
-
-        assert!(matches!(flow, KeyEventFlow::Unhandled));
-        assert!(!state.transcript.search.open);
-        assert!(state.config_dialog.is_some());
-    }
-
-    #[test]
     fn full_access_confirmation_owns_cancel_before_running_interrupt() {
         let (action_tx, action_rx) = mpsc::unbounded();
         let mut state = state_with_search_matches();
         state.close_transcript_search();
         state.enter_running();
         state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
             selected: 1,
             model: None,
             reasoning_effort: None,
@@ -838,42 +753,19 @@ mod tests {
     }
 
     #[test]
-    fn esc_closes_workflows_in_one_press_when_the_dock_is_toggled_but_covered() {
-        // Reproduces the review finding: `/workflows` covers the dock
-        // without clearing `tasks_dock_expanded` (activity_lines only
-        // renders the dock under Conversation/Agents), so the flag alone
-        // used to make the first Esc collapse an invisible dock and swallow
-        // the keypress, leaving the Workflows panel open until a second
-        // Esc. `tasks_dock_visible()` must resolve this in one press.
+    fn esc_closes_workflows_before_the_dock() {
         let (action_tx, action_rx) = mpsc::unbounded();
         let mut state = state_with_search_matches();
         state.close_transcript_search();
         state.toggle_tasks_dock();
-        state.show_workflows();
-        assert!(
-            state.tasks_dock_expanded,
-            "the flag stays on; only visibility changes"
-        );
-        let config = test_run_config();
-        let mut vim = crate::vim::VimState::new(false);
-
-        let flow = handle_key_event_preflight(
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+        crate::command_surface_actions::handle_command_surface_key(
             &mut state,
-            &config,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &action_tx,
-            &mut vim,
-            false,
-            || Ok(()),
-        )
-        .unwrap();
-
-        assert!(matches!(flow, KeyEventFlow::Continue));
-        assert_eq!(
-            state.panel_mode,
-            PanelMode::Conversation,
-            "one Esc closes the Workflows panel; the covered dock must not swallow it"
         );
+        assert!(state.command_surface.is_none());
+        assert!(state.tasks_dock_expanded);
         assert!(action_rx.try_recv().is_err());
     }
 
@@ -1035,65 +927,6 @@ mod tests {
             || Ok(()),
         )
         .unwrap()
-    }
-
-    #[test]
-    fn arrows_scroll_a_help_panel_taller_than_the_window() {
-        let (action_tx, _action_rx) = mpsc::unbounded();
-        let mut state = state_with_search_matches();
-        state.close_transcript_search();
-        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, 90, 20));
-        state.show_shortcuts = true;
-        let max = crate::ui::shortcuts_max_scroll(&state);
-        assert!(max > 0, "the help panel must overflow a 20-row window");
-
-        press(
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            &mut state,
-            &action_tx,
-            false,
-        );
-        assert_eq!(state.shortcuts_scroll, 1);
-        for _ in 0..50 {
-            press(
-                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
-                &mut state,
-                &action_tx,
-                false,
-            );
-        }
-        assert_eq!(
-            state.shortcuts_scroll, max,
-            "scrolling stops at the last row"
-        );
-        press(
-            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-            &mut state,
-            &action_tx,
-            false,
-        );
-        assert_eq!(state.shortcuts_scroll, max - 1);
-        assert!(state.show_shortcuts);
-    }
-
-    #[test]
-    fn a_question_mark_in_the_session_picker_filter_is_text() {
-        // `?` opened help underneath the picker instead of reaching its
-        // filter, and "a?b" filtered for "ab".
-        let (action_tx, _action_rx) = mpsc::unbounded();
-        let mut state = state_with_search_matches();
-        state.close_transcript_search();
-        state.status = AppStatus::SessionPicker;
-
-        let flow = press(
-            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
-            &mut state,
-            &action_tx,
-            false,
-        );
-
-        assert!(matches!(flow, KeyEventFlow::Unhandled));
-        assert!(!state.show_shortcuts);
     }
 
     #[test]
@@ -1463,7 +1296,7 @@ mod tests {
             "mock".to_string(),
             "/tmp".to_string(),
         );
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
         state.viewport.selection =
             Some(TranscriptSelection::begin(SelectionPos { row: 0, col: 0 }));
         let mut config = test_run_config();
@@ -1480,12 +1313,44 @@ mod tests {
             &theme,
         );
 
-        assert!(!state.show_shortcuts, "the help overlay closes");
+        assert!(state.command_surface.is_none(), "the Help surface closes");
         assert!(
             state.viewport.selection.is_some(),
             "the selection underneath is untouched by this Esc"
         );
         assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn help_closes_before_transcript_search_and_search_closes_afterward() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        crate::surfaces::help::open(&mut state);
+        let mut config = test_run_config();
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(state.command_surface.is_none());
+        assert!(state.transcript.search.open);
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(!state.transcript.search.open);
     }
 
     #[test]
@@ -1675,6 +1540,7 @@ mod tests {
         state.active_session_attachment = Some(crate::protocol::SessionAttachmentId::new(1));
         state.push_message(ChatMessage::User("earlier message".to_string()));
         state.mcp_catalog = McpCatalogView {
+            attachment_configs: None,
             servers: vec![McpServerView {
                 name: "github".to_string(),
                 status: McpServerStatusView::Connected,
@@ -1843,10 +1709,7 @@ mod tests {
         // An open panel closes first, and the prompt runs on.
         while action_rx.try_recv().is_ok() {}
         let (mut state, _token) = running_an_mcp_prompt(&action_tx, &action_rx);
-        state.mcp_dialog = Some(crate::types::McpDialog {
-            selected: 0,
-            showing_details: false,
-        });
+        crate::surfaces::mcp::open(&mut state, None, vec![]);
         press_esc(
             &mut state,
             &mut config,
@@ -1855,7 +1718,7 @@ mod tests {
             &mut vim,
             &theme,
         );
-        assert!(state.mcp_dialog.is_none(), "the panel stayed open");
+        assert!(state.command_surface.is_none(), "the panel stayed open");
         assert!(action_rx.try_recv().is_err());
         assert_ne!(
             last_notice(&state),
@@ -1882,9 +1745,7 @@ fn dismiss_conversation_layer(state: &mut AppState) -> bool {
         state.status,
         AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
     );
-    if state.show_shortcuts {
-        state.show_shortcuts = false;
-    } else if state.viewport.selection.is_some() {
+    if state.viewport.selection.is_some() {
         state.invalidate_selection();
     } else if panel_can_close
         && state.panel_mode == PanelMode::Agents
@@ -1893,9 +1754,7 @@ fn dismiss_conversation_layer(state: &mut AppState) -> bool {
         state.clear_task_transcript();
     } else if state.tasks_dock_visible() {
         state.collapse_tasks_dock();
-    } else if panel_can_close
-        && matches!(state.panel_mode, PanelMode::Workflows | PanelMode::Agents)
-    {
+    } else if panel_can_close && state.panel_mode == PanelMode::Agents {
         state.show_conversation();
     } else {
         return false;
@@ -1905,18 +1764,14 @@ fn dismiss_conversation_layer(state: &mut AppState) -> bool {
 
 fn status_layer_owns_escape(state: &AppState) -> bool {
     let mention_open = !state.mention.candidates.is_empty() || state.mention.phase.is_some();
-    state.rewind.is_some()
-        || match state.status {
-            AppStatus::Setup | AppStatus::SessionPicker | AppStatus::WaitingApproval => true,
-            AppStatus::Idle | AppStatus::WaitingUserInput => {
-                (state.status == AppStatus::Idle && state.recovery_prompt_visible)
-                    || state.slash_menu.is_some()
-                    || mention_open
-                    || state.recap_detail_open()
-            }
-            AppStatus::Running => state.panel_mode == PanelMode::Conversation && mention_open,
-            AppStatus::Compacting => false,
-        }
+    matches!(
+        state.blocking_layer(),
+        Some(BlockingLayer::Setup | BlockingLayer::Approval | BlockingLayer::Recovery)
+    ) || match state.status {
+        AppStatus::Idle | AppStatus::WaitingUserInput => state.slash_menu.is_some() || mention_open,
+        AppStatus::Running => state.panel_mode == PanelMode::Conversation && mention_open,
+        _ => false,
+    }
 }
 
 /// # Esc precedence
@@ -1929,14 +1784,13 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// same keypress. **A new Esc meaning is a new row in the stack below, not
 /// a new branch dropped in wherever seems convenient.**
 ///
-/// The six cases for bare Esc are:
+/// The five cases for bare Esc are:
 ///
 /// 1. Something is open over the conversation: dismiss only its top layer.
 /// 2. The turn is Running or Compacting: interrupt it.
 /// 3. Idle with a draft: clear the draft.
 /// 4. Idle with an empty composer: backtrack.
-/// 5. In the session picker: back out to the conversation, one level at a time.
-/// 6. Idle with an MCP prompt still expanding: cancel the latest expansion
+/// 5. Idle with an MCP prompt still expanding: cancel the latest expansion
 ///    before clearing the draft or backtracking.
 ///
 /// The same layers apply in an agent's view. A clean Esc there returns to
@@ -1946,42 +1800,28 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// Preflight, in order:
 ///
 /// 1. Close the image viewer (`focused_child_esc_closes_the_image_viewer`).
-/// 2. Defer full-access confirmation to status.
-/// 3. Defer plan approval, config, MCP and the questionnaire to status.
-/// 4. Close transcript search.
-/// 5. Close shortcuts help (`esc_precedence_help_overlay_closes_before_it_can_clear_a_selection`).
-/// 6. Clear the mouse selection (`esc_precedence_selection_clears_before_it_can_backtrack`).
-/// 7. Close the task checkpoint within Agents, leaving the panel open
-///    (`escape_returns_from_agent_transcript_before_closing_workspace`,
-///    `focused_child_esc_dismisses_the_transcript_layers_one_at_a_time`).
-/// 8. Collapse the dock only if visible (`focused_child_esc_collapses_the_visible_dock_before_returning`).
-/// 9. Close the Workflows or Agents panel (`focused_child_esc_closes_agents_before_returning`).
-///    Rows 7 and 9 apply in Idle, Running and WaitingUserInput.
-/// 10. Return from a focused child unless `status_layer_owns_escape`. In
-///     particular, a pending approval is not a return: see
-///     `esc_prefers_a_pending_approval_over_returning_to_a_focused_parent`.
+/// 2. Defer Full Access, plan approval, questionnaires, confirmations and
+///    command surfaces to status-key routing.
+/// 3. Close transcript search, then clear the mouse selection.
+/// 4. Close the task transcript within Agents, leaving the panel open.
+/// 5. Collapse the dock when it is visible.
+/// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
+///    WaitingUserInput.
+/// 7. Return from a focused child unless the status layer owns Escape.
 ///
-/// Status, only when preflight yields the key:
+/// Status, when preflight yields the key:
 ///
-/// 11. Setup handles its current step; the session picker backs out one level.
-/// 12. Dismiss full-access confirmation.
-/// 13. Deny the pending approval (`focused_child_esc_denies_approval_then_returns_without_interrupting`).
-/// 14. Dismiss idle plan approval, staying in plan mode.
-/// 15. Hide the idle recovery prompt.
-/// 16. Handle config, then MCP, then the current rewind phase
-///     (`focused_child_esc_closes_workspace_and_settings_layers`).
-/// 17. Back out of the current questionnaire step or cancel it
-///     (`focused_child_esc_responds_to_the_questionnaire_before_returning`).
-/// 18. In Idle (or WaitingUserInput without a questionnaire), dismiss the
-///     slash menu, mention popup or recap detail in that order. Running also
-///     handles the mention popup before the editor in Conversation
-///     (`focused_child_esc_dismisses_composer_popups_but_keeps_the_draft_and_vim_mode`).
-/// 19. On main, the editor keeps its bindings. In Idle, cancel an expanding
-///     MCP prompt first, otherwise clear a draft or backtrack (cases 6, 3, 4;
-///     `esc_cancels_a_running_prompt_before_it_clears_the_draft`).
-/// 20. Interrupt a running or compacting turn (case 2;
-///     `esc_precedence_interrupts_a_running_turn`). An expanding MCP prompt
-///     runs on until the turn stops and Esc can cancel the expansion.
+/// 8. Advance or exit the current setup step.
+/// 9. Dismiss Full Access, deny a pending approval, dismiss idle plan approval,
+///    or hide the idle recovery prompt, in that order.
+/// 10. Step back in the questionnaire or cancel it.
+/// 11. Dismiss a confirmation, including a file restore, or leave the command
+///     surface in order of form, search, narrow preview, and surface.
+/// 12. Dismiss the slash menu in Idle or WaitingUserInput. In Conversation,
+///     the mention popup handles Escape before the editor.
+/// 13. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
+///     clear a draft, or backtrack.
+/// 14. Interrupt a running or compacting turn.
 pub(crate) fn handle_key_event_preflight<F>(
     key: KeyEvent,
     state: &mut AppState,
@@ -2003,15 +1843,21 @@ where
         return Ok(KeyEventFlow::Continue);
     }
 
-    if state.full_access_confirmation.is_some() {
+    let layer = state.blocking_layer();
+    if layer == Some(BlockingLayer::FullAccess) {
         vim_state.cancel_pending_command();
         return Ok(KeyEventFlow::Unhandled);
     }
 
-    let modal = state.plan_approval_dialog.is_some()
-        || state.config_dialog.is_some()
-        || state.mcp_dialog.is_some()
-        || state.user_input_dialog.is_some();
+    let modal = matches!(
+        layer,
+        Some(
+            BlockingLayer::PlanApproval
+                | BlockingLayer::Questionnaire
+                | BlockingLayer::Confirm
+                | BlockingLayer::CommandSurface
+        )
+    );
     if key.code == KeyCode::Esc && !modal {
         if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled
             || dismiss_conversation_layer(state)
@@ -2045,9 +1891,25 @@ where
         };
     }
 
-    if modal {
+    if let Some(layer) =
+        layer.filter(|layer| !matches!(layer, BlockingLayer::Setup | BlockingLayer::Recovery))
+    {
         vim_state.cancel_pending_command();
-        return Ok(KeyEventFlow::Unhandled);
+        if layer == BlockingLayer::Approval && key.code == KeyCode::BackTab {
+            if state.approval_mode != orca_core::approval_types::ApprovalMode::FullAuto {
+                crate::full_access_confirmation_actions::request_settings_change(
+                    state,
+                    action_tx,
+                    None,
+                    None,
+                    Some(orca_core::approval_types::ApprovalMode::FullAuto),
+                );
+            }
+            return Ok(KeyEventFlow::Continue);
+        }
+        if layer != BlockingLayer::Approval {
+            return Ok(KeyEventFlow::Unhandled);
+        }
     }
 
     if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled {
@@ -2064,34 +1926,11 @@ where
         if composer_editor_shortcut_is_active(key, composer_has_text, vim_state) {
             return Ok(KeyEventFlow::Unhandled);
         }
-        // The session picker's filter is a text field too: a printable key
-        // types into it rather than toggling help.
-        if state.status == AppStatus::SessionPicker
-            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
-            && matches!(key.code, KeyCode::Char(_))
-        {
-            return Ok(KeyEventFlow::Unhandled);
-        }
         vim_state.cancel_pending_command();
         return match handle_global_shortcut(shortcut, state, action_tx, clear_terminal)? {
             GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
             GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
         };
-    }
-
-    if state.show_shortcuts && key.modifiers.is_empty() {
-        let step = match key.code {
-            KeyCode::Up => Some(-1),
-            KeyCode::Down => Some(1),
-            KeyCode::PageUp => Some(-10),
-            KeyCode::PageDown => Some(10),
-            _ => None,
-        };
-        if let Some(step) = step {
-            let max = crate::ui::shortcuts_max_scroll(state);
-            state.shortcuts_scroll = state.shortcuts_scroll.saturating_add_signed(step).min(max);
-            return Ok(KeyEventFlow::Continue);
-        }
     }
 
     if !composer_has_text
@@ -2136,26 +1975,11 @@ where
     if key.code == KeyCode::BackTab
         && matches!(
             state.status,
-            AppStatus::Idle
-                | AppStatus::Running
-                | AppStatus::WaitingApproval
-                | AppStatus::WaitingUserInput
+            AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
         )
     {
         vim_state.cancel_pending_command();
-        if state.status == AppStatus::WaitingApproval {
-            if state.approval_mode != orca_core::approval_types::ApprovalMode::FullAuto {
-                crate::full_access_confirmation_actions::request_settings_change(
-                    state,
-                    action_tx,
-                    None,
-                    None,
-                    Some(orca_core::approval_types::ApprovalMode::FullAuto),
-                );
-            }
-        } else {
-            cycle_approval_mode(state, action_tx);
-        }
+        cycle_approval_mode(state, action_tx);
         return Ok(KeyEventFlow::Continue);
     }
 

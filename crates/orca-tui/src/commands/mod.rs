@@ -5,7 +5,7 @@ pub enum SlashCommand {
     BaseUrl(Option<String>),
     Compact,
     Recap,
-    Resume,
+    Resume(String),
     Rewind,
     Fork(Option<String>),
     Side(Option<String>),
@@ -169,7 +169,9 @@ fn parse_static(input: &str) -> Option<SlashCommand> {
             .map(|url| SlashCommand::BaseUrl(url.map(str::to_string))),
         "compact" => no_arguments(parts).then_some(SlashCommand::Compact),
         "recap" => no_arguments(parts).then_some(SlashCommand::Recap),
-        "resume" => no_arguments(parts).then_some(SlashCommand::Resume),
+        "resume" => Some(SlashCommand::Resume(
+            optional_argument(parts).unwrap_or_default(),
+        )),
         "rewind" | "checkpoint" => no_arguments(parts).then_some(SlashCommand::Rewind),
         "fork" => Some(SlashCommand::Fork(optional_argument(parts))),
         "side" => Some(SlashCommand::Side(optional_argument(parts))),
@@ -266,6 +268,18 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
         ("/remember", "Save a note to memory"),
         ("/trust", "Manage folder trust for the OS sandbox"),
     ]
+}
+
+pub(crate) fn command_group(name: &str) -> &'static str {
+    match name.strip_prefix('/').unwrap_or(name) {
+        "new" | "resume" | "fork" | "rename" | "rewind" | "compact" | "recap" | "clear" => {
+            "Session"
+        }
+        "model" | "mode" | "config" | "base-url" | "plan" => "Model",
+        "agents" | "tasks" | "queue" | "side" | "cancel-operation" => "Tasks",
+        "status" | "cost" | "copy" | "remember" | "trust" => "Info",
+        _ => "Tools",
+    }
 }
 
 fn optional_argument<'a>(parts: impl Iterator<Item = &'a str>) -> Option<String> {
@@ -425,7 +439,7 @@ fn builtin_command_names() -> std::collections::BTreeSet<&'static str> {
     names
 }
 
-fn discover_saved_workflows(cwd: &Path) -> Vec<(String, &'static str)> {
+pub(crate) fn discover_saved_workflows(cwd: &Path) -> Vec<(String, &'static str)> {
     let mut workflows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for ancestor in cwd.ancestors() {
@@ -617,7 +631,6 @@ mod tests {
             "/model auto extra",
             "/base-url https://a.example https://b.example",
             "/compact now",
-            "/resume latest",
             "/status now",
             "/cancel-operation now",
             "/cost now",

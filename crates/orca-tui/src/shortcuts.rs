@@ -1,9 +1,4 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
-
-use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShortcutScope {
@@ -553,81 +548,6 @@ pub fn shortcut_hints() -> impl Iterator<Item = ResolvedShortcutHint> {
     })
 }
 
-pub fn shortcut_lines(scopes: &[ShortcutScope], theme: &Theme, width: usize) -> Vec<Line<'static>> {
-    let sections = [
-        (ShortcutScope::Global, "Global"),
-        (ShortcutScope::Editor, "Editor"),
-        (ShortcutScope::Idle, "Composer"),
-        (ShortcutScope::Running, "Running"),
-        (ShortcutScope::Approval, "Approval"),
-        (ShortcutScope::ImageViewer, "Image viewer"),
-    ];
-    let active = |scope: ShortcutScope| scopes.is_empty() || scopes.contains(&scope);
-    let key_width = shortcut_hints()
-        .filter(|hint| active(hint.scope))
-        .map(|hint| UnicodeWidthStr::width(hint.keys))
-        .max()
-        .unwrap_or(0);
-    let indent = 2;
-    let action_col = indent + key_width + 3;
-    let action_width = width.saturating_sub(action_col).max(8);
-    let mut lines = Vec::new();
-    for (scope, title) in sections {
-        if !active(scope) {
-            continue;
-        }
-        if !lines.is_empty() {
-            lines.push(Line::from(""));
-        }
-        lines.push(Line::from(Span::styled(
-            title.to_string(),
-            theme.accent_style().add_modifier(Modifier::BOLD),
-        )));
-        for hint in shortcut_hints().filter(|hint| hint.scope == scope) {
-            let mut rows = wrap_words(hint.action, action_width).into_iter();
-            let first = rows.next().unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{}{:<key_width$}   ", " ".repeat(indent), hint.keys),
-                    Style::default().fg(theme.text),
-                ),
-                Span::styled(first, theme.muted_style()),
-            ]));
-            for row in rows {
-                lines.push(Line::from(vec![
-                    Span::raw(" ".repeat(action_col)),
-                    Span::styled(row, theme.muted_style()),
-                ]));
-            }
-        }
-    }
-    lines
-}
-
-/// Wraps `text` on whitespace only, so a single long token (e.g. a hyphenated
-/// word) never splits mid-token the way a generic wrapper that also breaks on
-/// `-`/`/` would.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        let candidate_width = UnicodeWidthStr::width(current.as_str())
-            + usize::from(!current.is_empty())
-            + UnicodeWidthStr::width(word);
-        if !current.is_empty() && candidate_width > width {
-            rows.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
-    }
-    if !current.is_empty() || rows.is_empty() {
-        rows.push(current);
-    }
-    rows
-}
-
 pub const SHORTCUT_HINTS: &[ShortcutHint] = &[
     ShortcutHint {
         scope: ShortcutScope::Global,
@@ -877,7 +797,6 @@ fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use orca_core::config::ThemeName;
 
     use super::*;
 
@@ -1249,52 +1168,125 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_hints_are_backed_by_registered_bindings() {
-        for hint in shortcut_hints() {
-            // Image viewer keys are handled directly in composer_image_actions,
-            // not resolved through this file's KeyBinding tables, so they have
-            // no resolver binding to point back to.
-            if hint.scope == ShortcutScope::ImageViewer {
-                continue;
-            }
+    fn advertised_help_keys_reach_their_actions() {
+        use KeyCode::{BackTab, Char, Down, End, Enter, Esc, F, Home, PageDown, PageUp, Tab, Up};
+        use ShortcutScope::*;
+        let plain = |code| key(code, KeyModifiers::NONE);
+        let ctrl = |code| key(code, KeyModifiers::CONTROL);
+        let alt = |code| key(code, KeyModifiers::ALT);
+        let shift = |code| key(code, KeyModifiers::SHIFT);
+        let mut checked = Vec::new();
+        macro_rules! bindings {
+            ($scope:ident, $resolve:ident, $kind:ident, $label:literal, $($event:expr => $action:ident),+ $(,)?) => {{
+                checked.push(($scope, $label));
+                $(assert_eq!($resolve($event), Some($kind::$action), "Help key {:?} in {}", $event, $label);)+
+            }};
+        }
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+/", ctrl(Char('/')) => ToggleSideConversation);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+f", ctrl(Char('f')) => OpenTranscriptSearch);
+        bindings!(Global, global_shortcut, GlobalShortcut, "? / F1 / ctrl+k", plain(Char('?')) => ToggleShortcuts, plain(F(1)) => ToggleShortcuts, ctrl(Char('k')) => ToggleShortcuts);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+c", ctrl(Char('c')) => Cancel);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+home/end", ctrl(Home) => ScrollTop, ctrl(End) => ScrollBottom);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+l", ctrl(Char('l')) => ClearScreen);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+a/e", ctrl(Char('a')) => MoveLineStart, ctrl(Char('e')) => MoveLineEnd);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+b/f / alt+b/f", ctrl(Char('b')) => MoveLeft, ctrl(Char('f')) => MoveRight, alt(Char('b')) => MoveWordLeft, alt(Char('f')) => MoveWordRight);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+w/d/k/u", ctrl(Char('w')) => DeleteBackwardWord, ctrl(Char('d')) => DeleteForward, ctrl(Char('k')) => DeleteToLineEnd, ctrl(Char('u')) => ClearInput);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "enter", plain(Enter) => Submit);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "alt+enter / shift+enter", alt(Enter) => Newline, shift(Enter) => Newline);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "alt+up", alt(Up) => EditLatestQueued);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "up/down / ctrl+p/ctrl+n", plain(Up) => HistoryPrevious, plain(Down) => HistoryNext, ctrl(Char('p')) => HistoryPrevious, ctrl(Char('n')) => HistoryNext);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "pgup/pgdn", plain(PageUp) => PageUp, plain(PageDown) => PageDown);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+u", ctrl(Char('u')) => HalfPageUp);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+d", ctrl(Char('d')) => HalfPageDown);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "esc", plain(Esc) => Backtrack);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+o · ctrl+shift+o", ctrl(Char('o')) => ExpandToolOutput, key(Char('o'), KeyModifiers::CONTROL | KeyModifiers::SHIFT) => ExpandAll);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+b", ctrl(Char('b')) => BackgroundCurrentTurn);
+        bindings!(Running, running_shortcut, RunningShortcut, "esc / ctrl+g", plain(Esc) => Interrupt, ctrl(Char('g')) => Interrupt);
+        bindings!(Running, running_shortcut, RunningShortcut, "enter", plain(Enter) => SubmitQueued);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+enter", ctrl(Enter) => SubmitNow);
+        bindings!(Running, running_shortcut, RunningShortcut, "alt+enter / shift+enter", alt(Enter) => Newline, shift(Enter) => Newline);
+        bindings!(Running, running_shortcut, RunningShortcut, "alt+up", alt(Up) => EditLatestQueued);
+        bindings!(Running, running_shortcut, RunningShortcut, "up/down", plain(Up) => ScrollUp, plain(Down) => ScrollDown);
+        bindings!(Running, running_shortcut, RunningShortcut, "pgup/pgdn", plain(PageUp) => PageUp, plain(PageDown) => PageDown);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+u", ctrl(Char('u')) => HalfPageUp);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+d", ctrl(Char('d')) => HalfPageDown);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "up/down/j/k", plain(Up) => SelectAllow, plain(Down) => SelectDeny, plain(Char('j')) => SelectDeny, plain(Char('k')) => SelectAllow);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "tab", plain(Tab) => ToggleSelection);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "enter", plain(Enter) => Confirm);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "4 / esc", plain(Esc) => Deny);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "pgup/pgdn", plain(PageUp) => PreviewPageUp, plain(PageDown) => PreviewPageDown);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "y/A/a/n", plain(Char('y')) => Approve, plain(Char('a')) => Approve, plain(Char('n')) => Deny);
+
+        use crate::{
+            clipboard_image::ImagePasteRequest,
+            protocol::UserAction,
+            types::{AppState, ApprovalDialog, ApprovalOption},
+        };
+        // Each paste key starts from an idle composer: a second paste while
+        // the first is still in flight is refused on purpose.
+        for event in [ctrl(Char('v')), alt(Char('v'))]
+            .into_iter()
+            .take(if cfg!(windows) { 2 } else { 1 })
+        {
+            let (paste_tx, paste_rx) = crossbeam_channel::unbounded();
+            let mut paste_state = AppState::new(
+                paste_tx.clone(),
+                "test".into(),
+                orca_core::model::VISION_MODEL.into(),
+                "/tmp".into(),
+            );
+            assert!(crate::composer_image_actions::handle_image_paste_shortcut(
+                event,
+                &mut paste_state,
+                &paste_tx
+            ));
+            assert!(matches!(
+                paste_rx.try_recv(),
+                Ok(UserAction::PasteImages {
+                    request: ImagePasteRequest::Clipboard,
+                    ..
+                })
+            ));
+        }
+        checked.push((Editor, "ctrl+v / win alt+v"));
+        let dialog = ApprovalDialog {
+            id: "fixture".into(),
+            interaction: None,
+            tool: "bash".into(),
+            target: None,
+            permission_kind: None,
+            background_task_id: None,
+            selected: 0,
+            options: ApprovalDialog::options_for("bash", Some("cargo test")),
+            diff: None,
+            diff_scroll: 0,
+        };
+        for (key, action) in [
+            ('1', ApprovalOption::Once),
+            ('2', ApprovalOption::AlwaysTarget),
+            ('3', ApprovalOption::AlwaysTool),
+            ('4', ApprovalOption::Deny),
+            ('A', ApprovalOption::AlwaysTarget),
+        ] {
+            assert_eq!(dialog.option_for_key(key), Some(action));
+        }
+        checked.push((Approval, "1/2/3"));
+        // These actions have direct handlers, exercised through the renderer and composer tests.
+        checked.extend([
+            (Global, "shift+tab"),
+            (Editor, "enter on image"),
+            (ImageViewer, "+/- · arrows · 0"),
+        ]);
+        assert_eq!(
+            approval_shortcut(shift(BackTab)),
+            Some(ApprovalShortcut::ToggleSelection)
+        );
+        assert_eq!(checked.len(), SHORTCUT_HINTS.len());
+        for hint in SHORTCUT_HINTS {
             assert!(
-                hint.has_registered_binding,
-                "shortcut hint '{}' in {:?} must be backed by a resolver binding",
-                hint.keys, hint.scope
+                checked.contains(&(hint.scope, hint.keys)),
+                "unverified Help row: {hint:?}"
             );
         }
-    }
-
-    fn theme() -> Theme {
-        Theme::named(ThemeName::Dark)
-    }
-
-    #[test]
-    fn shortcut_lines_align_keys_in_one_column_and_wrap_with_hanging_indent() {
-        let theme = theme();
-        let lines = shortcut_lines(&[ShortcutScope::Editor], &theme, 40);
-        let text: Vec<String> = lines
-            .iter()
-            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        assert_eq!(text[0], "Editor");
-        assert!(
-            text.iter()
-                .all(|row| UnicodeWidthStr::width(row.as_str()) <= 40),
-            "{text:?}"
-        );
-        assert!(
-            text[1].starts_with("  "),
-            "keys are indented two cells: {:?}",
-            text[1]
-        );
-        let action_col = lines[1].spans[0].content.len();
-        assert!(
-            text.iter()
-                .skip(2)
-                .any(|row| row.starts_with(&" ".repeat(action_col)) && !row.trim().is_empty()),
-            "expected a wrapped continuation row with hanging indent: {text:?}"
-        );
-        assert_eq!(lines[0].spans[0].style.fg, Some(theme.border));
     }
 }

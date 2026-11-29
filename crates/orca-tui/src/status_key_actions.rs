@@ -10,20 +10,17 @@ use orca_runtime::history::SessionTranscript;
 
 use crate::agent_workspace_actions::handle_agent_workspace_key;
 use crate::approval_dialog_actions::handle_approval_dialog_key;
-use crate::config_dialog_actions::handle_config_dialog_key;
 use crate::full_access_confirmation_actions::handle_full_access_confirmation_key;
 use crate::idle_key_actions::handle_idle_key;
-use crate::mcp_dialog_actions::handle_mcp_dialog_key;
 use crate::plan_approval_actions::handle_plan_approval_key;
 use crate::protocol::UserAction;
 use crate::queued_input_actions::handle_running_key;
 use crate::rewind_actions::handle_rewind_key;
 use crate::running_actions::handle_running_shortcut;
-use crate::session_picker_actions::handle_session_picker_key;
 use crate::setup_actions::{SetupFlow, handle_setup_key};
 use crate::shortcuts::{RunningShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
 use crate::theme::Theme;
-use crate::types::{AppState, AppStatus};
+use crate::types::{AppState, AppStatus, BlockingLayer};
 use crate::user_input_dialog::handle_user_input_dialog_key;
 use crate::vim::{VimState, VimTranscriptSearchIntent};
 
@@ -45,7 +42,7 @@ pub(crate) fn handle_status_key<F>(
     vim_state: &mut VimState,
     theme: &Theme,
     initial_prompt: Option<String>,
-    clear_terminal: F,
+    _clear_terminal: F,
 ) -> io::Result<StatusKeyFlow>
 where
     F: FnOnce() -> io::Result<()>,
@@ -67,12 +64,6 @@ where
             SetupFlow::Continue => Ok(StatusKeyFlow::Continue),
             SetupFlow::Exit(code) => Ok(StatusKeyFlow::Exit(code)),
         };
-    }
-
-    if state.status == AppStatus::SessionPicker {
-        vim_state.cancel_pending_command();
-        handle_session_picker_key(key, state, action_tx, clear_terminal)?;
-        return Ok(StatusKeyFlow::Continue);
     }
 
     if state.full_access_confirmation.is_some() {
@@ -99,28 +90,33 @@ where
         return Ok(StatusKeyFlow::Continue);
     }
 
-    if state.config_dialog.is_some() {
-        vim_state.cancel_pending_command();
-        handle_config_dialog_key(key, state, action_tx);
-        return Ok(StatusKeyFlow::Continue);
-    }
-
-    if state.mcp_dialog.is_some() {
-        vim_state.cancel_pending_command();
-        handle_mcp_dialog_key(key, state, action_tx);
-        return Ok(StatusKeyFlow::Continue);
-    }
-
-    if state.rewind.is_some() {
-        vim_state.cancel_pending_command();
-        handle_rewind_key(key, state, action_tx);
-        return Ok(StatusKeyFlow::Continue);
-    }
-
     if state.user_input_dialog.is_some() {
         vim_state.cancel_pending_command();
         handle_user_input_dialog_key(key, state, textarea, action_tx);
         return Ok(StatusKeyFlow::Continue);
+    }
+
+    match state.blocking_layer() {
+        Some(BlockingLayer::Confirm) => {
+            vim_state.cancel_pending_command();
+            if state.rewind.is_some() {
+                handle_rewind_key(key, state, action_tx);
+            } else {
+                crate::command_surface_actions::handle_confirm_key(state, *key, action_tx);
+            }
+            return Ok(StatusKeyFlow::Continue);
+        }
+        Some(BlockingLayer::CommandSurface) => {
+            vim_state.cancel_pending_command();
+            if let Some(prefill) =
+                crate::command_surface_actions::handle_command_surface_key(state, *key, action_tx)
+            {
+                *textarea =
+                    crate::composer_textarea::make_textarea_with_text(&prefill, vim_state, theme);
+            }
+            return Ok(StatusKeyFlow::Continue);
+        }
+        _ => {}
     }
 
     if matches!(

@@ -1987,7 +1987,7 @@ pub(crate) mod live_child_for_test {
         let encoded = crate::slash_command_actions::encode_confirmed_full_access_intent(None, None);
         let stamped = fixture.control.stamp_settings_action(encoded);
         assert!(fixture.child.is_busy());
-        assert!(!fixture.control.try_apply_active_full_access(&stamped));
+        assert!(!fixture.control.try_apply_active_settings(&stamped));
         let queued = crate::hosted_settings::QueuedSettings::decode(&stamped).unwrap();
         assert_eq!(
             queued.thread_id.as_deref(),

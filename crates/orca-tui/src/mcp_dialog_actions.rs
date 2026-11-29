@@ -1,11 +1,6 @@
-//! Keys of the `/mcp` panel. `r`, `l` and `o` hand a reconnect, a login or
-//! a logout of the selected server to a worker (see `mcp_server_actions`),
-//! and `l` again cancels a login that waits for the browser; the panel's
-//! list only ever changes with the catalog: the thread's, or, before the
-//! first message, that of the servers that started with the TUI.
+//! Reconnect and OAuth actions for servers in the active catalog.
 
 use crossbeam_channel as mpsc;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use orca_mcp::McpAuthKind;
 use orca_mcp::oauth::McpLoginCancel;
 
@@ -14,45 +9,10 @@ use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, McpActionInFlight};
 
 #[derive(Clone, Copy)]
-enum McpServerAction {
+pub(crate) enum McpServerAction {
     Reconnect,
     LogIn,
     LogOut,
-}
-
-pub(crate) fn handle_mcp_dialog_key(
-    key: &KeyEvent,
-    state: &mut AppState,
-    action_tx: &mpsc::Sender<UserAction>,
-) {
-    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-        return;
-    }
-    let server_count = state.mcp_panel_servers().len();
-    let Some(dialog) = state.mcp_dialog.as_mut() else {
-        return;
-    };
-    let plain = !key
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    match key.code {
-        KeyCode::Esc => state.mcp_dialog = None,
-        KeyCode::Up | KeyCode::BackTab if server_count > 0 => {
-            dialog.selected = dialog
-                .selected
-                .min(server_count - 1)
-                .checked_sub(1)
-                .unwrap_or(server_count - 1);
-        }
-        KeyCode::Down | KeyCode::Tab if server_count > 0 => {
-            dialog.selected = (dialog.selected.min(server_count - 1) + 1) % server_count;
-        }
-        KeyCode::Enter => dialog.showing_details = !dialog.showing_details,
-        KeyCode::Char('r') if plain => start_action(state, action_tx, McpServerAction::Reconnect),
-        KeyCode::Char('l') if plain => start_action(state, action_tx, McpServerAction::LogIn),
-        KeyCode::Char('o') if plain => start_action(state, action_tx, McpServerAction::LogOut),
-        _ => {}
-    }
 }
 
 /// Sends `action` for the selected server, unless one is still running for
@@ -63,14 +23,12 @@ pub(crate) fn handle_mcp_dialog_key(
 /// `l` says so, and that it can no longer be cancelled. Logging in and out
 /// uses the server's config entry, under whose name its login is saved, and
 /// only for a server that logs in with OAuth.
-fn start_action(
+pub(crate) fn start_action(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
+    server: crate::types::McpPanelServer,
     action: McpServerAction,
 ) {
-    let Some(server) = state.selected_mcp_server() else {
-        return;
-    };
     if matches!(action, McpServerAction::LogIn)
         && let Some(McpActionInFlight::LoggingIn { cancel, .. }) =
             state.mcp_actions_in_flight.get(&server.key)
@@ -156,6 +114,7 @@ fn start_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyCode;
     use std::sync::{Arc, Mutex};
 
     use orca_core::mcp_types::{McpServerConfig, McpTransportKind};
@@ -212,7 +171,10 @@ mod tests {
         config.mcp_servers = configs;
         let shared = Arc::new(Mutex::new(config.clone()));
         handle_slash_command("/mcp", &mut config, &shared, &mut state, &action_tx);
-        assert!(state.mcp_dialog.is_some(), "/mcp did not open the panel");
+        assert!(
+            state.command_surface.is_some(),
+            "/mcp did not open the panel"
+        );
         (state, action_rx)
     }
 
@@ -442,41 +404,6 @@ mod tests {
         assert_eq!(
             state.mcp_actions_in_flight.get("local"),
             Some(&McpActionInFlight::Reconnecting)
-        );
-    }
-
-    #[test]
-    fn enter_toggles_details_and_esc_closes_the_panel_from_either_view() {
-        for open_details in [false, true] {
-            let (mut state, action_rx) = open_panel(
-                vec![server("docs", McpServerStatusView::Connected)],
-                Vec::new(),
-            );
-            if open_details {
-                press_in_mcp_panel(&mut state, KeyCode::Enter);
-                assert!(
-                    state
-                        .mcp_dialog
-                        .is_some_and(|dialog| dialog.showing_details)
-                );
-            }
-
-            press_in_mcp_panel(&mut state, KeyCode::Esc);
-
-            assert!(state.mcp_dialog.is_none());
-            assert!(action_rx.try_recv().is_err());
-        }
-
-        let (mut state, _action_rx) = open_panel(
-            vec![server("docs", McpServerStatusView::Connected)],
-            Vec::new(),
-        );
-        press_in_mcp_panel(&mut state, KeyCode::Enter);
-        press_in_mcp_panel(&mut state, KeyCode::Enter);
-        assert!(
-            state
-                .mcp_dialog
-                .is_some_and(|dialog| !dialog.showing_details)
         );
     }
 }

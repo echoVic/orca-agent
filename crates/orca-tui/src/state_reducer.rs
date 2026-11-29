@@ -21,9 +21,8 @@ use crate::surface_projection::{
 };
 use crate::transcript_state::ChatMessage;
 use crate::types::{
-    AppState, AppStatus, ApprovalDialog, PanelMode, PlanApprovalDialog, RecapState, RewindPhase,
-    RewindState, SessionPickerPhase, SideConversationUiState, SideParentStatus,
-    TaskTranscriptViewState,
+    AppState, AppStatus, ApprovalDialog, PanelMode, PlanApprovalDialog, RecapState,
+    SideConversationUiState, SideParentStatus, TaskTranscriptViewState,
 };
 use crate::user_input_dialog::UserInputDialog;
 
@@ -111,17 +110,14 @@ impl AppState {
                 if accepted {
                     return Some(event);
                 }
-                self.push_message(ChatMessage::System {
-                    text: format_compaction_notice(
-                        reason,
-                        strategy,
-                        before_messages,
-                        after_messages,
-                        collapsed_messages,
-                        status_text,
-                    ),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format_compaction_notice(
+                    reason,
+                    strategy,
+                    before_messages,
+                    after_messages,
+                    collapsed_messages,
+                    status_text,
+                ));
                 return None;
             }
             if !accepted
@@ -250,6 +246,7 @@ impl AppState {
                 }
             }
             TuiEvent::TerminalRecoveryNeeded(message) => {
+                self.clear_command_surface();
                 self.clear_terminal_interactions();
                 self.update(TuiEvent::Error(message));
                 self.set_status(AppStatus::Idle);
@@ -321,6 +318,7 @@ impl AppState {
                 }
             }
             TuiEvent::NewSessionStarted => {
+                self.clear_command_surface();
                 self.main_behind_child = None;
                 self.pending_tool_image_call_id = None;
                 self.invalidate_recap();
@@ -331,6 +329,7 @@ impl AppState {
                 self.turn_diagnostic_seen = false;
                 self.announced_subagent_batches.clear();
                 self.announced_subagent_terminals.clear();
+                self.push_action_receipt("Started a new conversation.");
             }
             TuiEvent::SessionProjectionReset(projection) => {
                 let seed = projection.foreground_operation_id.clone().map(|owner| {
@@ -377,22 +376,16 @@ impl AppState {
                 backfill_complete,
                 notice,
             } => {
-                self.session_picker_sessions = sessions;
-                self.session_picker_next_offset = next_offset;
-                self.session_picker_backfill_complete = backfill_complete;
-                self.reset_session_selection_to_first_match();
-                self.session_picker_phase = SessionPickerPhase::Browsing;
-                self.session_picker_error = None;
-                self.push_message(ChatMessage::System {
-                    text: notice,
-                    expanded: false,
-                });
-                self.set_status(AppStatus::SessionPicker);
+                crate::surfaces::sessions::refresh(
+                    self,
+                    sessions,
+                    next_offset,
+                    backfill_complete,
+                    notice,
+                );
             }
             TuiEvent::SavedSessionActionFailed(message) => {
-                self.session_picker_error = Some(message);
-                self.session_picker_phase = SessionPickerPhase::Browsing;
-                self.set_status(AppStatus::SessionPicker);
+                crate::surfaces::sessions::report(self, message);
             }
             TuiEvent::AcpTranscriptSynced { messages } => {
                 self.replace_messages(messages);
@@ -407,6 +400,7 @@ impl AppState {
                 plan,
                 label,
             } => {
+                self.clear_command_surface();
                 self.announced_subagent_batches = agent_lines.batches;
                 self.announced_subagent_terminals = agent_lines.terminals;
                 self.replace_messages(messages);
@@ -882,6 +876,7 @@ impl AppState {
                 target,
                 preview,
             } => {
+                self.clear_command_surface();
                 self.user_input_dialog = None;
                 self.slash_menu = None;
                 self.mention.clear_projection();
@@ -909,6 +904,7 @@ impl AppState {
                 preview,
                 permission_kind,
             } => {
+                self.clear_command_surface();
                 self.user_input_dialog = None;
                 self.slash_menu = None;
                 self.mention.clear_projection();
@@ -930,6 +926,7 @@ impl AppState {
                 });
             }
             TuiEvent::UserInputRequested { key, questionnaire } => {
+                self.clear_command_surface();
                 self.set_status(AppStatus::WaitingUserInput);
                 self.interaction.pending_input = Some(PendingTuiInput::UserInput(key));
                 self.interaction.pending_mcp_elicitation_mode = None;
@@ -962,6 +959,7 @@ impl AppState {
                 url,
                 requested_schema_json,
             } => {
+                self.clear_command_surface();
                 self.user_input_dialog = None;
                 self.set_status(AppStatus::WaitingUserInput);
                 self.interaction.pending_input = Some(PendingTuiInput::McpElicitation(key));
@@ -1197,15 +1195,16 @@ impl AppState {
                     _ => None,
                 };
                 if let Some(trigger) = matching_trigger {
-                    // An explicit `/recap` opens the full text; one that
-                    // arrived on its own stays in the strip.
                     self.recap = RecapState::Ready {
                         attachment,
                         source,
                         text,
                         usage,
-                        detail_open: trigger == orca_runtime::recap::RecapTrigger::Manual,
+                        transcript_index: None,
                     };
+                    if trigger == orca_runtime::recap::RecapTrigger::Manual {
+                        self.show_recap_in_transcript();
+                    }
                 }
             }
             TuiEvent::RecapFailed {
@@ -1278,6 +1277,9 @@ impl AppState {
                 self.invalidate_recap();
                 self.set_status(AppStatus::Compacting);
             }
+            TuiEvent::SettingsReply { id, result } => {
+                crate::full_access_confirmation_actions::settings_reply(self, id, result);
+            }
             TuiEvent::SettingsUpdated {
                 model,
                 reasoning_effort,
@@ -1319,6 +1321,7 @@ impl AppState {
                     };
                 self.suppress_background_main_session_output = false;
                 self.clear_terminal_interactions();
+                self.surface_geometry = None;
                 self.clear_receiving_tool_progress();
                 self.flush_proposed_plan_parser();
                 self.finish_assistant_stream();
@@ -1341,6 +1344,7 @@ impl AppState {
                 self.finalize_turn();
                 self.set_status(AppStatus::Idle);
                 if let Some(plan) = proposed_plan {
+                    self.clear_command_surface();
                     self.plan_approval_dialog = Some(PlanApprovalDialog { plan, selected: 0 });
                     self.request_runtime_queue_pause();
                     self.suspend_queued_follow_up_autosend();
@@ -1357,17 +1361,14 @@ impl AppState {
                 status_text,
             } => {
                 self.finish_assistant_stream();
-                self.push_message(ChatMessage::System {
-                    text: format_compaction_notice(
-                        &reason,
-                        &strategy,
-                        before_messages,
-                        after_messages,
-                        collapsed_messages,
-                        &status_text,
-                    ),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format_compaction_notice(
+                    &reason,
+                    &strategy,
+                    before_messages,
+                    after_messages,
+                    collapsed_messages,
+                    &status_text,
+                ));
                 self.set_status(AppStatus::Idle);
             }
             TuiEvent::GoalStatus(goal) => {
@@ -1401,22 +1402,30 @@ impl AppState {
                 self.set_status(AppStatus::Idle);
             }
             TuiEvent::RewindCheckpoints(checkpoints) => {
-                if self.status != AppStatus::Idle {
-                    // A turn started while the list was read: a rewind needs
-                    // a still workspace.
-                    return;
-                }
-                if checkpoints.is_empty() {
-                    self.rewind = None;
-                    self.push_message(ChatMessage::Error(
-                        "no rewindable checkpoints in this session".to_string(),
-                    ));
-                } else {
-                    self.rewind = Some(RewindState::new(checkpoints));
-                }
+                use crate::surfaces::rewind::{CheckpointList, receive_list};
+                receive_list(self, CheckpointList::Loaded(checkpoints));
+            }
+            TuiEvent::RewindDisabled => {
+                use crate::surfaces::rewind::{CheckpointList, receive_list};
+                receive_list(self, CheckpointList::Disabled);
             }
             TuiEvent::RewindPreviewed(outcome) => {
-                self.apply_rewind_preview(outcome);
+                let report = outcome.report;
+                if let Some(mode) = orca_core::rewind::RewindMode::parse(&report.mode) {
+                    crate::surfaces::rewind::receive_preview(
+                        self,
+                        report.target_message_id.clone(),
+                        mode,
+                        Ok(report),
+                    );
+                }
+            }
+            TuiEvent::RewindPreviewFailed {
+                target,
+                mode,
+                message,
+            } => {
+                crate::surfaces::rewind::receive_preview(self, target, mode, Err(message));
             }
             TuiEvent::RewindCompleted(outcome) => {
                 self.apply_rewind_completed(outcome);
@@ -1424,6 +1433,8 @@ impl AppState {
             TuiEvent::RewindFailed(message) => {
                 if let Some(rewind) = self.rewind.as_mut() {
                     rewind.pending = false;
+                    rewind.error = Some(message);
+                    return;
                 }
                 if self.status == AppStatus::Compacting {
                     // A summarize that failed leaves the conversation as it
@@ -1435,38 +1446,6 @@ impl AppState {
         }
     }
 
-    /// The dry-run of the rewind the dialog asked for: if the dialog still
-    /// waits on it for the same checkpoint and mode (it may have been closed,
-    /// or the selection may have moved), it moves to the confirm page.
-    fn apply_rewind_preview(&mut self, outcome: orca_core::rewind::RewindOutcome) {
-        let Some(rewind) = self.rewind.as_mut() else {
-            return;
-        };
-        let checkpoint = match &rewind.phase {
-            RewindPhase::PickMode { checkpoint, .. } => *checkpoint,
-            _ => return,
-        };
-        let Some(view) = rewind.checkpoints.get(checkpoint) else {
-            return;
-        };
-        if outcome.report.target_message_id != view.message_id {
-            return;
-        }
-        let Some(mode) = orca_core::rewind::RewindMode::parse(&outcome.report.mode) else {
-            return;
-        };
-        let show_preview = !outcome.report.previews.is_empty();
-        rewind.phase = RewindPhase::Confirm {
-            checkpoint,
-            mode,
-            report: outcome.report,
-            selected: 0,
-            show_preview,
-            preview_scroll: 0,
-        };
-        rewind.pending = false;
-    }
-
     /// Applies an applied rewind to the view: the conversation is cut before
     /// the `user_ordinal`-th user message (the message the rewind targeted),
     /// with a rule marking where, and the files report becomes a notice. The
@@ -1474,6 +1453,13 @@ impl AppState {
     /// `runtime_event_actions`.
     fn apply_rewind_completed(&mut self, outcome: orca_core::rewind::RewindOutcome) {
         self.rewind = None;
+        if self
+            .command_surface
+            .as_ref()
+            .is_some_and(|surface| surface.kind == crate::command_surface::SurfaceKind::Rewind)
+        {
+            self.clear_command_surface();
+        }
         self.invalidate_recap();
         let mode = orca_core::rewind::RewindMode::parse(&outcome.report.mode);
         let conversation_kind = outcome
@@ -1625,6 +1611,7 @@ impl AppState {
             Some(task_id.clone())
         };
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
+        self.clear_command_surface();
         self.reset_session_projection();
         if let Some(status) = main_status {
             self.main_behind_child = Some(status);
@@ -1681,6 +1668,9 @@ impl AppState {
             );
         } else {
             self.focused_workflow_tasks.clear();
+            if let Some(configs) = projection.mcp_catalog.attachment_configs.take() {
+                self.mcp_server_configs = configs.0;
+            }
             self.mcp_catalog.clone_from(&projection.mcp_catalog);
             self.surface_mcp_catalog_applied = true;
         }
@@ -1694,6 +1684,7 @@ impl AppState {
             SurfaceOperationProjectionApply::Rejected => unreachable!("projection was rejected"),
             SurfaceOperationProjectionApply::Accepted(operation_effect) => match operation_effect {
                 Some(SurfaceOperationProjectionEffect::RecoveryPromptShown) => {
+                    self.clear_command_surface();
                     self.recovery_prompt_visible = true;
                     self.recovery_prompt_selected = 0;
                     self.push_message(ChatMessage::System {
@@ -1733,19 +1724,13 @@ impl AppState {
             SurfaceSessionProjectionApply::Accepted(Some(
                 SurfaceSessionProjectionEffect::Renamed { title },
             )) => {
-                self.push_message(ChatMessage::System {
-                    text: format!("Renamed conversation to {title}."),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format!("Renamed conversation to {title}."));
                 self.set_status(AppStatus::Idle);
             }
             SurfaceSessionProjectionApply::Accepted(Some(
                 SurfaceSessionProjectionEffect::Forked { title },
             )) => {
-                self.push_message(ChatMessage::System {
-                    text: format!("Forked conversation as {title}."),
-                    expanded: false,
-                });
+                self.push_action_receipt(&format!("Forked conversation as {title}."));
                 self.set_status(AppStatus::Idle);
             }
             SurfaceSessionProjectionApply::Accepted(None)
@@ -2117,6 +2102,9 @@ fn format_compaction_notice(
     // The runtime reports a compaction whose result did not shrink the
     // history with strategy "none": the history is unchanged.
     if strategy == "none" {
+        if before_messages == 0 {
+            return "There is nothing to compact.".into();
+        }
         return format!(
             "Context compaction could not shrink the conversation ({before_messages} messages unchanged)."
         );

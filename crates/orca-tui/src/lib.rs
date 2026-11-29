@@ -20,12 +20,13 @@ pub mod cli;
 mod clipboard;
 mod clipboard_image;
 mod command_ends;
+mod command_surface;
+mod command_surface_actions;
 pub mod commands;
 mod composer_image_actions;
 mod composer_images;
 mod composer_input_actions;
 mod composer_textarea;
-mod config_dialog_actions;
 mod diagnostics;
 pub mod diff;
 mod diff_highlight;
@@ -64,7 +65,6 @@ mod insert_escape;
 mod interaction_state;
 mod key_event_actions;
 mod mcp_dialog_actions;
-mod mcp_panel;
 mod mcp_prompt_actions;
 mod mcp_server_actions;
 mod mention_menu_actions;
@@ -95,7 +95,6 @@ mod script_prompt;
 mod script_run;
 mod scrollback;
 mod selection;
-mod session_picker;
 mod session_picker_actions;
 mod setup_actions;
 pub mod shortcuts;
@@ -113,6 +112,8 @@ mod surface_actions;
 mod surface_boundary_tests;
 mod surface_client;
 mod surface_projection;
+mod surface_view;
+mod surfaces;
 mod syntax_highlight;
 mod terminal_capabilities;
 mod terminal_output;
@@ -155,6 +156,118 @@ pub(crate) mod test_support {
         ThemeName, ToolConfig, WorkflowConfig,
     };
     use orca_core::model::ModelSelection;
+
+    pub(crate) fn blocking_layer_states()
+    -> impl Iterator<Item = (&'static str, crate::types::AppState)> {
+        use crate::types::{
+            AppState, AppStatus, FullAccessConfirmation, PlanApprovalDialog, RewindState,
+        };
+        use image::ImageEncoder as _;
+
+        type LayerFixture = (&'static str, fn(&mut AppState));
+        let layers: [LayerFixture; 9] = [
+            ("rewind", |s| s.rewind = Some(RewindState::new(None))),
+            ("setup", |s| s.status = AppStatus::Setup),
+            ("full access", |s| {
+                s.full_access_confirmation = Some(FullAccessConfirmation {
+                    reply_id: None,
+                    selected: 0,
+                    model: None,
+                    reasoning_effort: None,
+                })
+            }),
+            ("approval", |s| s.status = AppStatus::WaitingApproval),
+            ("plan approval", |s| {
+                s.plan_approval_dialog = Some(PlanApprovalDialog {
+                    plan: "A plan".into(),
+                    selected: 0,
+                })
+            }),
+            ("recovery", |s| s.recovery_prompt_visible = true),
+            ("questionnaire", |s| {
+                s.user_input_dialog = Some(crate::user_input_dialog::UserInputDialog::from_legacy(
+                    "Which?",
+                    vec!["One".into()],
+                ))
+            }),
+            ("image viewer", |s| {
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png)
+                    .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+                    .unwrap();
+                s.image_viewer = Some(
+                    crate::image_preview::ImageViewerState::open(
+                        crate::composer_images::TuiImage {
+                            label: "pixel".into(),
+                            media_type: "image/png".into(),
+                            encoded: Some(png.into()),
+                            width: 1,
+                            height: 1,
+                            source_name: None,
+                        },
+                    )
+                    .unwrap(),
+                );
+            }),
+            ("help", crate::surfaces::help::open),
+        ];
+        layers.into_iter().map(|(name, open)| {
+            let (tx, _) = crossbeam_channel::unbounded();
+            let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+            open(&mut state);
+            (name, state)
+        })
+    }
+
+    pub(crate) fn test_state() -> crate::types::AppState {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        crate::types::AppState::new(
+            tx,
+            "0.0.0".to_string(),
+            "deepseek".to_string(),
+            "/tmp".to_string(),
+        )
+    }
+
+    /// Compares `actual` against `src/golden/<name>.txt`. With
+    /// `ORCA_UPDATE_GOLDEN` set, (re)writes the file instead of asserting —
+    /// run once by hand, then reviewed like any other diff. A missing golden
+    /// file with the variable unset is a hard failure rather than a silent
+    /// pass against empty text, so a first run always says how to fix itself.
+    pub(crate) fn assert_golden(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/golden")
+            .join(format!("{name}.txt"));
+        if std::env::var_os("ORCA_UPDATE_GOLDEN").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, actual).expect("write golden");
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            panic!(
+                "golden `{name}` is missing at {}; rerun with ORCA_UPDATE_GOLDEN=1 set \
+                 (e.g. `ORCA_UPDATE_GOLDEN=1 cargo test -p orca-tui --lib golden_ -- --test-threads=1`) \
+                 to generate it",
+                path.display()
+            )
+        });
+        assert_eq!(
+            actual,
+            expected.trim_end_matches('\n'),
+            "golden `{name}` differs; review and rerun with ORCA_UPDATE_GOLDEN=1 to accept"
+        );
+    }
+
+    /// Fixed app identity/cwd/version and a pinned tick, so nothing in these
+    /// frames depends on the wall clock or an advancing spinner.
+    pub(crate) fn golden_state() -> crate::types::AppState {
+        let mut state = test_state();
+        state.model_name = "auto".into();
+        state.cwd = "/Users/dev/Documents/GitHub/blade-deepseek".into();
+        state.app_version = "0.4.32".into();
+        state.tick = 0;
+        state
+    }
 
     static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -273,9 +386,15 @@ pub(crate) mod test_support {
         code: crossterm::event::KeyCode,
     ) {
         let action_tx = state.event_tx.clone();
-        crate::mcp_dialog_actions::handle_mcp_dialog_key(
-            &crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (code, modifiers) = match code {
+            KeyCode::Char('o') => (KeyCode::Char('x'), KeyModifiers::CONTROL),
+            KeyCode::Char(_) => (code, KeyModifiers::CONTROL),
+            _ => (code, KeyModifiers::NONE),
+        };
+        crate::command_surface_actions::handle_command_surface_key(
             state,
+            KeyEvent::new(code, modifiers),
             &action_tx,
         );
     }
@@ -287,11 +406,12 @@ pub(crate) mod test_support {
         code: crossterm::event::KeyCode,
     ) {
         let action_tx = state.event_tx.clone();
-        crate::rewind_actions::handle_rewind_key(
-            &crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
-            state,
-            &action_tx,
-        );
+        let key = crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        if state.rewind.is_some() {
+            crate::rewind_actions::handle_rewind_key(&key, state, &action_tx);
+        } else {
+            crate::command_surface_actions::handle_command_surface_key(state, key, &action_tx);
+        }
     }
 
     pub(crate) fn test_run_config() -> RunConfig {

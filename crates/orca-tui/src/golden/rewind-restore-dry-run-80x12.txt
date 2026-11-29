@@ -1,0 +1,12 @@
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+────────────────────────────────────────────────────────────────────────────────
+Rewind
+⌕ Search checkpoints
+Rewind to #1 · prompt 0
+› Action  Restore code and conversation
+Preparing the restore preview…
+↑↓ to choose an action · Enter to continue · Esc to close
+ auto-edit                       /tmp                       deepseek-flash · max

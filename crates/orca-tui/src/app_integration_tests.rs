@@ -64,13 +64,12 @@ use crate::protocol::TaskTranscriptRequest;
 use crate::protocol::{TuiInteractionKey, TuiInteractionKind, TuiInteractionResponse};
 use crate::selection::{SelectionGranularity, SelectionPos, TranscriptSelection};
 use crate::slash_command_actions::handle_slash_command;
-use crate::types::{ApprovalOption, SlashMenu, SlashMenuItem, SubMenu};
+use crate::types::{ApprovalOption, SlashMenu, SlashMenuItem};
 use crate::workflow_notifications::drain_pending_workflow_notifications;
 use crate::workflow_notifications::{
     is_workflow_notification_turn_boundary, queue_workflow_terminal_notification,
     remove_pending_workflow_notification_by_id, submit_pending_workflow_notification,
 };
-use crate::workflow_panel_actions::handle_workflows_panel_key;
 use orca_core::config::{
     ModelRuntimeConfig, OutputFormat, ProviderKind, ThemeName, ToolConfig, VimInsertEscapeSequence,
     WorkflowConfig,
@@ -1032,6 +1031,83 @@ fn test_task_surface() -> (
 }
 
 #[test]
+fn invalid_mcp_reload_keeps_last_valid_attachment_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = Mutex::new(test_config(HistoryMode::Record));
+    let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test()
+        .with_user_config_dir(Some(dir.path().to_path_buf()));
+    let load =
+        || crate::hosted_session_lifecycle::config_for_attachment(&config, &control).mcp_servers;
+    let valid = "[[mcp_servers]]\nname = 'notes'\ncommand = 'fixture'\n";
+    std::fs::write(&path, valid).unwrap();
+    assert_eq!(load()[0].name, "notes");
+    std::fs::write(&path, format!("{valid}[[mcp_servers]]\nname = 'bad-notes'\ncommand = 'fixture'\ntool_timeout_ms = 'soon'\n")).unwrap();
+    assert_eq!(load()[0].name, "notes");
+    std::fs::write(&path, "mcp_servers = []\n").unwrap();
+    assert!(load().is_empty());
+}
+
+#[test]
+fn mcp_side_catalog_uses_its_own_server_config() {
+    with_orca_home(|home| {
+        let mut main = test_config(HistoryMode::Record);
+        main.cwd = Some(home.to_path_buf());
+        main.mcp_servers = vec![orca_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            command: Some("fixture".into()),
+            disabled: true,
+            ..Default::default()
+        }];
+        let mut side = main.clone();
+        side.history_mode = HistoryMode::Disabled;
+        side.mcp_servers = vec![orca_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            transport: orca_core::mcp_types::McpTransportKind::Http,
+            url: Some("https://example.invalid/mcp".into()),
+            disabled: true,
+            ..Default::default()
+        }];
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let parent = host.handle().start_thread(main.clone(), "Main").unwrap();
+        let child = host
+            .handle()
+            .start_side_thread(&parent, side, "Side")
+            .unwrap();
+        let (mut state, _) = test_state();
+        let shared = Arc::new(Mutex::new(main.clone()));
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        for (thread, transport) in [(&child, "http"), (&parent, "stdio")] {
+            let target = if transport == "http" {
+                crate::hosted_session::HistoryTarget::Side
+            } else {
+                crate::hosted_session::HistoryTarget::Conversation
+            };
+            let (projection, _) =
+                crate::hosted_session::read_hosted_projection_batch(thread, target).unwrap();
+            state.update(TuiEvent::SessionProjectionReset(Box::new(projection)));
+            let (tx, rx) = mpsc::unbounded();
+            announce_runtime_ready(thread, &tx, &control);
+            for event in rx.try_iter() {
+                state.update(event);
+            }
+            let action_tx = state.event_tx.clone();
+            handle_slash_command("/mcp", &mut main, &shared, &mut state, &action_tx);
+            let frame = crate::test_support::frame_string(&mut state, 120, 34);
+            assert!(
+                frame.lines().any(|line| line.contains(transport)),
+                "{frame}"
+            );
+            state.clear_command_surface();
+        }
+        child.shutdown().unwrap();
+        parent.shutdown().unwrap();
+        control.shutdown();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn runtime_ready_warns_about_an_mcp_server_that_failed_to_start() {
     with_orca_home(|home| {
         let mut config = test_config(HistoryMode::Record);
@@ -1072,6 +1148,52 @@ fn runtime_ready_warns_about_an_mcp_server_that_failed_to_start() {
         thread.shutdown().expect("runtime thread shutdown");
         control.shutdown();
         host.shutdown().expect("runtime host shutdown");
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_initialize_error_redacts_authorization_in_frames_and_logs() {
+    with_orca_home(|home| {
+        let script = home.join("mcp-fixture.sh");
+        let credential = "fixture-authorization-value";
+        std::fs::write(&script, format!(
+            "read -r request\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32603,\"message\":\"Authorization: Bearer {credential}\"}}}}'\n"
+        )).unwrap();
+        let mut config = test_config(HistoryMode::Record);
+        config.mcp_servers = vec![stdio_mcp_server("notes", &script, &home.join("unused"))];
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host
+            .handle()
+            .start_thread(config.clone(), "MCP initialize fixture")
+            .unwrap();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        announce_runtime_ready(&thread, &event_tx, &control);
+        let (mut state, _) = test_state();
+        let warning = loop {
+            match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                TuiEvent::StartupWarning(warning) if warning.contains("initialize") => {
+                    break warning;
+                }
+                event => state.update(event),
+            }
+        };
+        assert!(warning.contains("initialize"), "{warning}");
+        assert!(
+            !warning.contains(credential),
+            "credential reached the startup log"
+        );
+        state.update(TuiEvent::StartupWarning(warning));
+        crate::surfaces::mcp::open(&mut state, None, config.mcp_servers);
+        for (width, height) in [(80, 12), (120, 34)] {
+            let frame = crate::test_support::frame_string(&mut state, width, height);
+            assert!(!frame.contains(credential), "credential reached the frame");
+        }
+        thread.shutdown().unwrap();
+        control.shutdown();
+        host.shutdown().unwrap();
+        assert!(!recorded_session_logs(home).contains(credential));
     });
 }
 
@@ -2076,158 +2198,286 @@ fn routed_rotation_replays_hidden_parent_interaction_after_side_return() {
 }
 
 #[test]
-fn workflows_panel_keys_move_selected_task() {
-    let (mut state, _rx) = test_state();
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![
-        workflow_task("task-1", "audit"),
-        workflow_task("task-2", "repair"),
-    ]);
-
-    let action_tx = state.event_tx.clone();
-
-    assert!(handle_workflows_panel_key(
-        KeyCode::Down,
-        &mut state,
-        &action_tx
-    ));
-    assert_eq!(state.workflow_selected_index(), 1);
-
-    assert!(handle_workflows_panel_key(
-        KeyCode::Up,
-        &mut state,
-        &action_tx
-    ));
-    assert_eq!(state.workflow_selected_index(), 0);
+fn goal_workflows_and_scripts_open_tabs_of_one_surface() {
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    for (command, tab) in [("/goal", 0), ("/workflows", 1), ("/scripts", 2)] {
+        handle_slash_command(command, &mut config, &shared, &mut state, &tx);
+        let surface = state
+            .command_surface
+            .as_ref()
+            .expect("Goals & workflows surface");
+        assert_eq!(
+            surface.kind,
+            crate::command_surface::SurfaceKind::GoalsWorkflows
+        );
+        assert_eq!(surface.tab, tab);
+    }
+    assert!(actions.try_recv().is_err());
 }
 
 #[test]
-fn workflows_panel_enter_opens_selected_background_approval() {
-    let (mut state, _rx) = test_state();
-    let mut task = workflow_task("task-approval", "approval");
-    task.task_type = orca_core::task_types::TaskType::MainSession;
-    task.status = orca_core::task_types::TaskStatus::ApprovalRequired;
-    task.is_backgrounded = true;
-    task.pending_tool_call = Some(orca_core::task_types::PendingToolCallSummary {
-        id: "mock-tool-1".to_string(),
-        name: "task_list".to_string(),
+fn saved_workflow_enter_prefills_its_command() {
+    let cwd = tempfile::tempdir().unwrap();
+    let workflows = cwd.path().join(".orca/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(workflows.join("audit.js"), "").unwrap();
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    handle_slash_command("/workflows", &mut config, &shared, &mut state, &tx);
+    let prefill = crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(prefill.as_deref(), Some("/workflow:audit "));
+    assert!(state.command_surface.is_none());
+    assert!(actions.try_recv().is_err());
+}
+
+#[test]
+fn every_workflow_panel_action_is_reachable_from_the_surface() {
+    let (mut state, actions) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let cwd = tempfile::tempdir().unwrap();
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let tx = state.event_tx.clone();
+    let mut parent = workflow_task("run", "audit run");
+    parent.task_type = orca_core::task_types::TaskType::MainSession;
+    parent.status = orca_core::task_types::TaskStatus::Running;
+    parent.is_backgrounded = true;
+    let mut child = workflow_task("child", "audit step");
+    child.task_type = orca_core::task_types::TaskType::Subagent;
+    child.parent_task_id = Some("run".into());
+    child.publication_revision = Some(42);
+    state.replace_workflow_tasks_for_test(vec![parent.clone(), child.clone()]);
+    let open = |state: &mut AppState, config: &mut RunConfig| {
+        handle_slash_command("/workflows", config, &shared, state, &tx);
+        crate::command_surface_actions::paste_into_command_surface(state, "audit");
+    };
+    let press = |state: &mut AppState, code, modifiers| {
+        crate::command_surface_actions::handle_command_surface_key(
+            state,
+            KeyEvent::new(code, modifiers),
+            &tx,
+        );
+    };
+    let shortcut =
+        |state: &mut AppState, key| press(state, KeyCode::Char(key), KeyModifiers::CONTROL);
+    open(&mut state, &mut config);
+    assert!(state.command_surface.is_some());
+    shortcut(&mut state, 's');
+    assert!(matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "run"));
+    shortcut(&mut state, 'x');
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+    press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+    press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
+    shortcut(&mut state, 'z');
+    assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
+    press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+    shortcut(&mut state, 'z');
+    let view = crate::surfaces::view(&state, state.command_surface.as_ref().unwrap(), 120);
+    assert!(
+        !view
+            .items
+            .iter()
+            .any(|item| item.title.contains("audit step"))
+    );
+    shortcut(&mut state, 'x');
+    shortcut(&mut state, 'r');
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::ReadTaskTranscript(TaskTranscriptRequest { task_id, expected_revision: 42 })) if task_id == "child")
+    );
+    assert!(state.task_transcript().is_some());
+    open(&mut state, &mut config);
+    shortcut(&mut state, 'f');
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::ForegroundTask { task_id }) if task_id == "run")
+    );
+    child.status = orca_core::task_types::TaskStatus::ApprovalRequired;
+    child.pending_tool_call = Some(orca_core::task_types::PendingToolCallSummary {
+        id: "awaiting".into(),
+        name: "task_list".into(),
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
-        arguments: "{}".to_string(),
+        arguments: "{}".into(),
     });
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Enter,
-        &mut state,
-        &action_tx
-    ));
-
-    let dialog = state.approval_dialog.as_ref().expect("approval dialog");
-    assert_eq!(dialog.background_task_id.as_deref(), Some("task-approval"));
-    assert_eq!(state.status, AppStatus::WaitingApproval);
-}
-
-#[test]
-fn workflows_panel_enter_requests_child_transcript_by_task_and_revision() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-child", "child agent");
-    task.task_type = orca_core::task_types::TaskType::Subagent;
-    task.publication_revision = Some(42);
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Enter,
-        &mut state,
-        &action_tx
-    ));
-
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(UserAction::ReadTaskTranscript(TaskTranscriptRequest {
-            task_id,
-            expected_revision: 42,
-        })) if task_id == "task-child"
-    ));
-}
-
-#[test]
-fn workflows_panel_enter_prioritizes_child_approval_over_transcript() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-child", "child agent");
-    task.task_type = orca_core::task_types::TaskType::Subagent;
-    task.publication_revision = Some(42);
-    task.status = orca_core::task_types::TaskStatus::ApprovalRequired;
-    task.pending_tool_call = Some(orca_core::task_types::PendingToolCallSummary {
-        id: "child-tool-1".to_string(),
-        name: "bash".to_string(),
-        action: orca_core::approval_types::ActionKind::Shell,
-        target: None,
-        arguments: "cargo test".to_string(),
-    });
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Enter,
-        &mut state,
-        &action_tx
-    ));
-
-    let dialog = state.approval_dialog.as_ref().expect("approval dialog");
-    assert_eq!(dialog.background_task_id.as_deref(), Some("task-child"));
-    assert_eq!(state.status, AppStatus::WaitingApproval);
-    assert!(
-        rx.try_recv().is_err(),
-        "approval must win over transcript read"
+    state.replace_workflow_tasks_for_test(vec![parent, child]);
+    open(&mut state, &mut config);
+    press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    shortcut(&mut state, 'r');
+    assert!(actions.try_recv().is_err());
+    shortcut(&mut state, 'a');
+    assert_eq!(
+        state
+            .approval_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.background_task_id.as_deref()),
+        Some("child")
     );
 }
 
 #[test]
-fn workflows_panel_s_key_handles_selected_running_task() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-running", "running");
-    task.status = orca_core::task_types::TaskStatus::Running;
-    state.show_workflows();
-    state.replace_workflow_tasks_for_test(vec![task]);
-
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Char('s'),
-        &mut state,
-        &action_tx
-    ));
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(UserAction::StopTask { task_id }) if task_id == "task-running"
-    ));
+fn workflow_search_selects_a_matching_child_of_a_collapsed_run() {
+    let (mut state, actions) = test_state();
+    let parent = workflow_task("run", "audit");
+    let mut child = workflow_task("step", "verify");
+    child.parent_task_id = Some("run".into());
+    child.status = orca_core::task_types::TaskStatus::Running;
+    state.replace_workflow_tasks_for_test(vec![parent, child]);
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    crate::command_surface_actions::paste_into_command_surface(&mut state, "verify");
+    let tx = state.event_tx.clone();
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("audit")
+            && frame
+                .lines()
+                .any(|line| line.trim_start().starts_with("verify")),
+        "{frame}"
+    );
+    for (code, modifiers) in [
+        (KeyCode::Down, KeyModifiers::NONE),
+        (KeyCode::Char('s'), KeyModifiers::CONTROL),
+    ] {
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(code, modifiers),
+            &tx,
+        );
+    }
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "step")
+    );
 }
 
 #[test]
-fn workflows_panel_f_key_handles_selected_backgrounded_main_session() {
-    let (mut state, rx) = test_state();
-    let mut task = workflow_task("task-main", "backgrounded");
+fn workflow_actions_keep_the_selected_run_across_a_task_update() {
+    let (mut state, actions) = test_state();
+    let mut run = workflow_task("selected", "Selected run");
+    run.status = orca_core::task_types::TaskStatus::Running;
+    run.sequence = 2;
+    state.replace_workflow_tasks_for_test(vec![run.clone()]);
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    let mut earlier = workflow_task("earlier", "Earlier run");
+    earlier.status = run.status;
+    earlier.sequence = 1;
+    state.apply_workflow_tasks_for_test(vec![earlier, run]);
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "selected")
+    );
+}
+
+#[test]
+fn goal_detail_shows_exact_token_budget_and_elapsed_time() {
+    let (mut state, _) = test_state();
+    state.replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+        session_id: "test".into(),
+        objective: "Add a parser regression test".into(),
+        status: orca_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: Some(5_000),
+        tokens_used: 3_000,
+        time_used_seconds: 12 * 60,
+        created_at: 0,
+        updated_at: 0,
+    }));
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    handle_slash_command("/goal", &mut config, &shared, &mut state, &action_tx);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("3,000 / 5,000 tokens · 12 min"), "{frame}");
+}
+
+#[test]
+fn goal_detail_uses_the_singular_for_one_token() {
+    let (mut state, _) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    handle_slash_command("/goal", &mut config, &shared, &mut state, &action_tx);
+    for (token_budget, expected) in [(None, "1 token ·"), (Some(1), "1 / 1 token ·")] {
+        state.replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+            session_id: "test".into(),
+            objective: "Check the count label".into(),
+            status: orca_core::goal_types::ThreadGoalStatus::Active,
+            token_budget,
+            tokens_used: 1,
+            time_used_seconds: 0,
+            created_at: 0,
+            updated_at: 0,
+        }));
+        let frame = crate::test_support::frame_string(&mut state, 120, 34);
+        assert!(frame.contains(expected), "{frame}");
+    }
+}
+
+#[test]
+fn golden_workflow_and_scripts_tabs() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (mut state, _) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    let mut task = workflow_task("run", "Audit the parser");
     task.task_type = orca_core::task_types::TaskType::MainSession;
     task.status = orca_core::task_types::TaskStatus::Running;
     task.is_backgrounded = true;
-    state.show_workflows();
+    task.completed_at_ms = Some(13_000);
     state.replace_workflow_tasks_for_test(vec![task]);
+    for (command, golden) in [
+        ("/workflows", "surface-workflow-run"),
+        ("/scripts", "surface-scripts"),
+    ] {
+        handle_slash_command(command, &mut config, &shared, &mut state, &action_tx);
+        crate::test_support::assert_golden(
+            golden,
+            &crate::test_support::frame_string(&mut state, 120, 34),
+        );
+        state.clear_command_surface();
+    }
+}
 
-    let action_tx = state.event_tx.clone();
-    assert!(handle_workflows_panel_key(
-        KeyCode::Char('f'),
-        &mut state,
-        &action_tx
-    ));
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(UserAction::ForegroundTask { task_id }) if task_id == "task-main"
-    ));
+#[test]
+fn golden_goals_surface() {
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let (mut state, _) = test_state();
+            state.replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+                session_id: "test".into(),
+                objective: "Add a parser regression test".into(),
+                status: orca_core::goal_types::ThreadGoalStatus::Active,
+                token_budget: None,
+                tokens_used: 0,
+                time_used_seconds: 0,
+                created_at: 0,
+                updated_at: 0,
+            }));
+            let mut config = test_config(HistoryMode::Record);
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let tx = state.event_tx.clone();
+            handle_slash_command("/goal", &mut config, &shared, &mut state, &tx);
+            crate::test_support::assert_golden(
+                &format!("surface-goals-{width}x{height}"),
+                &crate::test_support::frame_string(&mut state, width, height),
+            );
+        }
+    }
 }
 
 #[test]
@@ -2966,17 +3216,12 @@ fn visiting_mcp_catalog_follows_main_until_return() {
         let main = focus_mains_running_agent(&mut harness);
         let registry = main.mcp_registry();
         harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.len()==2 && catalog.servers.iter().all(|server| matches!(server.status,McpServerStatusView::Failed(_)))));
-        harness.state.mcp_dialog = Some(crate::types::McpDialog {
-            selected: 0,
-            showing_details: false,
-        });
+        crate::surfaces::mcp::open(&mut harness.state, None, vec![]);
         assert!(registry.reconnect_server("archive").is_err());
         harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.iter().any(|server|server.name=="archive" && server.status==McpServerStatusView::Starting)));
         let frame = crate::test_support::frame_string(&mut harness.state, 120, 40);
         assert!(
-            frame
-                .lines()
-                .any(|line| line.contains("archive") && line.contains("starting")),
+            frame.lines().any(|line| line.contains("starting")) && frame.contains("archive"),
             "{frame}"
         );
         harness.recv_until(|event|matches!(event,TuiEvent::MainMcpCatalogWhileVisiting(catalog) if catalog.servers.iter().all(|server|matches!(server.status,McpServerStatusView::Failed(_)))));
@@ -4691,6 +4936,60 @@ fn hosted_canonical_permission_uses_operation_fence_and_resumes_turn() {
 }
 
 #[test]
+fn model_form_applies_pro_and_reports_refused_mode_during_an_auto_edit_turn() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.cwd = Some(home.to_path_buf());
+        let mut harness = HostedTuiHarness::start(config, None);
+        harness.send(UserAction::Submit(
+            "request_network_permissions_then_done example.com".into(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
+        let mut state = AppState::new(
+            harness.action_tx.clone(),
+            "test".into(),
+            orca_core::model::FLASH_MODEL.into(),
+            home.display().to_string(),
+        );
+        state.approval_mode = ApprovalMode::AutoEdit;
+        state.enter_running();
+        for (focus, arrow, accepted) in [(0, KeyCode::Down, true), (2, KeyCode::Left, false)] {
+            crate::surfaces::model_mode::open(&mut state, focus);
+            for code in [arrow, KeyCode::Enter] {
+                crate::command_surface_actions::handle_command_surface_key(
+                    &mut state,
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    &harness.action_tx,
+                );
+            }
+            let before = state.transcript.messages.len();
+            let reply = harness.recv_until(|event| {
+                if let TuiEvent::SettingsUpdated { .. } = event {
+                    state.update(event.clone());
+                }
+                matches!(event, TuiEvent::SettingsReply { .. })
+            });
+            assert!(
+                matches!(&reply, TuiEvent::SettingsReply { result, .. } if result.is_ok() == accepted),
+                "{reply:?}"
+            );
+            state.update(reply);
+            assert_eq!(state.model_name, orca_core::model::PRO_MODEL);
+            assert_eq!(state.approval_mode, ApprovalMode::AutoEdit);
+            assert_eq!(
+                state.transcript.messages.len(),
+                before + usize::from(accepted)
+            );
+            if !accepted {
+                assert!(state.command_surface.as_ref().unwrap().notice.is_some());
+            }
+        }
+        harness.shutdown();
+    });
+}
+
+#[test]
 fn hosted_approval_wait_allows_full_access_and_then_resumes_the_same_turn() {
     for (permission, mode) in [
         (true, ApprovalMode::Suggest),
@@ -5029,7 +5328,149 @@ fn hosted_submission_start_failure_rejects_prompt_and_preserves_preloaded() {
 }
 
 #[test]
-fn the_recap_command_opens_reuses_or_requests_without_touching_the_transcript() {
+fn action_commands_leave_one_receipt_line() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_owned());
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let mut harness = AttachedHostedTuiHarness::start(config.clone());
+        let tx = harness.action_tx.clone();
+        handle_slash_command("/compact", &mut config, &shared, &mut harness.state, &tx);
+        assert!(matches!(
+            harness.recv_until(|event| matches!(
+                event,
+                TuiEvent::Error(_) | TuiEvent::Compacted { .. }
+            )),
+            TuiEvent::Compacted {
+                before_messages: 0,
+                after_messages: 0,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&harness.state.transcript.messages[..], [ChatMessage::System { text, .. }] if text == "There is nothing to compact.")
+        );
+        assert_eq!(harness.state.status, AppStatus::Idle);
+        let frame = crate::test_support::frame_string(&mut harness.state, 120, 34);
+        assert_eq!(
+            frame
+                .lines()
+                .filter(|line| line.contains("There is nothing to compact."))
+                .count(),
+            1
+        );
+        harness.send(UserAction::Submit("receipt seed".into()));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        let tx = harness.action_tx.clone();
+        for (command, expect) in [
+            ("/copy 1", "Copied response"),
+            ("/trust add", "Trusted"),
+            ("/base-url https://example.test/v1", "Base URL set"),
+            ("/remember prefer short receipts", "Remembered in"),
+            ("/model deepseek-pro", "Model set to deepseek-pro."),
+            ("/mode suggest", "Approval mode set to suggest."),
+            (
+                "/rename Receipt Test",
+                "Renamed conversation to Receipt Test",
+            ),
+            (
+                "/fork Receipt Branch",
+                "Forked conversation as Receipt Branch",
+            ),
+            ("/new", "Started a new conversation"),
+            ("/clear", "Started a new conversation"),
+        ] {
+            let before = harness
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { .. }))
+                .count();
+            handle_slash_command(command, &mut config, &shared, &mut harness.state, &tx);
+            if command.starts_with("/copy") {
+                assert_eq!(
+                    harness
+                        .state
+                        .transcript
+                        .messages
+                        .iter()
+                        .filter(|message| matches!(message, ChatMessage::System { .. }))
+                        .count(),
+                    before
+                );
+                harness
+                    .state
+                    .viewport
+                    .response_copies
+                    .start(|_| Err(std::io::Error::other("clipboard unavailable")));
+                finish_copy_for_test(&mut harness.state);
+                assert!(
+                    matches!(harness.state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "Copy failed: clipboard unavailable")
+                );
+                let frame = crate::test_support::frame_string(&mut harness.state, 120, 34);
+                assert_eq!(
+                    frame
+                        .lines()
+                        .filter(|line| line.contains("Copy failed: clipboard unavailable"))
+                        .count(),
+                    1
+                );
+                handle_slash_command(command, &mut config, &shared, &mut harness.state, &tx);
+                harness.state.viewport.response_copies.start(|text| {
+                    assert!(!text.is_empty());
+                    Ok(())
+                });
+                finish_copy_for_test(&mut harness.state);
+            } else if !command.starts_with("/trust") && !command.starts_with("/base-url") {
+                harness.recv_until(|event| match command.split_whitespace().next().unwrap() {
+                    "/remember" => matches!(event, TuiEvent::Notice(_)),
+                    "/model" | "/mode" => matches!(event, TuiEvent::SettingsReply { result: Ok(()), .. }),
+                    "/rename" | "/fork" => matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.session_presentation.is_some()),
+                    _ => matches!(event, TuiEvent::NewSessionStarted),
+                });
+                while let Ok(event) = harness.event_rx.recv_timeout(Duration::from_millis(50)) {
+                    if let Ok(Some(event)) = accept_attached_tui_event(&mut harness.state, event) {
+                        harness.state.update(event);
+                    }
+                }
+            }
+            let messages = &harness.state.transcript.messages;
+            assert!(
+                matches!(messages.last(), Some(ChatMessage::System { text, expanded: false }) if text.contains(expect) && text.lines().count() == 1),
+                "{command}: {messages:?}"
+            );
+            let count = messages
+                .iter()
+                .filter(|message| matches!(message, ChatMessage::System { .. }))
+                .count();
+            if matches!(command, "/new" | "/clear") {
+                assert_eq!(count, 1, "{command}");
+            } else if command.starts_with("/fork") {
+                assert_eq!(messages.iter().filter(|message| matches!(message, ChatMessage::System { text, .. } if text.contains(expect))).count(), 1);
+            } else {
+                assert_eq!(count, before + 1, "{command}");
+            }
+            let frame = crate::test_support::frame_string(&mut harness.state, 160, 34);
+            assert_eq!(
+                frame.lines().filter(|line| line.contains(expect)).count(),
+                1,
+                "{command}: {frame}"
+            );
+        }
+    });
+}
+
+fn finish_copy_for_test(state: &mut AppState) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.finish_response_copy() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn recap_detail_goes_to_the_conversation_not_a_dialog() {
     use orca_runtime::recap::RecapTrigger;
 
     let mut config = test_config(HistoryMode::Disabled);
@@ -5078,12 +5519,19 @@ fn the_recap_command_opens_reuses_or_requests_without_touching_the_transcript() 
         text: "done".to_string(),
         usage: orca_runtime::recap::RecapUsage::Cached,
     });
-    assert!(state.recap_detail_open());
-
-    // One on screen: open it again without asking the model again.
-    state.set_recap_detail_open(false);
+    assert!(
+        matches!(state.transcript.messages.as_slice(), [ChatMessage::System { text, expanded: true }] if text == "Recap\ndone")
+    );
+    assert!(state.blocking_layer().is_none());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("↳ Recap"));
+    assert!(!frame.contains("╭ Recap"));
+    assert!(state.toggle_expandable_at(0));
     assert!(recap(&mut state).is_empty());
-    assert!(state.recap_detail_open());
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::System { expanded: true, .. }]
+    ));
 
     // Mid-turn: say when it will work, and nothing else.
     let (mut state, _) = test_state();
@@ -5152,8 +5600,8 @@ fn resume_slash_command_never_implicitly_resumes_a_recoverable_operation() {
         assert!(action_rx.try_recv().is_err());
         assert_eq!(state.status, AppStatus::Idle);
         assert!(matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::System { text: message, .. }) if message == "No saved conversations."
+            state.command_surface.as_ref(),
+            Some(surface) if surface.kind == crate::command_surface::SurfaceKind::Sessions
         ));
     });
 }
@@ -5361,7 +5809,7 @@ fn running_background_shortcut_dispatches_action_and_returns_to_idle_without_can
 }
 
 #[test]
-fn empty_recorded_session_goal_show_dispatches_agent_action() {
+fn empty_recorded_session_goal_opens_without_dispatching() {
     let (mut state, rx) = test_state();
     let (action_tx, action_rx) = mpsc::unbounded();
     let mut config = test_config(HistoryMode::Record);
@@ -5370,8 +5818,10 @@ fn empty_recorded_session_goal_show_dispatches_agent_action() {
     handle_slash_command("/goal", &mut config, &shared_config, &mut state, &action_tx);
 
     assert!(rx.try_recv().is_err());
-    assert!(matches!(action_rx.try_recv(), Ok(UserAction::GoalShow)));
-    assert_eq!(state.status, AppStatus::Running);
+    assert!(action_rx.try_recv().is_err());
+    assert_eq!(state.status, AppStatus::Idle);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("No goal is set."), "{frame}");
 }
 
 #[test]
@@ -7951,7 +8401,6 @@ fn slash_menu_tab_opens_resume_picker_like_enter() {
                 .iter()
                 .position(|(command, _)| *command == "/resume")
                 .unwrap(),
-            sub_menu: None,
         });
         let mut config = test_config(HistoryMode::Record);
         let shared_config = Arc::new(Mutex::new(config.clone()));
@@ -7980,8 +8429,11 @@ fn slash_menu_tab_opens_resume_picker_like_enter() {
             &theme,
         ));
 
-        assert_eq!(state.status, AppStatus::SessionPicker);
-        assert!(!state.session_picker_sessions.is_empty());
+        assert!(
+            state.command_surface.as_ref().is_some_and(
+                |surface| surface.kind == crate::command_surface::SurfaceKind::Sessions
+            )
+        );
         assert!(state.slash_menu.is_none());
         assert!(state.queued_pending_visible_text().is_empty());
         assert!(!state.queued_submission_in_flight());
@@ -8006,7 +8458,6 @@ fn slash_menu_tab_completes_goal_objective_prefix_without_dispatching() {
             .iter()
             .position(|(command, _)| *command == "/goal")
             .unwrap(),
-        sub_menu: None,
     });
     let mut config = test_config(HistoryMode::Record);
     let shared_config = Arc::new(Mutex::new(config.clone()));
@@ -8039,101 +8490,6 @@ fn slash_menu_tab_completes_goal_objective_prefix_without_dispatching() {
     assert_eq!(state.status, AppStatus::Idle);
     assert!(state.slash_menu.is_none());
     assert!(action_rx.try_recv().is_err());
-}
-
-#[test]
-fn slash_submenu_model_flow_asks_for_reasoning_effort_then_applies_both() {
-    let (mut state, _rx) = test_state();
-    state.slash_menu = Some(SlashMenu {
-        items: Vec::new(),
-        selected: 0,
-        sub_menu: Some(SubMenu {
-            title: "/model".to_string(),
-            items: vec!["deepseek-v4-pro".to_string()],
-            selected: 0,
-            context: None,
-        }),
-    });
-    let mut config = test_config(HistoryMode::Record);
-    config.reasoning_effort = orca_core::config::ReasoningEffort::Max;
-    let shared_config = Arc::new(Mutex::new(config.clone()));
-    let (action_tx, action_rx) = mpsc::unbounded();
-    let theme = Theme::named(ThemeName::Dark);
-    let mut textarea = make_textarea(&VimState::new(false), &theme);
-    let vim_state = VimState::new(false);
-
-    let press = |key_code: KeyCode,
-                 state: &mut AppState,
-                 config: &mut RunConfig,
-                 textarea: &mut TextArea| {
-        let event = Event::Key(crossterm::event::KeyEvent::new(
-            key_code,
-            crossterm::event::KeyModifiers::NONE,
-        ));
-        let key = match &event {
-            Event::Key(key) => *key,
-            _ => unreachable!(),
-        };
-        assert!(crate::slash_menu_actions::handle_slash_menu_key(
-            &event,
-            &key,
-            state,
-            config,
-            &shared_config,
-            &action_tx,
-            textarea,
-            &vim_state,
-            &theme,
-        ));
-    };
-
-    // Step 1: picking a model must NOT apply anything yet — it opens the
-    // reasoning-effort picker, pre-selected on the current effort (max).
-    press(KeyCode::Tab, &mut state, &mut config, &mut textarea);
-    let sub = state
-        .slash_menu
-        .as_ref()
-        .and_then(|menu| menu.sub_menu.as_ref())
-        .expect("reasoning submenu should open");
-    assert_eq!(
-        sub.title,
-        crate::slash_menu_actions::REASONING_SUBMENU_TITLE
-    );
-    assert_eq!(sub.context.as_deref(), Some("deepseek-v4-pro"));
-    assert!(sub.items[sub.selected].starts_with("max"));
-    assert_eq!(state.model_name, "auto", "not applied yet");
-
-    // Step 2: pick "high" (first item), applying model + effort together.
-    press(KeyCode::Up, &mut state, &mut config, &mut textarea);
-    press(KeyCode::Enter, &mut state, &mut config, &mut textarea);
-
-    assert_eq!(
-        state.model_name, "auto",
-        "not applied before runtime commit"
-    );
-    assert_eq!(
-        state.reasoning_effort,
-        orca_core::config::ReasoningEffort::Max,
-        "not applied before runtime commit"
-    );
-    assert_eq!(config.model.display_name(), "auto");
-    assert_eq!(
-        config.reasoning_effort,
-        orca_core::config::ReasoningEffort::Max
-    );
-    let shared = shared_config.lock().unwrap();
-    assert_eq!(shared.model.display_name(), "auto");
-    assert_eq!(
-        shared.reasoning_effort,
-        orca_core::config::ReasoningEffort::Max
-    );
-    drop(shared);
-    assert!(matches!(
-        action_rx.try_recv(),
-        Ok(UserAction::SetModel(intent))
-            if intent == "__orca_runtime_settings__:deepseek-v4-pro|high|-"
-    ));
-    assert!(state.slash_menu.is_none());
 }
 
 #[test]
@@ -8564,10 +8920,10 @@ fn rewind_outcome(
 
 #[test]
 fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
-    let (mut state, _rx) = test_state();
+    let (mut state, action_rx) = test_state();
     let mut config = test_config(HistoryMode::Record);
     let shared_config = Arc::new(Mutex::new(config.clone()));
-    let (action_tx, action_rx) = mpsc::unbounded();
+    let action_tx = state.event_tx.clone();
 
     state.enter_running();
     handle_slash_command(
@@ -8578,16 +8934,34 @@ fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
         &action_tx,
     );
     assert!(action_rx.try_recv().is_err());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "stop the current turn before rewinding"
-        ),
-        "{:?}",
-        state.transcript.messages
+        frame.contains("Rewind is available when the turn finishes."),
+        "{frame}"
     );
-
+    assert!(
+        !frame.contains("Runtime error") && !frame.contains("runtime.failed"),
+        "{frame}"
+    );
+    assert!(state.transcript.messages.is_empty());
+    assert!(state.command_surface.is_some());
     state.set_status(AppStatus::Idle);
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::ListRewindCheckpoints)
+    ));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("Loading checkpoints") && !frame.contains("No checkpoints yet"),
+        "{frame}"
+    );
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, false,
+    )]));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("prompt 0"), "{frame}");
+    state.clear_command_surface();
+
     handle_slash_command(
         "/rewind",
         &mut config,
@@ -8615,204 +8989,438 @@ fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
 }
 
 #[test]
-fn rewind_checkpoints_open_the_picker_and_an_empty_list_is_an_error() {
-    let (mut state, _rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![
-        rewind_checkpoint_view(0, true),
-        rewind_checkpoint_view(1, false),
-    ]));
-    let rewind = state.rewind.as_ref().expect("rewind picker");
-    assert_eq!(rewind.checkpoints.len(), 2);
-    assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::PickCheckpoint {
-            selected: 0,
-            scroll: 0
-        }
-    ));
-
-    state.rewind = None;
+fn empty_rewind_shows_a_sentence_not_a_runtime_error() {
+    let (mut state, _) = test_state();
     state.update(TuiEvent::RewindCheckpoints(Vec::new()));
-    assert!(state.rewind.is_none());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "no rewindable checkpoints in this session"
-        ),
-        "{:?}",
-        state.transcript.messages
+        frame.contains("No checkpoints yet. They appear after Orca edits files."),
+        "{frame}"
     );
+    assert!(!frame.contains("Runtime error"));
+    assert!(!frame.contains("runtime.failed"));
+    assert!(state.transcript.messages.is_empty());
 }
 
 #[test]
-fn rewind_picker_walks_checkpoints_modes_and_unavailable_reasons() {
-    let (mut state, action_rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![
-        rewind_checkpoint_view(0, true),
-        rewind_checkpoint_view(1, false),
-        rewind_checkpoint_view(2, true),
-    ]));
-    // Down moves the selection; Enter opens the mode menu of the selected
-    // checkpoint.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickCheckpoint { selected: 1, .. }
-    ));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode {
-            checkpoint: 1,
-            selected: 0,
-            show_preview: false
-        }
-    ));
-    // Tab previews the highlighted mode through a dry-run; an unavailable
-    // mode says why instead of asking the runtime.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode {
-            show_preview: false,
-            ..
-        }
-    ));
-    assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text.contains("no file snapshot")
-        ),
-        "{:?}",
-        state.transcript.messages
-    );
-    // The second checkpoint has no snapshot: file modes say why they cannot
-    // be used, and stay on the menu.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode { .. }
-    ));
-    assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text))
-                if text.contains("no file snapshot") && text.contains("#2")
-        ),
-        "{:?}",
-        state.transcript.messages
-    );
-    // The summarize modes are available even without a file snapshot: they
-    // ask the runtime for a dry-run like the file modes do.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('4'));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode { .. }
-    ));
-    assert!(state.rewind.as_ref().unwrap().pending);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::SummarizeFrom,
-                dry_run: true,
-                ..
-            })
-        ),
-        "the summarize dry-run must be asked of the runtime"
-    );
-    // Esc backs out step by step; Esc on the list closes it.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickCheckpoint { .. }
-    ));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
-    assert!(state.rewind.is_none());
+fn disabled_rewind_shows_the_settings_sentence() {
+    with_orca_home(|home| {
+        std::fs::write(home.join("config.toml"), "[rewind]\nenabled = false\n").unwrap();
+        let harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
+        harness.send(UserAction::ListRewindCheckpoints);
+        let event = harness.recv_until_timeout(Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                TuiEvent::RewindDisabled | TuiEvent::RewindCheckpoints(_) | TuiEvent::Error(_)
+            )
+        });
+        let (mut state, _) = test_state();
+        state.update(event);
+        let frame = crate::test_support::frame_string(&mut state, 120, 34);
+        assert!(
+            frame.contains("Rewind is off in this session's settings."),
+            "{frame}"
+        );
+        assert!(!frame.contains("Runtime error"));
+        assert!(!frame.contains("runtime.failed"));
+        assert!(state.transcript.messages.is_empty());
+    });
+}
+
+fn rewind_surface_preview() -> orca_core::rewind::RewindOutcome {
+    let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Code, 0, true);
+    outcome.report.previews = vec![orca_core::rewind::RewindFilePreview {
+        path: "src/main.rs".into(),
+        diff: "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old();\n+new();\n".into(),
+        truncated: false,
+        binary: false,
+        insertions: 1,
+        deletions: 1,
+    }];
+    outcome
 }
 
 #[test]
-fn rewind_mode_dry_run_opens_the_confirm_page_and_y_applies() {
-    let (mut state, action_rx) = test_state();
+fn rewind_lists_checkpoints_with_a_diff_preview() {
+    let (mut state, _) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        1, true,
+        0, true,
     )]));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    // Both is the default mode: Enter starts its dry-run.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(
-        state.transcript.messages.is_empty(),
-        "{:?}",
-        state.transcript.messages
-    );
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::Both,
-                dry_run: true,
-                ..
-            })
-        ),
-        "the dry-run must be asked of the runtime"
-    );
-    let rewind = state.rewind.as_ref().unwrap();
+    state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for text in [
+        "Search checkpoints",
+        "prompt 0",
+        "files changed",
+        "old();",
+        "new();",
+    ] {
+        assert!(frame.contains(text), "missing {text} in {frame}");
+    }
+}
+
+#[test]
+fn rewind_uses_the_singular_for_one_changed_file() {
+    let (mut state, _) = test_state();
+    let mut checkpoint = rewind_checkpoint_view(0, true);
+    checkpoint.files_changed = 1;
+    state.update(TuiEvent::RewindCheckpoints(vec![checkpoint]));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("1 file changed"), "{frame}");
+}
+
+#[test]
+fn rewind_surface_preserves_indentation_and_diff_flags() {
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let mut outcome = rewind_surface_preview();
+    outcome.report.previews[0].diff =
+        "@@ -1,3 +1,3 @@\n-    run()\n+        run()\n     \n     done()\n".into();
+    outcome.report.previews[0].truncated = true;
+    outcome
+        .report
+        .previews
+        .push(orca_core::rewind::RewindFilePreview {
+            path: "assets/logo.png".into(),
+            diff: String::new(),
+            truncated: false,
+            binary: true,
+            insertions: 0,
+            deletions: 0,
+        });
+    state.update(TuiEvent::RewindPreviewed(outcome));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for text in ["-     run()", "+         run()", "truncated", "binary file"] {
+        assert!(frame.contains(text), "missing {text} in {frame}");
+    }
+}
+
+#[test]
+fn pending_rewind_confirmation_keeps_the_submitted_choice() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    for key in [KeyCode::Enter, KeyCode::Enter, KeyCode::Down] {
+        crate::test_support::press_in_rewind_dialog(&mut state, key);
+    }
     assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::PickMode { .. }
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::Both,
+            dry_run: true,
+            ..
+        })
     ));
-    assert!(rewind.pending);
+    let form = state
+        .command_surface
+        .as_ref()
+        .unwrap()
+        .form
+        .as_ref()
+        .unwrap();
+    assert!(matches!(
+        &form.fields[0].kind,
+        crate::command_surface::FormFieldKind::Choice { selected: 0, .. }
+    ));
     state.update(TuiEvent::RewindPreviewed(rewind_outcome(
         orca_core::rewind::RewindMode::Both,
-        1,
+        0,
         true,
     )));
-    let rewind = state.rewind.as_ref().unwrap();
-    assert!(!rewind.pending);
-    let crate::types::RewindPhase::Confirm { mode, report, .. } = &rewind.phase else {
-        panic!("confirm page: {:?}", rewind.phase);
-    };
-    assert_eq!(*mode, orca_core::rewind::RewindMode::Both);
-    assert!(report.dry_run);
-    // `y` applies the mode the dry-run showed.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('y'));
-    assert!(state.rewind.as_ref().unwrap().pending);
+    assert_eq!(
+        state.rewind.as_ref().unwrap().mode,
+        orca_core::rewind::RewindMode::Both
+    );
+}
+
+#[test]
+fn restoring_code_still_asks_in_the_centered_dialog() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    assert!(state.command_surface.is_some());
+    while actions.try_recv().is_ok() {}
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     assert!(matches!(
-        action_rx.try_recv(),
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    state.update(TuiEvent::RewindPreviewed(rewind_outcome(
+        orca_core::rewind::RewindMode::Both,
+        0,
+        true,
+    )));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.starts_with(' ') && line.contains("Rewind · confirm")),
+        "{frame}"
+    );
+    assert!(actions.try_recv().is_err());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('y'));
+    assert!(matches!(
+        actions.try_recv(),
         Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
     ));
 }
 
 #[test]
-fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
-    let (mut state, _rx) = test_state();
+fn rewind_arms_after_painting_apply_at_eighty_by_twelve() {
+    let (mut state, actions) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
         0, true,
     )]));
-    let mut rewind = state.rewind.take().unwrap();
-    rewind.phase = crate::types::RewindPhase::Confirm {
-        checkpoint: 0,
-        mode: orca_core::rewind::RewindMode::Both,
-        report: rewind_outcome(orca_core::rewind::RewindMode::Both, 0, true).report,
-        selected: 0,
-        show_preview: false,
-        preview_scroll: 0,
-    };
-    rewind.pending = true;
-    state.rewind = Some(rewind);
-
-    state.update(TuiEvent::RewindFailed("disk full".to_string()));
-    assert!(state.rewind.is_some());
-    assert!(!state.rewind.as_ref().unwrap().pending);
+    let _ = actions.try_recv();
+    for _ in 0..2 {
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    }
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 0, true);
+    outcome.report.previews = rewind_surface_preview().report.previews;
+    state.update(TuiEvent::RewindPreviewed(outcome));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "disk full"
-        ),
-        "{:?}",
-        state.transcript.messages
+        actions.try_recv().is_err(),
+        "applied before the confirmation frame"
     );
+
+    let frame = crate::test_support::frame_string(&mut state, 80, 12);
+    assert!(frame.contains("y  Apply"), "{frame}");
+    assert!(frame.contains("Restore code and conversation"), "{frame}");
+    assert!(frame.contains("y/Enter"), "{frame}");
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
+    ));
+}
+
+#[test]
+fn golden_rewind_restore_flow() {
+    for (width, height) in [(80, 12), (120, 34)] {
+        let (mut state, actions) = test_state();
+        let mut config = test_config(HistoryMode::Record);
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let tx = state.event_tx.clone();
+        handle_slash_command("/rewind", &mut config, &shared, &mut state, &tx);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::ListRewindCheckpoints)
+        ));
+        state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+            0, true,
+        )]));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::RewindToCheckpoint {
+                mode: orca_core::rewind::RewindMode::Code,
+                dry_run: true,
+                ..
+            })
+        ));
+        state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+        let list = crate::test_support::frame_string(&mut state, width, height);
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+        let form = crate::test_support::frame_string(&mut state, width, height);
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::RewindToCheckpoint {
+                mode: orca_core::rewind::RewindMode::Both,
+                dry_run: true,
+                ..
+            })
+        ));
+        let dry_run = crate::test_support::frame_string(&mut state, width, height);
+        let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 0, true);
+        outcome.report.previews = rewind_surface_preview().report.previews;
+        state.update(TuiEvent::RewindPreviewed(outcome));
+        let confirm = crate::test_support::frame_string(&mut state, width, height);
+        for (step, frame) in [
+            ("list", list),
+            ("form", form),
+            ("dry-run", dry_run),
+            ("confirm", confirm),
+        ] {
+            crate::test_support::assert_golden(
+                &format!("rewind-restore-{step}-{width}x{height}"),
+                &frame,
+            );
+        }
+    }
+}
+
+#[test]
+fn golden_rewind_surface() {
+    for width in [80, 120, 160] {
+        for height in [24, 34] {
+            let (mut state, _) = test_state();
+            let mut single_file = rewind_checkpoint_view(1, false);
+            single_file.files_changed = 1;
+            state.update(TuiEvent::RewindCheckpoints(vec![
+                rewind_checkpoint_view(0, true),
+                single_file,
+            ]));
+            state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+            crate::test_support::assert_golden(
+                &format!("surface-rewind-{width}x{height}"),
+                &crate::test_support::frame_string(&mut state, width, height),
+            );
+        }
+    }
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(Vec::new()));
+    crate::test_support::assert_golden(
+        "surface-rewind-empty-120x34",
+        &crate::test_support::frame_string(&mut state, 120, 34),
+    );
+}
+
+#[test]
+fn rewind_picker_walks_checkpoints_modes_and_unavailable_reasons() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![
+        rewind_checkpoint_view(0, true),
+        rewind_checkpoint_view(1, false),
+    ]));
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
+    ));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    let surface = state.command_surface.as_ref().unwrap();
+    assert_eq!(surface.selected, 1);
+    assert!(surface.form.is_some());
+    assert!(
+        surface
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.contains("no file snapshot"))
+    );
+    assert!(state.transcript.messages.is_empty());
+    assert!(actions.try_recv().is_err());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
+    assert!(state.command_surface.as_ref().unwrap().form.is_none());
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
+    assert!(state.command_surface.is_none());
+}
+
+#[test]
+fn rewind_action_form_shows_and_dispatches_the_selected_action() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for label in [
+        "Restore code and conversation",
+        "Rewind conversation only",
+        "Restore code only",
+        "Summarize from here",
+        "Summarize up to here",
+    ] {
+        assert!(frame.contains(label), "missing {label} in {frame}");
+    }
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code and conversation")),
+        "{frame}"
+    );
+    assert!(frame.contains("Rewind to #1 · prompt 0"), "{frame}");
+
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::Conversation,
+            dry_run: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rewind_action_form_marks_restore_code_only_after_two_moves_at_120_by_34() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code only")),
+        "{frame}"
+    );
+}
+
+#[test]
+fn rewind_action_form_keeps_the_selected_row_visible_at_eighty_by_twelve() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    let frame = crate::test_support::frame_string(&mut state, 80, 12);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code only")),
+        "{frame}"
+    );
+}
+
+#[test]
+fn rewind_action_form_explains_unavailable_actions() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, false,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("it has no file snapshot"), "{frame}");
+    assert!(frame.contains("Restore code only"), "{frame}");
+}
+
+#[test]
+fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
+    let (mut state, _) = test_state();
+    state.rewind = Some(crate::types::RewindState::new(Some(
+        rewind_checkpoint_view(0, true),
+    )));
+    state.rewind.as_mut().unwrap().pending = true;
+    state.update(TuiEvent::RewindFailed("disk full".into()));
+    assert!(!state.rewind.as_ref().unwrap().pending);
+    assert_eq!(
+        state.rewind.as_ref().unwrap().error.as_deref(),
+        Some("disk full")
+    );
+    assert!(state.transcript.messages.is_empty());
 }
 
 #[test]
@@ -8940,8 +9548,7 @@ fn a_code_only_rewind_leaves_the_conversation_view_alone() {
 fn hosted_tui_routes_rewind_requests_through_the_runtime() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        // Listing a fresh recorded conversation starts its thread and comes
-        // back empty rather than failing.
+        // Listing a fresh recorded conversation comes back empty.
         harness.send(UserAction::ListRewindCheckpoints);
         let listed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
             matches!(event, TuiEvent::RewindCheckpoints(_) | TuiEvent::Error(_))
@@ -8960,11 +9567,11 @@ fn hosted_tui_routes_rewind_requests_through_the_runtime() {
         let failed = harness.recv_until(|event| {
             matches!(
                 event,
-                TuiEvent::RewindFailed(_) | TuiEvent::RewindPreviewed(_)
+                TuiEvent::RewindPreviewFailed { .. } | TuiEvent::RewindPreviewed(_)
             )
         });
         assert!(
-            matches!(&failed, TuiEvent::RewindFailed(message) if !message.is_empty()),
+            matches!(&failed, TuiEvent::RewindPreviewFailed { message, .. } if !message.is_empty()),
             "{failed:?}"
         );
         harness.shutdown();
@@ -9050,7 +9657,7 @@ fn hosted_tui_summarize_rewind_calls_the_runtime_summarizer() {
         let previewed = harness.recv_until_timeout(Duration::from_secs(30), |event| {
             matches!(
                 event,
-                TuiEvent::RewindPreviewed(_) | TuiEvent::RewindFailed(_)
+                TuiEvent::RewindPreviewed(_) | TuiEvent::RewindPreviewFailed { .. }
             )
         });
         let preview = match previewed {
@@ -9165,64 +9772,30 @@ fn hosted_tui_summarize_rewind_calls_the_runtime_summarizer() {
 }
 
 #[test]
-fn a_summarize_mode_dry_runs_and_applies_without_cutting_the_view() {
+fn a_rewind_summarize_mode_applies_without_cutting_the_view() {
     let (mut state, action_rx) = test_state();
     state.push_message(ChatMessage::User("first".to_string()));
     state.push_message(ChatMessage::Assistant("answer one".to_string()));
     state.push_message(ChatMessage::User("second".to_string()));
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        1, true,
+        1, false,
     )]));
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    // 4 picks Summarize from here; Enter starts its dry-run instead of
-    // refusing the mode.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('4'));
+    for _ in 0..3 {
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    }
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::SummarizeFrom,
-                dry_run: true,
-                ..
-            })
-        ),
-        "the summarize dry-run must be asked of the runtime"
-    );
-    assert!(state.rewind.as_ref().unwrap().pending);
-
-    state.update(TuiEvent::RewindPreviewed(rewind_outcome(
-        orca_core::rewind::RewindMode::SummarizeFrom,
-        1,
-        true,
-    )));
-    let rewind = state.rewind.as_ref().expect("confirm page");
-    assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::Confirm {
-            mode: orca_core::rewind::RewindMode::SummarizeFrom,
-            ..
-        }
-    ));
-    // Tab shows the (empty here) diff preview area without leaving the page.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::Confirm {
-            show_preview: true,
-            ..
-        }
-    ));
-    // Applying shows the compacting status until the runtime answers.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Char('y'));
     assert_eq!(state.status, AppStatus::Compacting);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
-        ),
-        "the summarize apply must be asked of the runtime"
-    );
+    assert!(state.command_surface.is_none());
+    assert!(state.rewind.is_none());
+    assert!(matches!(
+        action_rx.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::SummarizeFrom,
+            dry_run: false,
+            ..
+        })
+    ));
 
     let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::SummarizeFrom, 0, false);
     outcome.prompt = Some("second".to_string());
@@ -9248,35 +9821,13 @@ fn a_summarize_mode_dry_runs_and_applies_without_cutting_the_view() {
 }
 
 #[test]
-fn a_failed_summarize_returns_to_idle_and_keeps_the_dialog() {
-    let (mut state, _rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        0, true,
-    )]));
-    let mut rewind = state.rewind.take().unwrap();
-    rewind.phase = crate::types::RewindPhase::Confirm {
-        checkpoint: 0,
-        mode: orca_core::rewind::RewindMode::SummarizeUpTo,
-        report: rewind_outcome(orca_core::rewind::RewindMode::SummarizeUpTo, 0, true).report,
-        selected: 0,
-        show_preview: false,
-        preview_scroll: 0,
-    };
-    rewind.pending = true;
-    state.rewind = Some(rewind);
+fn a_failed_rewind_summarize_returns_to_idle() {
+    let (mut state, _) = test_state();
     state.set_status(AppStatus::Compacting);
-
     state.update(TuiEvent::RewindFailed("summarizer unavailable".to_string()));
     assert_eq!(state.status, AppStatus::Idle);
-    assert!(state.rewind.is_some());
-    assert!(!state.rewind.as_ref().unwrap().pending);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "summarizer unavailable"
-        ),
-        "{:?}",
-        state.transcript.messages
+        matches!(state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "summarizer unavailable")
     );
 }
 
@@ -9286,6 +9837,7 @@ fn a_confirm_preview_renders_the_dry_run_diffs() {
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
         1, true,
     )]));
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 1, true);
     outcome.report.previews = vec![orca_core::rewind::RewindFilePreview {
@@ -9314,99 +9866,73 @@ fn a_confirm_preview_renders_the_dry_run_diffs() {
 }
 
 #[test]
-fn tab_in_the_mode_menu_previews_the_modes_dry_run_diffs() {
-    let (mut state, action_rx) = test_state();
+fn escaping_a_pending_rewind_confirmation_abandons_it() {
+    let (mut state, actions) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
         1, true,
     )]));
+    let _ = actions.try_recv();
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(
-        matches!(
-            action_rx.try_recv(),
-            Ok(UserAction::RewindToCheckpoint {
-                mode: orca_core::rewind::RewindMode::Both,
-                dry_run: true,
-                ..
-            })
-        ),
-        "Tab must ask the runtime for the highlighted mode's dry-run"
-    );
-    assert!(state.rewind.as_ref().unwrap().pending);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
     assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickMode {
-            show_preview: true,
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::Both,
+            dry_run: true,
             ..
-        }
+        })
     ));
-
-    let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 1, true);
-    outcome.report.previews = vec![orca_core::rewind::RewindFilePreview {
-        path: "src/lib.rs".to_string(),
-        diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old();\n+new();\n".to_string(),
-        truncated: false,
-        binary: false,
-        insertions: 1,
-        deletions: 1,
-    }];
-    state.update(TuiEvent::RewindPreviewed(outcome));
-    let rewind = state.rewind.as_ref().expect("confirm page after preview");
-    assert!(
-        matches!(
-            rewind.phase,
-            crate::types::RewindPhase::Confirm {
-                show_preview: true,
-                ..
-            }
-        ),
-        "the preview arrives with the diffs expanded"
-    );
-    let frame = crate::test_support::frame_string(&mut state, 120, 40);
-    assert!(frame.contains("old();"), "{frame}");
-    assert!(frame.contains("new();"), "{frame}");
-}
-
-#[test]
-fn escaping_a_pending_mode_preview_abandons_it() {
-    let (mut state, action_rx) = test_state();
-    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
-        1, true,
-    )]));
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(matches!(
-        action_rx.try_recv(),
-        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
-    ));
-    assert!(state.rewind.as_ref().unwrap().pending);
-
-    // Esc leaves the menu and stops waiting on the dry-run.
     crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Esc);
-    let rewind = state.rewind.as_ref().unwrap();
-    assert!(matches!(
-        rewind.phase,
-        crate::types::RewindPhase::PickCheckpoint { .. }
-    ));
-    assert!(!rewind.pending, "the abandoned preview stops the wait");
-
-    // Its late reply changes nothing.
     state.update(TuiEvent::RewindPreviewed(rewind_outcome(
         orca_core::rewind::RewindMode::Both,
         1,
         true,
     )));
-    assert!(matches!(
-        state.rewind.as_ref().unwrap().phase,
-        crate::types::RewindPhase::PickCheckpoint { .. }
-    ));
+    assert!(state.rewind.is_none());
+    assert!(state.command_surface.as_ref().unwrap().form.is_none());
+}
 
-    // The menu is usable again.
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
-    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Tab);
-    assert!(state.rewind.as_ref().unwrap().pending);
-    assert!(matches!(
-        action_rx.try_recv(),
-        Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
-    ));
+#[test]
+fn rewind_keeps_direct_paste_mouse_and_wheel_from_the_composer_and_transcript() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+
+    for (name, mut state) in
+        crate::test_support::blocking_layer_states().filter(|(name, _)| *name == "rewind")
+    {
+        let mut textarea = TextArea::default();
+        textarea.insert_str("hello");
+        state.viewport.input_area = Some(Rect::new(0, 15, 80, 3));
+        state.viewport.total_lines = 100;
+        state.viewport.visible_height = 15;
+        state.viewport.scroll_offset = 40;
+        let (actions, _) = mpsc::unbounded();
+        crate::input_event_actions::handle_paste_event(
+            &Event::Paste(" pasted".into()),
+            &mut state,
+            &crate::test_support::test_run_config(),
+            &actions,
+            &mut textarea,
+        );
+        for (kind, column, row) in [
+            (MouseEventKind::Down(MouseButton::Left), 2, 16),
+            (MouseEventKind::ScrollUp, 2, 5),
+        ] {
+            crate::input_event_actions::handle_mouse_event(
+                &Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut state,
+                &mut textarea,
+                Instant::now(),
+            );
+        }
+        crate::input_event_actions::handle_scroll_lines(&mut state, -3, Instant::now());
+        assert_eq!(textarea_text(&textarea), "hello", "{name}");
+        assert_eq!(textarea.cursor().1, 5, "{name}");
+        assert_eq!(state.viewport.scroll_offset, 40, "{name}");
+    }
 }

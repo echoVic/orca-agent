@@ -21,7 +21,6 @@ use orca_runtime::onboarding;
 use orca_runtime::runtime_host::HostedOperationKind;
 #[cfg(test)]
 use orca_runtime::runtime_host::{RuntimeThreadHandle, RuntimeThreadStartRequest};
-use orca_runtime::surface::RuntimeSurfaceHostHandle;
 
 use crate::agent_runtime::TuiAgentRuntime;
 #[cfg(test)]
@@ -225,17 +224,6 @@ fn run_tui_inner(
             config.history_mode,
             HistoryMode::Resume(_) | HistoryMode::Fork(_)
         );
-    let picker_page = if should_show_picker {
-        RuntimeSurfaceHostHandle::list_saved_session_page(
-            0,
-            crate::session_picker_actions::SESSION_PICKER_PAGE_SIZE,
-            None,
-        )
-        .ok()
-    } else {
-        None
-    };
-
     let workspace_status = workspace_status::snapshot(&workspace_root);
     let mut state = AppState::new(
         action_tx.clone(),
@@ -247,12 +235,15 @@ fn run_tui_inner(
     state.workspace_path = workspace_root.display().to_string();
     // `cli::run_attached` is the one caller that passes a daemon to attach to.
     state.attached_session = remote.is_some();
+    if !state.attached_session {
+        state.mcp_server_configs.clone_from(&config.mcp_servers);
+    }
     state.approval_mode = config.approval_mode;
     state.reasoning_effort = config.reasoning_effort;
     state.first_run = first_run;
     state.first_run_error = first_run_error;
-    if let Some(page) = picker_page {
-        crate::session_picker_actions::show_session_page(&mut state, page);
+    if should_show_picker {
+        crate::surfaces::sessions::open_at_launch(&mut state);
     }
 
     if needs_setup {
@@ -276,7 +267,8 @@ fn run_tui_inner(
     let agent_preloaded = Arc::clone(&preloaded_transcript);
     let agent_event_tx = event_tx.clone();
     let agent_workflow_notifications = pending_workflow_notifications.clone();
-    let agent_controller = TuiSurfaceTaskControl::new();
+    let agent_controller =
+        TuiSurfaceTaskControl::new().with_user_config_dir(orca_core::config::file::config_dir());
     // Nothing the workspace's config runs starts before the user has
     // accepted the workspace: on a first run, its MCP servers start once
     // setup is done.
