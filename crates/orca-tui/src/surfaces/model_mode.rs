@@ -7,8 +7,8 @@ use orca_runtime::pricing::rates::{self, is_peak};
 use super::SurfaceCommand;
 use crate::chrome::MetaField;
 use crate::command_surface::{
-    CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind,
-    SurfaceOutcome, SurfaceView, open_surface,
+    ChoiceLayout, CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem,
+    SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
 };
 use crate::full_access_confirmation_actions::{
     SettingsReceipt, next_settings_reply_id, send_settings_change,
@@ -87,7 +87,11 @@ fn choice(label: &str, options: Vec<String>, current: &str, inline: bool) -> For
         kind: FormFieldKind::Choice {
             options,
             selected,
-            inline,
+            layout: if inline {
+                ChoiceLayout::Inline
+            } else {
+                ChoiceLayout::Items
+            },
         },
     }
 }

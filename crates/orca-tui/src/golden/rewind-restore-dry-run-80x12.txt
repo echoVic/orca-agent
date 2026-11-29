@@ -5,7 +5,7 @@
 ────────────────────────────────────────────────────────────────────────────────
 Rewind
 ⌕ Search checkpoints
-Choose a rewind action
+Rewind to #1 · prompt 0
 › Action  Restore code and conversation
 Preparing the restore preview…
 ↑↓ to choose an action · Enter to continue · Esc to close

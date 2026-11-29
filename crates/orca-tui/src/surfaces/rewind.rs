@@ -6,8 +6,8 @@ use ratatui::text::Line;
 use super::SurfaceCommand;
 use crate::chrome::MetaField;
 use crate::command_surface::{
-    CommandSurface, FormField, FormFieldKind, SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind,
-    SurfaceOutcome, SurfaceView, open_surface,
+    ChoiceLayout, CommandSurface, FormField, FormFieldKind, ItemMarker, SurfaceData, SurfaceForm,
+    SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
 };
 use crate::protocol::UserAction;
 use crate::rewind_actions::{rewind_mode_label, rewind_mode_unavailable_reason};
@@ -129,7 +129,7 @@ pub(super) fn view(
     theme: &Theme,
 ) -> SurfaceView {
     let rows = matching(data, &surface.query).collect::<Vec<_>>();
-    let items = rows
+    let mut items = rows
         .iter()
         .map(|view| {
             let time = relative_time(view);
@@ -153,6 +153,41 @@ pub(super) fn view(
             }
         })
         .collect();
+    if surface.form.is_some() {
+        if let Some(checkpoint) = rows.get(surface.selected) {
+            items = RewindMode::ALL
+                .iter()
+                .map(|&mode| {
+                    let unavailable = rewind_mode_unavailable_reason(checkpoint, mode);
+                    let description = unavailable.clone().unwrap_or_else(|| match mode {
+                        RewindMode::Both => "Restore files and rewind the conversation".into(),
+                        RewindMode::Conversation => {
+                            "Rewind the conversation without changing files".into()
+                        }
+                        RewindMode::Code => {
+                            "Restore files without changing the conversation".into()
+                        }
+                        RewindMode::SummarizeFrom => {
+                            "Summarize the conversation from this point".into()
+                        }
+                        RewindMode::SummarizeUpTo => {
+                            "Summarize the conversation up to this point".into()
+                        }
+                    });
+                    SurfaceItem {
+                        id: mode.as_str().into(),
+                        title: rewind_mode_label(mode).into(),
+                        meta: vec![MetaField {
+                            text: description,
+                            priority: 1,
+                        }],
+                        marker: unavailable.map(|_| ItemMarker::Off),
+                        group: None,
+                    }
+                })
+                .collect();
+        }
+    }
     let mut detail = Vec::new();
     if let Some(view) = rows.get(surface.selected) {
         detail.push(Line::from("Diff preview"));
@@ -218,7 +253,7 @@ pub(super) fn on_command(
         SurfaceCommand::Primary => {
             surface.notice = None;
             surface.form = Some(SurfaceForm {
-                title: "Choose a rewind action".into(),
+                title: format!("Rewind to #{} · {}", view.ordinal + 1, preview_text(view)),
                 fields: vec![FormField {
                     label: "Action".into(),
                     kind: FormFieldKind::Choice {
@@ -227,7 +262,7 @@ pub(super) fn on_command(
                             .map(|&mode| rewind_mode_label(mode).into())
                             .collect(),
                         selected: 0,
-                        inline: false,
+                        layout: ChoiceLayout::Items,
                     },
                 }],
                 focus: 0,

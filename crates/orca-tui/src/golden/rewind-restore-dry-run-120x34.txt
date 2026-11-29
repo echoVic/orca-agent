@@ -15,20 +15,20 @@
          ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉
 
 
-
-
-
-
-
-
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Rewind
 ⌕ Search checkpoints
-Choose a rewind action
-› prompt 0
-  2 files changed
+Rewind to #1 · prompt 0
+› Restore code and conversation
+  Restore files and rewind the conversation
+  Rewind conversation only
+  Rewind the conversation without changing files
+  Restore code only
+  Restore files without changing the conversation
+  Summarize from here
+  Summarize the conversation from this point
+  Summarize up to here
+  Summarize the conversation up to this point
 Preparing the restore preview…
 ↑↓ to choose an action · Enter to continue · Esc to close
  auto-edit                                           /tmp                                           deepseek-flash · max

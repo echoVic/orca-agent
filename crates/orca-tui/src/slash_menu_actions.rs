@@ -104,11 +104,7 @@ pub(crate) fn handle_slash_menu_key(
                 command_takes_arguments(&selected_cmd, &state.mcp_catalog.prompts);
             let completion = if selected_cmd == "/workflow:<name>" {
                 Some("/workflow:".to_string())
-            } else if takes_arguments
-                || (key.code == KeyCode::Tab && menu_item_is_dynamic(&selected_cmd))
-            {
-                Some(format!("{selected_cmd} "))
-            } else if key.code == KeyCode::Tab {
+            } else if takes_arguments || key.code == KeyCode::Tab {
                 Some(format!("{selected_cmd} "))
             } else {
                 None
@@ -152,12 +148,6 @@ fn command_takes_arguments(
             commands::find_mcp_prompt(prompts, word)
                 .is_some_and(|prompt| !prompt.arguments.is_empty())
         })
-}
-
-fn menu_item_is_dynamic(command: &str) -> bool {
-    !commands::all_commands()
-        .iter()
-        .any(|(name, _)| *name == command)
 }
 
 #[allow(clippy::too_many_arguments)]

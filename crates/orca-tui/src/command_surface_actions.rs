@@ -3,7 +3,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::command_surface::{
-    CommandSurface, ConfirmAction, FormFieldKind, SurfaceForm, SurfaceOutcome, single_line,
+    ChoiceLayout, CommandSurface, ConfirmAction, FormFieldKind, SurfaceForm, SurfaceOutcome,
+    single_line,
 };
 use crate::protocol::UserAction;
 use crate::surface_view::{DETAIL_MIN_WIDTH, surface_hit_index};
@@ -214,10 +215,11 @@ fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceComma
         FormFieldKind::Choice {
             options,
             selected,
-            inline,
+            layout,
         } if !options.is_empty()
             && (matches!(key.code, KeyCode::Left | KeyCode::Right)
-                || (!*inline && matches!(key.code, KeyCode::Up | KeyCode::Down))) =>
+                || (*layout != ChoiceLayout::Inline
+                    && matches!(key.code, KeyCode::Up | KeyCode::Down))) =>
         {
             *selected = adjacent(*selected, options.len(), key);
         }
@@ -371,7 +373,7 @@ pub(crate) fn handle_confirm_key(
                 state.confirm_visible = false;
                 state.confirm_body_scroll = 0;
                 match confirm.action {
-                    ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, action),
+                    ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, *action),
                     ConfirmAction::RemoveMcp { dir, name } => {
                         surfaces::mcp::remove_confirmed(state, &dir, &name)
                     }

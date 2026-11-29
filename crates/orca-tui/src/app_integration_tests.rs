@@ -9283,6 +9283,96 @@ fn rewind_picker_walks_checkpoints_modes_and_unavailable_reasons() {
 }
 
 #[test]
+fn rewind_action_form_shows_and_dispatches_the_selected_action() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    for label in [
+        "Restore code and conversation",
+        "Rewind conversation only",
+        "Restore code only",
+        "Summarize from here",
+        "Summarize up to here",
+    ] {
+        assert!(frame.contains(label), "missing {label} in {frame}");
+    }
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code and conversation")),
+        "{frame}"
+    );
+    assert!(frame.contains("Rewind to #1 · prompt 0"), "{frame}");
+
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::Conversation,
+            dry_run: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rewind_action_form_marks_restore_code_only_after_two_moves_at_120_by_34() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code only")),
+        "{frame}"
+    );
+}
+
+#[test]
+fn rewind_action_form_keeps_the_selected_row_visible_at_eighty_by_twelve() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Down);
+    let frame = crate::test_support::frame_string(&mut state, 80, 12);
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.contains("› Restore code only")),
+        "{frame}"
+    );
+}
+
+#[test]
+fn rewind_action_form_explains_unavailable_actions() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, false,
+    )]));
+    let _ = actions.try_recv();
+    crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("it has no file snapshot"), "{frame}");
+    assert!(frame.contains("Restore code only"), "{frame}");
+}
+
+#[test]
 fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
     let (mut state, _) = test_state();
     state.rewind = Some(crate::types::RewindState::new(Some(

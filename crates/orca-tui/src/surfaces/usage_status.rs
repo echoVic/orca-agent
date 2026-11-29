@@ -183,12 +183,12 @@ fn status_items(state: &AppState, data: &UsageStatusState) -> Vec<SurfaceItem> {
 
 fn usage_items(state: &AppState) -> Vec<SurfaceItem> {
     let usage = state.usage();
-    let cache = (usage.input_tokens > 0)
-        .then(|| {
-            let hits = usage.cache_tokens.min(usage.input_tokens) as f64;
-            format!("{:.1}%", 100.0 * hits / usage.input_tokens as f64)
-        })
-        .unwrap_or_else(|| "No input tokens yet".into());
+    let cache = if usage.input_tokens > 0 {
+        let hits = usage.cache_tokens.min(usage.input_tokens) as f64;
+        format!("{:.1}%", 100.0 * hits / usage.input_tokens as f64)
+    } else {
+        "No input tokens yet".into()
+    };
     let unit = |number: u64, one: &str, many: &str, service| {
         let fee = rates::service_cost_usd(service) * number as f64;
         format!(

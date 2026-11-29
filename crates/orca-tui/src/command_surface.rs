@@ -135,6 +135,13 @@ pub(crate) struct FormField {
     pub kind: FormFieldKind,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChoiceLayout {
+    Value,
+    Inline,
+    Items,
+}
+
 #[allow(dead_code, reason = "commands supply their own forms")]
 pub(crate) enum FormFieldKind {
     Text {
@@ -145,7 +152,7 @@ pub(crate) enum FormFieldKind {
     Choice {
         options: Vec<String>,
         selected: usize,
-        inline: bool,
+        layout: ChoiceLayout,
     },
     Toggle {
         on: bool,
@@ -205,7 +212,7 @@ pub(crate) fn single_line(text: &str) -> String {
 }
 
 pub(crate) enum ConfirmAction {
-    Dispatch(UserAction),
+    Dispatch(Box<UserAction>),
     RemoveMcp {
         dir: std::path::PathBuf,
         name: String,
@@ -214,6 +221,6 @@ pub(crate) enum ConfirmAction {
 
 impl From<UserAction> for ConfirmAction {
     fn from(action: UserAction) -> Self {
-        Self::Dispatch(action)
+        Self::Dispatch(Box::new(action))
     }
 }

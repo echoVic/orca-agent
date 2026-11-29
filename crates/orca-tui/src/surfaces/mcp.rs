@@ -11,8 +11,9 @@ use ratatui::text::Line;
 use super::SurfaceCommand;
 use crate::chrome::MetaField;
 use crate::command_surface::{
-    CommandSurface, ConfirmAction, ConfirmRequest, FormField, FormFieldKind, ItemMarker,
-    SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
+    ChoiceLayout, CommandSurface, ConfirmAction, ConfirmRequest, FormField, FormFieldKind,
+    ItemMarker, SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView,
+    open_surface,
 };
 use crate::mcp_dialog_actions::{self, McpServerAction};
 use crate::surface_projection::McpServerStatusView;
@@ -465,7 +466,7 @@ fn choice(label: &str, names: &[&str]) -> FormField {
         kind: FormFieldKind::Choice {
             options: names.iter().map(|name| (*name).into()).collect(),
             selected: 0,
-            inline: false,
+            layout: ChoiceLayout::Value,
         },
     }
 }

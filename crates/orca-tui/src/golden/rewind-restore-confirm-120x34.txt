@@ -16,19 +16,19 @@
                   │ Diff preview                                                                     │
                   │ src/main.rs  +1 −1                                                               │
                   │     --- a/src/main.rs                                                            │
-                  │     +++ b/src/main.rs                                                            │
-                  │ ⋮ ⋮                                                                              │
-                  │ 1   - old();                                                                     │
-                  │   1 + new();                                                                     │
-                  │                                                                                  │
-                  │ › y  Apply   rewind now                                                          │
-                  │   n  Cancel  go back                                                             │
-                  │ y/Enter apply · n/Esc back · Tab diff                                            │
-──────────────────╰──────────────────────────────────────────────────────────────────────────────────╯──────────────────
-Rewind
-⌕ Search checkpoints
-Choose a rewind action
-› prompt 0
-  2 files changed
+──────────────────│     +++ b/src/main.rs                                                            │──────────────────
+Rewind            │ ⋮ ⋮                                                                              │
+⌕ Search checkpoin│ 1   - old();                                                                     │
+Rewind to #1 · pro│   1 + new();                                                                     │
+› Restore code and│                                                                                  │
+  Restore files an│ › y  Apply   rewind now                                                          │
+  Rewind conversat│   n  Cancel  go back                                                             │
+  Rewind the conve│ y/Enter apply · n/Esc back · Tab diff                                            │
+  Restore code onl╰──────────────────────────────────────────────────────────────────────────────────╯
+  Restore files without changing the conversation
+  Summarize from here
+  Summarize the conversation from this point
+  Summarize up to here
+  Summarize the conversation up to this point
 ↑↓ to choose an action · Enter to continue · Esc to close
  ⇧Tab auto-edit                                   /tmp                                    deepseek-flash · max · ? help

@@ -5,8 +5,8 @@
 ────────────────────────────────────────────────────────────────────────────────
 Rewind
 ⌕ Search checkpoints
-Choose a rewind action
-› prompt 0
-  2 files changed
+Rewind to #1 · prompt 0
+› Restore code and conversation
+  Restore files and rewind the conversation
 ↑↓ to choose an action · Enter to continue · Esc to close
  auto-edit                       /tmp                       deepseek-flash · max

@@ -7,8 +7,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::chrome;
 use crate::command_surface::{
-    CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceForm, SurfaceItem,
-    SurfaceKind, SurfaceView,
+    ChoiceLayout, CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceForm,
+    SurfaceItem, SurfaceKind, SurfaceView,
 };
 use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
 use crate::theme::Theme;
@@ -169,14 +169,26 @@ pub(crate) fn surface_height(
     };
     let detail_rows = detail_row_count(view, surface, detail_width);
     let body_height = if let Some(form) = &surface.form {
+        let item_options = form.fields.first().is_some_and(|field| {
+            matches!(
+                field.kind,
+                FormFieldKind::Choice {
+                    layout: ChoiceLayout::Items,
+                    ..
+                }
+            )
+        });
         form.fields.len()
             + usize::from(view.form_error.is_some())
             + usize::from(!form.title.is_empty())
-            + view
-                .items
-                .len()
-                .saturating_mul(2)
-                .saturating_sub(usize::from(!view.items.is_empty()))
+            + if item_options {
+                view.items
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_sub(usize::from(!view.items.is_empty()))
+            } else {
+                0
+            }
     } else if preview_replaces_list(width, view, surface) {
         detail_rows
     } else if width >= DETAIL_MIN_WIDTH {
@@ -486,7 +498,11 @@ fn render_form(
     for (index, field) in form.fields.iter().enumerate().skip(start).take(capacity) {
         if index == 0
             && !items.is_empty()
-            && let FormFieldKind::Choice { selected, .. } = field.kind
+            && let FormFieldKind::Choice {
+                selected,
+                layout: ChoiceLayout::Items,
+                ..
+            } = field.kind
         {
             let reserved = if form.focus == 0 {
                 form.fields
@@ -500,12 +516,18 @@ fn render_form(
             if visible > 0 {
                 let first = selected.saturating_add(1).saturating_sub(visible);
                 for (row, item) in items.iter().enumerate().skip(first).take(visible) {
-                    lines.extend(surface_item_lines(
+                    let mut item_lines = surface_item_lines(
                         theme,
                         item,
                         row == selected && form.focus == 0,
                         area.width,
-                    ));
+                    );
+                    if matches!(item.marker, Some(ItemMarker::Off)) {
+                        for line in &mut item_lines {
+                            line.style = theme.muted_style();
+                        }
+                    }
+                    lines.extend(item_lines);
                 }
                 continue;
             }
@@ -524,7 +546,7 @@ fn render_form(
             FormFieldKind::Choice {
                 options,
                 selected,
-                inline: true,
+                layout: ChoiceLayout::Inline,
             } => {
                 inline_value = options
                     .iter()

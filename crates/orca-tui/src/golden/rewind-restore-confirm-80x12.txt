@@ -5,8 +5,8 @@
 ────────────│ File plan                                            │────────────
 Rewind      │ 2 to restore · 1 to delete · 4 unchanged             │
 ⌕ Search che│ … lines 1–2 of 11 · PgUp/PgDn scroll                 │
-Choose a rew│ › y  Apply   rewind now                              │
-› prompt 0  │   n  Cancel  go back                                 │
-  2 files ch│ y/Enter apply · n/Esc back · Tab diff                │
+Rewind to #1│ › y  Apply   rewind now                              │
+› Restore co│   n  Cancel  go back                                 │
+  Restore fi│ y/Enter apply · n/Esc back · Tab diff                │
 ↑↓ to choose╰──────────────────────────────────────────────────────╯
  ⇧Tab auto-edit               /tmp                deepseek-flash · max · ? help
