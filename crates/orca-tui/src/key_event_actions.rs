@@ -1489,6 +1489,38 @@ mod tests {
     }
 
     #[test]
+    fn help_closes_before_transcript_search_and_search_closes_afterward() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = state_with_search_matches();
+        state.show_shortcuts = true;
+        let mut config = test_run_config();
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(!state.show_shortcuts);
+        assert!(state.transcript.search.open);
+
+        press_esc(
+            &mut state,
+            &mut config,
+            &action_tx,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+        assert!(!state.transcript.search.open);
+    }
+
+    #[test]
     fn esc_precedence_selection_clears_before_it_can_backtrack() {
         let (action_tx, action_rx) = mpsc::unbounded();
         let mut state = AppState::new(
@@ -2026,7 +2058,7 @@ where
                 | BlockingLayer::CommandSurface
         )
     );
-    if key.code == KeyCode::Esc && !modal {
+    if key.code == KeyCode::Esc && !modal && layer != Some(BlockingLayer::Help) {
         if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled
             || dismiss_conversation_layer(state)
         {
@@ -2074,6 +2106,11 @@ where
             return Ok(KeyEventFlow::Continue);
         }
         if layer == BlockingLayer::Help {
+            if key.code == KeyCode::Esc {
+                state.show_shortcuts = false;
+                vim_state.cancel_pending_command();
+                return Ok(KeyEventFlow::Continue);
+            }
             if resolve_shortcut(ShortcutContext::Global, key)
                 == Some(ShortcutAction::Global(GlobalShortcut::ToggleShortcuts))
             {

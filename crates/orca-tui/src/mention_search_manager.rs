@@ -66,7 +66,10 @@ impl MentionSearchManager {
                 AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
             )
             && state.slash_menu.is_none()
-            && state.blocking_layer().is_none()
+            && matches!(
+                state.blocking_layer(),
+                None | Some(crate::types::BlockingLayer::Help)
+            )
     }
 
     #[cfg(test)]
