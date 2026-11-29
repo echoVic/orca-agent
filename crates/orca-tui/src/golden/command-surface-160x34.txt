@@ -31,4 +31,4 @@ Workspace                                                                       
   ● Session 04
   Today
 Enter to select · Esc to close
- ⇧Tab auto-edit                                    /Users/dev/Documents/GitHub/blade-deepseek                                     deepseek-flash · max · ? help
+ auto-edit                                            /Users/dev/Documents/GitHub/blade-deepseek                                            deepseek-flash · max

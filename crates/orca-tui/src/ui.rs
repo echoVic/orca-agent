@@ -5357,8 +5357,16 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
             Style::default().fg(theme.plan_mode),
         ));
     } else {
+        let shortcuts_owned = matches!(
+            state.blocking_layer(),
+            Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+        );
         left.push(Span::styled(
-            format!("⇧Tab {}", state.approval_mode.as_str()),
+            if shortcuts_owned {
+                state.approval_mode.as_str().to_owned()
+            } else {
+                format!("⇧Tab {}", state.approval_mode.as_str())
+            },
             Style::default()
                 .fg(approval_mode_color(state.approval_mode, theme))
                 .add_modifier(Modifier::BOLD),
@@ -5406,7 +5414,15 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
         .as_ref()
         .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
         .unwrap_or(0);
-    let help_text = format!("{separator}? help ");
+    let shortcuts_owned = matches!(
+        state.blocking_layer(),
+        Some(BlockingLayer::CommandSurface | BlockingLayer::Confirm)
+    );
+    let help_text = if shortcuts_owned {
+        String::new()
+    } else {
+        format!("{separator}? help ")
+    };
     let help_width = UnicodeWidthStr::width(help_text.as_str());
 
     let span_width = |spans: &[Span<'static>]| -> usize {
@@ -5430,7 +5446,7 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
     const MODEL_MIN_WIDTH: usize = 8;
     let mut has_context = context_span.is_some();
     let mut has_usage = usage_span.is_some();
-    let mut has_help = true;
+    let mut has_help = !shortcuts_owned;
     let mut has_model = true;
     let mut model_width = UnicodeWidthStr::width(model_text.as_str());
 
@@ -12969,6 +12985,34 @@ mod tests {
             line.spans[1].style.fg,
             Some(Theme::named(ThemeName::Dark).approval)
         );
+    }
+
+    #[test]
+    fn status_line_keeps_values_without_shortcut_labels_for_surface_layers() {
+        let mut state = test_state();
+        state.approval_mode = ApprovalMode::AutoEdit;
+        crate::command_surface::open_surface(
+            &mut state,
+            crate::command_surface::SurfaceKind::Sessions,
+            0,
+            "",
+        );
+        let surface = status_text(&state, 120);
+        assert!(surface.contains("auto-edit"), "{surface}");
+        assert!(!surface.contains("⇧Tab"), "{surface}");
+        assert!(!surface.contains("? help"), "{surface}");
+
+        state.command_surface = None;
+        state.confirm = Some(crate::command_surface::ConfirmRequest {
+            title: "Confirm".into(),
+            body: vec![],
+            confirm_label: "Continue".into(),
+            action: crate::protocol::UserAction::GoalShow,
+        });
+        let confirmation = status_text(&state, 120);
+        assert!(confirmation.contains("auto-edit"), "{confirmation}");
+        assert!(!confirmation.contains("⇧Tab"), "{confirmation}");
+        assert!(!confirmation.contains("? help"), "{confirmation}");
     }
 
     #[test]
