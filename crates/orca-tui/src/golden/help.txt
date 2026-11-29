@@ -1,40 +1,40 @@
 
-               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶
-             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋                    ___
-                   ⣿⣿                       / _ \ _ __ ___ __ _
-                ╭ Help ──────────────────────────────────────────────────────────────────────╮
-      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾│ Global                                                                     │
-    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│   ctrl+/                    open or return from side conversation          │
-  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│   ctrl+f                    find in transcript when input is empty         │
-  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿│   ? / F1 / ctrl+k           show this help (input must be empty)           │
-  ⣿⣿⣧        ⠈⠙⠿│   ctrl+c                    cancel and quit                                │
-  ⢸⣿⣿⣆          │   ctrl+home/end             jump to top or bottom                          │
-   ⠻⣿⣿⣧⡀        │   ctrl+l                    clear screen                                   │
-    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷│   shift+tab                 cycle approval mode                            │
-      ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿│                                                                            │
-         ⠈⠉⠛⠻⠿⠿⠿│ Editor                                                                     │
-                │   ctrl+a/e                  move to line start or end                      │
-                │   ctrl+b/f / alt+b/f        move by character or word                      │
-                │   ctrl+w/d/k/u              delete word, character, line end, or clear     │
-                │                             input                                          │
-                │   ctrl+v / win alt+v        attach image from clipboard                    │
-                │   enter on image            open image preview                             │
-                │                                                                            │
-                │ Composer                                                                   │
-                │   enter                     send message                                   │
-                │   alt+enter / shift+enter   insert newline                                 │
-                │   alt+up                    edit latest queued message                     │
-                │   up/down / ctrl+p/ctrl+n   history when empty; otherwise edit input       │
-                │   pgup/pgdn                 scroll one page                                │
-                │   ctrl+u                    clear input, or scroll half page when empty    │
-                │   ctrl+d                    delete forward, or scroll when input is empty  │
-                │   esc                       clear draft (up restores it); else backtrack   │
-                │   ctrl+o · ctrl+shift+o     expand latest tool output · expand all         │
-                │                                                                            │
-                │ ? or Esc close                                                             │
-                ╰────────────────────────────────────────────────────────────────────────────╯
+     ___
+    / _ \ _ __ ___ __ _
+   | | | | '__/ __/ _` |
+   | |_| | | | (_| (_| |
+    \___/|_|  \___\__,_|  v0.4.32
+
+  model   deepseek-flash · max · auto-edit
+  cwd     /Users/dev/Documents/GitHub/blade-deepseek
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+
 
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ›  Message Orca…  / commands · @ files · $ skills
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ⇧Tab auto-edit           /Users/dev/Documents/GitHub/blade-deepseek            deepseek-flash · max · ? help
+Help  keys  commands
+⌕ Search shortcuts
+Global
+› ctrl+/
+  open or return from side conversation
+
+  ctrl+f
+  find in transcript when input is empty
+
+  ? / F1 / ctrl+k
+  show this help (input must be empty)
+
+  ctrl+c
+  cancel and quit
+
+  ctrl+home/end
+  jump to top or bottom
+
+  ctrl+l
+  clear screen
+
+
+Tab to switch tabs · Esc to close
+ auto-edit                   /Users/dev/Documents/GitHub/blade-deepseek                   deepseek-flash · max

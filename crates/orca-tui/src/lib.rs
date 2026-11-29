@@ -209,7 +209,7 @@ pub(crate) mod test_support {
                     .unwrap(),
                 );
             }),
-            ("help", |s| s.show_shortcuts = true),
+            ("help", crate::surfaces::help::open),
         ];
         layers.into_iter().map(|(name, open)| {
             let (tx, _) = crossbeam_channel::unbounded();

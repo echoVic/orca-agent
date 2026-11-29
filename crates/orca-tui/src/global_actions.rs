@@ -68,7 +68,7 @@ where
             state.open_transcript_search();
         }
         GlobalShortcut::ToggleShortcuts => {
-            state.toggle_shortcuts();
+            crate::surfaces::help::open(state);
         }
         GlobalShortcut::ScrollBottom => {
             state.scroll_to_bottom();

@@ -681,9 +681,6 @@ pub struct AppState {
     /// acknowledge it, but never mutates folder trust as a side effect.
     pub(crate) first_run: Option<FirstRunState>,
     pub(crate) first_run_error: Option<String>,
-    pub show_shortcuts: bool,
-    /// First help row shown when the panel is taller than the window.
-    pub(crate) shortcuts_scroll: usize,
     pub input_history: Vec<String>,
     pub(crate) pending_pastes: Vec<(String, String)>,
     /// The draft Esc or Ctrl+U last cleared, with its pastes, images and
@@ -801,7 +798,6 @@ pub(crate) enum BlockingLayer {
     Rewind,
     Questionnaire,
     ImageViewer,
-    Help,
     Confirm,
     CommandSurface,
 }
@@ -831,13 +827,12 @@ impl AppState {
     }
 
     pub(crate) fn blocking_layer(&self) -> Option<BlockingLayer> {
-        // Image viewer keys run in preflight. The remaining dialogs follow
-        // status-key precedence, with shortcuts help handled in preflight.
+        // Image viewer keys run in preflight. The remaining layers follow
+        // status-key precedence.
         use BlockingLayer::*;
         [
             (self.image_viewer.is_some(), ImageViewer),
             (self.status == AppStatus::Setup, Setup),
-            (self.show_shortcuts, Help),
             (self.full_access_confirmation.is_some(), FullAccess),
             (self.status == AppStatus::WaitingApproval, Approval),
             (
@@ -1145,8 +1140,6 @@ impl AppState {
             setup_selection: 0,
             first_run: None,
             first_run_error: None,
-            show_shortcuts: false,
-            shortcuts_scroll: 0,
             input_history: load_input_history(),
             pending_pastes: Vec::new(),
             cleared_draft: None,
@@ -1832,11 +1825,6 @@ impl AppState {
         self.last_completed_at.is_none_or(|completed_at| {
             now.duration_since(completed_at) >= COMPLETION_MOUSE_SCROLL_GRACE
         })
-    }
-
-    pub fn toggle_shortcuts(&mut self) {
-        self.show_shortcuts = !self.show_shortcuts;
-        self.shortcuts_scroll = 0;
     }
 
     pub fn advance_tick(&mut self) {

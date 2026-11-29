@@ -1455,120 +1455,106 @@ mod tests {
     }
 
     #[test]
-    fn help_keeps_its_advertised_close_shortcut() {
-        let mut fixture = Fixture::new();
-        fixture.state.show_shortcuts = true;
-        surface_key(&mut fixture, KeyCode::Char('?'), KeyModifiers::NONE);
-        assert!(!fixture.state.show_shortcuts);
-    }
-
-    #[test]
-    fn help_keeps_paste_in_the_composer() {
-        let mut fixture = Fixture::new();
-        fixture.state.show_shortcuts = true;
-        fixture.textarea.insert_str("hello ");
-
-        route_surface_event(&mut fixture, Event::Paste("world".into()));
-
-        assert_eq!(textarea_text(&fixture.textarea), "hello world");
-        assert!(fixture.state.show_shortcuts);
-    }
-
-    #[test]
-    fn help_owns_keys_wheel_and_clicks_over_a_plan_dialog() {
-        let mut fixture = Fixture::new();
-        fixture.state.plan_approval_dialog = Some(crate::types::PlanApprovalDialog {
-            plan: "A plan".into(),
-            selected: 0,
-        });
-        fixture.state.show_shortcuts = true;
-        let frame = draw_surface_fixture(&mut fixture, 100, 24);
-
-        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
-        let plan_row = frame
-            .lines()
-            .position(|line| line.contains("Run plan"))
-            .unwrap_or(12) as u16;
-        route_surface_event(&mut fixture, mouse_down(10, plan_row));
-        let wheel = crate::input_event_actions::coalesce_input_events(
-            [Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 10,
-                row: plan_row,
-                modifiers: KeyModifiers::NONE,
-            })],
-            3,
-        );
-        for event in wheel {
-            fixture.route(event, Instant::now(), || Ok(())).unwrap();
+    fn help_opens_as_a_searchable_surface() {
+        for (key, modifiers) in [
+            (KeyCode::Char('?'), KeyModifiers::NONE),
+            (KeyCode::F(1), KeyModifiers::NONE),
+            (KeyCode::Char('k'), KeyModifiers::CONTROL),
+        ] {
+            let mut fixture = Fixture::new();
+            surface_key(&mut fixture, key, modifiers);
+            let surface = fixture
+                .state
+                .command_surface
+                .as_ref()
+                .expect("Help surface");
+            assert_eq!(surface.kind, SurfaceKind::Help);
+            surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+            for character in "rewind".chars() {
+                surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+            }
+            let frame = draw_surface_fixture(&mut fixture, 110, 40);
+            assert!(frame.contains("/rewind"), "{frame}");
+            assert!(
+                !frame
+                    .lines()
+                    .skip_while(|line| !line.starts_with("Help  "))
+                    .any(|line| line.contains("/resume")),
+                "{frame}"
+            );
         }
+    }
 
+    #[test]
+    fn help_keys_are_backed_by_registered_bindings() {
+        let mut fixture = Fixture::new();
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        let surface = fixture
+            .state
+            .command_surface
+            .as_ref()
+            .expect("Help surface");
+        let view = crate::surfaces::view(&fixture.state, surface, 110);
+        assert!(!view.items.is_empty());
+        for item in view.items {
+            let hint = crate::shortcuts::shortcut_hints()
+                .find(|hint| {
+                    hint.keys == item.title && item.meta.iter().any(|meta| meta.text == hint.action)
+                })
+                .expect("help row comes from the shortcut registry");
+            assert!(
+                hint.has_registered_binding
+                    || hint.scope == crate::shortcuts::ShortcutScope::ImageViewer
+            );
+        }
+    }
+
+    #[test]
+    fn help_search_owns_paste_and_escape_keeps_the_composer() {
+        let mut fixture = Fixture::new();
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        fixture.textarea.insert_str("hello ");
+        route_surface_event(&mut fixture, Event::Paste("world".into()));
+        assert_eq!(textarea_text(&fixture.textarea), "hello ");
         assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().query,
+            "world"
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
             fixture
                 .state
-                .plan_approval_dialog
+                .command_surface
                 .as_ref()
                 .unwrap()
-                .selected,
-            0
+                .query
+                .is_empty()
         );
-        assert!(fixture.state.show_shortcuts);
-        assert!(fixture.state.shortcuts_scroll > 0);
-        assert!(fixture.action_rx.try_recv().is_err());
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none());
+        assert_eq!(textarea_text(&fixture.textarea), "hello ");
     }
 
     #[test]
-    fn a_late_plan_proposal_waits_behind_help() {
+    fn a_late_plan_proposal_takes_the_composer_slot_from_help() {
         let mut fixture = Fixture::new();
         fixture.state.approval_mode = ApprovalMode::Plan;
         fixture.state.enter_running();
         surface_key(&mut fixture, KeyCode::Char('?'), KeyModifiers::NONE);
-        assert!(fixture.state.show_shortcuts);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::Help
+        );
+        fixture.textarea.insert_str("keep this draft");
         fixture
             .state
             .update(TuiEvent::ProposedPlanDelta("Inspect the workspace".into()));
         fixture.state.update(TuiEvent::SessionCompleted {
             status: "success".into(),
         });
-        while fixture.action_rx.try_recv().is_ok() {}
-        let frame = draw_surface_fixture(&mut fixture, 100, 24);
-        assert!(frame.contains("╭ Help"), "{frame}");
-        let row = (0..24)
-            .find(|&row| {
-                crate::ui::plan_approval_option_hit_index(&fixture.state, 50, row) == Some(0)
-            })
-            .unwrap();
-
-        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
-        route_surface_event(&mut fixture, mouse_down(50, row));
-        for input in crate::input_event_actions::coalesce_input_events(
-            [Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: 50,
-                row,
-                modifiers: KeyModifiers::NONE,
-            })],
-            3,
-        ) {
-            fixture.route(input, Instant::now(), || Ok(())).unwrap();
-        }
-        assert!(fixture.state.shortcuts_scroll > 0);
-        assert_eq!(
-            fixture
-                .state
-                .plan_approval_dialog
-                .as_ref()
-                .unwrap()
-                .selected,
-            0
-        );
-        assert!(fixture.action_rx.try_recv().is_err());
-        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
-        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(
-            fixture.action_rx.try_recv(),
-            Ok(UserAction::ImplementApprovedPlan { .. })
-        ));
+        assert!(fixture.state.command_surface.is_none());
+        assert!(fixture.state.plan_approval_dialog.is_some());
+        assert_eq!(textarea_text(&fixture.textarea), "keep this draft");
     }
 
     #[test]
@@ -1581,13 +1567,11 @@ mod tests {
             Inert,
             Close,
             Exit,
-            OpenHelp,
             Find,
             DraftPaste,
             ComposerClick,
             TranscriptWheel,
             PlanWheel,
-            HelpWheel,
             SurfaceQuestion,
             SurfacePaste,
             Answer,
@@ -1601,7 +1585,7 @@ mod tests {
         let expected = [
             (
                 Setup,
-                [Exit, Exit, OpenHelp, Inert, Inert, Inert, TranscriptWheel],
+                [Exit, Exit, Inert, Inert, Inert, Inert, TranscriptWheel],
             ),
             (
                 FullAccess,
@@ -1609,15 +1593,7 @@ mod tests {
             ),
             (
                 Approval,
-                [
-                    Answer,
-                    Answer,
-                    OpenHelp,
-                    Inert,
-                    Inert,
-                    Inert,
-                    TranscriptWheel,
-                ],
+                [Answer, Answer, Inert, Inert, Inert, Inert, TranscriptWheel],
             ),
             (
                 PlanApproval,
@@ -1628,7 +1604,7 @@ mod tests {
                 [
                     Close,
                     Close,
-                    OpenHelp,
+                    Inert,
                     Find,
                     DraftPaste,
                     ComposerClick,
@@ -1658,18 +1634,6 @@ mod tests {
                     DraftPaste,
                     Inert,
                     TranscriptWheel,
-                ],
-            ),
-            (
-                Help,
-                [
-                    Submit,
-                    Close,
-                    Close,
-                    Find,
-                    DraftPaste,
-                    ComposerClick,
-                    HelpWheel,
                 ],
             ),
             (Confirm, [Submit, Close, Inert, Inert, Inert, Inert, Inert]),
@@ -1773,7 +1737,6 @@ mod tests {
                             .unwrap(),
                         );
                     }
-                    Help => state.show_shortcuts = true,
                     Confirm => {
                         state.confirm = Some(ConfirmRequest {
                             title: "Run?".into(),
@@ -1787,7 +1750,7 @@ mod tests {
                 assert_eq!(state.blocking_layer(), Some(layer));
                 draw_surface_fixture(&mut fixture, 100, 24);
                 let state = &mut fixture.state;
-                if matches!(layer, Recovery | Help) {
+                if layer == Recovery {
                     state.viewport.input_area = Some(Rect::new(0, 19, 100, 4));
                 }
                 state.viewport.total_lines = 100;
@@ -1809,7 +1772,6 @@ mod tests {
                     Some(UserAction::Submit(_) | UserAction::SubmitWithMentions { .. }) => Submit,
                     Some(action) => panic!("{layer:?} column {column}: unexpected {action:?}"),
                     None if exit.is_some() => Exit,
-                    None if state.show_shortcuts && layer != Help => OpenHelp,
                     None if state.transcript.search.open => Find,
                     None if state.blocking_layer() != Some(layer) => Close,
                     None if textarea_text(&fixture.textarea) == "pasted" => DraftPaste,
@@ -1818,7 +1780,6 @@ mod tests {
                     {
                         ComposerClick
                     }
-                    None if state.shortcuts_scroll > 0 => HelpWheel,
                     None if state.viewport.scroll_offset == 21 && layer == PlanApproval => {
                         PlanWheel
                     }

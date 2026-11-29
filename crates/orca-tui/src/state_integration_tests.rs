@@ -9093,17 +9093,17 @@ fn a_finished_agent_returns_to_running_main_with_only_its_own_reader() {
 }
 
 #[test]
-fn help_owns_input_when_opened_over_a_plan_proposal() {
+fn help_leaves_an_open_plan_proposal_in_control() {
     let mut state = state();
     state.plan_approval_dialog = Some(crate::types::PlanApprovalDialog {
         plan: "A plan".into(),
         selected: 0,
     });
-    state.show_shortcuts = true;
-
+    crate::surfaces::help::open(&mut state);
+    assert!(state.command_surface.is_none());
     assert_eq!(
         state.blocking_layer(),
-        Some(crate::types::BlockingLayer::Help)
+        Some(crate::types::BlockingLayer::PlanApproval)
     );
 }
 
@@ -9121,7 +9121,7 @@ fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
     let mut vim = crate::vim::VimState::new(false);
     let config = crate::test_support::test_run_config();
     let original_mode = state.approval_mode;
-    let original_help = state.show_shortcuts;
+    let original_surface = state.command_surface.as_ref().map(|surface| surface.kind);
     let mut cleared = false;
     for (code, modifiers) in [
         (KeyCode::Char('?'), KeyModifiers::NONE),
@@ -9129,10 +9129,6 @@ fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
         (KeyCode::Char('l'), KeyModifiers::CONTROL),
         (KeyCode::BackTab, KeyModifiers::SHIFT),
     ] {
-        // Help owns its advertised close key. It still blocks the other shortcuts.
-        if original_help && code == KeyCode::Char('?') {
-            continue;
-        }
         crate::key_event_actions::handle_key_event_preflight(
             KeyEvent::new(code, modifiers),
             &mut state,
@@ -9147,7 +9143,11 @@ fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
         )
         .unwrap();
     }
-    assert_eq!(state.show_shortcuts, original_help, "{name}");
+    assert_eq!(
+        state.command_surface.as_ref().map(|surface| surface.kind),
+        original_surface,
+        "{name}"
+    );
     assert!(!state.transcript.search.open, "{name}");
     assert!(!cleared, "{name}");
     assert_eq!(state.approval_mode, original_mode, "{name}");

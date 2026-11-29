@@ -1071,11 +1071,11 @@ mod tests {
     }
 
     #[test]
-    fn the_shortcuts_overlay_keeps_the_dock_from_taking_a_click() {
+    fn the_help_surface_keeps_the_dock_from_taking_a_click() {
         let (mut state, _rx) = conversation_with(vec![task("worker", 1_000)]);
         render_once(&mut state);
         let rows = clicks_on(&state, &AgentHitTarget::DockAgent("worker".to_string()));
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
 
         assert_ne!(
             click(&mut state, rows[0]),

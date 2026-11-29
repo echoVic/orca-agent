@@ -1,4 +1,5 @@
 pub(crate) mod goals_workflows;
+pub(crate) mod help;
 pub(crate) mod mcp;
 pub(crate) mod model_mode;
 pub(crate) mod rewind;
@@ -26,7 +27,7 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
         SurfaceKind::Sessions => sessions::SHORTCUTS,
         SurfaceKind::GoalsWorkflows => goals_workflows::SHORTCUTS,
         SurfaceKind::Rewind => rewind::SHORTCUTS,
-        _ => &[],
+        SurfaceKind::Help => help::SHORTCUTS,
     }
 }
 
@@ -38,6 +39,7 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
         SurfaceData::Mcp(data) => mcp::view(state, surface, data),
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
+        SurfaceData::Help => help::view(state, surface),
         SurfaceData::Rewind(data) => rewind::view(surface, data),
         SurfaceData::Pending => SurfaceView {
             title: surface.kind.title().into(),
@@ -107,7 +109,7 @@ pub(crate) fn on_command(
         SurfaceData::Sessions(_) => sessions::on_command(state, surface, command),
         SurfaceData::GoalsWorkflows(_) => goals_workflows::on_command(state, surface, command),
         SurfaceData::Rewind(_) => rewind::on_command(state, surface, command),
-        SurfaceData::Pending => SurfaceOutcome::Stay,
+        SurfaceData::Help | SurfaceData::Pending => SurfaceOutcome::Stay,
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::on_command(surface, items, command),
     }

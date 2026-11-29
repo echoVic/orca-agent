@@ -314,13 +314,6 @@ pub(crate) fn handle_scroll_lines(state: &mut AppState, lines: i32, now: Instant
                 if upward { -steps } else { steps },
             );
         }
-        Some(BlockingLayer::Help) => {
-            let max = crate::ui::shortcuts_max_scroll(state);
-            state.shortcuts_scroll = state
-                .shortcuts_scroll
-                .saturating_add_signed(lines as isize)
-                .min(max);
-        }
         Some(BlockingLayer::PlanApproval) => {
             if upward {
                 state.scroll_up(steps);
@@ -520,7 +513,7 @@ pub(crate) fn handle_mouse_event(
                 if matches!(
                     layer,
                     BlockingLayer::PlanApproval | BlockingLayer::Approval | BlockingLayer::Recovery
-                ) || layer == BlockingLayer::Help && state.plan_approval_dialog.is_none() => {}
+                ) => {}
             _ => return MouseFlow::Handled,
         }
     }
@@ -1113,21 +1106,17 @@ mod tests {
         state.viewport.frame_area = Some(Rect::new(0, 0, 90, 20));
         render_once(&mut state, 90, 20);
         let transcript_offset = state.viewport.scroll_offset;
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
 
         handle_scroll_lines(&mut state, 3, Instant::now());
-        assert_eq!(state.shortcuts_scroll, 3);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
         handle_scroll_lines(&mut state, -6, Instant::now());
-        assert_eq!(state.shortcuts_scroll, 0);
+        assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
         assert_eq!(state.viewport.scroll_offset, transcript_offset);
     }
 
     #[test]
-    fn a_click_while_the_shortcuts_overlay_is_open_does_not_toggle_a_collapsible_row_underneath() {
-        // `render_shortcuts` (ui.rs) draws the help overlay on top of a
-        // still-rendered transcript, so `collapsible_hit_areas` stays
-        // populated underneath it. The overlay owns the click, same as it
-        // already owns Esc (`key_event_actions.rs`'s `show_shortcuts` guard).
+    fn a_click_with_help_open_does_not_toggle_a_transcript_row() {
         let mut state = test_state();
         state.push_message(tool_call(
             "bash",
@@ -1138,7 +1127,7 @@ mod tests {
         ));
         render_once(&mut state, 100, 30);
         let area = state.collapsible_hit_areas[0];
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
 
         click_at(&mut state, area.rect.x + 2, area.rect.y);
 
@@ -1150,9 +1139,9 @@ mod tests {
                     ..
                 }
             ),
-            "the shortcuts overlay must own the click, not the row underneath it"
+            "the Help surface owns the click"
         );
-        assert!(state.show_shortcuts, "the overlay itself stays open");
+        assert!(state.command_surface.is_some());
     }
 
     #[test]

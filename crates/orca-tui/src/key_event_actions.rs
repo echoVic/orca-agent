@@ -234,13 +234,13 @@ mod tests {
     #[test]
     fn focused_child_esc_dismisses_the_transcript_layers_one_at_a_time() {
         let mut child = ChildKeys::new();
+        crate::surfaces::help::open(&mut child.state);
         child.state.viewport.selection =
             Some(TranscriptSelection::begin(SelectionPos { row: 0, col: 0 }));
-        child.state.show_shortcuts = true;
         child.state.open_transcript_search();
         assert!(child.state.transcript.search.open);
         child.esc();
-        assert!(child.state.transcript.search.open && !child.state.show_shortcuts);
+        assert!(child.state.transcript.search.open && child.state.command_surface.is_none());
         child.still_on_child();
         child.esc();
         assert!(!child.state.transcript.search.open && child.state.viewport.selection.is_some());
@@ -966,45 +966,6 @@ mod tests {
     }
 
     #[test]
-    fn arrows_scroll_a_help_panel_taller_than_the_window() {
-        let (action_tx, _action_rx) = mpsc::unbounded();
-        let mut state = state_with_search_matches();
-        state.close_transcript_search();
-        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, 90, 20));
-        state.show_shortcuts = true;
-        let max = crate::ui::shortcuts_max_scroll(&state);
-        assert!(max > 0, "the help panel must overflow a 20-row window");
-
-        press(
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            &mut state,
-            &action_tx,
-            false,
-        );
-        assert_eq!(state.shortcuts_scroll, 1);
-        for _ in 0..50 {
-            press(
-                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
-                &mut state,
-                &action_tx,
-                false,
-            );
-        }
-        assert_eq!(
-            state.shortcuts_scroll, max,
-            "scrolling stops at the last row"
-        );
-        press(
-            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-            &mut state,
-            &action_tx,
-            false,
-        );
-        assert_eq!(state.shortcuts_scroll, max - 1);
-        assert!(state.show_shortcuts);
-    }
-
-    #[test]
     fn enter_opens_a_backgrounded_sessions_pending_approval() {
         use orca_core::task_types::{TaskStatus, TaskType};
         let (action_tx, action_rx) = mpsc::unbounded();
@@ -1371,7 +1332,7 @@ mod tests {
             "mock".to_string(),
             "/tmp".to_string(),
         );
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
         state.viewport.selection =
             Some(TranscriptSelection::begin(SelectionPos { row: 0, col: 0 }));
         let mut config = test_run_config();
@@ -1388,7 +1349,7 @@ mod tests {
             &theme,
         );
 
-        assert!(!state.show_shortcuts, "the help overlay closes");
+        assert!(state.command_surface.is_none(), "the Help surface closes");
         assert!(
             state.viewport.selection.is_some(),
             "the selection underneath is untouched by this Esc"
@@ -1400,7 +1361,7 @@ mod tests {
     fn help_closes_before_transcript_search_and_search_closes_afterward() {
         let (action_tx, _action_rx) = mpsc::unbounded();
         let mut state = state_with_search_matches();
-        state.show_shortcuts = true;
+        crate::surfaces::help::open(&mut state);
         let mut config = test_run_config();
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let mut vim = VimState::new(false);
@@ -1414,7 +1375,7 @@ mod tests {
             &mut vim,
             &theme,
         );
-        assert!(!state.show_shortcuts);
+        assert!(state.command_surface.is_none());
         assert!(state.transcript.search.open);
 
         press_esc(
@@ -1819,9 +1780,7 @@ fn dismiss_conversation_layer(state: &mut AppState) -> bool {
         state.status,
         AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
     );
-    if state.show_shortcuts {
-        state.show_shortcuts = false;
-    } else if state.viewport.selection.is_some() {
+    if state.viewport.selection.is_some() {
         state.invalidate_selection();
     } else if panel_can_close
         && state.panel_mode == PanelMode::Agents
@@ -1953,7 +1912,7 @@ where
                 | BlockingLayer::CommandSurface
         )
     );
-    if key.code == KeyCode::Esc && !modal && layer != Some(BlockingLayer::Help) {
+    if key.code == KeyCode::Esc && !modal {
         if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled
             || dismiss_conversation_layer(state)
         {
@@ -1999,45 +1958,6 @@ where
                     None,
                     Some(orca_core::approval_types::ApprovalMode::FullAuto),
                 );
-            }
-            return Ok(KeyEventFlow::Continue);
-        }
-        if layer == BlockingLayer::Help {
-            if state.status == AppStatus::Idle
-                && state.plan_approval_dialog.is_none()
-                && key.code == KeyCode::Enter
-            {
-                return Ok(KeyEventFlow::Unhandled);
-            }
-            if state.plan_approval_dialog.is_none()
-                && resolve_shortcut(ShortcutContext::Global, key)
-                    == Some(ShortcutAction::Global(GlobalShortcut::OpenTranscriptSearch))
-            {
-                state.open_transcript_search();
-                return Ok(KeyEventFlow::Continue);
-            }
-            if key.code == KeyCode::Esc {
-                state.show_shortcuts = false;
-                vim_state.cancel_pending_command();
-                return Ok(KeyEventFlow::Continue);
-            }
-            if resolve_shortcut(ShortcutContext::Global, key)
-                == Some(ShortcutAction::Global(GlobalShortcut::ToggleShortcuts))
-            {
-                state.toggle_shortcuts();
-                return Ok(KeyEventFlow::Continue);
-            }
-            let step = match (key.code, key.modifiers) {
-                (KeyCode::Up, KeyModifiers::NONE) => Some(-1),
-                (KeyCode::Down, KeyModifiers::NONE) => Some(1),
-                (KeyCode::PageUp, KeyModifiers::NONE) => Some(-10),
-                (KeyCode::PageDown, KeyModifiers::NONE) => Some(10),
-                _ => None,
-            };
-            if let Some(step) = step {
-                let max = crate::ui::shortcuts_max_scroll(state);
-                state.shortcuts_scroll =
-                    state.shortcuts_scroll.saturating_add_signed(step).min(max);
             }
             return Ok(KeyEventFlow::Continue);
         }

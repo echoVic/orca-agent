@@ -29,7 +29,6 @@ use crate::protocol::TaskTranscriptResult;
 use crate::queued_input::QueuedPreviewSnapshot;
 use crate::recap_view;
 use crate::selection::{TranscriptSelection, apply_style_to_line_range};
-use crate::shortcuts::{self, ShortcutScope};
 use crate::surface_view;
 use crate::syntax_highlight::highlight_code;
 use crate::theme::Theme;
@@ -337,9 +336,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         render_full_access_confirmation(frame, state, theme);
     }
 
-    if state.show_shortcuts {
-        render_shortcuts(frame, state, theme);
-    }
     if state.blocking_layer() == Some(BlockingLayer::Confirm)
         && let Some(confirm) = &state.confirm
     {
@@ -5214,91 +5210,6 @@ fn context_ring(percent: u32) -> &'static str {
 }
 
 /// The help panel's rows and how many of them fit in `area`.
-fn shortcuts_layout(
-    state: &AppState,
-    theme: &Theme,
-    area: Rect,
-) -> (u16, usize, Vec<Line<'static>>, usize) {
-    let width = 78u16.min(area.width.saturating_sub(4));
-    // The true content width inside the panel's left/right border-and-padding
-    // cells; `shortcut_lines` sizes its wrapped action column to fit exactly.
-    let inner_width = usize::from(width.saturating_sub(4));
-    let scopes = active_shortcut_scopes(state);
-    let body = shortcuts::shortcut_lines(&scopes, theme, inner_width);
-    // Borders take two rows; a blank row and the hint row follow the body.
-    let visible = usize::from(area.height.saturating_sub(4))
-        .saturating_sub(4)
-        .min(body.len());
-    (width, inner_width, body, visible)
-}
-
-/// The furthest the help panel scrolls in the current window.
-pub(crate) fn shortcuts_max_scroll(state: &AppState) -> usize {
-    let area = state.viewport.frame_area.unwrap_or_default();
-    let (_, _, body, visible) = shortcuts_layout(
-        state,
-        &Theme::named(orca_core::config::ThemeName::Dark),
-        area,
-    );
-    body.len().saturating_sub(visible)
-}
-
-fn render_shortcuts(frame: &mut Frame, state: &AppState, theme: &Theme) {
-    let area = frame.area();
-    let (width, inner_width, body, visible) = shortcuts_layout(state, theme, area);
-    let overflow = body.len() > visible;
-    let scroll = state
-        .shortcuts_scroll
-        .min(body.len().saturating_sub(visible));
-    let mut lines: Vec<Line<'static>> = body.into_iter().skip(scroll).take(visible).collect();
-    lines.push(Line::from(""));
-    let hints: &[(&str, &str)] = if overflow {
-        &[("↑↓", "scroll"), ("?", "or Esc close")]
-    } else {
-        &[("?", "or Esc close")]
-    };
-    lines.push(crate::chrome::hint_line(theme, inner_width, hints));
-    let popup = crate::chrome::dialog_rect(
-        area,
-        width,
-        lines.len() as u16,
-        area.height.saturating_sub(4),
-    );
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(lines).block(crate::chrome::panel_block(theme, "Help", theme.border)),
-        popup,
-    );
-}
-
-fn active_shortcut_scopes(state: &AppState) -> Vec<ShortcutScope> {
-    let mut scopes = match state.status {
-        AppStatus::Idle => vec![
-            ShortcutScope::Global,
-            ShortcutScope::Editor,
-            ShortcutScope::Idle,
-        ],
-        AppStatus::Running | AppStatus::Compacting => {
-            vec![
-                ShortcutScope::Global,
-                ShortcutScope::Editor,
-                ShortcutScope::Running,
-            ]
-        }
-        AppStatus::WaitingApproval => vec![ShortcutScope::Global, ShortcutScope::Approval],
-        AppStatus::WaitingUserInput => vec![
-            ShortcutScope::Global,
-            ShortcutScope::Editor,
-            ShortcutScope::Idle,
-        ],
-        AppStatus::Setup => vec![ShortcutScope::Global],
-    };
-    if state.image_viewer.is_some() {
-        scopes.push(ShortcutScope::ImageViewer);
-    }
-    scopes
-}
-
 struct ComposerPopup {
     title: String,
     items: Vec<crate::command_surface::SurfaceItem>,
@@ -7674,41 +7585,25 @@ mod tests {
         );
     }
 
-    fn help_screen(state: &mut AppState, width: u16, height: u16) -> String {
-        let theme = Theme::named(ThemeName::Dark);
-        let textarea = TextArea::from([""]);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-                .expect("test backend");
-        terminal
-            .draw(|frame| render(frame, state, &textarea, &theme))
-            .expect("draw");
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .chunks(usize::from(width))
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     #[test]
-    fn help_in_a_short_window_scrolls_and_keeps_its_close_hint() {
-        // Under ~36 rows the panel was clipped: the last shortcuts and the
-        // way to close it were off screen, with no way to scroll.
+    fn help_in_a_short_window_keeps_its_search_and_navigation_hint() {
         let mut state = test_state();
-        state.show_shortcuts = true;
-
-        let top = help_screen(&mut state, 90, 20);
-        assert!(top.contains("Esc close"), "{top}");
-        assert!(top.contains("scroll"), "{top}");
-        assert!(!top.contains("ctrl+shift+o"), "{top}");
-
-        state.shortcuts_scroll = usize::MAX;
-        let bottom = help_screen(&mut state, 90, 20);
+        crate::surfaces::help::open(&mut state);
+        let top = frame_string(&mut state, 90, 20);
+        assert!(top.contains("Search shortcuts"), "{top}");
+        assert!(top.contains("Esc to close"), "{top}");
+        let tx = state.event_tx.clone();
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::End,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &tx,
+        );
+        let bottom = frame_string(&mut state, 90, 20);
         assert!(bottom.contains("ctrl+shift+o"), "{bottom}");
-        assert!(bottom.contains("Esc close"), "{bottom}");
+        assert!(bottom.contains("Esc to close"), "{bottom}");
     }
 
     #[test]
@@ -8156,19 +8051,9 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_and_approval_hide_search_hardware_cursor() {
+    fn approval_hides_search_hardware_cursor() {
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let textarea = TextArea::default();
-        let mut shortcuts = test_state();
-        shortcuts.open_transcript_search();
-        shortcuts.show_shortcuts = true;
-        let (backend, events) = RecordingBackend::new(50, 12);
-        let mut terminal = ratatui::Terminal::new(backend).expect("test backend");
-        terminal
-            .draw(|frame| render(frame, &mut shortcuts, &textarea, &theme))
-            .expect("shortcuts draw");
-        assert_eq!(take_cursor_events(&events), [CursorEvent::Hide]);
-
         let mut approval = test_state();
         approval.open_transcript_search();
         approval.set_status(AppStatus::WaitingApproval);
@@ -10830,22 +10715,6 @@ mod tests {
         assert!(rendered.contains("file-15.rs"));
         assert!(rendered.contains("› file-19.rs"));
         assert!(!rendered.contains("file-00.rs"));
-    }
-
-    #[test]
-    fn help_panel_is_wide_enough_for_its_longest_key_and_hints_the_alias() {
-        let mut state = test_state();
-        state.show_shortcuts = true;
-        // Tall enough that the panel's own height ceiling (`render_shortcuts`
-        // caps at `area.height - 4`) isn't what clips the footer — this test
-        // is about the *width* budget, matching `golden_help_panel`'s frame.
-        let frame = frame_string(&mut state, 110, 40);
-        assert!(frame.contains("╭ Help"), "{frame}");
-        assert!(
-            !frame.contains("alt+b/fmove"),
-            "key column must not run into the action: {frame}"
-        );
-        assert!(frame.contains("? or Esc close"), "{frame}");
     }
 
     #[test]
@@ -15272,13 +15141,6 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_frame_hides_the_hardware_cursor_without_moving_it() {
-        assert_hidden_frame_does_not_move_composer_cursor(|state| {
-            state.show_shortcuts = true;
-        });
-    }
-
-    #[test]
     fn the_api_key_field_has_the_rounded_border_every_panel_has() {
         let mut state = test_state();
         state.status = AppStatus::Setup;
@@ -16619,6 +16481,7 @@ mod tests {
             ("surfaces/sessions.rs", include_str!("surfaces/sessions.rs")),
             ("surfaces/skills.rs", include_str!("surfaces/skills.rs")),
             ("surfaces/rewind.rs", include_str!("surfaces/rewind.rs")),
+            ("surfaces/help.rs", include_str!("surfaces/help.rs")),
             (
                 "surfaces/goals_workflows.rs",
                 include_str!("surfaces/goals_workflows.rs"),
@@ -16803,8 +16666,10 @@ mod tests {
     #[test]
     fn golden_help_panel() {
         let mut state = golden_state();
-        state.show_shortcuts = true;
-        assert_golden("help", &frame_string(&mut state, 110, 40));
+        crate::surfaces::help::open(&mut state);
+        let frame = frame_string(&mut state, 110, 40);
+        assert!(frame.contains("Search shortcuts"), "{frame}");
+        assert_golden("help", &frame);
     }
     #[test]
     fn slash_list_shows_two_line_items_grouped() {
