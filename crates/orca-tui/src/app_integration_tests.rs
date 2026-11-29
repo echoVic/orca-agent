@@ -2202,6 +2202,29 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
 }
 
 #[test]
+fn workflow_actions_keep_the_selected_run_across_a_task_update() {
+    let (mut state, actions) = test_state();
+    let mut run = workflow_task("selected", "Selected run");
+    run.status = orca_core::task_types::TaskStatus::Running;
+    run.sequence = 2;
+    state.replace_workflow_tasks_for_test(vec![run.clone()]);
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    let mut earlier = workflow_task("earlier", "Earlier run");
+    earlier.status = run.status;
+    earlier.sequence = 1;
+    state.apply_workflow_tasks_for_test(vec![earlier, run]);
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "selected")
+    );
+}
+
+#[test]
 fn golden_goals_surface() {
     for width in [80, 120, 160] {
         for height in [24, 34] {
@@ -8621,14 +8644,18 @@ fn slash_rewind_requests_the_checkpoint_list_only_when_idle() {
         &action_tx,
     );
     assert!(action_rx.try_recv().is_err());
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
     assert!(
-        matches!(
-            state.transcript.messages.last(),
-            Some(ChatMessage::Error(text)) if text == "stop the current turn before rewinding"
-        ),
-        "{:?}",
-        state.transcript.messages
+        frame.contains("Stop the current turn before rewinding."),
+        "{frame}"
     );
+    assert!(
+        !frame.contains("Runtime error") && !frame.contains("runtime.failed"),
+        "{frame}"
+    );
+    assert!(state.transcript.messages.is_empty());
+    assert!(state.command_surface.is_some());
+    state.clear_command_surface();
 
     state.set_status(AppStatus::Idle);
     handle_slash_command(
@@ -8729,6 +8756,46 @@ fn rewind_lists_checkpoints_with_a_diff_preview() {
 }
 
 #[test]
+fn pending_rewind_confirmation_keeps_the_submitted_choice() {
+    let (mut state, actions) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    let _ = actions.try_recv();
+    for key in [KeyCode::Enter, KeyCode::Enter, KeyCode::Down] {
+        crate::test_support::press_in_rewind_dialog(&mut state, key);
+    }
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(UserAction::RewindToCheckpoint {
+            mode: orca_core::rewind::RewindMode::Both,
+            dry_run: true,
+            ..
+        })
+    ));
+    let form = state
+        .command_surface
+        .as_ref()
+        .unwrap()
+        .form
+        .as_ref()
+        .unwrap();
+    assert!(matches!(
+        &form.fields[0].kind,
+        crate::command_surface::FormFieldKind::Choice { selected: 0, .. }
+    ));
+    state.update(TuiEvent::RewindPreviewed(rewind_outcome(
+        orca_core::rewind::RewindMode::Both,
+        0,
+        true,
+    )));
+    assert_eq!(
+        state.rewind.as_ref().unwrap().mode,
+        orca_core::rewind::RewindMode::Both
+    );
+}
+
+#[test]
 fn restoring_code_still_asks_in_the_centered_dialog() {
     let (mut state, actions) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
@@ -8826,9 +8893,11 @@ fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
     state.rewind.as_mut().unwrap().pending = true;
     state.update(TuiEvent::RewindFailed("disk full".into()));
     assert!(!state.rewind.as_ref().unwrap().pending);
-    assert!(
-        matches!(state.transcript.messages.last(), Some(ChatMessage::Error(text)) if text == "disk full")
+    assert_eq!(
+        state.rewind.as_ref().unwrap().error.as_deref(),
+        Some("disk full")
     );
+    assert!(state.transcript.messages.is_empty());
 }
 
 #[test]

@@ -684,7 +684,11 @@ impl AppState {
     }
 
     fn replace_dock_tasks(&mut self, tasks: Vec<BackgroundTaskSummary>) {
+        let selected_run = crate::surfaces::goals_workflows::selected_run(self);
         self.workflow_panel.replace_tasks(tasks);
+        if let Some(task_id) = selected_run {
+            crate::surfaces::goals_workflows::restore_run_selection(self, &task_id);
+        }
         self.agent_workspace.reconcile(self.workflow_panel.tasks());
         if self.selected_agent_dock_task().is_none() {
             self.agent_dock_selected_task_id = None;

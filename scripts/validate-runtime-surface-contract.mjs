@@ -1110,6 +1110,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
   ["crates/orca-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
+  ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.tool_result_images", 1],
   ["crates/orca-tui/src/action_dispatcher.rs:route_action:controller.control", 3],
   ["crates/orca-tui/src/action_dispatcher.rs:drop:controller.control", 1],
@@ -1233,7 +1234,6 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
     "crates/orca-tui/src/workflow_panel.rs:refresh_open_task_transcript:user_action.route",
     1,
   ],
-  ["crates/orca-tui/src/workflow_panel_actions.rs:handle_workflows_panel_key:user_action.route", 3],
 ]);
 
 // Direct calls with an approved typed-surface replacement may be added here
@@ -1241,6 +1241,11 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
 const RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS = new Map([]);
 
 const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
+  // Local surface hints, settings receipts and rewind previews.
+  ["crates/orca-tui/src/surfaces/goals_workflows.rs:goal_view:view.hints.insert", 1],
+  ["crates/orca-tui/src/full_access_confirmation_actions.rs:request_settings_receipt:state.settings_receipts.insert", 1],
+  ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:entry.insert", 1],
+  ["crates/orca-tui/src/types.rs:reset_session_projection:self.settings_receipts.clear", 1],
   ["crates/orca-tui/src/surfaces/sessions.rs:show_session_page:seen.insert", 1],
   ["crates/orca-tui/src/surfaces/sessions.rs:ensure_matches:seen.insert", 1],
   ["crates/orca-tui/src/surfaces/skills.rs:open:entry.insert", 1],

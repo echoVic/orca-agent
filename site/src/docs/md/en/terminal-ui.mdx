@@ -1,8 +1,14 @@
 # Terminal UI
 
-Running `orca` with no task opens the interactive terminal UI. This page walks
-through what is on screen and the keys that drive it. For the complete key
-list at any time, press `?` (or `F1` / `Ctrl+K`) while the input is empty.
+Run `orca` without a prompt to open the terminal UI. Press `?`, `F1`, or `Ctrl+K` when the composer is empty to open Help.
+
+## Command surfaces
+
+Type `/` to browse commands or type a command and press `Enter`. Commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
+
+At 100 columns or wider, the preview appears beside the list. In a narrower terminal, press `Space` with an empty search to toggle the preview. `Esc` closes the form, clears the search, hides a narrow preview, or closes the surface, one step at a time.
+
+In Help, `Tab` switches between `keys` and `commands`. For example, search for `rewind` in `commands` to find `/rewind`.
 
 ## First run in a folder
 
@@ -238,8 +244,7 @@ instead.
           suite still needs a run on your machine.
 ~~~
 
-The full text opens in a panel; `Esc` closes it and clicking the strip opens it
-again. When you come back to the terminal after about three quiet minutes,
+The full text appears as one collapsible notice in the conversation. Click the strip to show it again. When you come back to the terminal after about three quiet minutes,
 Orca writes a recap on its own. Recap is not available when the TUI is
 attached to a daemon session over ACP.
 
@@ -251,89 +256,18 @@ conversation. See [Side conversations](side-conversations.md).
 
 ## MCP servers
 
-`/mcp` opens a panel of the conversation's MCP servers, one row each with its
-status:
-
-~~~text
-╭ MCP servers ─────────────────────────────────────────────────────────────────────╮
-│ › docs     connected · 2 tools                                                   │
-│   github   failed: connection refused                                            │
-│   linear   needs login                                                           │
-│   archive  disabled                                                              │
-│                                                                                  │
-│ ↑↓ select · Enter details · r reconnect · l log in · o log out · Esc close       │
-╰──────────────────────────────────────────────────────────────────────────────────╯
-~~~
+`/mcp` opens the `servers`, `tools`, and `prompts` tabs. The server list shows the connection status. The preview includes tools and their permission-rule names, prompt arguments, and any error listing prompts.
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` | Select a server. |
-| `Enter` | Show the selected server's details (below). `Enter` again returns to the list. |
-| `r` | Reconnect the server. |
-| `l` | Log in to the server with OAuth in your browser, then reconnect it. The authorization url also appears in the conversation, to open by hand. While the login waits for your browser, `l` again cancels it; once your browser is back, the login finishes and can no longer be cancelled. |
-| `o` | Delete the server's saved login, then reconnect it; it then needs a login again. |
-| `Esc` | Close the panel. |
+| `Enter` on **Add a server** | Choose stdio or HTTP, fill in the fields, and press `Enter` to save. |
+| `Ctrl+R` | Reconnect the selected server in the current session. |
+| `Ctrl+L` / `Ctrl+X` | Log in or log out of an OAuth server. While the browser is still waiting, `Ctrl+L` cancels login. |
+| `Ctrl+Y` | Copy the sign-in link while a login is in progress. |
+| `Ctrl+E` / `Ctrl+G` | Enable or disable a saved server, or switch between on-demand and eager tool loading. |
+| `Ctrl+D` | Confirm removal of a saved server. |
 
-Reconnecting, logging in, and logging out run in the background and report in
-the conversation; closing the panel does not stop them. While one runs for a
-server, that server takes no other, except `l` to cancel a login that waits
-for your browser: the login stops at once and frees the port the browser
-would have come back to, nothing is reconnected, and the conversation says
-`login to MCP server <name> cancelled`. Once your browser is back, `l` no
-longer cancels the login, and the conversation says
-`login to MCP server <name> is finishing and can no longer be cancelled`.
-`l` and `o` apply only to a server that logs in with OAuth; see
-[MCP integration](mcp-integration.md#remote-servers-and-login).
-
-A server's details show its full status, and then:
-
-- its tools, each with the name a permission rule uses for it, with
-  `read-only` in front of it for a read-only tool;
-- its prompts, each with its arguments, `<required>` and `[optional]`, and
-  its description;
-- `prompts unavailable: <reason>` when the server connected but could not
-  list its prompts;
-- the `enabled_tools`/`disabled_tools` its configuration sets.
-
-~~~text
-╭ MCP servers ─────────────────────────────────────────────────────────────────────╮
-│ github                                                                           │
-│ connected · 2 tools                                                              │
-│                                                                                  │
-│ Tools · permission rules use the names on the right                              │
-│   list_issues   read-only · mcp__github__list_issues                             │
-│   create_issue  mcp__github__create_issue                                        │
-│ Prompts                                                                          │
-│   review_pr <pr> [branch]  Review a pull request                                 │
-│                                                                                  │
-│ ↑↓ select · Enter details · r reconnect · l log in · o log out · Esc close       │
-╰──────────────────────────────────────────────────────────────────────────────────╯
-~~~
-
-A rule name keeps its room in an 80-column terminal: a long tool name is cut
-short before it is.
-
-`/mcp` opens between turns. The servers of the configuration Orca started
-with begin connecting as soon as the TUI opens (on a first run in a folder,
-once setup is done), all at once and in the background, so the panel shows
-them from the start, before your first
-message too: each enabled one reads `starting` until it connects, fails, or
-needs a login, and its details list its tools and prompts once it has
-connected; a disabled one reads `disabled` and is never connected.
-`r`, `l`, and `o` work right away, and the conversation your first message
-starts takes the servers over as they are, without connecting them again.
-Quitting stops every stdio server, those still connecting too. A server
-added with `orca mcp add` while the TUI is open appears after you restart
-it. While an action runs, the server's row and details show it
-(`reconnecting…`;
-`waiting for browser login… (l to cancel)` with the authorization url,
-`cancelling login…` once you cancel it, and `finishing login…` once your
-browser is back; or `logging out…`). A TUI attached
-to a daemon session with `orca attach`
-cannot manage the daemon's servers. The daemon connects a session's servers
-when it opens the session, so after `orca mcp login <name>` on this machine,
-`orca attach new` starts a daemon session that uses the login; a session the
-daemon already has open uses it once the daemon restarts and you reattach.
+Adding, enabling, disabling, changing tool loading, and removing a server update the user configuration. The surface shows **Takes effect in new sessions.** Use `/new` to start one. Configured servers connect in the background as soon as Orca is ready, including before the first message. An attached daemon session displays its catalog. Manage its connections from the machine running the daemon.
 
 ## MCP prompts
 
@@ -393,30 +327,21 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 ## Sessions
 
-`/resume` opens the session picker. Conversations are grouped by project, with
-the current project first; type to filter. The picker can also fork, rename,
-archive, or delete a conversation. `/new` starts a new conversation, `/fork`
-forks the current one, and `/rename` renames it. When you quit, Orca prints the
-`orca --resume <SESSION_ID>` command for the conversation.
+`/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive, or `Ctrl+D` to delete after confirmation. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
 
-See [Conversation continuity](session-commands.md) for resuming from the
-command line.
+## Model, skills, usage, and goals
+
+- `/model` and `/config` start on the model picker. `/mode` starts on the approval mode field. Use `Tab` to move between fields, `←` / `→` to change effort or mode, and `Enter` to apply. `/model <name>` and `/mode <mode>` apply directly. Full Access asks for confirmation.
+- `/skills` lists available skills and previews their instructions. `Enter` inserts the selected `$skill` in the composer.
+- `/cost` and `/status` open the usage and status tabs, including session cost, cache hits, and context use.
+- A bare `/goal` opens the goal tab. Use `Ctrl+E` to edit, `Ctrl+T` to pause or resume, and `Ctrl+D` to clear after confirming. `/goal <objective>` sets a goal directly.
+- `/workflows` shows saved workflows and runs. `Enter` on a saved workflow fills in its command. The selected run shows its available actions. `/scripts` shows the script tool settings and limits.
 
 ## Rewind
 
-`/rewind` (alias `/checkpoint`) opens a checkpoint list: one row per rewindable
-user message, with that turn's prompt and file-change statistics. Selecting a
-row can restore the files to their state when the message was submitted,
-rewind only the conversation, do both, or replace one side of the boundary
-with a model-written summary (`summarize-from` / `summarize-up-to`; the
-confirmation page announces the summarization request). A message without a
-file checkpoint supports the conversation modes only. The confirmation page
-shows the file plan, skipped paths, warnings, and a unified-diff preview (Tab
-toggles it, PgUp/PgDn scrolls); files changed by bash or external processes
-are never restored. A session keeps its most recent 100 checkpoints and older
-ones support the conversation rewind only. Checkpoints cover only files
-changed by `edit`, `write_file`, or `apply_patch`; set `ORCA_DISABLE_FILE_HISTORY=1` to disable
-capture. The command-line equivalent is `orca rewind`.
+`/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll it.
+
+An empty list says “No checkpoints yet. They appear after Orca edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`. The command-line equivalent is `orca rewind`.
 
 ## Quitting
 

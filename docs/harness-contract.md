@@ -29,6 +29,12 @@ Options:
 - `--model <name>` — Model override
 - `--base-url <url>` — API base URL override
 
+## Interactive command surfaces
+
+`/resume` searches saved conversations. `/config` opens model, reasoning effort, and approval mode. `/mode` starts on the approval mode field. `/mcp` shows servers, tools, and prompts. Choose **Add a server** to save stdio or HTTP settings to the user configuration. The configuration applies to new sessions.
+
+Type to search a surface, use arrows to select, and use `Tab` to switch tabs or fields. Press `Space` with an empty search to toggle a preview on narrow terminals. `Esc` backs out of the form, search, narrow preview, and surface in order. Open Help with `?`, `F1`, or `Ctrl+K` and search its `keys` and `commands` tabs.
+
 ## Embedded Server Protocol
 
 ```sh

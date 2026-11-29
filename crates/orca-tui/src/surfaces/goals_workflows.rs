@@ -76,6 +76,38 @@ enum WorkflowRow<'a> {
     Run(WorkflowVisibleTask<'a>),
 }
 
+pub(crate) fn selected_run(state: &AppState) -> Option<String> {
+    let surface = state
+        .command_surface
+        .as_ref()
+        .filter(|surface| surface.tab == WORKFLOWS)?;
+    let SurfaceData::GoalsWorkflows(data) = &surface.data else {
+        return None;
+    };
+    match workflow_rows(state, data, &surface.query).get(surface.selected)? {
+        WorkflowRow::Run(row) => Some(row.task.id.clone()),
+        WorkflowRow::Saved { .. } => None,
+    }
+}
+
+pub(crate) fn restore_run_selection(state: &mut AppState, task_id: &str) {
+    let Some(mut surface) = state.command_surface.take() else {
+        return;
+    };
+    if let SurfaceData::GoalsWorkflows(data) = &surface.data {
+        let rows = workflow_rows(state, data, &surface.query);
+        let index = rows
+            .iter()
+            .position(|row| matches!(row, WorkflowRow::Run(row) if row.task.id == task_id));
+        surface.selected =
+            index.unwrap_or_else(|| surface.selected.min(rows.len().saturating_sub(1)));
+        if index.is_none() {
+            surface.detail_scroll = 0;
+        }
+    }
+    state.command_surface = Some(surface);
+}
+
 fn task_title(task: &BackgroundTaskSummary) -> &str {
     task.name.as_deref().unwrap_or(task.description.as_str())
 }

@@ -9161,14 +9161,21 @@ fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
 
 #[test]
 fn every_blocking_layer_is_an_allowed_kind() {
-    use crate::types::BlockingLayer::*;
+    use crate::types::BlockingLayer;
     for (name, state) in crate::test_support::blocking_layer_states() {
         match state
             .blocking_layer()
             .unwrap_or_else(|| panic!("missing layer for {name}"))
         {
-            FullAccess | Confirm | Setup | Approval | Questionnaire | PlanApproval | Recovery
-            | ImageViewer | CommandSurface => {}
+            BlockingLayer::FullAccess
+            | BlockingLayer::Confirm
+            | BlockingLayer::Setup
+            | BlockingLayer::Approval
+            | BlockingLayer::Questionnaire
+            | BlockingLayer::PlanApproval
+            | BlockingLayer::Recovery
+            | BlockingLayer::ImageViewer
+            | BlockingLayer::CommandSurface => {}
         }
     }
 }

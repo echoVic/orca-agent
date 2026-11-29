@@ -143,23 +143,7 @@ connecting too, and so does `Ctrl+C` while `orca exec` waits for them.
 
 ## Manage servers in the TUI
 
-In the interactive TUI, `/mcp` lists the conversation's servers and how each
-stands: connected, with its tool count; failed, with the reason; needing a
-login; or disabled. `Enter` shows a server's tools, each with the name a
-permission rule uses for it, marked `read-only` in front when the server
-says so; its prompts with their arguments; why its prompts could not be
-listed, when `prompts/list` failed (`prompts unavailable: <reason>`); and
-the `enabled_tools`/`disabled_tools` its configuration sets. `r` reconnects
-the selected server, `l` logs in to it with OAuth and then reconnects it, and
-`o` deletes its saved login and then reconnects it. While a login waits for
-the browser, `l` again cancels it: it stops waiting at once and frees the
-callback port. Once the browser is back with the code, the login finishes
-and `l` no longer cancels it. All of this works before your first message
-too: the servers are connecting by then, and a
-login there reconnects the server the conversation then keeps. `/mcp` lists
-the servers of the configuration Orca started with: one added while the TUI
-is open appears after you restart it. See
-[Terminal UI](terminal-ui.md#mcp-servers) for the panel and its keys.
+In the TUI, `/mcp` opens the searchable `servers`, `tools`, and `prompts` tabs. Select **Add a server**, fill in the form, and press `Enter` to save to the user configuration. Adding, enabling, disabling, removing, and changing tool loading take effect in new sessions. For existing connections, `Ctrl+R` reconnects, `Ctrl+L` starts or cancels OAuth login, and `Ctrl+X` logs out. See [Terminal UI](terminal-ui.md#mcp-servers) for the full controls.
 
 ## Prompts
 

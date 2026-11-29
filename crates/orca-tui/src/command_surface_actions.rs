@@ -46,6 +46,8 @@ pub(crate) fn handle_command_surface_key(
             _ => surface.detail_scroll,
         };
         None
+    } else if surfaces::rewind::confirmation_pending(&surface) {
+        None
     } else if let Some(form) = &mut surface.form {
         handle_form_key(form, key)
     } else {

@@ -398,9 +398,8 @@ fn dispatch_slash_command(
             // A rewind restores the workspace as the target turn began, so it
             // needs the turn to be over: mid-turn files are still changing.
             if state.status != AppStatus::Idle {
-                state.push_message(ChatMessage::Error(
-                    "stop the current turn before rewinding".to_string(),
-                ));
+                let disabled = !orca_runtime::is_rewind_enabled(&cwd);
+                crate::surfaces::rewind::open(state, Vec::new(), disabled);
             } else {
                 // The runtime supplies the checkpoints for the surface.
                 let _ = action_tx.send(UserAction::ListRewindCheckpoints);

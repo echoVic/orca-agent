@@ -40,7 +40,7 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
         SurfaceData::Help => help::view(state, surface),
-        SurfaceData::Rewind(data) => rewind::view(surface, data),
+        SurfaceData::Rewind(data) => rewind::view(state, surface, data),
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::view(surface, items),
     };

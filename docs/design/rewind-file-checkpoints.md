@@ -486,80 +486,11 @@ plan(target):
 
 ## 10. TUI 交互
 
-### 10.1 命令与状态
+`/rewind`（别名 `/checkpoint`）在输入框的位置打开可搜索的检查点列表。每项显示提示词、时间和改动文件数。宽屏在右侧显示预演 diff，窄屏在搜索框为空时按 `Space` 切换预览。
 
-- 新 `SlashCommand::Rewind`（`orca-tui/src/commands/mod.rs:2-47`），解析 `"rewind" | "checkpoint"`（parse 臂 `:157-226`），`all_commands()` 加一行（`:234-262`，驱动 `/` 菜单与补全），dispatch 到 `slash_command_actions.rs:234` 的新臂（参照 `:459 SlashCommand::Resume => open_session_picker`）。
-- 前置条件：session idle（无 active turn）。v1 在 turn 运行时直接提示「先停止当前 turn」，不做 CC 式「先取消再回退」；理由：文件恢复要求确定的工作区状态。
-- 状态：`AppState.rewind: Option<RewindState>`，放在 `types.rs:269-272`（mcp panel 状态旁，不新建 `AppStatus`）。选择器状态机（列表 → 模式 → 确认）镜像 `SessionPickerPhase`（`types.rs:209-229`）：
-  ```rust
-  enum RewindPhase {
-      PickCheckpoint { selected: usize, scroll: usize },
-      PickMode { checkpoint: RewindCheckpointView, selected: RewindMode, show_preview: bool },
-      Confirm { checkpoint: RewindCheckpointView, mode: RewindMode, plan: Option<RewindPlan> },
-  }
-  ```
-- 数据来源：新增只读 host 调用 `RuntimeSurfaceHostHandle::list_rewind_checkpoints`（参照 `list_saved_session_page`，`runtime_surface/host.rs:58`；session picker 的调用模式 `session_picker_actions.rs:492`），返回 `Vec<RewindCheckpointView>{message_id, ordinal, prompt_preview, timestamp, file_stats, available_modes, warnings}`；失败时回退到「从当前 transcript 内存消息生成行、无文件数据」。
-- 提交动作：`UserAction::RewindToCheckpoint { checkpoint_message_id, mode }`（`protocol.rs:636-804`），经 `action_dispatcher.rs` → `hosted_controller.rs` → runtime；完成后 `TuiEvent::RewindCompleted { prompt: Option<String>, report: RewindReport }`，在 `state_reducer.rs` 按 `TuiEvent::Backtracked` 的方式处理（`:1085`，用 `remove_after_last_user`/`truncate_messages` 截断视图 + Notice），并 prefill composer。
+选中检查点后按 `Enter`，再用方向键选择恢复代码、回退对话、两者都做或总结检查点一侧的对话。文件恢复会先显示居中确认页，列出写入、删除、跳过项和警告。`Tab` 切换 diff，`PgUp` / `PgDn` 翻页，`y` 或 `Enter` 执行，`Esc` 返回。对话类操作在表单内确认。文件恢复失败时可以在确认页重试。
 
-### 10.2 步骤 1：检查点列表
-
-- 居中有界对话框（`chrome::dialog_rect`、`panel_block`，`chrome.rs:31/142`；参照 `/mcp` 面板 `types.rs:269-272`、`mcp_panel.rs:28`，不新增 AppStatus）。
-- 行 = 用户消息（turn），最近的在最下；每行两行高：
-  - 第一行：`#ordinal  相对时间  prompt 首行（截断）`
-  - 第二行：`N files changed +X −Y` / `No code changes` / `⚠ 无文件快照（仅对话可回退）` / `⚠ 快照已淘汰`
-- 窗口化 `skip/take`（`mcp_panel.rs:97-99`），可视 9 行（比 CC 的 7 略多，Orca 终端更常用 80×24 以上；`popup_window` 上限 12，`ui.rs:5943`）。
-- v1 不展示合成的「(现在)」行：它没有可回退内容，展示只会增加歧义（决策见 §16 Q5）。
-- 键位见 §10.6。
-
-### 10.3 步骤 2：动作菜单
-
-- 选择检查点后进入模式选择，列表样式复用 `ApprovalOption` 的 `key()`/`label()` 模式（`types.rs:333-402`）：
-  ```
-  恢复代码和对话   (默认)
-  只回退对话
-  只恢复代码
-  总结到此处
-  总结从此处
-  取消
-  ```
-- 每项一行说明后果（「代码恢复到该消息提交时；对话截断到该消息」等）；不可用项灰显 + 原因（`snapshot_missing`、`root_missing`、`target_not_in_context`）。
-- `Tab` 切换右侧/下方 diff 预览（参照 session picker 的 Tab actions，`session_picker_actions.rs:182`）：显示该 turn 的文件统计与前几个文件的 unified diff（`diff_highlight::render_unified_diff`，`ui.rs:1387`；滚动参照审批面板 `ui.rs:6480-6545` 的 "… lines N–M of T · PgUp/PgDn"）。
-- `1..6` 直接选模式 + Enter 确认；Esc 返回列表。
-
-### 10.4 步骤 3：确认与预览
-
-- 变更类模式（所有恢复/总结）进入确认页，内容：
-  - 目标行摘要（时间、prompt）。
-  - 文件计划：`将写入 3 个、删除 1 个、跳过 1 个（blob 缺失）` + 可展开列表 + diff。
-  - 警告：`untracked`（bash/外部改动，不在还原范围，列出路径）；`no_rollback`（>16 MiB 不备份）；`root_missing`；`snapshot_evicted`。
-  - 总结模式额外显示：使用的模型、预计消耗、「将调用一次摘要请求」。
-- 确认页默认高亮「应用」，但必须显式 `y`/Enter 才执行（不做自动执行）。
-- 确认后：关闭对话框，状态栏/Notice 显示进行中（文件恢复通常瞬完；总结显示 `compacting` 复用现有 compaction 状态 UI）。
-- 部分失败：保留对话框并显示错误 + 已完成列表；给出「重试剩余」「放弃」「回滚」（若有 `pre/`）三个选项（v1 至少显示错误与已完成项，回滚可 CLI）。
-
-### 10.5 完成 / 错误 / 渲染
-
-- 成功文件恢复：`TuiEvent::Notice` 或 transcript 系统行：`已恢复 4 个文件（+41 −7），删除 1 个`。
-- 成功对话回退：视图截断（复用 `truncate_messages`/`remove_after_last_user`），插入一行分隔：`── 已回退到此处（消息 #12）──`；composer 填入原 prompt。
-- 总结成功：Notice `对话已总结（Ctrl+O 查看历史）`（对齐 CC 文案），不截断用户可见历史（CC fullscreen 'from' 保留 scrollback）；实际上下文按 summary 重建。
-- 错误：`TuiEvent::Error`（`state_reducer.rs:802`），保留对话框供重试。
-- 渲染用现有 primitives（`chrome.rs:31/49/73/142`：`panel_block`/`hint_line`/`option_line`/`dialog_rect`），不新建全局状态。
-
-### 10.6 键位表
-
-| 上下文 | 键 | 行为 |
-|---|---|---|
-| 列表 | ↑/↓、j/k、Ctrl+P/N | 移动选择 |
-| 列表 | PgUp/PgDn、Home/End、g/G | 翻页/首尾（窗口化，同 `mcp_dialog_actions.rs:27-57`） |
-| 列表 | Enter | 进入模式选择 |
-| 列表 | Esc / Ctrl+C | 关闭；Ctrl+C 需二次确认（参照 CC `:393-398`） |
-| 列表 | Tab | 预览该 turn 的 diff |
-| 模式 | ↑/↓、1–6 | 选择模式 |
-| 模式 | Enter | 进入确认（变更类）或直接完成（取消） |
-| 模式 | Esc | 回列表 |
-| 确认 | y / Enter | 执行 |
-| 确认 | Esc / n | 取消 |
-| 任意 | Ctrl+C 两次 | 强制关闭（不执行） |
+没有检查点时显示 “No checkpoints yet. They appear after Orca edits files.”。关闭文件历史时显示 “Rewind is off in this session's settings.”。
 
 ---
 
@@ -766,7 +697,7 @@ orca rewind --session <id|latest> [--at <message-id>] [--mode both|code|conversa
 - runtime 捕获：turn 开始建 `RewindTurn`（thread extension，覆盖交互 `BacktrackableUser` 与 headless `PinnedUser`）；写工具 dispatch 前记前像；turn 末 post 摘要 + 有界观察 untracked + `line_diff_stats` change_stats + append snapshot；按 ordinal 保留最近 100 个检查点并追加 retention 水位。
 - runtime 协调器：`InteractiveSession::{rewind_checkpoints, rewind_to_checkpoint}`；文件恢复（plan → CAS 校验 → journal apply）与对话回退（truncate / summarize_from / summarize_up_to）；summarize 用 `orca_provider::summarize_range`（新增强制范围摘要 API，不受上下文压力门槛限制），dry-run 不调用模型；失败不写记录、不动内存；pending journal 检测与拒绝。
 - host/CLI：`RuntimeThreadHandle` / `RuntimeSurfaceThreadHandle::{list_rewind_checkpoints, rewind_checkpoint}`、`ThreadCommand` 两条空闲命令；`orca rewind` 支持 `--at/--mode(both|code|conversation|summarize-from|summarize-up-to)/--dry-run/--json/--force/--rollback OP_ID/--prune`（CLI summarize 也调用真实摘要器）。
-- TUI `/rewind`（别名 `/checkpoint`）：检查点列表（含 `snapshot_evicted` / pending journal 不可用原因）→ 模式菜单（summarize 已启用）→ 确认页（文件计划、skip、warnings、summarize 提示、unified diff 预览：Tab 折叠/展开、PgUp/PgDn 滚动、binary/truncated 标记）→ apply 等待显示 Compacting → `RewindCompleted` reducer 截断/不截断视图 + Notice + prompt 回填 composer；模式页 Tab 可预览 dry-run。PTY 冒烟测试覆盖 `/rewind` 打开与 Esc 关闭。
+- TUI `/rewind`（别名 `/checkpoint`）的检查点列表、动作表单和文件恢复确认见 §10。PTY 测试覆盖列表打开、空状态与 `Esc` 关闭。
 - 文档：`docs/harness-contract.md`（条件承诺、记录/CLI/retention/rollback/prune/summarize 语义）、zh/en CLI reference 与 terminal-ui、README、public CLI manifest、surface 边界 manifest、TUI golden。
 
 ### 剩余偏差 / 已知限制
@@ -777,7 +708,7 @@ orca rewind --session <id|latest> [--at <message-id>] [--mode both|code|conversa
 4. **root 校验**：restore 以目标 snapshot 的 `root` 为准并校验参与快照一致，且比较 `session meta.cwd` 检测 session cwd 漂移（不一致 fail closed）；只有 target 快照缺失时才走“无 snapshot 只回退对话”的降级。
 5. **子代理写入捕获**：主 thread 的 turn 捕获挂在 thread extension 上；同进程子代理共享该 extension 才计入父 turn，否则进入 `untracked`；worktree 隔离子代理由子 session 自己记录。
 6. **CLI summarize 成本已折算**：`execute_summarize` 用 `CostTracker`（book rates + `[models.*.pricing]` 覆盖 + 峰时倍率）把摘要 usage 折算 `estimated_cost_usd`；摘要模型为 provider config 实际使用的模型。
-7. **TUI 细节**：Ctrl+C 单击关闭对话框（设计 §10.6 为两次）；选择器数据走异步 `UserAction`/`TuiEvent` 往返；previews 仅 dry-run 填充、最多 3 个文件显示。
+7. **TUI 细节**：检查点和预演结果由运行时异步返回。居中确认页最多预览 3 个文件。
 8. **对话回退实现方式**：truncate/summarize 都通过截断 transcript + `resume_conversation` 重建内存 conversation（保留 system prompt；下一 turn 重新注入 pinned context），与 fold 语义一致。
 9. **2027 年中国节假日**：`pricing/rates.rs` 的 `WEEKDAY_HOLIDAYS` 目前只覆盖 2026 年；国务院公布 2027 年放假安排后需补录（与 rewind 无关，发布检查项）。
 

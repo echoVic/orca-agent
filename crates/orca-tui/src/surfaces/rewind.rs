@@ -14,6 +14,8 @@ use crate::rewind_actions::{rewind_mode_label, rewind_mode_unavailable_reason};
 use crate::rewind_panel::{preview_text, relative_time};
 use crate::types::{AppState, AppStatus, RewindState};
 
+const BUSY: &str = "Stop the current turn before rewinding.";
+
 pub(super) const SHORTCUTS: &[(char, &str)] = &[];
 
 pub(crate) struct RewindSurfaceState {
@@ -81,7 +83,11 @@ pub(crate) fn request_preview(state: &mut AppState) {
     }
 }
 
-pub(super) fn view(surface: &CommandSurface, data: &RewindSurfaceState) -> SurfaceView {
+pub(super) fn view(
+    state: &AppState,
+    surface: &CommandSurface,
+    data: &RewindSurfaceState,
+) -> SurfaceView {
     let rows = matching(data, &surface.query).collect::<Vec<_>>();
     let items = rows
         .iter()
@@ -127,6 +133,8 @@ pub(super) fn view(surface: &CommandSurface, data: &RewindSurfaceState) -> Surfa
     }
     let empty_text = if data.disabled {
         "Rewind is off in this session's settings."
+    } else if state.status != AppStatus::Idle {
+        BUSY
     } else if data.checkpoints.is_empty() {
         "No checkpoints yet. They appear after Orca edits files."
     } else {
@@ -164,7 +172,7 @@ pub(super) fn on_command(
         return SurfaceOutcome::Stay;
     };
     if state.status != AppStatus::Idle {
-        return SurfaceOutcome::Notice("Stop the current turn before rewinding.".into());
+        return SurfaceOutcome::Notice(BUSY.into());
     }
     match command {
         SurfaceCommand::Primary => {
@@ -279,8 +287,12 @@ pub(crate) fn receive_preview(
                 });
                 surface.notice = None;
             }
-            Ok(_) => surface.notice = Some("Stop the current turn before rewinding.".into()),
+            Ok(_) => surface.notice = Some(BUSY.into()),
             Err(error) => surface.notice = Some(error),
         }
     }
+}
+
+pub(crate) fn confirmation_pending(surface: &CommandSurface) -> bool {
+    matches!(&surface.data, SurfaceData::Rewind(data) if data.confirm.is_some())
 }

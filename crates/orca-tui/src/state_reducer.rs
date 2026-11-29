@@ -1435,6 +1435,8 @@ impl AppState {
             TuiEvent::RewindFailed(message) => {
                 if let Some(rewind) = self.rewind.as_mut() {
                     rewind.pending = false;
+                    rewind.error = Some(message);
+                    return;
                 }
                 if self.status == AppStatus::Compacting {
                     // A summarize that failed leaves the conversation as it
