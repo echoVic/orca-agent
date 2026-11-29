@@ -1,0 +1,12 @@
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+────────────────────────────────────────────────────────────────────────────────
+Rewind
+⌕ Search checkpoints
+Choose a rewind action
+› prompt 0
+  2 files changed
+↑↓ to choose an action · Enter to continue · Esc to close
+ auto-edit                       /tmp                       deepseek-flash · max

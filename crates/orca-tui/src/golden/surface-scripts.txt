@@ -1,0 +1,34 @@
+
+  Orca  v0.0.0-test
+
+  model   deepseek-flash · max · auto-edit
+  cwd     /tmp
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+
+
+
+ ● 1 background task running
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Goals & workflows  goal  workflows  scripts
+⌕ Search scripts
+› run_script is off                                               set `enabled = true` under [tools.script] in the user
+                                                                  configuration and start a new session
+                                                                  60s per script · 100 tool calls · 64 MiB · 8 calls at
+                                                                  once · 256 KiB per result
+                                                                  a script can call: read_file, glob, grep, git_status
+                                                                  Description sent to the model
+                                                                  Run JavaScript that calls read-only tools itself and
+                                                                  returns only what it computes. Use it when one
+                                                                  question takes several searches or reads whose raw
+                                                                  output you do not need: search, read the hits, keep
+                                                                  the lines that matter, return those. `script` is the
+                                                                  body of an async function. In it, `await
+                                                                  tools.read_file(args)`, `tools.glob(args)`,
+                                                                  `tools.grep(args)` and `tools.git_status()` take the
+                                                                  same arguments as the tools of those names and resolve
+                                                                  to the same text; a call that fails rejects with an
+Tab to switch tabs · Esc to close
+ auto-edit                                           /tmp                                           deepseek-flash · max

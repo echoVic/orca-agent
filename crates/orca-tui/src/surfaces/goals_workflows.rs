@@ -179,6 +179,17 @@ fn goal_view(state: &AppState, surface: &CommandSurface, view: &mut SurfaceView)
             .lines()
             .map(|line| Line::from(line.to_owned())),
     );
+    let used = grouped_tokens(goal.tokens_used);
+    let tokens = match goal.token_budget {
+        Some(budget) => format!("{used} / {} tokens", grouped_tokens(budget)),
+        None => format!("{used} tokens"),
+    };
+    let elapsed = match goal.time_used_seconds {
+        seconds @ 60..=3599 => format!("{} min", seconds / 60),
+        seconds => orca_core::goal_types::format_goal_elapsed_seconds(seconds),
+    };
+    view.detail
+        .push(Line::from(format!("{tokens} · {elapsed}")));
     view.hints.extend([hint('e'), hint('d')]);
     if !goal.status.is_terminal() {
         let verb = if goal.status == ThreadGoalStatus::Active {
@@ -188,6 +199,18 @@ fn goal_view(state: &AppState, surface: &CommandSurface, view: &mut SurfaceView)
         };
         view.hints.insert(1, format!("Ctrl+T to {verb} the goal"));
     }
+}
+
+fn grouped_tokens(tokens: i64) -> String {
+    let digits = tokens.max(0).to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 fn workflows_view(

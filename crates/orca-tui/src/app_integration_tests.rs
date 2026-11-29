@@ -2383,6 +2383,54 @@ fn workflow_actions_keep_the_selected_run_across_a_task_update() {
 }
 
 #[test]
+fn goal_detail_shows_exact_token_budget_and_elapsed_time() {
+    let (mut state, _) = test_state();
+    state.replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+        session_id: "test".into(),
+        objective: "Add a parser regression test".into(),
+        status: orca_core::goal_types::ThreadGoalStatus::Active,
+        token_budget: Some(5_000),
+        tokens_used: 3_000,
+        time_used_seconds: 12 * 60,
+        created_at: 0,
+        updated_at: 0,
+    }));
+    let mut config = test_config(HistoryMode::Record);
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    handle_slash_command("/goal", &mut config, &shared, &mut state, &action_tx);
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("3,000 / 5,000 tokens · 12 min"), "{frame}");
+}
+
+#[test]
+fn golden_workflow_and_scripts_tabs() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (mut state, _) = test_state();
+    let mut config = test_config(HistoryMode::Record);
+    config.cwd = Some(cwd.path().to_owned());
+    let shared = Arc::new(Mutex::new(config.clone()));
+    let action_tx = state.event_tx.clone();
+    let mut task = workflow_task("run", "Audit the parser");
+    task.task_type = orca_core::task_types::TaskType::MainSession;
+    task.status = orca_core::task_types::TaskStatus::Running;
+    task.is_backgrounded = true;
+    task.completed_at_ms = Some(13_000);
+    state.replace_workflow_tasks_for_test(vec![task]);
+    for (command, golden) in [
+        ("/workflows", "surface-workflow-run"),
+        ("/scripts", "surface-scripts"),
+    ] {
+        handle_slash_command(command, &mut config, &shared, &mut state, &action_tx);
+        crate::test_support::assert_golden(
+            golden,
+            &crate::test_support::frame_string(&mut state, 120, 34),
+        );
+        state.clear_command_surface();
+    }
+}
+
+#[test]
 fn golden_goals_surface() {
     for width in [80, 120, 160] {
         for height in [24, 34] {
@@ -9122,6 +9170,61 @@ fn rewind_arms_after_painting_apply_at_eighty_by_twelve() {
         actions.try_recv(),
         Ok(UserAction::RewindToCheckpoint { dry_run: false, .. })
     ));
+}
+
+#[test]
+fn golden_rewind_restore_flow() {
+    for (width, height) in [(80, 12), (120, 34)] {
+        let (mut state, actions) = test_state();
+        let mut config = test_config(HistoryMode::Record);
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let tx = state.event_tx.clone();
+        handle_slash_command("/rewind", &mut config, &shared, &mut state, &tx);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::ListRewindCheckpoints)
+        ));
+        state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+            0, true,
+        )]));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::RewindToCheckpoint {
+                mode: orca_core::rewind::RewindMode::Code,
+                dry_run: true,
+                ..
+            })
+        ));
+        state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
+        let list = crate::test_support::frame_string(&mut state, width, height);
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+        let form = crate::test_support::frame_string(&mut state, width, height);
+        crate::test_support::press_in_rewind_dialog(&mut state, KeyCode::Enter);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::RewindToCheckpoint {
+                mode: orca_core::rewind::RewindMode::Both,
+                dry_run: true,
+                ..
+            })
+        ));
+        let dry_run = crate::test_support::frame_string(&mut state, width, height);
+        let mut outcome = rewind_outcome(orca_core::rewind::RewindMode::Both, 0, true);
+        outcome.report.previews = rewind_surface_preview().report.previews;
+        state.update(TuiEvent::RewindPreviewed(outcome));
+        let confirm = crate::test_support::frame_string(&mut state, width, height);
+        for (step, frame) in [
+            ("list", list),
+            ("form", form),
+            ("dry-run", dry_run),
+            ("confirm", confirm),
+        ] {
+            crate::test_support::assert_golden(
+                &format!("rewind-restore-{step}-{width}x{height}"),
+                &frame,
+            );
+        }
+    }
 }
 
 #[test]

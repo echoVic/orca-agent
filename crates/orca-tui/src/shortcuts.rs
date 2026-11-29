@@ -1168,18 +1168,120 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_hints_are_backed_by_registered_bindings() {
-        for hint in shortcut_hints() {
-            // Image viewer keys are handled directly in composer_image_actions,
-            // not resolved through this file's KeyBinding tables, so they have
-            // no resolver binding to point back to.
-            if hint.scope == ShortcutScope::ImageViewer {
-                continue;
-            }
+    fn advertised_help_keys_reach_their_actions() {
+        use KeyCode::{BackTab, Char, Down, End, Enter, Esc, F, Home, PageDown, PageUp, Tab, Up};
+        use ShortcutScope::*;
+        let plain = |code| key(code, KeyModifiers::NONE);
+        let ctrl = |code| key(code, KeyModifiers::CONTROL);
+        let alt = |code| key(code, KeyModifiers::ALT);
+        let shift = |code| key(code, KeyModifiers::SHIFT);
+        let mut checked = Vec::new();
+        macro_rules! bindings {
+            ($scope:ident, $resolve:ident, $kind:ident, $label:literal, $($event:expr => $action:ident),+ $(,)?) => {{
+                checked.push(($scope, $label));
+                $(assert_eq!($resolve($event), Some($kind::$action), "Help key {:?} in {}", $event, $label);)+
+            }};
+        }
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+/", ctrl(Char('/')) => ToggleSideConversation);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+f", ctrl(Char('f')) => OpenTranscriptSearch);
+        bindings!(Global, global_shortcut, GlobalShortcut, "? / F1 / ctrl+k", plain(Char('?')) => ToggleShortcuts, plain(F(1)) => ToggleShortcuts, ctrl(Char('k')) => ToggleShortcuts);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+c", ctrl(Char('c')) => Cancel);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+home/end", ctrl(Home) => ScrollTop, ctrl(End) => ScrollBottom);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+l", ctrl(Char('l')) => ClearScreen);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+a/e", ctrl(Char('a')) => MoveLineStart, ctrl(Char('e')) => MoveLineEnd);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+b/f / alt+b/f", ctrl(Char('b')) => MoveLeft, ctrl(Char('f')) => MoveRight, alt(Char('b')) => MoveWordLeft, alt(Char('f')) => MoveWordRight);
+        bindings!(Editor, editor_shortcut, EditorShortcut, "ctrl+w/d/k/u", ctrl(Char('w')) => DeleteBackwardWord, ctrl(Char('d')) => DeleteForward, ctrl(Char('k')) => DeleteToLineEnd, ctrl(Char('u')) => ClearInput);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "enter", plain(Enter) => Submit);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "alt+enter / shift+enter", alt(Enter) => Newline, shift(Enter) => Newline);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "alt+up", alt(Up) => EditLatestQueued);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "up/down / ctrl+p/ctrl+n", plain(Up) => HistoryPrevious, plain(Down) => HistoryNext, ctrl(Char('p')) => HistoryPrevious, ctrl(Char('n')) => HistoryNext);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "pgup/pgdn", plain(PageUp) => PageUp, plain(PageDown) => PageDown);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+u", ctrl(Char('u')) => HalfPageUp);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+d", ctrl(Char('d')) => HalfPageDown);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "esc", plain(Esc) => Backtrack);
+        bindings!(Idle, idle_shortcut, IdleShortcut, "ctrl+o · ctrl+shift+o", ctrl(Char('o')) => ExpandToolOutput, key(Char('o'), KeyModifiers::CONTROL | KeyModifiers::SHIFT) => ExpandAll);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+b", ctrl(Char('b')) => BackgroundCurrentTurn);
+        bindings!(Running, running_shortcut, RunningShortcut, "esc / ctrl+g", plain(Esc) => Interrupt, ctrl(Char('g')) => Interrupt);
+        bindings!(Running, running_shortcut, RunningShortcut, "enter", plain(Enter) => SubmitQueued);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+enter", ctrl(Enter) => SubmitNow);
+        bindings!(Running, running_shortcut, RunningShortcut, "alt+enter / shift+enter", alt(Enter) => Newline, shift(Enter) => Newline);
+        bindings!(Running, running_shortcut, RunningShortcut, "alt+up", alt(Up) => EditLatestQueued);
+        bindings!(Running, running_shortcut, RunningShortcut, "up/down", plain(Up) => ScrollUp, plain(Down) => ScrollDown);
+        bindings!(Running, running_shortcut, RunningShortcut, "pgup/pgdn", plain(PageUp) => PageUp, plain(PageDown) => PageDown);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+u", ctrl(Char('u')) => HalfPageUp);
+        bindings!(Running, running_shortcut, RunningShortcut, "ctrl+d", ctrl(Char('d')) => HalfPageDown);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "up/down/j/k", plain(Up) => SelectAllow, plain(Down) => SelectDeny, plain(Char('j')) => SelectDeny, plain(Char('k')) => SelectAllow);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "tab", plain(Tab) => ToggleSelection);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "enter", plain(Enter) => Confirm);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "4 / esc", plain(Esc) => Deny);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "pgup/pgdn", plain(PageUp) => PreviewPageUp, plain(PageDown) => PreviewPageDown);
+        bindings!(Approval, approval_shortcut, ApprovalShortcut, "y/A/a/n", plain(Char('y')) => Approve, plain(Char('a')) => Approve, plain(Char('n')) => Deny);
+
+        use crate::{
+            clipboard_image::ImagePasteRequest,
+            protocol::UserAction,
+            types::{AppState, ApprovalDialog, ApprovalOption},
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            tx.clone(),
+            "test".into(),
+            orca_core::model::VISION_MODEL.into(),
+            "/tmp".into(),
+        );
+        for event in [ctrl(Char('v')), alt(Char('v'))]
+            .into_iter()
+            .take(if cfg!(windows) { 2 } else { 1 })
+        {
+            assert!(crate::composer_image_actions::handle_image_paste_shortcut(
+                event, &mut state, &tx
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UserAction::PasteImages {
+                    request: ImagePasteRequest::Clipboard,
+                    ..
+                })
+            ));
+        }
+        checked.push((Editor, "ctrl+v / win alt+v"));
+        let dialog = ApprovalDialog {
+            id: "fixture".into(),
+            interaction: None,
+            tool: "bash".into(),
+            target: None,
+            permission_kind: None,
+            background_task_id: None,
+            selected: 0,
+            options: ApprovalDialog::options_for("bash", Some("cargo test")),
+            diff: None,
+            diff_scroll: 0,
+        };
+        for (key, action) in [
+            ('1', ApprovalOption::Once),
+            ('2', ApprovalOption::AlwaysTarget),
+            ('3', ApprovalOption::AlwaysTool),
+            ('4', ApprovalOption::Deny),
+            ('A', ApprovalOption::AlwaysTarget),
+        ] {
+            assert_eq!(dialog.option_for_key(key), Some(action));
+        }
+        checked.push((Approval, "1/2/3"));
+        // These actions have direct handlers, exercised through the renderer and composer tests.
+        checked.extend([
+            (Global, "shift+tab"),
+            (Editor, "enter on image"),
+            (ImageViewer, "+/- · arrows · 0"),
+        ]);
+        assert_eq!(
+            approval_shortcut(shift(BackTab)),
+            Some(ApprovalShortcut::ToggleSelection)
+        );
+        assert_eq!(checked.len(), SHORTCUT_HINTS.len());
+        for hint in SHORTCUT_HINTS {
             assert!(
-                hint.has_registered_binding,
-                "shortcut hint '{}' in {:?} must be backed by a resolver binding",
-                hint.keys, hint.scope
+                checked.contains(&(hint.scope, hint.keys)),
+                "unverified Help row: {hint:?}"
             );
         }
     }

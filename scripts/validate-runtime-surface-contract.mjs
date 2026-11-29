@@ -1325,6 +1325,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/workflow_panel.rs:handle_tree_key:self.expanded_task_ids.insert", 1],
   ["crates/orca-tui/src/workflow_panel.rs:ensure_task_visible:self.expanded_task_ids.insert", 1],
   ["crates/orca-tui/src/workflow_panel.rs:append_visible_tree_rows:visited.insert", 1],
+  ["crates/orca-tui/src/workflow_panel.rs:task_tree_matching:visible.insert", 1],
   ["crates/orca-tui/src/workflow_panel.rs:valid_parent_index:seen.insert", 1],
   ["crates/orca-tui/src/edit_highlight_worker.rs:clear_pending:self.pending.clear", 1],
   ["crates/orca-tui/src/edit_highlight_worker.rs:coalesce_jobs_until_shutdown:positions.insert", 2],

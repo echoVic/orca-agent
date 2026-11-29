@@ -1514,6 +1514,32 @@ mod tests {
     }
 
     #[test]
+    fn golden_help_commands_tab() {
+        let mut fixture = Fixture::new();
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Search commands"), "{frame}");
+        crate::test_support::assert_golden("surface-help-commands", &frame);
+    }
+
+    #[test]
+    fn help_shift_tab_cycles_approval_mode() {
+        let mut fixture = Fixture::new();
+        fixture.state.approval_mode = ApprovalMode::Suggest;
+        surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
+        let UserAction::SetModel(intent) = fixture.action_rx.try_recv().unwrap() else {
+            panic!("expected settings action");
+        };
+        assert_eq!(
+            crate::slash_command_actions::decode_settings_intent(&intent)
+                .unwrap()
+                .approval_mode,
+            Some(ApprovalMode::AutoEdit)
+        );
+    }
+
+    #[test]
     fn help_keys_are_backed_by_registered_bindings() {
         let mut fixture = Fixture::new();
         surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);

@@ -236,6 +236,26 @@ mod tests {
             KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE),
             &mut state,
         ));
+        let view = |state: &AppState| format!("{:?}", state.image_viewer.as_ref().unwrap());
+        let zoomed = view(&state);
+        assert!(!zoomed.contains("zoom_percent: 100"));
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Char('-'),
+            KeyCode::Char('+'),
+            KeyCode::Char('0'),
+        ] {
+            let before = view(&state);
+            assert!(handle_image_viewer_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut state
+            ));
+            assert_ne!(view(&state), before, "{code:?}");
+        }
+        assert!(view(&state).contains("zoom_percent: 100, pan_x: 0, pan_y: 0"));
         assert!(handle_image_viewer_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &mut state,
