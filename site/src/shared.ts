@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://orcaagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.5.27";
+export const releaseVersion = "v0.5.28";
 
 export const releases = [
+  {
+    version: "v0.5.28",
+    date: "2026-11-29",
+    title: "Keep reads in the workspace and inherit fork history",
+    body: "Read tools stay inside the workspace even if a folder changes during a call. grep searches inside Orca on every platform, keeps pages in path order, and resumes from the first match it could not show. Workflow runs the prepared script and reports an unreadable agent cache before starting a fresh agent. Fork children in the TUI and app server inherit the parent's completed conversation, and damaged fork history affects only the child that needs it.",
+    url: "https://github.com/echoVic/orca-agent/releases/tag/v0.5.28",
+  },
   {
     version: "v0.5.27",
     date: "2026-11-29",

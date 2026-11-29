@@ -214,14 +214,17 @@ can show tools outside the child's role. Orca returns the role's refusal to
 the child so it can continue. The child's transcript and result begin with
 its own task.
 
-If Orca has no completed parent turn or cannot recover its request prefix, it
-starts a fresh child and includes a note. A fork requires a compatible parent
-DeepSeek model and endpoint. Use `resume_from` by itself to continue an existing
-child. Sibling forks in the same session share one saved copy of the prefix.
-Orca keeps a private, redacted copy for queued launches and resumption. A
-child started in the parent's process uses the original captured request. If
-an inherited instruction source loses trust, the child continues from its own
-history with a rebuilt prompt. In Orca
+If the parent has no completed turn or Orca cannot capture its request prefix
+when launching a fork, it starts a fresh child and includes a note. A fork
+requires a compatible parent DeepSeek model and endpoint. Use `resume_from` by
+itself to continue an existing child. Sibling forks in the same session share
+one saved copy of the prefix.
+Orca keeps a private, redacted copy for queued launches and resumption.
+Forks in the TUI and app server use the parent's completed history, including
+queued forks recovered after a restart. If saved history is damaged, Orca can
+still open the session and run other tasks. You can retry the affected child
+after repairing its history. If an inherited instruction source loses trust,
+the child continues from its own history with a rebuilt prompt. In Orca
 0.5.25, a fork child resumes from its own transcript without the inherited
 history. A newer build can restore the saved prefix again after upgrading.
 

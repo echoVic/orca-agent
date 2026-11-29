@@ -7549,6 +7549,10 @@ fn app_target_resolution_matches_tool_resolution_table() {
     use std::os::unix::fs::symlink;
 
     let (directory, state) = configured_edit_state();
+    let workspace_root = directory
+        .path()
+        .canonicalize()
+        .expect("canonical workspace");
     std::fs::write(directory.path().join("item.py"), "value = 2\n").expect("root item");
     symlink(
         directory.path().join("src/item.py"),
@@ -7580,7 +7584,7 @@ fn app_target_resolution_matches_tool_resolution_table() {
     ];
 
     for (target, expected_display) in cases {
-        let tool_path = orca_tools::resolve_workspace_path(directory.path(), Some(&target))
+        let tool_path = orca_tools::resolve_workspace_path(&workspace_root, Some(&target))
             .ok()
             .filter(|path| path.is_file())
             .and_then(|path| path.canonicalize().ok());

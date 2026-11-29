@@ -78,6 +78,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.28":
+        "Read tools stay inside the workspace even if a folder is replaced during a call. grep searches inside Orca on every platform, returns results in path order, and continues from the first match it could not show. A model-supplied Workflow scriptPath must resolve inside the workspace or a workflows directory, and a path you type yourself still works. In the TUI and app server, subagent calls with context: \"fork\" inherit completed parent turns, even after a restart while queued. If one child's saved history is damaged, the session still opens and other tasks can run.",
       "v0.5.27":
         "Open a running subagent from the terminal dock or /agents and press Esc to return to the main conversation. Finished conversations are read-only and can be reopened after a resume. Press s in /agents to stop one in-process subagent without stopping the others. These agents cannot ask for approval and end when the terminal UI quits. Servers running 0.5.27 that share one Orca home no longer mark each other's running commands as interrupted. Stop any 0.5.26 server before it shares a home with 0.5.27. command/exec reports finish errors to its original caller, and command/exec/list settles exits it observes.",
       "v0.5.26":
@@ -728,6 +730,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.28":
+        "即使目录在调用期间被替换，读取工具也会把读取范围限定在工作区内。grep 在各平台都直接在 Orca 进程内搜索，按路径返回结果，下一页从上一页未能显示的第一条匹配继续。模型为 Workflow 传入的 scriptPath 必须指向工作区或工作流目录内的文件，你仍可在命令行直接指定脚本路径。在终端界面和应用服务端，subagent 使用 context: \"fork\" 时会继承父代理已完成的对话，排队任务在重启后恢复也一样。单个子代理的历史损坏时，会话仍能打开，其他任务可以继续运行。",
       "v0.5.27":
         "从终端任务栏或 /agents 打开正在运行的子代理对话，按 Esc 返回主对话。已结束的对话是只读的，恢复会话后也能打开。在 /agents 中按 s 可以单独停止在界面进程内运行的子代理，不影响其他子代理。这些子代理不会发出审批请求，退出终端界面时也会停止。共用同一个 Orca 数据目录的 0.5.27 服务端不再把彼此正在运行的命令标为中断；与 0.5.27 共用数据目录前，请先停止 0.5.26 服务端。command/exec 会把收尾错误发回原请求，command/exec/list 发现命令已退出时会完成收尾。",
       "v0.5.26":

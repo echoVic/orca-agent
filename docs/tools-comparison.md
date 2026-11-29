@@ -33,7 +33,7 @@ special dispatch 执行，不再通过普通工具 worker 或 thread-local callb
 
 `grep` 在进程内搜索，按原生路径排序，分页顺序固定。它对原始字节使用默认开启 Unicode 的正则表达式，支持 `(?-u:…)` 中的字节转义，并拒绝模式中的字面换行。它会去掉 UTF-8 文件开头的 BOM，也会解码带 BOM 的 UTF-16。匹配 CRLF 行时会去掉行末的 CR，所以 `^needle$` 可以匹配 `needle\r\n`。搜索单个文件也会显示文件名。Windows 上显示路径使用 `/`，Unix 上保留文件名里的反斜杠。递归搜索跳过二进制文件和无法读取的文件。显式指定二进制文件时，如果匹配，会提示 `binary file matches`。显式指定的文件读失败时会返回错误。超过 16 MiB 的行会跳过，并在结果中汇总计数。打开的目录句柄有上限，排序所需内存随符合条件的路径数量增长。
 
-`grep` 始终跳过 `.git`。忽略规则可以用 `!.env` 这类写法显式纳入隐藏文件。忽略文件必须是普通文件，且大小不超过 1 MiB。过滤优先级依次为 `.rgignore`、`.ignore`、`.gitignore`、`info/exclude` 和全局排除规则。上级目录的 `.ignore` 和 `.gitignore` 最远读到 Git 根目录。Git 根目录以上的忽略文件、只有 `.jj` 的根目录，以及结果中文件名的特殊字符转义暂不支持。相对的 `core.excludesFile` 从工作区解析。默认全局排除文件为 `$XDG_CONFIG_HOME/git/ignore` 或 `~/.config/git/ignore`。
+`grep` 始终跳过 `.git`。递归搜索默认跳过隐藏文件，可以用 `!.env` 这类忽略规则显式纳入。忽略文件必须是普通文件，且大小不超过 1 MiB。过滤优先级依次为 `.rgignore`、`.ignore`、`.gitignore`、`info/exclude` 和全局排除规则。上级目录的 `.ignore` 和 `.gitignore` 最远读到 Git 根目录。Git 根目录以上的忽略文件、只有 `.jj` 的根目录，以及结果中文件名的特殊字符转义暂不支持。相对的 `core.excludesFile` 从工作区解析。默认全局排除文件为 `$XDG_CONFIG_HOME/git/ignore` 或 `~/.config/git/ignore`。
 
 要判断工作区外的 Git 目录是否属于当前工作区，Orca 会先读工作区的 `.git` 指针，再检查候选目录的 `worktrees/<name>/gitdir` 是否指回该 `.git` 文件，或读取候选 Git 目录自身的 `config`，确认 `core.worktree` 指向工作区。因此，确认关联之前就可能读取候选目录的 `config`。确认关联后才会读取 `info/exclude`。系统、全局和 XDG Git 配置可以提供 `core.excludesFile`。这些读取只用于过滤，搜索发现过程不会把读取的内容返回给模型。
 

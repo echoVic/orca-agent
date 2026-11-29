@@ -33,7 +33,7 @@ the script directly. Workflow scripts are JavaScript modules with a declared
 metadata export, not YAML files. Keep the script, its verifier logic, and its
 input schema under version control.
 
-The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.orca/workflows`, or your user workflows directory. You can still pass a path directly to `orca workflow run`. Orca refuses draft IDs with path components and reads draft metadata and scripts from the session directory. The Workflow host refuses a script if its bytes changed after preparation. Replacing the user workflows directory after first use causes later Workflow reads to be refused.
+The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.orca/workflows`, or your user workflows directory. You can still pass a path directly to `orca workflow run`. Orca refuses draft IDs with path components and reads draft metadata and scripts from the session directory. The Workflow host runs the prepared script bytes after checking their digest. Replacing the user workflows directory after first use causes later Workflow reads to be refused.
 
 ## Shared execution capacity
 
@@ -67,7 +67,8 @@ orca workflow resume RUN_ID
 Use show to inspect one persisted run. A pause, stop, restart, or clone is
 scoped to its recorded task or run ID. A resumed workflow reuses only durable
 completed boundaries; an interrupted tool action remains potentially applied
-until its target state is checked.
+until its target state is checked. If Orca cannot read the saved agent cache,
+it reports the error before starting a fresh agent.
 
 The TUI is the richer surface for live child-agent activity. The command line
 is intentionally limited to launching, inspecting, and controlling persisted
