@@ -1958,6 +1958,86 @@ mod tests {
             .clone()
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn sessions_show_both_spellings_of_a_symlinked_project_in_one_group() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&project).unwrap();
+        if symlink_dir(&project, &alias).is_err() {
+            return;
+        }
+
+        let project = project.to_str().unwrap();
+        let alias = alias.to_str().unwrap();
+        for (workspace, saved_cwd) in [(project, alias), (alias, project)] {
+            let mut fixture = Fixture::new();
+            fixture.state.workspace_path = workspace.into();
+            crate::surfaces::sessions::show_session_page(
+                &mut fixture.state,
+                paged_sessions(&[("a-saved-via-alias", saved_cwd)], Some(1), true),
+            );
+            let mut next = paged_sessions(
+                &[
+                    ("b-saved-via-workspace", workspace),
+                    ("other", "/elsewhere"),
+                ],
+                None,
+                true,
+            );
+            next.sessions[1].updated_at = chrono::Utc::now();
+            crate::surfaces::sessions::with_pages([(1, next)], || {
+                let frame = draw_surface_fixture(&mut fixture, 120, 34);
+                assert!(frame.contains("a-saved-via-alias"), "{frame}");
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                assert_eq!(selected_session_id(&fixture), "b-saved-via-workspace");
+                surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            });
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            let view = crate::surfaces::view(&fixture.state, surface, 120);
+            let groups: Vec<_> = view
+                .items
+                .iter()
+                .map(|item| item.group.as_deref())
+                .collect();
+            assert_eq!(
+                groups,
+                [Some(workspace), Some(workspace), Some("/elsewhere")]
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_group_missing_projects_by_the_saved_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("removed-project");
+        let missing = missing.to_str().unwrap();
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = missing.into();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            paged_sessions(
+                &[("a", missing), ("b", missing), ("c", "/elsewhere")],
+                None,
+                true,
+            ),
+        );
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        let groups: Vec<_> = view
+            .items
+            .iter()
+            .map(|item| item.group.as_deref())
+            .collect();
+        assert_eq!(groups, [Some(missing), Some(missing)]);
+    }
+
     #[test]
     fn sessions_wheel_loads_row_21_and_deduplicates_by_session_id() {
         let mut fixture = Fixture::new();

@@ -17,7 +17,8 @@ fn relative_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use orca_runtime::history::{SessionSummary, SessionSummaryPage, StoredSessionHealth};
@@ -55,7 +56,31 @@ pub(crate) struct SessionsSurfaceState {
     show_test_sessions: bool,
     archived: bool,
     page: SessionSummaryPage,
+    project_keys: HashMap<String, ProjectKey>,
     rename_target: Option<String>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ProjectKey {
+    Canonical(PathBuf),
+    Saved(String),
+}
+
+fn cache_project_key(keys: &mut HashMap<String, ProjectKey>, cwd: &str) {
+    keys.entry(cwd.to_owned())
+        .or_insert_with(|| match Path::new(cwd).canonicalize() {
+            Ok(path) => ProjectKey::Canonical(path),
+            Err(_) => ProjectKey::Saved(cwd.to_owned()),
+        });
+}
+
+impl SessionsSurfaceState {
+    fn replace_page(&mut self, page: SessionSummaryPage) {
+        for session in &page.sessions {
+            cache_project_key(&mut self.project_keys, &session.cwd);
+        }
+        self.page = page;
+    }
 }
 
 pub(crate) fn open_at_launch(state: &mut AppState) {
@@ -81,6 +106,11 @@ pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPa
     let mut seen = HashSet::new();
     page.sessions
         .retain(|session| seen.insert(session_key(session).to_owned()));
+    let mut project_keys = HashMap::new();
+    cache_project_key(&mut project_keys, &state.workspace_path);
+    for session in &page.sessions {
+        cache_project_key(&mut project_keys, &session.cwd);
+    }
     open_surface(
         state,
         SurfaceKind::Sessions,
@@ -91,6 +121,7 @@ pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPa
             show_test_sessions: false,
             archived: false,
             page,
+            project_keys,
             rename_target: None,
         }),
     );
@@ -160,7 +191,7 @@ pub(crate) fn reload(surface: &mut CommandSurface) {
     };
     let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
     match read_page(0, query, data.archived) {
-        Ok(page) => data.page = page,
+        Ok(page) => data.replace_page(page),
         Err(error) => surface.notice = Some(format!("Could not load saved conversations: {error}")),
     }
 }
@@ -198,7 +229,7 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
         && let Ok(page) = read_page(0, query.as_deref(), data.archived)
         && page.backfill_complete
     {
-        data.page = page;
+        data.replace_page(page);
     }
     loop {
         let (count, found) = relocate(state, surface, id.as_deref());
@@ -221,12 +252,13 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
                     .iter()
                     .map(|session| session_key(session).to_owned())
                     .collect();
-                data.page
-                    .sessions
-                    .extend(page.sessions.into_iter().filter(|session| {
-                        session.archived == data.archived
-                            && seen.insert(session_key(session).to_owned())
-                    }));
+                for session in page.sessions.into_iter().filter(|session| {
+                    session.archived == data.archived
+                        && seen.insert(session_key(session).to_owned())
+                }) {
+                    cache_project_key(&mut data.project_keys, &session.cwd);
+                    data.page.sessions.push(session);
+                }
                 data.page.next_offset = page.next_offset.filter(|next| *next > offset);
                 data.page.backfill_complete = page.backfill_complete;
             }
@@ -253,11 +285,11 @@ pub(crate) fn refresh(
         && let SurfaceData::Sessions(data) = &mut surface.data
     {
         if surface.query.is_empty() && !data.archived {
-            data.page = SessionSummaryPage {
+            data.replace_page(SessionSummaryPage {
                 sessions,
                 next_offset,
                 backfill_complete,
-            };
+            });
         } else {
             reload(surface);
         }
@@ -296,27 +328,31 @@ fn matching<'a>(
     query: &str,
 ) -> Vec<&'a SessionSummary> {
     let needle = query.to_lowercase();
+    let workspace_key = data.project_keys.get(&state.workspace_path);
     let mut rows = data
         .page
         .sessions
         .iter()
         .filter(|session| session.archived == data.archived && !session.is_child_thread())
         .filter(|session| data.show_test_sessions || session.provider != "mock")
-        .filter(|session| data.all_projects || session.cwd == state.workspace_path)
+        .filter(|session| {
+            data.all_projects || Some(&data.project_keys[&session.cwd]) == workspace_key
+        })
         .filter(|session| needle.is_empty() || session.title.to_lowercase().contains(&needle))
         .collect::<Vec<_>>();
-    let mut projects = std::collections::HashMap::new();
+    let mut projects = HashMap::new();
     for session in &rows {
         projects
-            .entry(&session.cwd)
+            .entry(&data.project_keys[&session.cwd])
             .and_modify(|time: &mut DateTime<Utc>| *time = (*time).max(session.updated_at))
             .or_insert(session.updated_at);
     }
     rows.sort_by_key(|session| {
+        let key = &data.project_keys[&session.cwd];
         (
-            session.cwd != state.workspace_path,
-            std::cmp::Reverse(projects[&session.cwd]),
-            &session.cwd,
+            Some(key) != workspace_key,
+            std::cmp::Reverse(projects[key]),
+            key,
             std::cmp::Reverse(session.updated_at),
             &session.session_id,
         )
@@ -330,10 +366,18 @@ pub(super) fn view(
     data: &SessionsSurfaceState,
 ) -> SurfaceView {
     let rows = matching(state, data, &surface.query);
+    let workspace_key = data.project_keys.get(&state.workspace_path);
+    let mut group_labels = HashMap::new();
     let now = Utc::now();
     let items = rows
         .iter()
         .map(|session| {
+            let key = &data.project_keys[&session.cwd];
+            let group = if Some(key) == workspace_key {
+                state.workspace_path.as_str()
+            } else {
+                *group_labels.entry(key).or_insert(session.cwd.as_str())
+            };
             let mut meta = vec![MetaField {
                 text: relative_time(session.updated_at, now),
                 priority: 5,
@@ -355,7 +399,7 @@ pub(super) fn view(
                 title: session.title.clone(),
                 meta,
                 marker: None,
-                group: Some(session.cwd.clone()),
+                group: Some(group.to_owned()),
             }
         })
         .collect();
