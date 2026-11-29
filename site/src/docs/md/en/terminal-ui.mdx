@@ -267,7 +267,7 @@ conversation. See [Side conversations](side-conversations.md).
 | `Ctrl+E` / `Ctrl+G` | Enable or disable a saved server, or switch between on-demand and eager tool loading. |
 | `Ctrl+D` | Confirm removal of a saved server. |
 
-Adding, enabling, disabling, changing tool loading, and removing a server update the user configuration. The surface shows **Takes effect in new sessions.** Use `/new` to start one. Configured servers connect in the background as soon as Orca is ready, including before the first message. An attached daemon session displays its catalog. Manage its connections from the machine running the daemon.
+Adding, enabling, disabling, changing tool loading, and removing a server update the user configuration. Saved changes take effect the next time Orca attaches a runtime to a new, resumed, forked, or side conversation. Configured servers connect in the background as soon as Orca is ready, including before the first message. An attached daemon session displays its catalog. Manage its connections from the machine running the daemon.
 
 ## MCP prompts
 
@@ -327,7 +327,7 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 ## Sessions
 
-`/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive, or `Ctrl+D` to delete after confirmation. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
+`/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
 
 ## Model, skills, usage, and goals
 
@@ -339,7 +339,7 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 ## Rewind
 
-`/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll it.
+`/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends.
 
 An empty list says “No checkpoints yet. They appear after Orca edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`. The command-line equivalent is `orca rewind`.
 

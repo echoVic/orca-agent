@@ -190,7 +190,7 @@ Orca 提问时，用数字键或 `↑`/`↓` 加 `Enter` 回答；`←`/`→` �
 | `Ctrl+E` / `Ctrl+G` | 启用或停用已保存的服务器，或在按需加载和一次加载全部工具之间切换。 |
 | `Ctrl+D` | 确认移除已保存的服务器。 |
 
-新增、启停、修改工具加载方式和移除都会写入用户配置。界面显示 **Takes effect in new sessions.**，用 `/new` 开始新会话即可载入。Orca 就绪后会在后台连接已配置的服务器，发出第一条消息前就能查看状态。挂接到 daemon 的会话可以查看目录，连接由运行 daemon 的一端管理。
+新增、启停、修改工具加载方式和移除都会写入用户配置。保存的配置会在下次挂接运行时生效，包括新建、恢复、分叉会话和打开侧边会话。Orca 就绪后会在后台连接已配置的服务器，发出第一条消息前就能查看状态。挂接到 daemon 的会话可以查看目录，连接由运行 daemon 的一端管理。
 
 ## MCP prompt 命令
 
@@ -218,7 +218,7 @@ Orca 请服务器填好这个 prompt，把返回的内容当作你的消息发�
 
 ## 会话
 
-`/resume` 打开当前项目的会话列表。`/resume parser` 会用 `parser` 作为初始搜索词。`Ctrl+A` 查看所有项目，`Enter` 恢复会话，`Ctrl+F` 分叉，`Ctrl+R` 重命名，`Ctrl+E` 归档，`Ctrl+D` 确认后删除。`/new` 开始新会话，`/fork <标题>` 和 `/rename <标题>` 作用于当前会话。从命令行恢复会话，见[会话续传](session-commands.md)。
+`/resume` 打开当前项目的会话列表。`/resume parser` 会用 `parser` 作为初始搜索词。`Ctrl+A` 查看所有项目，`Enter` 恢复会话，`Ctrl+F` 分叉，`Ctrl+R` 重命名，`Ctrl+E` 确认后归档，`Ctrl+D` 确认后删除。按 `Ctrl+G` 查看已归档会话，在归档列表中按 `Ctrl+E` 可直接取消归档，再按 `Ctrl+G` 回到未归档列表。`/new` 开始新会话，`/fork <标题>` 和 `/rename <标题>` 作用于当前会话。从命令行恢复会话，见[会话续传](session-commands.md)。
 
 ## 模型、技能、用量与目标
 
@@ -230,7 +230,7 @@ Orca 请服务器填好这个 prompt，把返回的内容当作你的消息发�
 
 ## 回退
 
-`/rewind`（别名 `/checkpoint`）列出检查点、提示词、改动文件数和预演 diff。按 `Enter` 选择恢复文件、回退对话、两者都做，或总结检查点一侧的对话。恢复文件前会在居中的确认页看到变更计划和跳过的文件。按 `Tab` 切换 diff，按 `PgUp` / `PgDn` 翻页。
+`/rewind`（别名 `/checkpoint`）列出检查点、提示词、改动文件数和预演 diff。按 `Enter` 选择恢复文件、回退对话、两者都做，或总结检查点一侧的对话。恢复文件前会在居中的确认页看到变更计划和跳过的文件。按 `Tab` 切换 diff，按 `PgUp` / `PgDn` 翻页。如果当前轮次仍在运行，`/rewind` 会提示轮次结束后可以回退。保持界面打开，轮次结束后会自动加载检查点。
 
 没有检查点时显示 “No checkpoints yet. They appear after Orca edits files.”。关闭文件历史时显示 “Rewind is off in this session's settings.”。没有文件快照的消息仍可提供对话类操作。检查点只覆盖 `edit`、`write_file` 或 `apply_patch` 记录的改动。命令行等价命令是 `orca rewind`。
 
