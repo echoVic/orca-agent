@@ -6331,6 +6331,22 @@ pub(crate) fn mention_menu_hit_index(state: &AppState, column: u16, row: u16) ->
     composer_popup_geometry(state, &ComposerPopup::mentions(state)?)?.hit(column, row)
 }
 
+pub(crate) fn mention_menu_page_size(state: &AppState) -> usize {
+    let Some(popup) = ComposerPopup::mentions(state) else {
+        return 1;
+    };
+    composer_popup_geometry(state, &popup)
+        .map(|geometry| {
+            geometry
+                .rows
+                .iter()
+                .filter(|row| matches!(row, surface_view::ListRow::Item { .. }))
+                .count()
+                .max(1)
+        })
+        .unwrap_or(1)
+}
+
 pub(crate) fn composer_popup_contains(state: &AppState, column: u16, row: u16) -> bool {
     let popup = state
         .slash_menu
@@ -12386,6 +12402,11 @@ mod tests {
                 mention_menu_hit_index(&state, 5, row as u16),
                 Some(index),
                 "clicking the row showing {target} must select item {index}\n{frame}"
+            );
+            assert_eq!(
+                mention_menu_hit_index(&state, 5, row as u16 + 1),
+                Some(index),
+                "clicking its metadata row must select item {index}\n{frame}"
             );
         }
     }
