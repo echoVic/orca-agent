@@ -9146,6 +9146,21 @@ fn every_blocking_layer_suppresses_global_shortcuts() {
 }
 
 #[test]
+fn help_owns_input_when_opened_over_a_plan_proposal() {
+    let mut state = state();
+    state.plan_approval_dialog = Some(crate::types::PlanApprovalDialog {
+        plan: "A plan".into(),
+        selected: 0,
+    });
+    state.show_shortcuts = true;
+
+    assert_eq!(
+        state.blocking_layer(),
+        Some(crate::types::BlockingLayer::Help)
+    );
+}
+
+#[test]
 fn rewind_dialog_blocks_globals_like_other_dialogs() {
     let mut state = state();
     state.rewind = Some(RewindState::new(vec![]));

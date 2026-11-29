@@ -908,6 +908,7 @@ impl AppState {
             (self.image_viewer.is_some(), ImageViewer),
             (self.status == AppStatus::Setup, Setup),
             (self.status == AppStatus::SessionPicker, SessionPicker),
+            (self.show_shortcuts, Help),
             (self.full_access_confirmation.is_some(), FullAccess),
             (self.status == AppStatus::WaitingApproval, Approval),
             (
@@ -922,7 +923,6 @@ impl AppState {
             (self.mcp_dialog.is_some(), Mcp),
             (self.rewind.is_some(), Rewind),
             (self.user_input_dialog.is_some(), Questionnaire),
-            (self.show_shortcuts, Help),
             (self.confirm.is_some(), Confirm),
             (self.command_surface.is_some(), CommandSurface),
         ]
