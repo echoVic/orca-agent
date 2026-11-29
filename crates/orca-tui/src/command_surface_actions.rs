@@ -31,6 +31,19 @@ pub(crate) fn handle_command_surface_key(
             state.surface_geometry = None;
             return None;
         }
+    } else if key.modifiers.contains(KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        && let Some(geometry) = state.surface_geometry.as_ref()
+        && geometry.has_detail()
+    {
+        let page = geometry.detail_page();
+        let max = geometry.detail_max_scroll();
+        surface.detail_scroll = match key.code {
+            KeyCode::PageUp => surface.detail_scroll.saturating_sub(page),
+            KeyCode::PageDown => surface.detail_scroll.saturating_add(page).min(max),
+            _ => surface.detail_scroll,
+        };
+        None
     } else if let Some(form) = &mut surface.form {
         handle_form_key(form, key)
     } else {
@@ -249,10 +262,25 @@ pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16)
         state.surface_geometry = None;
         return false;
     }
-    if let Some(index) = state
-        .surface_geometry
-        .as_ref()
-        .and_then(|geometry| surface_hit_index(geometry, column, row))
+    let geometry_id = state.surface_geometry.as_ref().and_then(|geometry| {
+        surface_hit_index(geometry, column, row).map(|index| (geometry, index))
+    });
+    if let Some((geometry, index)) = geometry_id
+        && let Some(surface) = state.command_surface.as_ref()
+    {
+        let view = surfaces::view(
+            state,
+            surface,
+            state.viewport.frame_area.map_or(0, |area| area.width),
+        );
+        if crate::surface_view::surface_item_id(geometry, index)
+            != view.items.get(index).map(|item| item.id.as_str())
+        {
+            state.surface_geometry = None;
+            return false;
+        }
+    }
+    if let Some((_, index)) = geometry_id
         && let Some(surface) = state.command_surface.as_mut()
     {
         let accept = index == surface.selected;

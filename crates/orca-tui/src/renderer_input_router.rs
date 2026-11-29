@@ -905,6 +905,42 @@ mod tests {
     }
 
     #[test]
+    fn surface_notice_stays_visible_at_thirty_five_by_twelve() {
+        let mut fixture = surface_fixture(40);
+        fixture.state.command_surface.as_mut().unwrap().notice = Some("Changes are saved".into());
+
+        let frame = draw_surface_fixture(&mut fixture, 35, 12);
+
+        assert!(frame.contains("Changes are saved"), "{frame}");
+        assert!(frame.contains("First thread"), "{frame}");
+        assert!(frame.contains("Enter to select"), "{frame}");
+    }
+
+    #[test]
+    fn a_long_single_line_detail_wraps_and_scrolls() {
+        let mut fixture = surface_fixture(2);
+        let SurfaceData::Fixture(items) = &mut fixture.state.command_surface.as_mut().unwrap().data
+        else {
+            unreachable!()
+        };
+        items[0].id = "detail ".repeat(100);
+        fixture.state.command_surface.as_mut().unwrap().detail_open = true;
+
+        draw_surface_fixture(&mut fixture, 120, 12);
+        surface_key(&mut fixture, KeyCode::PageDown, KeyModifiers::SHIFT);
+
+        assert!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .detail_scroll
+                > 0
+        );
+    }
+
+    #[test]
     fn surface_items_fit_cjk_titles_at_eighty_columns() {
         let mut fixture = surface_fixture(2);
         let SurfaceData::Fixture(items) = &mut fixture.state.command_surface.as_mut().unwrap().data
@@ -1098,6 +1134,28 @@ mod tests {
         route_surface_event(&mut fixture, mouse_down(5, row));
 
         assert!(fixture.state.command_surface.is_some());
+        assert!(fixture.action_rx.try_recv().is_err());
+        assert!(fixture.state.surface_geometry.is_none());
+    }
+
+    #[test]
+    fn click_after_surface_data_changes_does_not_select_a_new_item_in_an_old_row() {
+        let mut fixture = surface_fixture(4);
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        let row = frame
+            .lines()
+            .position(|line| line.contains("Session 01"))
+            .unwrap() as u16;
+        let SurfaceData::Fixture(items) = &mut fixture.state.command_surface.as_mut().unwrap().data
+        else {
+            unreachable!()
+        };
+        items[1].id = "new-item".into();
+        items[1].title = "New item".into();
+
+        route_surface_event(&mut fixture, mouse_down(5, row));
+
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 0);
         assert!(fixture.action_rx.try_recv().is_err());
         assert!(fixture.state.surface_geometry.is_none());
     }

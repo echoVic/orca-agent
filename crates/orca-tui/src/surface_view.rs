@@ -41,6 +41,8 @@ pub(crate) struct SurfaceGeometry {
     rows: Vec<ListRow>,
     pub(crate) first_item: usize,
     tabs: Vec<(Rect, usize)>,
+    detail_rows: usize,
+    item_ids: Vec<String>,
 }
 
 impl SurfaceGeometry {
@@ -49,6 +51,20 @@ impl SurfaceGeometry {
             .iter()
             .filter(|row| matches!(row, ListRow::Item { .. }))
             .count()
+    }
+
+    pub(crate) fn detail_page(&self) -> u16 {
+        self.detail.height.max(1)
+    }
+
+    pub(crate) fn detail_max_scroll(&self) -> u16 {
+        self.detail_rows
+            .saturating_sub(usize::from(self.detail.height))
+            .min(usize::from(u16::MAX)) as u16
+    }
+
+    pub(crate) fn has_detail(&self) -> bool {
+        !self.detail.is_empty()
     }
 }
 
@@ -136,12 +152,22 @@ pub(crate) fn surface_height(
 ) -> u16 {
     let hints = chrome::wrap_hint_sentences(width, &hint_texts(view)).len();
     let list_height = full_list_height(&view.items).max(1);
+    let detail_width = if width >= DETAIL_MIN_WIDTH {
+        width.saturating_sub(width * 55 / 100)
+    } else {
+        width.saturating_sub(4)
+    };
+    let detail_rows = view
+        .detail
+        .iter()
+        .map(|line| wrap_to_display_width(&line.to_string(), usize::from(detail_width)).len())
+        .sum::<usize>();
     let body_height = if let Some(form) = &surface.form {
         form.fields.len().saturating_add(1)
     } else if preview_replaces_list(width, view, surface) {
-        view.detail.len()
+        detail_rows
     } else if width >= DETAIL_MIN_WIDTH {
-        list_height.max(view.detail.len())
+        list_height.max(detail_rows)
     } else {
         list_height
     };
@@ -163,10 +189,10 @@ pub(crate) fn surface_geometry(
     let footer_budget = area
         .height
         .saturating_sub(header_rows + minimum_body_rows(area.width, view, surface));
+    let notice_count = u16::from(surface.notice.is_some() && footer_budget > 0);
     let hint_count = chrome::wrap_hint_sentences(area.width, &hint_texts(view))
         .len()
-        .min(usize::from(footer_budget)) as u16;
-    let notice_count = u16::from(surface.notice.is_some() && footer_budget > hint_count);
+        .min(usize::from(footer_budget.saturating_sub(notice_count))) as u16;
     let hints = Rect::new(area.x, area.bottom() - hint_count, area.width, hint_count);
     let notice = Rect::new(area.x, hints.y - notice_count, area.width, notice_count);
     let content = Rect::new(
@@ -219,6 +245,8 @@ pub(crate) fn surface_geometry(
         rows,
         first_item,
         tabs: Vec::new(),
+        detail_rows: 0,
+        item_ids: view.items.iter().map(|item| item.id.clone()).collect(),
     }
 }
 
@@ -248,6 +276,13 @@ pub(crate) fn render_command_surface(
     let mut geometry = surface_geometry(area, view, surface);
     let tabs: Vec<_> = view.tabs.iter().map(String::as_str).collect();
     geometry.tabs = tab_hit_areas(area, view, surface.tab);
+    geometry.detail_rows = view
+        .detail
+        .iter()
+        .map(|line| {
+            wrap_to_display_width(&line.to_string(), usize::from(geometry.detail.width)).len()
+        })
+        .sum();
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
         chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
@@ -302,8 +337,26 @@ pub(crate) fn render_command_surface(
             }
         }
         if !geometry.detail.is_empty() {
+            let mut detail_lines: Vec<_> = view
+                .detail
+                .iter()
+                .flat_map(|line| {
+                    wrap_to_display_width(&line.to_string(), usize::from(geometry.detail.width))
+                })
+                .map(Line::from)
+                .collect();
+            if detail_lines.len() > usize::from(geometry.detail.height)
+                && let Some(last) = detail_lines.last_mut()
+            {
+                *last = Line::from(truncate_to_display_width(
+                    &format!("{}…", last),
+                    usize::from(geometry.detail.width),
+                ));
+            }
             frame.render_widget(
-                Paragraph::new(view.detail.clone()).wrap(Wrap { trim: true }),
+                Paragraph::new(detail_lines)
+                    .scroll((surface.detail_scroll, 0))
+                    .wrap(Wrap { trim: true }),
                 geometry.detail,
             );
         }
@@ -348,6 +401,10 @@ pub(crate) fn surface_tab_hit(geometry: &SurfaceGeometry, column: u16, row: u16)
         .tabs
         .iter()
         .find_map(|(area, tab)| area.contains(Position::new(column, row)).then_some(*tab))
+}
+
+pub(crate) fn surface_item_id(geometry: &SurfaceGeometry, index: usize) -> Option<&str> {
+    geometry.item_ids.get(index).map(String::as_str)
 }
 
 pub(crate) fn surface_item_lines(
