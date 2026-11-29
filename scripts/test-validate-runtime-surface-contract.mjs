@@ -2464,8 +2464,8 @@ expectFailure(
     ],
     [
       "insert escape resolution",
-      /if\s+resolve_pending_insert_escape_before_routing\(\s*&event,/,
-      "if removed_insert_escape_resolution(\n                    &event,",
+      /&&\s+resolve_pending_insert_escape_before_routing\(\s*&event,/,
+      "&& removed_insert_escape_resolution(\n                    &event,",
       /resolve_pending_insert_escape_before_routing/,
     ],
     [

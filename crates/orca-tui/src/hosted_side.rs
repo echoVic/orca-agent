@@ -130,7 +130,15 @@ pub(crate) fn handle_hosted_side_action(
                 .read_snapshot()
                 .map(|snapshot| snapshot.thread.title.as_str().to_string())
                 .unwrap_or_else(|_| "main".to_string());
-            let mut side_config = config.lock().unwrap().clone();
+            let mut side_config =
+                match crate::hosted_session_lifecycle::config_for_attachment(config, control) {
+                    Ok(config) => config,
+                    Err(message) => {
+                        *thread = Some(parent);
+                        let _ = event_tx.send(TuiEvent::OperationRejected(message));
+                        return;
+                    }
+                };
             side_config.history_mode = HistoryMode::Disabled;
             side_config.auto_memory = false;
             side_config.approval_mode = ApprovalMode::Plan;
@@ -487,6 +495,54 @@ pub(crate) fn handle_hosted_side_action(
 mod tests {
     use super::*;
     use orca_core::config::HistoryMode;
+
+    #[test]
+    fn side_conversation_reads_saved_mcp_settings_without_editing_main() {
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_owned());
+        config.history_mode = HistoryMode::Record;
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let parent = runtime.start_thread(config.clone(), "main").unwrap();
+        let mut thread = Some(parent);
+        let mut side = None;
+        let mut attachment = SessionAttachmentId::new(1);
+        let routing = Arc::new(Mutex::new(AttachmentRouting::new(attachment)));
+        let (root, _events) = mpsc::unbounded();
+        let config = Arc::new(Mutex::new(config));
+        let control = TuiSurfaceTaskControl::isolated_for_test()
+            .with_user_config_dir(Some(home.path().into()));
+        orca_core::config::user_edit::add_user_mcp_server_in(
+            home.path(),
+            &orca_core::mcp_types::McpServerConfig {
+                name: "docs".into(),
+                command: Some("docs-mcp".into()),
+                disabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        handle_hosted_side_action(
+            HostedSideAction::Start { prompt: None },
+            &mut thread,
+            &mut side,
+            &runtime.handle(),
+            &config,
+            &Default::default(),
+            &root,
+            &mut root.clone(),
+            &mut attachment,
+            &routing,
+            &control,
+            &Default::default(),
+        );
+        assert_eq!(
+            side.unwrap().side_config.lock().unwrap().mcp_servers[0].name,
+            "docs"
+        );
+        assert!(config.lock().unwrap().mcp_servers.is_empty());
+        runtime.shutdown().unwrap();
+    }
 
     #[test]
     fn fix6_failed_side_close_read_routes_deferred_events_once() {

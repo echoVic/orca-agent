@@ -24,7 +24,7 @@ use crate::protocol::TuiEvent;
 use crate::surface_actions::{TuiHostActions, TuiSurfaceActions};
 use crate::surface_projection::{SessionProjectionPresentation, SurfaceProjectionState};
 
-fn config_for_attachment(
+pub(crate) fn config_for_attachment(
     config: &Mutex<RunConfig>,
     control: &TuiSurfaceTaskControl,
 ) -> Result<RunConfig, String> {

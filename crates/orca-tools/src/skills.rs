@@ -1,6 +1,11 @@
 use std::fs;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt;
+use cap_std::fs::{Dir, OpenOptions};
 
 use globset::{Glob, GlobSetBuilder};
 use orca_core::tool_types::{ToolRequest, ToolResult};
@@ -16,9 +21,31 @@ pub struct Skill {
     pub paths: Vec<String>,
     pub source: SkillSource,
     pub path: PathBuf,
-    allowed_root: PathBuf,
+    root: Arc<SkillRoot>,
     pub body: String,
 }
+
+#[derive(Debug)]
+struct SkillRoot {
+    path: PathBuf,
+    dir: Dir,
+}
+
+impl SkillRoot {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let path = path.canonicalize()?;
+        let dir = Dir::open_ambient_dir(&path, cap_std::ambient_authority())?;
+        Ok(Self { path, dir })
+    }
+}
+
+impl PartialEq for SkillRoot {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for SkillRoot {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SkillSource {
@@ -254,9 +281,7 @@ fn collect_skills(
     if !skills_dir.is_dir() {
         return Ok(());
     }
-    let allowed_root = allowed_root
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
+    let root = Arc::new(SkillRoot::open(allowed_root).map_err(|error| error.to_string())?);
     let entries = fs::read_dir(skills_dir).map_err(|error| {
         format!(
             "failed to read skills dir {}: {error}",
@@ -279,14 +304,14 @@ fn collect_skills(
             continue;
         }
         let parsed = if include_body {
-            parse_skill(id, source, &skill_path, &allowed_root)
+            parse_skill(id, source, &skill_path, &root)
         } else {
-            parse_skill_metadata(id, source, &skill_path, &allowed_root)
+            parse_skill_metadata(id, source, &skill_path, &root)
         };
         if let Ok(skill) = parsed {
             if source == SkillSource::Project
                 && !skill.paths.is_empty()
-                && !paths_match(&skill.paths, &allowed_root)
+                && !paths_match(&skill.paths, &root.path)
             {
                 continue;
             }
@@ -324,24 +349,30 @@ fn paths_match(patterns: &[String], root: &Path) -> bool {
         })
 }
 
-fn open_skill(path: &Path, allowed_root: &Path) -> Result<cap_std::fs::File, String> {
+fn open_skill(path: &Path, root: &SkillRoot) -> Result<cap_std::fs::File, String> {
     let unavailable = |_| "The skill file could not be opened.".to_owned();
     let resolved = path.canonicalize().map_err(unavailable)?;
     let relative = resolved
-        .strip_prefix(allowed_root)
+        .strip_prefix(&root.path)
         .map_err(|_| "The skill file is outside its allowed root.".to_owned())?;
-    let dir = cap_std::fs::Dir::open_ambient_dir(allowed_root, cap_std::ambient_authority())
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = root
+        .dir
+        .open_with(relative, &options)
         .map_err(unavailable)?;
-    if !dir.metadata(relative).map_err(unavailable)?.is_file() {
+    if !file.metadata().map_err(unavailable)?.is_file() {
         return Err("The skill file could not be opened.".into());
     }
-    dir.open(relative).map_err(unavailable)
+    Ok(file)
 }
 
 pub fn read_skill_preview(skill: &Skill) -> Result<String, String> {
     const MAX_BYTES: u64 = 16 * 1024;
     const MAX_LINES: usize = 40;
-    let file = open_skill(&skill.path, &skill.allowed_root)?;
+    let file = open_skill(&skill.path, &skill.root)?;
     let mut reader = std::io::BufReader::new(file.take(MAX_BYTES));
     let mut bytes = Vec::new();
     for _ in 0..MAX_LINES {
@@ -365,10 +396,10 @@ fn parse_skill(
     id: &str,
     source: SkillSource,
     path: &Path,
-    allowed_root: &Path,
+    root: &Arc<SkillRoot>,
 ) -> Result<Skill, String> {
     let mut content = String::new();
-    open_skill(path, allowed_root)?
+    open_skill(path, root)?
         .read_to_string(&mut content)
         .map_err(|error| format!("failed to read skill {}: {error}", path.display()))?;
     let (frontmatter, body) = split_frontmatter(&content);
@@ -381,7 +412,7 @@ fn parse_skill(
         paths,
         source,
         path: path.to_path_buf(),
-        allowed_root: allowed_root.to_path_buf(),
+        root: Arc::clone(root),
         body: body.trim().to_string(),
     })
 }
@@ -390,11 +421,11 @@ fn parse_skill_metadata(
     id: &str,
     source: SkillSource,
     path: &Path,
-    allowed_root: &Path,
+    root: &Arc<SkillRoot>,
 ) -> Result<Skill, String> {
     const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 
-    let file = open_skill(path, allowed_root)?;
+    let file = open_skill(path, root)?;
     let mut lines = std::io::BufReader::new(file.take(MAX_FRONTMATTER_BYTES as u64)).lines();
     let frontmatter = if lines
         .next()
@@ -431,7 +462,7 @@ fn parse_skill_metadata(
         paths,
         source,
         path: path.to_path_buf(),
-        allowed_root: allowed_root.to_path_buf(),
+        root: Arc::clone(root),
         body: String::new(),
     })
 }
@@ -575,6 +606,24 @@ fn escape_skill_text(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn preview_stays_with_the_skills_directory_it_discovered() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("skills");
+        let file = directory.join("demo/SKILL.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "Original instructions").unwrap();
+        let discovered = discover_metadata(home.path(), Some(home.path()), None).unwrap();
+        fs::rename(&directory, home.path().join("original-skills")).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "Replacement instructions").unwrap();
+        assert_eq!(
+            read_skill_preview(&discovered[0]).unwrap(),
+            "Original instructions"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn user_skill_discovery_skips_links_outside_the_skills_directory() {
@@ -867,7 +916,7 @@ mod tests {
             paths: vec![],
             source: SkillSource::User,
             path: std::env::temp_dir().join("SKILL.md"),
-            allowed_root: PathBuf::new(),
+            root: Arc::new(SkillRoot::open(tempfile::tempdir().unwrap().path()).unwrap()),
             body: "Use logs first.".to_string(),
         };
 

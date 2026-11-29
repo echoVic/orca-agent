@@ -154,18 +154,17 @@ pub(crate) fn selected_id(state: &AppState, surface: &CommandSurface) -> Option<
         .map(|session| session_catalog_identity(session).to_owned())
 }
 
-fn relocate(state: &AppState, surface: &mut CommandSurface, id: Option<&str>) -> usize {
+fn relocate(state: &AppState, surface: &mut CommandSurface, id: Option<&str>) -> (usize, bool) {
     let SurfaceData::Sessions(data) = &surface.data else {
-        return 0;
+        return (0, false);
     };
     let rows = matching(state, data, &surface.query);
-    surface.selected = id
-        .and_then(|id| {
-            rows.iter()
-                .position(|session| session_catalog_identity(session) == id)
-        })
-        .unwrap_or(0);
-    rows.len()
+    let position = id.and_then(|id| {
+        rows.iter()
+            .position(|session| session_catalog_identity(session) == id)
+    });
+    surface.selected = position.unwrap_or(0);
+    (rows.len(), id.is_none() || position.is_some())
 }
 
 pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, step: isize) {
@@ -182,8 +181,10 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
         data.page = page;
     }
     loop {
-        let count = relocate(state, surface, id.as_deref());
-        if (step == 0 && count != 0) || surface.selected.saturating_add_signed(step) < count {
+        let (count, found) = relocate(state, surface, id.as_deref());
+        if found
+            && ((step == 0 && count != 0) || surface.selected.saturating_add_signed(step) < count)
+        {
             break;
         }
         let SurfaceData::Sessions(data) = &mut surface.data else {
@@ -213,7 +214,7 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
                 break;
             }
         }
-        if step == isize::MAX {
+        if step == isize::MAX && found {
             relocate(state, surface, id.as_deref());
             break;
         }

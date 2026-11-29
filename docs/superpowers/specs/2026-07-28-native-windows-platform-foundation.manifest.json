@@ -30,6 +30,12 @@
   ],
   "foundation_exceptions": [
     [
+      "skill-preview-nonblocking-open",
+      "crates/orca-tools/src/skills.rs",
+      "unix_libc_process",
+      1
+    ],
+    [
       "apply-patch-unix-path-and-fixtures",
       "crates/orca-tools/src/apply_patch.rs",
       "unix_std_api",

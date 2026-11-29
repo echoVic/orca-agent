@@ -2029,6 +2029,33 @@ mod tests {
     }
 
     #[test]
+    fn sessions_keep_selection_beyond_page_one_when_backfill_finishes() {
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/project".into();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            paged_sessions(&[("a", "/project"), ("b", "/project")], Some(2), false),
+        );
+        fixture.state.command_surface.as_mut().unwrap().selected = 1;
+        crate::surfaces::sessions::with_pages(
+            [
+                (
+                    0,
+                    paged_sessions(&[("new", "/project"), ("a", "/project")], Some(2), true),
+                ),
+                (
+                    2,
+                    paged_sessions(&[("b", "/project"), ("c", "/project")], None, true),
+                ),
+            ],
+            || {
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                assert_eq!(selected_session_id(&fixture), "c");
+            },
+        );
+    }
+
+    #[test]
     fn sessions_ask_before_archiving_the_selected_conversation() {
         let mut fixture = saved_sessions_fixture();
         surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
