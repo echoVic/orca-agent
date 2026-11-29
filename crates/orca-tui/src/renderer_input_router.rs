@@ -86,6 +86,31 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 handle_scroll_lines(self.state, lines, now);
                 Ok(None)
             }
+            BatchedInputEvent::ScrollAt { lines, column, row } => {
+                let layer = self.state.blocking_layer();
+                let over_transcript = layer == Some(BlockingLayer::ImageViewer)
+                    || layer == Some(BlockingLayer::CommandSurface)
+                        && self
+                            .state
+                            .surface_geometry
+                            .as_ref()
+                            .is_some_and(|geometry| {
+                                !geometry
+                                    .area
+                                    .contains(ratatui::layout::Position::new(column, row))
+                            });
+                if over_transcript {
+                    let steps = ((lines.unsigned_abs() as usize) / 3).max(1);
+                    if lines < 0 {
+                        self.state.scroll_up(steps);
+                    } else {
+                        self.state.scroll_down(steps);
+                    }
+                } else {
+                    handle_scroll_lines(self.state, lines, now);
+                }
+                Ok(None)
+            }
             BatchedInputEvent::Event(event) => {
                 if consume_focus_event(&event, self.presentation) {
                     if matches!(event, Event::FocusGained) && self.state.can_request_auto_recap(now)
@@ -1092,6 +1117,80 @@ mod tests {
     }
 
     #[test]
+    fn wheel_over_the_transcript_scrolls_it_while_a_surface_is_open() {
+        let mut fixture = surface_fixture(40);
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::System {
+                text: "Transcript target row".into(),
+                expanded: false,
+            });
+        let frame = draw_surface_fixture(&mut fixture, 80, 24);
+        let row = frame
+            .lines()
+            .position(|line| line.contains("Transcript target row"))
+            .unwrap() as u16;
+        fixture.state.viewport.total_lines = 100;
+        fixture.state.viewport.visible_height = 12;
+        fixture.state.viewport.scroll_offset = 20;
+        let event = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let batch = crate::input_event_actions::coalesce_input_events([event], 3);
+        for input in batch {
+            fixture.route(input, Instant::now(), || Ok(())).unwrap();
+        }
+
+        assert_ne!(fixture.state.viewport.scroll_offset, 20);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().scroll, 0);
+    }
+
+    #[test]
+    fn coalesced_wheel_over_the_image_viewer_keeps_conversation_scroll_behavior() {
+        let mut fixture = Fixture::new();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([0, 0, 0, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+        fixture.state.image_viewer = Some(
+            crate::image_preview::ImageViewerState::open(crate::composer_images::TuiImage {
+                label: "Preview".into(),
+                media_type: "image/png".into(),
+                encoded: Some(std::sync::Arc::from(png)),
+                width: 1,
+                height: 1,
+                source_name: None,
+            })
+            .unwrap(),
+        );
+        fixture.state.viewport.total_lines = 100;
+        fixture.state.viewport.visible_height = 12;
+        fixture.state.viewport.scroll_offset = 20;
+        let batch = crate::input_event_actions::coalesce_input_events(
+            [Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            })],
+            3,
+        );
+
+        for input in batch {
+            fixture.route(input, Instant::now(), || Ok(())).unwrap();
+        }
+
+        assert_ne!(fixture.state.viewport.scroll_offset, 20);
+    }
+
+    #[test]
     fn surface_shortcuts_avoid_reserved_keys_and_each_other() {
         for kind in SurfaceKind::ALL {
             let mut seen = std::collections::HashSet::new();
@@ -1210,6 +1309,18 @@ mod tests {
         fixture.state.show_shortcuts = true;
         surface_key(&mut fixture, KeyCode::Char('?'), KeyModifiers::NONE);
         assert!(!fixture.state.show_shortcuts);
+    }
+
+    #[test]
+    fn help_keeps_paste_in_the_composer() {
+        let mut fixture = Fixture::new();
+        fixture.state.show_shortcuts = true;
+        fixture.textarea.insert_str("hello ");
+
+        route_surface_event(&mut fixture, Event::Paste("world".into()));
+
+        assert_eq!(textarea_text(&fixture.textarea), "hello world");
+        assert!(fixture.state.show_shortcuts);
     }
 
     #[test]

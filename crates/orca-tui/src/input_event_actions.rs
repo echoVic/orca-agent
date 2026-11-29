@@ -19,6 +19,7 @@ use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode, SessionPickerP
 #[derive(Debug, PartialEq)]
 pub(crate) enum BatchedInputEvent {
     ScrollLines(i32),
+    ScrollAt { lines: i32, column: u16, row: u16 },
     Event(Event),
 }
 
@@ -246,10 +247,18 @@ pub(crate) fn coalesce_input_events(
 ) -> Vec<BatchedInputEvent> {
     let mut batched = Vec::new();
     let mut pending_scroll = 0i32;
+    let mut pending_position = None;
 
-    let flush_scroll = |batched: &mut Vec<BatchedInputEvent>, pending: &mut i32| {
+    let flush_scroll = |batched: &mut Vec<BatchedInputEvent>,
+                        pending: &mut i32,
+                        position: &mut Option<(u16, u16)>| {
         if *pending != 0 {
-            batched.push(BatchedInputEvent::ScrollLines(*pending));
+            let (column, row) = position.take().unwrap_or_default();
+            batched.push(BatchedInputEvent::ScrollAt {
+                lines: *pending,
+                column,
+                row,
+            });
             *pending = 0;
         }
     };
@@ -258,23 +267,25 @@ pub(crate) fn coalesce_input_events(
         match event {
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
                 if pending_scroll > 0 {
-                    flush_scroll(&mut batched, &mut pending_scroll);
+                    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 }
                 pending_scroll = pending_scroll.saturating_sub(wheel_step);
+                pending_position = Some((mouse.column, mouse.row));
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
                 if pending_scroll < 0 {
-                    flush_scroll(&mut batched, &mut pending_scroll);
+                    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 }
                 pending_scroll = pending_scroll.saturating_add(wheel_step);
+                pending_position = Some((mouse.column, mouse.row));
             }
             event => {
-                flush_scroll(&mut batched, &mut pending_scroll);
+                flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 batched.push(BatchedInputEvent::Event(event));
             }
         }
     }
-    flush_scroll(&mut batched, &mut pending_scroll);
+    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
     batched
 }
 
@@ -431,6 +442,7 @@ pub(crate) fn handle_paste_event(
                 .as_mut()
                 .is_some_and(|dialog| dialog.insert_paste(pasted));
         }
+        Some(BlockingLayer::Help) => {}
         Some(_) => return true,
         None => {}
     }
@@ -1728,8 +1740,16 @@ mod tests {
         assert_eq!(
             coalesce_input_events(events, 3),
             vec![
-                BatchedInputEvent::ScrollLines(-6),
-                BatchedInputEvent::ScrollLines(3),
+                BatchedInputEvent::ScrollAt {
+                    lines: -6,
+                    column: 4,
+                    row: 5
+                },
+                BatchedInputEvent::ScrollAt {
+                    lines: 3,
+                    column: 4,
+                    row: 5
+                },
             ]
         );
     }
@@ -1748,9 +1768,17 @@ mod tests {
         assert_eq!(
             coalesce_input_events(events, 3),
             vec![
-                BatchedInputEvent::ScrollLines(-3),
+                BatchedInputEvent::ScrollAt {
+                    lines: -3,
+                    column: 4,
+                    row: 5
+                },
                 BatchedInputEvent::Event(resize),
-                BatchedInputEvent::ScrollLines(3),
+                BatchedInputEvent::ScrollAt {
+                    lines: 3,
+                    column: 4,
+                    row: 5
+                },
                 BatchedInputEvent::Event(key),
             ]
         );
