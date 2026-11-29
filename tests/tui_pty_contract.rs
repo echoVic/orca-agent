@@ -331,8 +331,13 @@ fn tui_usage_surface_reports_usage_and_cost_after_a_priced_turn() {
         .lines()
         .find(|line| line.trim_start().starts_with('$'))
         .expect("the usage surface did not report a cost");
+    let cost = cost_line
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_start_matches('$');
     assert!(
-        !cost_line.contains("$0.000000"),
+        cost.parse::<f64>().unwrap() > 0.0,
         "the priced turn reported zero: {cost_line}"
     );
 
