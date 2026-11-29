@@ -691,6 +691,7 @@ pub struct AppState {
     pub full_access_confirmation: Option<FullAccessConfirmation>,
     pub(crate) command_surface: Option<CommandSurface>,
     pub(crate) confirm: Option<ConfirmRequest>,
+    pub(crate) confirm_visible: bool,
     pub(crate) surface_geometry: Option<SurfaceGeometry>,
     pub(crate) user_input_dialog: Option<UserInputDialog>,
     pub(crate) interaction: InteractionState,
@@ -932,6 +933,7 @@ impl AppState {
     pub(crate) fn clear_command_surface(&mut self) {
         self.command_surface = None;
         self.confirm = None;
+        self.confirm_visible = false;
         self.surface_geometry = None;
     }
 
@@ -1209,6 +1211,7 @@ impl AppState {
             full_access_confirmation: None,
             command_surface: None,
             confirm: None,
+            confirm_visible: false,
             surface_geometry: None,
             user_input_dialog: None,
             interaction: InteractionState::default(),

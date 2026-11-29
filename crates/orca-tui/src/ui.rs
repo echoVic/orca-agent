@@ -65,6 +65,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     state.viewport.frame_area = Some(frame.area());
     state.viewport.input_area = None;
     state.surface_geometry = None;
+    state.confirm_visible = false;
     state.viewport.search_area = None;
     state.viewport.recap_strip_area = None;
     state.viewport.recap_detail_area = None;
@@ -228,6 +229,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     match input_region {
         InputRegion::Hidden => {}
         InputRegion::Surface => {
+            let surface_focused = state.confirm.is_none();
             let surface = state.command_surface.as_mut().expect("surface is open");
             let geometry = surface_view::render_command_surface(
                 frame,
@@ -235,6 +237,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
                 surface_view.as_ref().expect("surface view is ready"),
                 surface,
                 theme,
+                surface_focused,
             );
             surface.scroll = geometry.first_item;
             state.surface_geometry = Some(geometry);
@@ -344,6 +347,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         && let Some(confirm) = &state.confirm
     {
         surface_view::render_confirm(frame, confirm, theme);
+        state.confirm_visible = true;
     }
     if let Some(viewer) = state.image_viewer.clone() {
         crate::image_preview::render_viewer(frame, &viewer, &mut state.image_renderer, theme);

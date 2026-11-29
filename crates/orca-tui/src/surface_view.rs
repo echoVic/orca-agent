@@ -240,18 +240,19 @@ pub(crate) fn render_command_surface(
     view: &SurfaceView,
     surface: &CommandSurface,
     theme: &Theme,
+    focused: bool,
 ) -> SurfaceGeometry {
     let geometry = surface_geometry(area, view, surface);
     let tabs: Vec<_> = view.tabs.iter().map(String::as_str).collect();
     for (row, line) in [
-        chrome::surface_rule(theme, area.width),
+        chrome::rule_line(theme, area.width, focused),
         chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
         chrome::search_line(
             theme,
             &surface.query,
             &view.search_placeholder,
             surface.query_cursor,
-            surface.form.is_none(),
+            focused && surface.form.is_none(),
             area.width,
         ),
     ]
@@ -374,23 +375,34 @@ pub(crate) fn render_confirm(frame: &mut Frame, confirm: &ConfirmRequest, theme:
     let frame_area = frame.area();
     let width = frame_area.width.saturating_sub(4).clamp(1, 72);
     let inner_width = width.saturating_sub(4);
-    let mut lines: Vec<_> = confirm
+    let mut body_lines: Vec<_> = confirm
         .body
         .iter()
         .flat_map(|line| wrap_to_display_width(line, usize::from(inner_width)))
         .map(|line| Line::styled(line, Style::default().fg(theme.text)))
         .collect();
+    let hints = chrome::hint_sentences(theme, inner_width, &["Enter to confirm", "Esc to cancel"]);
+    let label_rows = usize::from(!confirm.confirm_label.is_empty());
+    let available_height = usize::from(frame_area.height.saturating_sub(2));
+    let body_budget = available_height.saturating_sub(2 + label_rows + hints.len());
+    if body_lines.len() > body_budget {
+        body_lines.truncate(body_budget);
+        if let Some(last) = body_lines.last_mut() {
+            let text = last.to_string();
+            *last = Line::styled(
+                truncate_to_display_width(&format!("{text}…"), usize::from(inner_width)),
+                Style::default().fg(theme.text),
+            );
+        }
+    }
+    let mut lines = body_lines;
     if !confirm.confirm_label.is_empty() {
         lines.push(
             chrome::item_lines(theme, true, None, &confirm.confirm_label, &[], inner_width)[0]
                 .clone(),
         );
     }
-    lines.extend(chrome::hint_sentences(
-        theme,
-        inner_width,
-        &["Enter to confirm", "Esc to cancel"],
-    ));
+    lines.extend(hints);
     let area = chrome::dialog_rect(
         frame_area,
         width,

@@ -56,7 +56,10 @@ pub(crate) fn handle_command_surface_key(
             dispatch_surface_action(action_tx, action);
             return None;
         }
-        SurfaceOutcome::Confirm(request) => state.confirm = Some(request),
+        SurfaceOutcome::Confirm(request) => {
+            state.confirm = Some(request);
+            state.confirm_visible = false;
+        }
         SurfaceOutcome::Notice(notice) => surface.notice = Some(notice),
     }
     state.command_surface = Some(surface);
@@ -249,10 +252,17 @@ pub(crate) fn handle_confirm_key(
     key: KeyEvent,
     action_tx: &Sender<UserAction>,
 ) {
+    if key.kind != crossterm::event::KeyEventKind::Press {
+        return;
+    }
     match key.code {
-        KeyCode::Esc => state.confirm = None,
-        KeyCode::Enter if key.modifiers.is_empty() => {
+        KeyCode::Esc => {
+            state.confirm = None;
+            state.confirm_visible = false;
+        }
+        KeyCode::Enter if key.modifiers.is_empty() && state.confirm_visible => {
             if let Some(confirm) = state.confirm.take() {
+                state.confirm_visible = false;
                 dispatch_surface_action(action_tx, confirm.action);
             }
         }

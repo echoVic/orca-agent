@@ -1111,6 +1111,64 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_enter_does_not_confirm() {
+        let mut fixture = surface_fixture(2);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Restore files?".into(),
+            body: vec!["Restore the selected files.".into()],
+            confirm_label: "Restore".into(),
+            action: UserAction::Submit("confirmed".into()),
+        });
+        draw_surface_fixture(&mut fixture, 80, 24);
+
+        route_surface_event(
+            &mut fixture,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat,
+            )),
+        );
+
+        assert!(fixture.state.confirm.is_some());
+        assert!(fixture.action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn enter_before_the_confirmation_is_drawn_does_not_confirm() {
+        let mut fixture = surface_fixture(2);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Restore files?".into(),
+            body: vec![],
+            confirm_label: "Restore".into(),
+            action: UserAction::Submit("confirmed".into()),
+        });
+
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(fixture.state.confirm.is_some());
+        assert!(fixture.action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn confirm_label_and_hints_stay_visible_at_twelve_rows() {
+        let mut fixture = surface_fixture(2);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Restore files?".into(),
+            body: vec!["Long explanation. ".repeat(80)],
+            confirm_label: "Restore".into(),
+            action: UserAction::Submit("confirmed".into()),
+        });
+
+        let frame = draw_surface_fixture(&mut fixture, 80, 12);
+
+        assert!(frame.contains("Restore"), "{frame}");
+        assert!(frame.contains("Enter to confirm"), "{frame}");
+        assert!(frame.contains("Esc to cancel"), "{frame}");
+        assert!(frame.contains('…'), "{frame}");
+    }
+
+    #[test]
     fn session_reset_clears_the_surface_confirmation_and_geometry() {
         let mut fixture = surface_fixture(2);
         draw_surface_fixture(&mut fixture, 80, 24);
