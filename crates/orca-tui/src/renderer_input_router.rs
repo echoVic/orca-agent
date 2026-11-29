@@ -2947,6 +2947,37 @@ mod tests {
     }
 
     #[test]
+    fn skills_preview_closes_when_search_leaves_no_selection() {
+        let (mut fixture, _home) = skills_fixture();
+        surface_key(&mut fixture, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let selected = crate::surfaces::view(&fixture.state, surface, 80)
+            .items
+            .iter()
+            .position(|item| item.id == "fixture-review")
+            .unwrap();
+        fixture.state.command_surface.as_mut().unwrap().selected = selected;
+        draw_surface_fixture(&mut fixture, 80, 24);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        let preview = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(
+            preview.contains("Check the diff before reviewing."),
+            "{preview}"
+        );
+
+        route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+        let empty = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(empty.contains("No skills match."), "{empty}");
+        assert!(
+            !empty.contains("Check the diff before reviewing."),
+            "{empty}"
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        let list = draw_surface_fixture(&mut fixture, 80, 24);
+        assert!(list.contains("Space to preview"), "{list}");
+    }
+
+    #[test]
     fn cost_and_status_open_tabs_of_one_surface() {
         let _home = crate::test_support::isolate_orca_home();
         let mut fixture = Fixture::new();
@@ -3101,11 +3132,46 @@ mod tests {
     }
 
     #[test]
+    fn usage_hides_pricing_detail_when_search_has_no_matches() {
+        let _home = crate::test_support::isolate_orca_home();
+        for width in [120, 80] {
+            let mut fixture = usage_fixture();
+            submit_slash(&mut fixture, "/cost");
+            draw_surface_fixture(&mut fixture, width, 34);
+            if width == 80 {
+                surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+            }
+            let before = draw_surface_fixture(&mut fixture, width, 34);
+            assert!(before.contains("DeepSeek pricing"), "{before}");
+
+            for c in "zzzz".chars() {
+                surface_key(&mut fixture, KeyCode::Char(c), KeyModifiers::NONE);
+            }
+            let empty = draw_surface_fixture(&mut fixture, width, 34);
+            assert!(empty.contains("No values match."), "{empty}");
+            assert!(!empty.contains("DeepSeek pricing"), "{empty}");
+            assert!(
+                !fixture
+                    .state
+                    .surface_geometry
+                    .as_ref()
+                    .unwrap()
+                    .has_detail()
+            );
+        }
+    }
+
+    #[test]
     fn golden_usage_status_surface() {
         let _home = crate::test_support::isolate_orca_home();
         let mut fixture = usage_fixture();
         submit_slash(&mut fixture, "/cost");
         assert_surface_goldens(&mut fixture, "usage");
+        route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+        crate::test_support::assert_golden(
+            "surface-usage-no-matches-120x34",
+            &draw_surface_fixture(&mut fixture, 120, 34),
+        );
         submit_slash(&mut fixture, "/status");
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
         crate::test_support::assert_golden("surface-status-120x34", &frame);

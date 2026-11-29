@@ -78,7 +78,7 @@ pub(crate) fn view_with_theme(
     }
     if surface.form.is_none()
         && width < crate::surface_view::DETAIL_MIN_WIDTH
-        && !view.detail.is_empty()
+        && crate::surface_view::has_selected_detail(&view, surface)
         && surface.query.is_empty()
     {
         view.hints.push(

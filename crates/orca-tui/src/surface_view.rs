@@ -129,8 +129,16 @@ fn hint_texts(view: &SurfaceView) -> Vec<&str> {
     view.hints.iter().map(String::as_str).collect()
 }
 
-fn preview_replaces_list(width: u16, view: &SurfaceView, surface: &CommandSurface) -> bool {
-    width < DETAIL_MIN_WIDTH && surface.detail_open && !view.detail.is_empty()
+pub(crate) fn has_selected_detail(view: &SurfaceView, surface: &CommandSurface) -> bool {
+    view.items.get(surface.selected).is_some() && !view.detail.is_empty()
+}
+
+pub(crate) fn preview_replaces_list(
+    width: u16,
+    view: &SurfaceView,
+    surface: &CommandSurface,
+) -> bool {
+    width < DETAIL_MIN_WIDTH && surface.detail_open && has_selected_detail(view, surface)
 }
 
 fn minimum_body_rows(width: u16, view: &SurfaceView, surface: &CommandSurface) -> u16 {
@@ -144,7 +152,9 @@ fn minimum_body_rows(width: u16, view: &SurfaceView, surface: &CommandSurface) -
 }
 
 fn detail_row_count(view: &SurfaceView, surface: &CommandSurface, width: u16) -> usize {
-    if surface.kind == SurfaceKind::Rewind {
+    if !has_selected_detail(view, surface) {
+        0
+    } else if surface.kind == SurfaceKind::Rewind {
         view.detail.len()
     } else {
         view.detail
@@ -230,7 +240,7 @@ pub(crate) fn surface_geometry(
         (Rect::default(), Rect::default())
     } else if preview_replaces_list(area.width, view, surface) {
         (Rect::default(), content)
-    } else if area.width >= DETAIL_MIN_WIDTH && !view.detail.is_empty() {
+    } else if area.width >= DETAIL_MIN_WIDTH && has_selected_detail(view, surface) {
         let split = (u32::from(content.width) * 55 / 100) as u16;
         (
             Rect::new(

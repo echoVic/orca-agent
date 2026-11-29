@@ -7,7 +7,9 @@ use crate::command_surface::{
     single_line,
 };
 use crate::protocol::UserAction;
-use crate::surface_view::{DETAIL_MIN_WIDTH, surface_hit_index};
+use crate::surface_view::{
+    DETAIL_MIN_WIDTH, has_selected_detail, preview_replaces_list, surface_hit_index,
+};
 use crate::surfaces::{self, SurfaceCommand};
 use crate::types::AppState;
 
@@ -30,7 +32,10 @@ pub(crate) fn handle_command_surface_key(
         } else if !surface.query.is_empty() {
             surface.clear_query();
             None
-        } else if width < DETAIL_MIN_WIDTH && surface.detail_open {
+        } else if width < DETAIL_MIN_WIDTH
+            && surface.detail_open
+            && has_selected_detail(&surfaces::view(state, &surface, width), &surface)
+        {
             surface.detail_open = false;
             None
         } else {
@@ -142,7 +147,7 @@ fn handle_list_key(
             if printable(key)
                 && surface.query.is_empty()
                 && width < DETAIL_MIN_WIDTH
-                && !surfaces::view(state, surface, width).detail.is_empty() =>
+                && has_selected_detail(&surfaces::view(state, surface, width), surface) =>
         {
             surface.detail_open = !surface.detail_open;
         }
@@ -261,6 +266,9 @@ fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: is
         .selected
         .saturating_add_signed(step)
         .min(view.items.len().saturating_sub(1));
+    if view.items.is_empty() {
+        surface.detail_open = false;
+    }
 }
 
 pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
@@ -288,9 +296,7 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
     if let Some(mut surface) = state.command_surface.take() {
         let width = state.viewport.frame_area.map_or(0, |area| area.width);
         let view = surfaces::view(state, &surface, width);
-        if surface.form.is_none()
-            && (width >= DETAIL_MIN_WIDTH || !surface.detail_open || view.detail.is_empty())
-        {
+        if surface.form.is_none() && !preview_replaces_list(width, &view, &surface) {
             let previous_id = scrolled_item_id(state, &surface, width);
             navigate(state, &mut surface, width, step);
             reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
