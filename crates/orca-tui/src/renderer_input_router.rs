@@ -1397,6 +1397,49 @@ mod tests {
     }
 
     #[test]
+    fn help_owns_keys_wheel_and_clicks_over_a_plan_dialog() {
+        let mut fixture = Fixture::new();
+        fixture.state.plan_approval_dialog = Some(crate::types::PlanApprovalDialog {
+            plan: "A plan".into(),
+            selected: 0,
+        });
+        fixture.state.show_shortcuts = true;
+        let frame = draw_surface_fixture(&mut fixture, 100, 24);
+
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let plan_row = frame
+            .lines()
+            .position(|line| line.contains("Run plan"))
+            .unwrap_or(12) as u16;
+        route_surface_event(&mut fixture, mouse_down(10, plan_row));
+        let wheel = crate::input_event_actions::coalesce_input_events(
+            [Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: plan_row,
+                modifiers: KeyModifiers::NONE,
+            })],
+            3,
+        );
+        for event in wheel {
+            fixture.route(event, Instant::now(), || Ok(())).unwrap();
+        }
+
+        assert_eq!(
+            fixture
+                .state
+                .plan_approval_dialog
+                .as_ref()
+                .unwrap()
+                .selected,
+            0
+        );
+        assert!(fixture.state.show_shortcuts);
+        assert!(fixture.state.shortcuts_scroll > 0);
+        assert!(fixture.action_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn golden_command_surface() {
         let mut fixture = surface_fixture(5);
         let mut state = crate::test_support::golden_state();
