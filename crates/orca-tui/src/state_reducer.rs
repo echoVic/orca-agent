@@ -409,6 +409,7 @@ impl AppState {
                 plan,
                 label,
             } => {
+                self.clear_command_surface();
                 self.announced_subagent_batches = agent_lines.batches;
                 self.announced_subagent_terminals = agent_lines.terminals;
                 self.replace_messages(messages);

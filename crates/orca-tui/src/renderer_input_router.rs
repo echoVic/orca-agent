@@ -1397,6 +1397,29 @@ mod tests {
     }
 
     #[test]
+    fn restoring_session_history_clears_the_surface_confirmation_and_geometry() {
+        let mut fixture = surface_fixture(2);
+        draw_surface_fixture(&mut fixture, 80, 24);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Old action?".into(),
+            body: Vec::new(),
+            confirm_label: "Run".into(),
+            action: UserAction::Submit("old".into()),
+        });
+
+        fixture.state.update(TuiEvent::HistoryLoaded {
+            agent_lines: Default::default(),
+            messages: Vec::new(),
+            plan: None,
+            label: "Resumed saved conversation.".into(),
+        });
+
+        assert!(fixture.state.command_surface.is_none());
+        assert!(fixture.state.confirm.is_none());
+        assert!(fixture.state.surface_geometry.is_none());
+    }
+
+    #[test]
     fn full_access_confirmation_cancels_the_surface_confirmation() {
         let mut fixture = surface_fixture(2);
         fixture.state.confirm = Some(ConfirmRequest {
