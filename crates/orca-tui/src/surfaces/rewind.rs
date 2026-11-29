@@ -153,40 +153,38 @@ pub(super) fn view(
             }
         })
         .collect();
-    if surface.form.is_some() {
-        if let Some(checkpoint) = rows.get(surface.selected) {
-            items = RewindMode::ALL
-                .iter()
-                .map(|&mode| {
-                    let unavailable = rewind_mode_unavailable_reason(checkpoint, mode);
-                    let description = unavailable.clone().unwrap_or_else(|| match mode {
-                        RewindMode::Both => "Restore files and rewind the conversation".into(),
-                        RewindMode::Conversation => {
-                            "Rewind the conversation without changing files".into()
-                        }
-                        RewindMode::Code => {
-                            "Restore files without changing the conversation".into()
-                        }
-                        RewindMode::SummarizeFrom => {
-                            "Summarize the conversation from this point".into()
-                        }
-                        RewindMode::SummarizeUpTo => {
-                            "Summarize the conversation up to this point".into()
-                        }
-                    });
-                    SurfaceItem {
-                        id: mode.as_str().into(),
-                        title: rewind_mode_label(mode).into(),
-                        meta: vec![MetaField {
-                            text: description,
-                            priority: 1,
-                        }],
-                        marker: unavailable.map(|_| ItemMarker::Off),
-                        group: None,
+    if surface.form.is_some()
+        && let Some(checkpoint) = rows.get(surface.selected)
+    {
+        items = RewindMode::ALL
+            .iter()
+            .map(|&mode| {
+                let unavailable = rewind_mode_unavailable_reason(checkpoint, mode);
+                let description = unavailable.clone().unwrap_or_else(|| match mode {
+                    RewindMode::Both => "Restore files and rewind the conversation".into(),
+                    RewindMode::Conversation => {
+                        "Rewind the conversation without changing files".into()
                     }
-                })
-                .collect();
-        }
+                    RewindMode::Code => "Restore files without changing the conversation".into(),
+                    RewindMode::SummarizeFrom => {
+                        "Summarize the conversation from this point".into()
+                    }
+                    RewindMode::SummarizeUpTo => {
+                        "Summarize the conversation up to this point".into()
+                    }
+                });
+                SurfaceItem {
+                    id: mode.as_str().into(),
+                    title: rewind_mode_label(mode).into(),
+                    meta: vec![MetaField {
+                        text: description,
+                        priority: 1,
+                    }],
+                    marker: unavailable.map(|_| ItemMarker::Off),
+                    group: None,
+                }
+            })
+            .collect();
     }
     let mut detail = Vec::new();
     if let Some(view) = rows.get(surface.selected) {

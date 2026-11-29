@@ -860,7 +860,7 @@ mod tests {
             add_user_mcp_server_in(dir.path(), &fixture).unwrap();
             assert_eq!(
                 list_user_mcp_servers_in(dir.path()).unwrap().servers,
-                [fixture.clone()]
+                std::slice::from_ref(&fixture)
             );
         }
     }
