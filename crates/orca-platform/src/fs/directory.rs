@@ -217,6 +217,27 @@ mod windows_tests {
     use std::fs;
 
     #[test]
+    fn a_verified_task_list_reader_allows_atomic_replacement() {
+        use crate::fs::{AtomicWritePolicy, atomic_write};
+        use std::io::Read;
+
+        let temp = tempfile::tempdir().unwrap();
+        let name = OsStr::new("task-lists.json");
+        let path = temp.path().join(name);
+        fs::write(&path, "{\"nextTaskSeq\":1}").unwrap();
+        let directory = VerifiedDirectory::open_for_read(temp.path()).unwrap();
+        let mut reader = directory.open_file(name, FileAccess::Read).unwrap();
+        let mut original = String::new();
+        reader.read_to_string(&mut original).unwrap();
+
+        atomic_write(&path, b"{\"nextTaskSeq\":2}", AtomicWritePolicy::NoFollow).unwrap();
+
+        assert_eq!(reader.metadata().unwrap().len(), original.len() as u64);
+        assert_eq!(original, "{\"nextTaskSeq\":1}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "{\"nextTaskSeq\":2}");
+    }
+
+    #[test]
     fn verified_directory_keeps_its_ancestor_name_in_use() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join("parent");
@@ -542,6 +563,7 @@ mod platform {
 
     const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
     const SHARE_READ_WRITE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    const SHARE_READ_WRITE_DELETE: u32 = SHARE_READ_WRITE | FILE_SHARE_DELETE;
 
     pub(super) struct Directory(Arc<DirectoryHandle>);
 
@@ -713,7 +735,7 @@ mod platform {
                 FILE_READ_ATTRIBUTES,
                 FILE_OPEN,
                 FILE_NON_DIRECTORY_FILE,
-                SHARE_READ_WRITE,
+                SHARE_READ_WRITE_DELETE,
             )?;
             Ok(file.metadata()?.is_file())
         }
@@ -724,14 +746,19 @@ mod platform {
                 DIRECTORY_ACCESS,
                 FILE_OPEN,
                 FILE_DIRECTORY_FILE,
-                SHARE_READ_WRITE,
+                SHARE_READ_WRITE_DELETE,
             )?;
             Ok(Self::new(file, self.0.path.join(name), None))
         }
 
         pub(super) fn entry_is_directory(&self, name: &OsStr) -> io::Result<bool> {
-            let file =
-                self.open_child(name, FILE_READ_ATTRIBUTES, FILE_OPEN, 0, SHARE_READ_WRITE)?;
+            let file = self.open_child(
+                name,
+                FILE_READ_ATTRIBUTES,
+                FILE_OPEN,
+                0,
+                SHARE_READ_WRITE_DELETE,
+            )?;
             Ok(file.metadata()?.is_dir())
         }
 
@@ -751,18 +778,12 @@ mod platform {
         }
 
         pub(super) fn open_file(&self, name: &OsStr, access: FileAccess) -> io::Result<File> {
-            let access = match access {
-                FileAccess::Read => GENERIC_READ,
-                FileAccess::Update => GENERIC_READ | GENERIC_WRITE,
-                FileAccess::Delete => GENERIC_READ | DELETE,
+            let (access, sharing) = match access {
+                FileAccess::Read => (GENERIC_READ, SHARE_READ_WRITE_DELETE),
+                FileAccess::Update => (GENERIC_READ | GENERIC_WRITE, SHARE_READ_WRITE),
+                FileAccess::Delete => (GENERIC_READ | DELETE, SHARE_READ_WRITE),
             };
-            self.open_child(
-                name,
-                access,
-                FILE_OPEN,
-                FILE_NON_DIRECTORY_FILE,
-                SHARE_READ_WRITE,
-            )
+            self.open_child(name, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, sharing)
         }
 
         pub(super) fn create_directory(&self, name: &OsStr) -> io::Result<()> {
@@ -850,7 +871,7 @@ mod platform {
                 DELETE,
                 FILE_OPEN,
                 FILE_DIRECTORY_FILE,
-                SHARE_READ_WRITE | FILE_SHARE_DELETE,
+                SHARE_READ_WRITE_DELETE,
             )?;
             Self::unlink(&file)
         }

@@ -1586,10 +1586,13 @@ impl WorkflowRunner {
 
     fn reconcile_task_list_claims(&self, run_id: &str) -> io::Result<()> {
         match self.state.open_artifact(run_id, "task-lists.json") {
-            Ok(_) => WorkflowIpcContext::reconcile_verified_claims(
-                &self.state.task_lists_path(run_id),
-                || self.state.open_artifact(run_id, "task-lists.json"),
-            ),
+            Ok(file) => {
+                drop(file);
+                WorkflowIpcContext::reconcile_verified_claims(
+                    &self.state.task_lists_path(run_id),
+                    || self.state.open_artifact(run_id, "task-lists.json"),
+                )
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }

@@ -330,8 +330,6 @@ fn resolve_workspace_path_inner(
     target: Option<&str>,
     allow_missing_parents: bool,
 ) -> Result<ResolvedWorkspacePath, String> {
-    use std::path::Component;
-
     let target = target.filter(|target| !target.is_empty()).unwrap_or(".");
     #[cfg(windows)]
     reject_drive_relative(target)?;
@@ -346,25 +344,16 @@ fn resolve_workspace_path_inner(
         open_workspace_root(cwd).map_err(|error| error.to_string())?;
         cwd.to_path_buf()
     };
-    let joined = join_requested_path(cwd, candidate);
-
     // Check the lexical target before resolving any components on disk.
-    let mut normalized = PathBuf::new();
-    let mut has_parent_component = false;
-    for component in joined.components() {
-        match component {
-            Component::ParentDir => {
-                normalized.pop();
-                has_parent_component = true;
-            }
-            Component::CurDir => {}
-            _ => normalized.push(component),
-        }
-    }
+    let (normalized, has_parent_component) = normalize_requested_path(cwd, &candidate);
     #[cfg(windows)]
-    if cwd.is_absolute() {
-        normalized = windows_path_in_workspace(cwd, &normalized, target)?;
-    }
+    let normalized = if cwd.is_absolute() {
+        windows_path_in_workspace(cwd, &normalized, target)?
+    } else {
+        normalized
+    };
+    #[cfg(target_os = "macos")]
+    let mut normalized = normalized;
     #[cfg(target_os = "macos")]
     if !allow_missing_parents && !normalized.starts_with(cwd) {
         normalized = macos_path_in_workspace(cwd, &normalized)
@@ -375,14 +364,14 @@ fn resolve_workspace_path_inner(
     }
 
     let resolve_error = |error| format!("cannot resolve path {target}: {error}");
-    let joined = if allow_missing_parents {
-        normalized.clone()
-    } else if has_parent_component {
-        resolve_parent_components(&joined).map_err(resolve_error)?
-    } else if Path::new(target).is_absolute() {
-        normalized.clone()
+    let joined = if !allow_missing_parents && has_parent_component {
+        resolve_parent_components(requested_path_components(cwd, &candidate))
+            .map_err(resolve_error)?
+    } else if cfg!(unix) && !allow_missing_parents && !candidate.is_absolute() {
+        // Preserve the directory requirement of a trailing slash on Unix.
+        cwd.join(&candidate)
     } else {
-        joined
+        normalized.clone()
     };
     let canonical = match joined.canonicalize() {
         Ok(path) => path,
@@ -430,43 +419,65 @@ fn resolve_workspace_path_inner(
     })
 }
 
-#[cfg(not(windows))]
-fn join_requested_path(cwd: &Path, candidate: PathBuf) -> PathBuf {
-    cwd.join(candidate)
-}
-
-#[cfg(windows)]
-fn join_requested_path(cwd: &Path, candidate: PathBuf) -> PathBuf {
-    if candidate.is_absolute() {
-        return candidate;
-    }
-    // Appending to a verbatim PathBuf with push would remove parent components
-    // before we have checked that the directories they refer to exist.
-    let mut joined = if candidate.has_root() {
-        match cwd.components().next() {
-            Some(std::path::Component::Prefix(prefix)) => prefix.as_os_str().to_owned(),
-            _ => return candidate,
-        }
+fn requested_path_components<'a>(
+    cwd: &'a Path,
+    target: &'a Path,
+) -> impl Iterator<Item = std::path::Component<'a>> {
+    // Parse the target before joining so it uses ordinary relative path rules
+    // even when the workspace has a Windows verbatim prefix.
+    let base_components = if target.is_absolute() {
+        0
+    } else if target.has_root() {
+        // A Windows rooted path without a drive keeps only the base prefix.
+        usize::from(matches!(
+            cwd.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ))
     } else {
-        let mut directory = cwd.as_os_str().to_owned();
-        directory.push("\\");
-        directory
+        usize::MAX
     };
-    joined.push(candidate.as_os_str());
-    PathBuf::from(joined)
+    cwd.components()
+        .take(base_components)
+        .chain(target.components())
 }
 
-fn resolve_parent_components(path: &Path) -> std::io::Result<PathBuf> {
-    let mut resolved = PathBuf::new();
-    for component in path.components() {
-        if component == std::path::Component::ParentDir {
-            resolved = resolved.canonicalize()?;
-            if !resolved.is_dir() {
-                return Err(std::io::ErrorKind::NotADirectory.into());
+fn normalize_requested_path(cwd: &Path, target: &Path) -> (PathBuf, bool) {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    let mut has_parent_component = false;
+    for component in requested_path_components(cwd, target) {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+                has_parent_component = true;
             }
-            resolved.pop();
-        } else {
-            resolved.push(component);
+            Component::CurDir => {}
+            _ => normalized.push(component),
+        }
+    }
+    (normalized, has_parent_component)
+}
+
+fn resolve_parent_components<'a>(
+    components: impl Iterator<Item = std::path::Component<'a>>,
+) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+
+    let mut resolved = PathBuf::new();
+    for component in components {
+        match component {
+            Component::ParentDir => {
+                // Check the directory before crossing its parent, including
+                // when it is a link or junction to a different location.
+                resolved = resolved.canonicalize()?;
+                if !resolved.is_dir() {
+                    return Err(std::io::ErrorKind::NotADirectory.into());
+                }
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            _ => resolved.push(component),
         }
     }
     Ok(resolved)
@@ -570,6 +581,48 @@ mod tests {
         assert_eq!(
             resolve_workspace_path(workspace.path(), Some("")).unwrap(),
             workspace.path()
+        );
+    }
+
+    #[test]
+    fn relative_targets_are_normalized_against_verbatim_workspace_spellings() {
+        for base in [r"\\?\C:\work\repo", r"\\?\UNC\server\share\repo"] {
+            let base = Path::new(base);
+            for (target, expected) in [
+                (".", base.to_path_buf()),
+                ("", base.to_path_buf()),
+                ("./src", base.join("src")),
+                ("src/../src", base.join("src")),
+            ] {
+                let (path, has_parent) = normalize_requested_path(base, Path::new(target));
+                assert_eq!(path.as_os_str(), expected.as_os_str(), "{target:?}");
+                assert_eq!(has_parent, target == "src/../src", "{target:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolver_accepts_relative_targets_from_a_verbatim_workspace() {
+        let fixture = workspace_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        assert!(root.to_string_lossy().starts_with(r"\\?\"));
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        for (target, expected) in [
+            (".", &root),
+            ("", &root),
+            ("./src", &src),
+            ("src/../src", &src),
+        ] {
+            assert_eq!(
+                &resolve_workspace_path(&root, Some(target)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            resolve_workspace_path(&root, Some("..")).unwrap_err(),
+            "path escapes workspace: .."
         );
     }
 
