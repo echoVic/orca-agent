@@ -1078,6 +1078,14 @@ fn mcp_side_catalog_uses_its_own_server_config() {
         let shared = Arc::new(Mutex::new(main.clone()));
         let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
         for (thread, transport) in [(&child, "http"), (&parent, "stdio")] {
+            let target = if transport == "http" {
+                crate::hosted_session::HistoryTarget::Side
+            } else {
+                crate::hosted_session::HistoryTarget::Conversation
+            };
+            let (projection, _) =
+                crate::hosted_session::read_hosted_projection_batch(thread, target).unwrap();
+            state.update(TuiEvent::SessionProjectionReset(Box::new(projection)));
             let (tx, rx) = mpsc::unbounded();
             announce_runtime_ready(thread, &tx, &control);
             for event in rx.try_iter() {

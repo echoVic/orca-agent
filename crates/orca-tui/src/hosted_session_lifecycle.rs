@@ -225,7 +225,10 @@ pub(crate) fn preflight_started_session(
 ) -> Result<(RuntimeThreadHandle, SurfaceProjectionState), String> {
     let projection = TuiSurfaceActions::new(started.typed_surface())
         .read_snapshot()
-        .map(|snapshot| SurfaceProjectionState::from_surface_snapshot(&snapshot))
+        .map(|snapshot| {
+            SurfaceProjectionState::from_surface_snapshot(&snapshot)
+                .with_local_mcp_configs(&started.mcp_registry())
+        })
         .map_err(|error| format!("failed to project conversation before {operation}: {error}"));
     match projection {
         Ok(projection) if projection.session_id.as_deref() == started.session_id() => {

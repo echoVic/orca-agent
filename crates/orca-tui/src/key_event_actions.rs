@@ -1540,6 +1540,7 @@ mod tests {
         state.active_session_attachment = Some(crate::protocol::SessionAttachmentId::new(1));
         state.push_message(ChatMessage::User("earlier message".to_string()));
         state.mcp_catalog = McpCatalogView {
+            attachment_configs: None,
             servers: vec![McpServerView {
                 name: "github".to_string(),
                 status: McpServerStatusView::Connected,

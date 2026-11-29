@@ -1127,11 +1127,6 @@ impl AppState {
                     self.mcp_catalog = catalog;
                 }
             }
-            TuiEvent::McpAttachmentConfigs(configs) => {
-                if self.conversation_target().task_id().is_none() && !self.attached_session {
-                    self.mcp_server_configs = configs.0;
-                }
-            }
             TuiEvent::MainMcpCatalogWhileVisiting(catalog) => {
                 if self.conversation_target().task_id().is_some() {
                     self.mcp_catalog = catalog;
@@ -1673,6 +1668,9 @@ impl AppState {
             );
         } else {
             self.focused_workflow_tasks.clear();
+            if let Some(configs) = projection.mcp_catalog.attachment_configs.take() {
+                self.mcp_server_configs = configs.0;
+            }
             self.mcp_catalog.clone_from(&projection.mcp_catalog);
             self.surface_mcp_catalog_applied = true;
         }

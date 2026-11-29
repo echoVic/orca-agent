@@ -416,6 +416,7 @@ mod tests {
         );
         state.active_session_attachment = Some(ATTACHMENT);
         state.mcp_catalog = McpCatalogView {
+            attachment_configs: None,
             servers: vec![McpServerView {
                 name: "github".to_string(),
                 status: McpServerStatusView::Connected,
