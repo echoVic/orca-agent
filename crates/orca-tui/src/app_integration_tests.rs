@@ -9410,3 +9410,48 @@ fn escaping_a_pending_mode_preview_abandons_it() {
         Ok(UserAction::RewindToCheckpoint { dry_run: true, .. })
     ));
 }
+
+#[test]
+fn every_blocking_layer_keeps_paste_mouse_and_wheel_from_the_composer_and_transcript() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+
+    for (name, mut state) in crate::test_support::blocking_layer_states() {
+        let mut textarea = TextArea::default();
+        textarea.insert_str("hello");
+        state.viewport.input_area = Some(Rect::new(0, 15, 80, 3));
+        state.viewport.total_lines = 100;
+        state.viewport.visible_height = 15;
+        state.viewport.scroll_offset = 40;
+        let (actions, _) = mpsc::unbounded();
+        crate::input_event_actions::handle_paste_event(
+            &Event::Paste(" pasted".into()),
+            &mut state,
+            &crate::test_support::test_run_config(),
+            &actions,
+            &mut textarea,
+        );
+        for (kind, column, row) in [
+            (MouseEventKind::Down(MouseButton::Left), 2, 16),
+            (MouseEventKind::ScrollUp, 2, 5),
+        ] {
+            crate::input_event_actions::handle_mouse_event(
+                &Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut state,
+                &mut textarea,
+                Instant::now(),
+            );
+        }
+        crate::input_event_actions::handle_scroll_lines(&mut state, -3, Instant::now());
+        assert_eq!(textarea_text(&textarea), "hello", "{name}");
+        assert_eq!(textarea.cursor(), (0, 5), "{name}");
+        // Plan approval owns the wheel so the plan can be reviewed before deciding.
+        let expected_scroll = if name == "plan approval" { 38 } else { 40 };
+        assert_eq!(state.viewport.scroll_offset, expected_scroll, "{name}");
+    }
+}

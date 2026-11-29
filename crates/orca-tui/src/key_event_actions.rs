@@ -12,7 +12,7 @@ use crate::composer_input_actions::composer_editor_shortcut_is_active;
 use crate::global_actions::{GlobalShortcutFlow, handle_global_shortcut};
 use crate::protocol::UserAction;
 use crate::shortcuts::{GlobalShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
-use crate::types::{AppState, AppStatus, PanelMode};
+use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode};
 use crate::vim::VimState;
 
 pub(crate) enum KeyEventFlow {
@@ -1905,18 +1905,21 @@ fn dismiss_conversation_layer(state: &mut AppState) -> bool {
 
 fn status_layer_owns_escape(state: &AppState) -> bool {
     let mention_open = !state.mention.candidates.is_empty() || state.mention.phase.is_some();
-    state.rewind.is_some()
-        || match state.status {
-            AppStatus::Setup | AppStatus::SessionPicker | AppStatus::WaitingApproval => true,
-            AppStatus::Idle | AppStatus::WaitingUserInput => {
-                (state.status == AppStatus::Idle && state.recovery_prompt_visible)
-                    || state.slash_menu.is_some()
-                    || mention_open
-                    || state.recap_detail_open()
-            }
-            AppStatus::Running => state.panel_mode == PanelMode::Conversation && mention_open,
-            AppStatus::Compacting => false,
+    matches!(
+        state.blocking_layer(),
+        Some(
+            BlockingLayer::Setup
+                | BlockingLayer::SessionPicker
+                | BlockingLayer::Approval
+                | BlockingLayer::Recovery
+        )
+    ) || match state.status {
+        AppStatus::Idle | AppStatus::WaitingUserInput => {
+            state.slash_menu.is_some() || mention_open || state.recap_detail_open()
         }
+        AppStatus::Running => state.panel_mode == PanelMode::Conversation && mention_open,
+        _ => false,
+    }
 }
 
 /// # Esc precedence
@@ -1947,7 +1950,7 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 ///
 /// 1. Close the image viewer (`focused_child_esc_closes_the_image_viewer`).
 /// 2. Defer full-access confirmation to status.
-/// 3. Defer plan approval, config, MCP and the questionnaire to status.
+/// 3. Defer plan approval, config, MCP, rewind and the questionnaire to status.
 /// 4. Close transcript search.
 /// 5. Close shortcuts help (`esc_precedence_help_overlay_closes_before_it_can_clear_a_selection`).
 /// 6. Clear the mouse selection (`esc_precedence_selection_clears_before_it_can_backtrack`).
@@ -2003,15 +2006,22 @@ where
         return Ok(KeyEventFlow::Continue);
     }
 
-    if state.full_access_confirmation.is_some() {
+    let layer = state.blocking_layer();
+    if layer == Some(BlockingLayer::FullAccess) {
         vim_state.cancel_pending_command();
         return Ok(KeyEventFlow::Unhandled);
     }
 
-    let modal = state.plan_approval_dialog.is_some()
-        || state.config_dialog.is_some()
-        || state.mcp_dialog.is_some()
-        || state.user_input_dialog.is_some();
+    let modal = matches!(
+        layer,
+        Some(
+            BlockingLayer::PlanApproval
+                | BlockingLayer::Config
+                | BlockingLayer::Mcp
+                | BlockingLayer::Rewind
+                | BlockingLayer::Questionnaire
+        )
+    );
     if key.code == KeyCode::Esc && !modal {
         if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled
             || dismiss_conversation_layer(state)
@@ -2045,8 +2055,35 @@ where
         };
     }
 
-    if modal {
+    if let Some(layer) = layer {
         vim_state.cancel_pending_command();
+        if layer == BlockingLayer::Approval && key.code == KeyCode::BackTab {
+            if state.approval_mode != orca_core::approval_types::ApprovalMode::FullAuto {
+                crate::full_access_confirmation_actions::request_settings_change(
+                    state,
+                    action_tx,
+                    None,
+                    None,
+                    Some(orca_core::approval_types::ApprovalMode::FullAuto),
+                );
+            }
+            return Ok(KeyEventFlow::Continue);
+        }
+        if layer == BlockingLayer::Help {
+            let step = match (key.code, key.modifiers) {
+                (KeyCode::Up, KeyModifiers::NONE) => Some(-1),
+                (KeyCode::Down, KeyModifiers::NONE) => Some(1),
+                (KeyCode::PageUp, KeyModifiers::NONE) => Some(-10),
+                (KeyCode::PageDown, KeyModifiers::NONE) => Some(10),
+                _ => None,
+            };
+            if let Some(step) = step {
+                let max = crate::ui::shortcuts_max_scroll(state);
+                state.shortcuts_scroll =
+                    state.shortcuts_scroll.saturating_add_signed(step).min(max);
+            }
+            return Ok(KeyEventFlow::Continue);
+        }
         return Ok(KeyEventFlow::Unhandled);
     }
 
@@ -2064,34 +2101,11 @@ where
         if composer_editor_shortcut_is_active(key, composer_has_text, vim_state) {
             return Ok(KeyEventFlow::Unhandled);
         }
-        // The session picker's filter is a text field too: a printable key
-        // types into it rather than toggling help.
-        if state.status == AppStatus::SessionPicker
-            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
-            && matches!(key.code, KeyCode::Char(_))
-        {
-            return Ok(KeyEventFlow::Unhandled);
-        }
         vim_state.cancel_pending_command();
         return match handle_global_shortcut(shortcut, state, action_tx, clear_terminal)? {
             GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
             GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
         };
-    }
-
-    if state.show_shortcuts && key.modifiers.is_empty() {
-        let step = match key.code {
-            KeyCode::Up => Some(-1),
-            KeyCode::Down => Some(1),
-            KeyCode::PageUp => Some(-10),
-            KeyCode::PageDown => Some(10),
-            _ => None,
-        };
-        if let Some(step) = step {
-            let max = crate::ui::shortcuts_max_scroll(state);
-            state.shortcuts_scroll = state.shortcuts_scroll.saturating_add_signed(step).min(max);
-            return Ok(KeyEventFlow::Continue);
-        }
     }
 
     if !composer_has_text
@@ -2136,26 +2150,11 @@ where
     if key.code == KeyCode::BackTab
         && matches!(
             state.status,
-            AppStatus::Idle
-                | AppStatus::Running
-                | AppStatus::WaitingApproval
-                | AppStatus::WaitingUserInput
+            AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
         )
     {
         vim_state.cancel_pending_command();
-        if state.status == AppStatus::WaitingApproval {
-            if state.approval_mode != orca_core::approval_types::ApprovalMode::FullAuto {
-                crate::full_access_confirmation_actions::request_settings_change(
-                    state,
-                    action_tx,
-                    None,
-                    None,
-                    Some(orca_core::approval_types::ApprovalMode::FullAuto),
-                );
-            }
-        } else {
-            cycle_approval_mode(state, action_tx);
-        }
+        cycle_approval_mode(state, action_tx);
         return Ok(KeyEventFlow::Continue);
     }
 

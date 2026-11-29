@@ -66,7 +66,7 @@ impl MentionSearchManager {
                 AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
             )
             && state.slash_menu.is_none()
-            && state.user_input_dialog.is_none()
+            && state.blocking_layer().is_none()
     }
 
     #[cfg(test)]

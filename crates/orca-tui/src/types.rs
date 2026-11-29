@@ -851,6 +851,22 @@ impl ScrollAmount for i32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockingLayer {
+    Setup,
+    SessionPicker,
+    FullAccess,
+    Approval,
+    PlanApproval,
+    Recovery,
+    Config,
+    Mcp,
+    Rewind,
+    Questionnaire,
+    ImageViewer,
+    Help,
+}
+
 impl AppState {
     const AUTO_RECAP_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -875,18 +891,41 @@ impl AppState {
         self.recap = RecapState::Hidden;
     }
 
+    pub(crate) fn blocking_layer(&self) -> Option<BlockingLayer> {
+        // Image viewer keys run in preflight. The remaining dialogs follow
+        // status-key precedence, with shortcuts help handled in preflight.
+        use BlockingLayer::*;
+        [
+            (self.image_viewer.is_some(), ImageViewer),
+            (self.status == AppStatus::Setup, Setup),
+            (self.status == AppStatus::SessionPicker, SessionPicker),
+            (self.full_access_confirmation.is_some(), FullAccess),
+            (self.status == AppStatus::WaitingApproval, Approval),
+            (
+                self.status == AppStatus::Idle && self.plan_approval_dialog.is_some(),
+                PlanApproval,
+            ),
+            (
+                self.status == AppStatus::Idle && self.recovery_prompt_visible,
+                Recovery,
+            ),
+            (self.config_dialog.is_some(), Config),
+            (self.mcp_dialog.is_some(), Mcp),
+            (self.rewind.is_some(), Rewind),
+            (self.user_input_dialog.is_some(), Questionnaire),
+            (self.show_shortcuts, Help),
+        ]
+        .into_iter()
+        .find_map(|(open, layer)| open.then_some(layer))
+    }
+
     /// Focus return is only an opportunity for automatic recap.  Keep the
     /// renderer-side gate conservative; the hosted controller still checks
     /// the runtime evidence count and content marker before starting a worker.
     pub(crate) fn can_request_auto_recap(&self, now: std::time::Instant) -> bool {
         self.status == AppStatus::Idle
             && self.recap == RecapState::Hidden
-            && self.approval_dialog.is_none()
-            && self.plan_approval_dialog.is_none()
-            && self.config_dialog.is_none()
-            && self.mcp_dialog.is_none()
-            && self.full_access_confirmation.is_none()
-            && self.user_input_dialog.is_none()
+            && self.blocking_layer().is_none()
             && self.task_transcript.is_none()
             && !self.side_conversation_visible
             && self.conversation_target.task_id().is_none()

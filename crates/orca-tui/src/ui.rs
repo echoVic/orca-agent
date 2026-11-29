@@ -246,18 +246,14 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
             recap_view::render_detail(frame, frame.area(), state.visible_recap(), theme);
     }
 
-    if state.user_input_dialog.is_none()
-        && state.approval_dialog.is_none()
-        && state.full_access_confirmation.is_none()
+    if state.blocking_layer().is_none()
         && !state.transcript.search.open
         && state.slash_menu.is_some()
     {
         render_slash_menu(frame, chunks[6], state, theme);
     }
 
-    if state.user_input_dialog.is_none()
-        && state.approval_dialog.is_none()
-        && state.full_access_confirmation.is_none()
+    if state.blocking_layer().is_none()
         && !state.transcript.search.open
         && state.mention.phase.is_some()
         && state.slash_menu.is_none()
@@ -267,13 +263,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
 
     if composer_visible(state)
         && state.panel_mode == PanelMode::Conversation
-        && state.image_viewer.is_none()
-        && state.user_input_dialog.is_none()
-        && state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.plan_approval_dialog.is_none()
-        && !state.show_shortcuts
+        && state.blocking_layer().is_none()
         && state.slash_menu.is_none()
         && state.mention.phase.is_none()
         && let Some(image) = state.composer_images.preview_at_cursor(
@@ -437,23 +427,12 @@ fn composer_visible(state: &AppState) -> bool {
 }
 
 fn main_composer_hardware_cursor_visible(state: &AppState) -> bool {
-    composer_visible(state)
-        && !state.show_shortcuts
-        && state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.user_input_dialog.is_none()
-        && state.image_viewer.is_none()
+    composer_visible(state) && state.blocking_layer().is_none()
 }
 
 fn search_visible(state: &AppState) -> bool {
     state.transcript.search.open
-        && state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.user_input_dialog.is_none()
-        && state.plan_approval_dialog.is_none()
-        && state.image_viewer.is_none()
+        && state.blocking_layer().is_none()
         && state.panel_mode == PanelMode::Conversation
         && matches!(
             state.status,
@@ -4492,13 +4471,7 @@ pub(crate) fn composer_inner(area: Rect) -> Rect {
 /// The composer owns the keyboard (and so draws its accent rule) whenever no
 /// other surface is modal over it.
 fn composer_focused(state: &AppState) -> bool {
-    state.config_dialog.is_none()
-        && state.mcp_dialog.is_none()
-        && state.full_access_confirmation.is_none()
-        && state.plan_approval_dialog.is_none()
-        && !state.show_shortcuts
-        && state.image_viewer.is_none()
-        && !state.transcript.search.open
+    state.blocking_layer().is_none() && !state.transcript.search.open
 }
 
 /// Draws the composer as two horizontal rules around a `›` prompt and the
@@ -4617,9 +4590,7 @@ fn render_search_bar(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         &textarea,
         None,
         theme,
-        !state.show_shortcuts
-            && state.status != AppStatus::WaitingApproval
-            && state.plan_approval_dialog.is_none(),
+        state.blocking_layer().is_none(),
     );
 }
 

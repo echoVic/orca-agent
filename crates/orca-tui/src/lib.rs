@@ -156,6 +156,82 @@ pub(crate) mod test_support {
     };
     use orca_core::model::ModelSelection;
 
+    pub(crate) fn blocking_layer_states()
+    -> impl Iterator<Item = (&'static str, crate::types::AppState)> {
+        use crate::types::{
+            AppState, AppStatus, ConfigDialog, FullAccessConfirmation, McpDialog,
+            PlanApprovalDialog, RewindState,
+        };
+        use image::ImageEncoder as _;
+
+        let layers: [(&str, fn(&mut AppState)); 12] = [
+            ("rewind", |s| s.rewind = Some(RewindState::new(vec![]))),
+            ("setup", |s| s.status = AppStatus::Setup),
+            ("session picker", |s| s.status = AppStatus::SessionPicker),
+            ("full access", |s| {
+                s.full_access_confirmation = Some(FullAccessConfirmation {
+                    selected: 0,
+                    model: None,
+                    reasoning_effort: None,
+                })
+            }),
+            ("approval", |s| s.status = AppStatus::WaitingApproval),
+            ("plan approval", |s| {
+                s.plan_approval_dialog = Some(PlanApprovalDialog {
+                    plan: "A plan".into(),
+                    selected: 0,
+                })
+            }),
+            ("recovery", |s| s.recovery_prompt_visible = true),
+            ("config", |s| {
+                s.config_dialog = Some(ConfigDialog {
+                    selected: 0,
+                    model: s.model_name.clone(),
+                    reasoning_effort: s.reasoning_effort,
+                    approval_mode: s.approval_mode,
+                })
+            }),
+            ("mcp", |s| {
+                s.mcp_dialog = Some(McpDialog {
+                    selected: 0,
+                    showing_details: false,
+                })
+            }),
+            ("questionnaire", |s| {
+                s.user_input_dialog = Some(crate::user_input_dialog::UserInputDialog::from_legacy(
+                    "Which?",
+                    vec!["One".into()],
+                ))
+            }),
+            ("image viewer", |s| {
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png)
+                    .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+                    .unwrap();
+                s.image_viewer = Some(
+                    crate::image_preview::ImageViewerState::open(
+                        crate::composer_images::TuiImage {
+                            label: "pixel".into(),
+                            media_type: "image/png".into(),
+                            encoded: Some(png.into()),
+                            width: 1,
+                            height: 1,
+                            source_name: None,
+                        },
+                    )
+                    .unwrap(),
+                );
+            }),
+            ("help", |s| s.show_shortcuts = true),
+        ];
+        layers.into_iter().map(|(name, open)| {
+            let (tx, _) = crossbeam_channel::unbounded();
+            let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+            open(&mut state);
+            (name, state)
+        })
+    }
+
     static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     pub(crate) fn lock_process_env() -> MutexGuard<'static, ()> {

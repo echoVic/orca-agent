@@ -74,16 +74,14 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
     ) -> io::Result<Option<i32>> {
         match input {
             BatchedInputEvent::ScrollLines(lines) => {
-                if self.state.config_dialog.is_some() || self.state.mcp_dialog.is_some() {
-                    self.vim_state.cancel_pending_command();
-                    return Ok(None);
+                if self.state.blocking_layer().is_none() {
+                    flush_pending_insert_escape_before_non_key(
+                        self.vim_state,
+                        self.textarea,
+                        self.state,
+                        self.config,
+                    );
                 }
-                flush_pending_insert_escape_before_non_key(
-                    self.vim_state,
-                    self.textarea,
-                    self.state,
-                    self.config,
-                );
                 self.vim_state.cancel_pending_command();
                 handle_scroll_lines(self.state, lines, now);
                 Ok(None)

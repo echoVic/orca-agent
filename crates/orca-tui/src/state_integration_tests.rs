@@ -9137,3 +9137,52 @@ fn an_agent_that_finishes_on_screen_becomes_read_only() {
 fn a_finished_agent_returns_to_running_main_with_only_its_own_reader() {
     crate::hosted_child::tests::check_finished_return();
 }
+
+#[test]
+fn every_blocking_layer_suppresses_global_shortcuts() {
+    for (name, state) in crate::test_support::blocking_layer_states() {
+        assert_layer_suppresses_global_shortcuts(name, state);
+    }
+}
+
+#[test]
+fn rewind_dialog_blocks_globals_like_other_dialogs() {
+    let mut state = state();
+    state.rewind = Some(RewindState::new(vec![]));
+    assert_layer_suppresses_global_shortcuts("rewind", state);
+}
+
+fn assert_layer_suppresses_global_shortcuts(name: &str, mut state: AppState) {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (actions, _) = mpsc::unbounded();
+    let mut vim = crate::vim::VimState::new(false);
+    let config = crate::test_support::test_run_config();
+    let original_mode = state.approval_mode;
+    let original_help = state.show_shortcuts;
+    let mut cleared = false;
+    for (code, modifiers) in [
+        (KeyCode::Char('?'), KeyModifiers::NONE),
+        (KeyCode::Char('f'), KeyModifiers::CONTROL),
+        (KeyCode::Char('l'), KeyModifiers::CONTROL),
+        (KeyCode::BackTab, KeyModifiers::SHIFT),
+    ] {
+        crate::key_event_actions::handle_key_event_preflight(
+            KeyEvent::new(code, modifiers),
+            &mut state,
+            &config,
+            &actions,
+            &mut vim,
+            false,
+            || {
+                cleared = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.show_shortcuts, original_help, "{name}");
+    assert!(!state.transcript.search.open, "{name}");
+    assert!(!cleared, "{name}");
+    assert_eq!(state.approval_mode, original_mode, "{name}");
+}

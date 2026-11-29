@@ -203,7 +203,7 @@ pub(crate) fn restore_latest_queued_message(
     if state.panel_mode != PanelMode::Conversation
         || !matches!(state.status, AppStatus::Idle | AppStatus::Running)
         || state.transcript.search.open
-        || state.show_shortcuts
+        || state.blocking_layer().is_some()
         || state.slash_menu.is_some()
         || state.mention.phase.is_some()
     {

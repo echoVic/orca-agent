@@ -14,7 +14,7 @@ use crate::composer_textarea::{insert_composer_paste, insert_pasted_text};
 use crate::selection::{SelectionGranularity, TranscriptSelection};
 use crate::session_picker_actions::load_next_session_page;
 use crate::terminal_presentation::TerminalPresentation;
-use crate::types::{AppState, AppStatus, PanelMode, SessionPickerPhase};
+use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode, SessionPickerPhase};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum BatchedInputEvent {
@@ -278,43 +278,56 @@ pub(crate) fn handle_scroll_lines(state: &mut AppState, lines: i32, now: Instant
     let steps = ((lines.unsigned_abs() as usize) / 3).max(1);
     let upward = lines < 0;
 
-    // The wheel drives whichever list currently has focus: the help panel
-    // drawn over everything, the session picker, an open popup menu, the
-    // workflows panel — or the transcript.
-    if state.show_shortcuts {
-        let max = crate::ui::shortcuts_max_scroll(state);
-        state.shortcuts_scroll = state
-            .shortcuts_scroll
-            .saturating_add_signed(lines as isize)
-            .min(max);
-        return;
-    }
-    if state.plan_approval_dialog.is_some() {
-        if upward {
-            state.scroll_up(steps);
-        } else {
-            state.scroll_down(steps);
-        }
-        return;
-    }
-    if state.status == AppStatus::SessionPicker {
-        if state.session_picker_phase != SessionPickerPhase::Browsing {
-            return;
-        }
-        if !upward
-            && state.visible_session_order().last().copied() == Some(state.session_picker_selected)
-        {
-            load_next_session_page(state);
-        }
-        for _ in 0..steps {
-            if upward {
-                state.select_previous_session();
-            } else {
-                state.select_next_session();
+    // The wheel goes to the open layer before any conversation content.
+    match state.blocking_layer() {
+        Some(BlockingLayer::ImageViewer) => {
+            if let Some(viewer) = state.image_viewer.as_mut() {
+                for _ in 0..steps {
+                    if upward {
+                        viewer.zoom_in();
+                    } else {
+                        viewer.zoom_out();
+                    }
+                }
             }
         }
-        return;
+        Some(BlockingLayer::Help) => {
+            let max = crate::ui::shortcuts_max_scroll(state);
+            state.shortcuts_scroll = state
+                .shortcuts_scroll
+                .saturating_add_signed(lines as isize)
+                .min(max);
+        }
+        Some(BlockingLayer::PlanApproval) => {
+            if upward {
+                state.scroll_up(steps);
+            } else {
+                state.scroll_down(steps);
+            }
+        }
+        Some(BlockingLayer::SessionPicker) => {
+            if state.session_picker_phase == SessionPickerPhase::Browsing {
+                if !upward
+                    && state.visible_session_order().last().copied()
+                        == Some(state.session_picker_selected)
+                {
+                    load_next_session_page(state);
+                }
+                for _ in 0..steps {
+                    if upward {
+                        state.select_previous_session();
+                    } else {
+                        state.select_next_session();
+                    }
+                }
+            }
+        }
+        Some(_) => {}
+        None => scroll_conversation(state, lines, steps, upward, now),
     }
+}
+
+fn scroll_conversation(state: &mut AppState, lines: i32, steps: usize, upward: bool, now: Instant) {
     if let Some(menu) = state.slash_menu.as_mut() {
         for _ in 0..steps {
             match menu.sub_menu.as_mut() {
@@ -392,14 +405,19 @@ pub(crate) fn handle_paste_event(
     let Event::Paste(pasted) = ev else {
         return false;
     };
-    if state.config_dialog.is_some()
-        || state.mcp_dialog.is_some()
-        || state.full_access_confirmation.is_some()
-    {
-        return true;
-    }
-    if let Some(dialog) = state.user_input_dialog.as_mut() {
-        return dialog.insert_paste(pasted);
+    match state.blocking_layer() {
+        Some(BlockingLayer::Setup) if state.setup_step == 1 => {
+            insert_pasted_text(textarea, pasted);
+            return true;
+        }
+        Some(BlockingLayer::Questionnaire) => {
+            return state
+                .user_input_dialog
+                .as_mut()
+                .is_some_and(|dialog| dialog.insert_paste(pasted));
+        }
+        Some(_) => return true,
+        None => {}
     }
     if state.transcript.search.open {
         state.transcript.search.insert_paste(pasted);
@@ -407,9 +425,6 @@ pub(crate) fn handle_paste_event(
         return true;
     }
     match state.status {
-        AppStatus::Setup if state.setup_step == 1 => {
-            insert_pasted_text(textarea, pasted);
-        }
         AppStatus::Idle | AppStatus::Running => {
             if let Some(paths) = image_paths_from_paste(pasted) {
                 return begin_image_paste(state, action_tx, ImagePasteRequest::Paths(paths));
@@ -456,22 +471,22 @@ pub(crate) fn handle_mouse_event(
     let Event::Mouse(mouse) = ev else {
         return MouseFlow::NotMouse;
     };
-    if let Some(viewer) = state.image_viewer.as_mut() {
+    let layer = state.blocking_layer();
+    if let Some(layer) = layer {
+        state.viewport.selection = None;
+        state.viewport.drag_edge_scroll = None;
+        state.viewport.composer_mouse_selecting = false;
         match mouse.kind {
-            MouseEventKind::ScrollUp => viewer.zoom_in(),
-            MouseEventKind::ScrollDown => viewer.zoom_out(),
-            _ => {}
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
+            MouseEventKind::Down(MouseButton::Left)
+                if matches!(
+                    layer,
+                    BlockingLayer::PlanApproval
+                        | BlockingLayer::Approval
+                        | BlockingLayer::SessionPicker
+                ) => {}
+            _ => return MouseFlow::Handled,
         }
-        state.viewport.selection = None;
-        return MouseFlow::Handled;
-    }
-    if state.config_dialog.is_some()
-        || state.mcp_dialog.is_some()
-        || state.full_access_confirmation.is_some()
-        || state.user_input_dialog.is_some()
-    {
-        state.viewport.selection = None;
-        return MouseFlow::Handled;
     }
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -486,9 +501,7 @@ pub(crate) fn handle_mouse_event(
             const MULTI_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
             state.viewport.drag_edge_scroll = None;
 
-            if !state.show_shortcuts
-                && state.plan_approval_dialog.is_none()
-                && state.status != AppStatus::WaitingApproval
+            if layer.is_none()
                 && state.panel_mode == PanelMode::Conversation
                 && state.viewport.recap_detail_area.is_none()
                 && !crate::ui::composer_popup_contains(state, mouse.column, mouse.row)
@@ -521,7 +534,7 @@ pub(crate) fn handle_mouse_event(
                 return MouseFlow::Handled;
             }
 
-            if state.plan_approval_dialog.is_some() {
+            if layer == Some(BlockingLayer::PlanApproval) {
                 state.viewport.selection = None;
                 if let Some(index) =
                     crate::ui::plan_approval_option_hit_index(state, mouse.column, mouse.row)
@@ -538,7 +551,7 @@ pub(crate) fn handle_mouse_event(
             // Modal approval dialog: clicks select options, a click on the
             // already-selected option confirms it, anywhere else is inert.
             // (Two-step so a stray click can never approve a command.)
-            if state.status == AppStatus::WaitingApproval {
+            if layer == Some(BlockingLayer::Approval) {
                 state.viewport.selection = None;
                 if let Some(index) =
                     crate::ui::approval_option_hit_index(state, mouse.column, mouse.row)
@@ -553,7 +566,7 @@ pub(crate) fn handle_mouse_event(
             }
 
             // Session picker: click selects, click on the selection resumes.
-            if state.status == AppStatus::SessionPicker {
+            if layer == Some(BlockingLayer::SessionPicker) {
                 if state.session_picker_phase != SessionPickerPhase::Browsing {
                     return MouseFlow::Handled;
                 }
@@ -674,9 +687,7 @@ pub(crate) fn handle_mouse_event(
             // is selected by the first click and opened by the next, and
             // Main leads back to the main conversation. Barred while a
             // decision is on screen, like the transcript's click targets.
-            if !state.show_shortcuts
-                && state.plan_approval_dialog.is_none()
-                && state.status != AppStatus::WaitingApproval
+            if layer.is_none()
                 && let Some(target) = state
                     .agent_hit_areas
                     .iter()
@@ -759,20 +770,8 @@ pub(crate) fn handle_mouse_event(
             // so a click outside it (or outside `PanelMode::Conversation`
             // entirely) can never resolve to a message here.
             //
-            // Same guard as the image hit-area click below. The shortcuts
-            // overlay and the plan-approval dialog draw on top of a
-            // still-rendered transcript instead of replacing it (both use a
-            // floating `Clear`-then-redraw popup over `frame.area()`), so
-            // the hit areas underneath stay live unless a click is
-            // explicitly barred from reaching them. `WaitingApproval`
-            // doesn't share that rendering quirk — `render_approval_panel`
-            // replaces the composer chunk, not the transcript — but is
-            // barred too, matching the image click's existing precedent of
-            // deferring every click to a pending decision.
             if count == 1
-                && !state.show_shortcuts
-                && state.plan_approval_dialog.is_none()
-                && state.status != AppStatus::WaitingApproval
+                && layer.is_none()
                 && state.panel_mode == PanelMode::Conversation
                 && let Some(area) = state
                     .collapsible_hit_areas
