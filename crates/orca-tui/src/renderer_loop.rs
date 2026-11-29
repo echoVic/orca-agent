@@ -130,7 +130,10 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
 
         loop {
             let now = Instant::now();
-            if flush_expired_insert_escape(now, vim_state, textarea, state, config) {
+            if state.command_surface.is_none()
+                && state.confirm.is_none()
+                && flush_expired_insert_escape(now, vim_state, textarea, state, config)
+            {
                 frame.mark_dirty();
             }
             if crate::idle_submit_actions::release_stale_turn_hold(now, state, action_tx) {
@@ -384,6 +387,46 @@ mod tests {
             fixture.action_rx.try_recv(),
             Ok(UserAction::Cancel)
         ));
+    }
+
+    #[test]
+    fn a_buffered_insert_escape_does_not_change_the_hidden_surface_draft() {
+        let mut fixture = Fixture::new();
+        fixture.vim = VimState::new(true);
+        fixture.textarea.insert_str("draft");
+        fixture.state.command_surface = Some(crate::command_surface::CommandSurface {
+            kind: crate::command_surface::SurfaceKind::Sessions,
+            tab: 0,
+            query: String::new(),
+            query_cursor: 0,
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+            detail_scroll: 0,
+            form: None,
+            notice: None,
+            data: crate::command_surface::SurfaceData::Pending,
+        });
+        fixture.queue_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        let input_tx = fixture.input_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = input_tx.send(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )));
+        });
+        let mut terminal = terminal();
+
+        fixture
+            .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+            .expect("renderer exits");
+
+        assert_eq!(
+            crate::composer_textarea::textarea_text(&fixture.textarea),
+            "draft"
+        );
     }
 
     #[test]

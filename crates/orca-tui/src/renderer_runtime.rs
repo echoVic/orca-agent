@@ -36,6 +36,10 @@ pub(crate) struct RendererRuntimeEventOwner {
     /// The MCP servers in view when the mention catalog last looked at
     /// them.
     mcp_servers_seen: Vec<McpServerView>,
+    deferred_image_paste: Option<(
+        u64,
+        Result<Vec<crate::clipboard_image::ClipboardImagePayload>, String>,
+    )>,
 }
 
 impl RendererRuntimeEventOwner {
@@ -49,6 +53,7 @@ impl RendererRuntimeEventOwner {
             local_shell_readiness: true,
             finished_tx: None,
             mcp_servers_seen: Vec::new(),
+            deferred_image_paste: None,
         }
     }
 
@@ -77,7 +82,28 @@ impl RendererRuntimeEventOwner {
         theme: &Theme,
         presentation: &mut TerminalPresentation,
     ) {
+        if !matches!(
+            state.blocking_layer(),
+            Some(
+                crate::types::BlockingLayer::CommandSurface | crate::types::BlockingLayer::Confirm
+            )
+        ) && let Some((request_id, result)) = self.deferred_image_paste.take()
+        {
+            self.handle_clipboard_image_paste(
+                request_id, result, state, config, action_tx, textarea, vim_state, theme,
+            );
+        }
         if let TuiEvent::ClipboardImagePasteCompleted { request_id, result } = tui_event {
+            if matches!(
+                state.blocking_layer(),
+                Some(
+                    crate::types::BlockingLayer::CommandSurface
+                        | crate::types::BlockingLayer::Confirm
+                )
+            ) {
+                self.deferred_image_paste = Some((request_id, result));
+                return;
+            }
             self.handle_clipboard_image_paste(
                 request_id, result, state, config, action_tx, textarea, vim_state, theme,
             );
@@ -387,12 +413,37 @@ pub(crate) mod tests {
         let mut textarea =
             crate::composer_textarea::make_textarea_with_text("describe this", &vim_state, &theme);
         let mut terminal = presentation();
+        crate::command_surface::open_surface(
+            &mut state,
+            crate::command_surface::SurfaceKind::Sessions,
+            0,
+            "",
+        );
 
         owner.handle(
             TuiEvent::ClipboardImagePasteCompleted {
                 request_id,
                 result: Ok(vec![clipboard_payload()]),
             },
+            &mut state,
+            &mut config,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim_state,
+            &theme,
+            &mut terminal,
+        );
+
+        assert_eq!(
+            crate::composer_textarea::textarea_text(&textarea),
+            "describe this"
+        );
+        assert!(state.composer_images.is_empty());
+
+        state.command_surface = None;
+        owner.handle(
+            TuiEvent::Error("resume composer".into()),
             &mut state,
             &mut config,
             &action_tx,
