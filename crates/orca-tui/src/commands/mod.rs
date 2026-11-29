@@ -268,6 +268,18 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+pub(crate) fn command_group(name: &str) -> &'static str {
+    match name.strip_prefix('/').unwrap_or(name) {
+        "new" | "resume" | "fork" | "rename" | "rewind" | "compact" | "recap" | "clear" => {
+            "Session"
+        }
+        "model" | "mode" | "config" | "base-url" | "plan" => "Model",
+        "agents" | "tasks" | "queue" | "side" | "cancel-operation" => "Tasks",
+        "status" | "cost" | "copy" | "remember" | "trust" => "Info",
+        _ => "Tools",
+    }
+}
+
 fn optional_argument<'a>(parts: impl Iterator<Item = &'a str>) -> Option<String> {
     let argument = parts.collect::<Vec<_>>().join(" ");
     (!argument.is_empty()).then_some(argument)

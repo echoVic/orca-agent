@@ -2184,9 +2184,8 @@ mod tests {
         state.viewport.frame_area = Some(Rect::new(0, 0, 60, 24));
         state.viewport.input_area = Some(Rect::new(0, 20, 60, 3));
 
-        // The popup spans rows 15..20: its top border is row 15, its hint
-        // row 18, and a transcript row lies under each.
-        for row in [15, 18] {
+        // The header rule and hint both cover transcript rows.
+        for row in [10, 19] {
             click_at(&mut state, 5, row);
         }
 
@@ -2224,12 +2223,7 @@ mod tests {
         });
         let now = Instant::now();
 
-        // Popup: 2 items + hint row + border = height 5, sits at rows
-        // 15..20; content rows 16 (item 0), 17 (item 1), 18 (hint row).
-        // `popup_geometry`'s `show_status` reserves that hint row whenever
-        // the renderer does (see the whole-branch review's C1), so the hit
-        // test and `render_slash_menu` must agree on it or a click lands on
-        // the row above the one the user clicked.
+        // The second command title sits two rows above the footer.
         assert_eq!(
             handle_mouse_event(
                 &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 17),
@@ -2274,11 +2268,10 @@ mod tests {
         });
         let now = Instant::now();
 
-        // Row 18 is the hint row (see the geometry note above): clicking it
-        // must not change the selection or accept anything.
+        // The hint row consumes the click without changing the selection.
         assert_eq!(
             handle_mouse_event(
-                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 18),
+                &mouse_at(MouseEventKind::Down(MouseButton::Left), 5, 19),
                 &mut state,
                 now,
             ),

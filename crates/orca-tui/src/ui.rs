@@ -6131,327 +6131,279 @@ fn active_shortcut_scopes(state: &AppState) -> Vec<ShortcutScope> {
     scopes
 }
 
-/// The scrolled item window both popup menus (slash, mention) use: the
-/// selected row stays visible, pinned to the window's bottom while moving
-/// down.
-fn popup_window(len: usize, selected: usize, max_visible: usize) -> (usize, usize) {
-    let visible_count = len.min(12).min(max_visible);
-    let max_start = len.saturating_sub(visible_count);
-    let start = selected
-        .saturating_sub(visible_count.saturating_sub(1))
-        .min(max_start);
-    (start, (start + visible_count).min(len))
+struct ComposerPopup {
+    title: String,
+    items: Vec<crate::command_surface::SurfaceItem>,
+    selected: usize,
+    status: Option<String>,
+    hints: &'static [&'static str],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+impl ComposerPopup {
+    fn slash(menu: &crate::types::SlashMenu) -> Self {
+        if let Some(sub) = &menu.sub_menu {
+            return Self {
+                title: sub.title.clone(),
+                items: sub
+                    .items
+                    .iter()
+                    .map(|title| popup_item(title, "", None))
+                    .collect(),
+                selected: sub.selected,
+                status: None,
+                hints: &["Enter to select", "Esc to close"],
+            };
+        }
+        Self {
+            title: "Commands".into(),
+            items: menu
+                .items
+                .iter()
+                .map(|item| {
+                    popup_item(
+                        &item.command,
+                        &item.description,
+                        Some(crate::commands::command_group(&item.command)),
+                    )
+                })
+                .collect(),
+            selected: menu.selected,
+            status: None,
+            hints: &["Enter to run", "Tab to complete", "Esc to close"],
+        }
+    }
+
+    fn mentions(state: &AppState) -> Option<Self> {
+        let phase = state.mention.phase.as_ref()?;
+        let candidates = &state.mention.candidates;
+        let skills = state.mention.sigil == Some(orca_runtime::mentions::MentionSigil::Dollar);
+        let status = if skills {
+            Some(if candidates.is_empty() {
+                "No matching skills.".to_string()
+            } else {
+                format!(
+                    "{}/{}",
+                    state.mention.selected.saturating_add(1),
+                    candidates.len()
+                )
+            })
+        } else {
+            mention_status_text(
+                phase,
+                state.mention.progress.scanned_paths,
+                candidates.is_empty(),
+            )
+        };
+        Some(Self {
+            title: if skills { "Skills" } else { "Mentions" }.into(),
+            items: candidates
+                .iter()
+                .map(|candidate| {
+                    use orca_runtime::mentions::MentionKind;
+                    let description = candidate.description.as_str();
+                    let description = if candidate.kind == MentionKind::Skill {
+                        // The catalog supplies a display name followed by the skill description.
+                        description.split_once(" — ").map_or_else(
+                            || {
+                                if description == candidate.display {
+                                    ""
+                                } else {
+                                    description
+                                }
+                            },
+                            |(_, detail)| detail,
+                        )
+                    } else {
+                        description
+                    };
+                    let metadata = if skills {
+                        description.to_owned()
+                    } else if description.is_empty() {
+                        candidate.kind.label().to_owned()
+                    } else {
+                        format!(
+                            "{}{separator}{description}",
+                            candidate.kind.label(),
+                            separator = crate::chrome::HINT_SEPARATOR
+                        )
+                    };
+                    popup_item(&candidate.display, &metadata, None)
+                })
+                .collect(),
+            selected: state.mention.selected,
+            status,
+            hints: &["Enter to insert", "PgUp/PgDn to page", "Esc to close"],
+        })
+    }
+}
+
+fn popup_item(
+    title: &str,
+    description: &str,
+    group: Option<&str>,
+) -> crate::command_surface::SurfaceItem {
+    crate::command_surface::SurfaceItem {
+        id: String::new(),
+        title: title.to_owned(),
+        meta: vec![crate::chrome::MetaField {
+            text: description.to_owned(),
+            priority: 1,
+        }],
+        marker: None,
+        group: group.map(str::to_owned),
+    }
+}
+
 struct PopupGeometry {
     area: Rect,
-    start: usize,
-    end: usize,
+    rows: Vec<surface_view::ListRow>,
     show_status: bool,
+    hint_rows: usize,
 }
 
-fn popup_geometry(
-    frame_area: Rect,
-    input_area: Rect,
-    len: usize,
-    selected: usize,
-    wants_status: bool,
-) -> Option<PopupGeometry> {
-    let left = input_area.x.max(frame_area.x);
-    let right = input_area.right().min(frame_area.right());
-    let width = right.checked_sub(left)?;
-    let bottom = input_area.y.clamp(frame_area.y, frame_area.bottom());
-    let available_height = bottom.saturating_sub(frame_area.y);
-    if width == 0 || available_height < 2 {
+impl PopupGeometry {
+    fn hit(&self, column: u16, row: u16) -> Option<usize> {
+        let relative = row.checked_sub(self.area.y + 2)?;
+        if !self.area.contains(Position::new(column, row)) {
+            return None;
+        }
+        self.rows.iter().find_map(|entry| match *entry {
+            surface_view::ListRow::Item { item, row }
+                if (row..entry.bottom()).contains(&relative) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        })
+    }
+}
+
+fn popup_geometry(frame: Rect, input: Rect, popup: &ComposerPopup) -> Option<PopupGeometry> {
+    let left = input.x.max(frame.x);
+    let width = input.right().min(frame.right()).checked_sub(left)?;
+    let bottom = input.y.clamp(frame.y, frame.bottom());
+    let available = bottom.saturating_sub(frame.y).checked_sub(2)?;
+    if width == 0 {
         return None;
     }
 
-    let max_content_rows = available_height.saturating_sub(2) as usize;
-    let show_status = wants_status && max_content_rows > 0 && (len == 0 || max_content_rows >= 2);
-    let max_items = max_content_rows.saturating_sub(usize::from(show_status));
-    let (start, end) = popup_window(len, selected, max_items);
-    let height = (end - start)
-        .saturating_add(usize::from(show_status))
-        .saturating_add(2)
-        .min(available_height as usize) as u16;
-
+    let status_space = available.saturating_sub(if popup.items.is_empty() { 0 } else { 2 });
+    let show_status = popup.status.is_some() && status_space > 0;
+    let hint_rows = crate::chrome::wrap_hint_sentences(width, popup.hints)
+        .len()
+        .min(usize::from(status_space - u16::from(show_status)));
+    let list_height = available - u16::from(show_status) - hint_rows as u16;
+    let (_, rows) = surface_view::list_window(&popup.items, popup.selected, 0, list_height, 12);
+    let height =
+        2 + rows.last().map_or(0, |row| row.bottom()) + u16::from(show_status) + hint_rows as u16;
     Some(PopupGeometry {
         area: Rect::new(left, bottom - height, width, height),
-        start,
-        end,
+        rows,
         show_status,
+        hint_rows,
     })
 }
 
-/// Which slash-menu item (of the active list — sub-menu when open) a click
-/// lands on.
+fn composer_popup_geometry(state: &AppState, popup: &ComposerPopup) -> Option<PopupGeometry> {
+    if state.blocking_layer().is_some() || state.transcript.search.open {
+        return None;
+    }
+    popup_geometry(
+        state.viewport.frame_area?,
+        state.viewport.input_area?,
+        popup,
+    )
+}
+
 pub(crate) fn slash_menu_hit_index(state: &AppState, column: u16, row: u16) -> Option<usize> {
-    let menu = state.slash_menu.as_ref()?;
-    let frame_area = state.viewport.frame_area?;
-    let input_area = state.viewport.input_area?;
-    let (len, selected) = match &menu.sub_menu {
-        Some(sub) => (sub.items.len(), sub.selected),
-        None => (menu.items.len(), menu.selected),
-    };
-    // Must match `render_slash_menu`'s `wants_status` (always `true`: the
-    // menu always reserves a hint row) or the hit test's popup geometry
-    // drifts from what's on screen — see the whole-branch review's C1.
-    let geometry = popup_geometry(frame_area, input_area, len, selected, true)?;
-    hit_bordered_list_row(geometry.area, column, row).and_then(|offset| {
-        let index = geometry.start + offset;
-        (index < geometry.end).then_some(index)
-    })
+    let popup = ComposerPopup::slash(state.slash_menu.as_ref()?);
+    composer_popup_geometry(state, &popup)?.hit(column, row)
 }
 
-/// Which mention candidate a click lands on, replicating
-/// `render_mention_candidates` geometry. The trailing status row (if any)
-/// is not a candidate and reports `None`.
 pub(crate) fn mention_menu_hit_index(state: &AppState, column: u16, row: u16) -> Option<usize> {
-    // The mention popup only renders while no slash menu is open; the
-    // hit-test must honor the same gate.
     if state.slash_menu.is_some() {
         return None;
     }
-    state.mention.phase.as_ref()?;
-    let frame_area = state.viewport.frame_area?;
-    let input_area = state.viewport.input_area?;
-    let candidates = &state.mention.candidates;
-    let status = mention_popup_status(state);
-    let geometry = popup_geometry(
-        frame_area,
-        input_area,
-        candidates.len(),
-        state.mention.selected,
-        status.is_some(),
-    )?;
-    hit_bordered_list_row(geometry.area, column, row).and_then(|offset| {
-        let index = geometry.start + offset;
-        (index < geometry.end).then_some(index)
-    })
+    composer_popup_geometry(state, &ComposerPopup::mentions(state)?)?.hit(column, row)
 }
 
-/// Whether `column`/`row` land anywhere on the popup over the composer (the
-/// slash menu, or else the mention popup), border and hint row included.
 pub(crate) fn composer_popup_contains(state: &AppState, column: u16, row: u16) -> bool {
-    let (Some(frame_area), Some(input_area)) =
-        (state.viewport.frame_area, state.viewport.input_area)
-    else {
-        return false;
-    };
-    let geometry = if let Some(menu) = state.slash_menu.as_ref() {
-        let (len, selected) = match &menu.sub_menu {
-            Some(sub) => (sub.items.len(), sub.selected),
-            None => (menu.items.len(), menu.selected),
-        };
-        popup_geometry(frame_area, input_area, len, selected, true)
-    } else if state.mention.phase.is_some() {
-        popup_geometry(
-            frame_area,
-            input_area,
-            state.mention.candidates.len(),
-            state.mention.selected,
-            mention_popup_status(state).is_some(),
-        )
-    } else {
-        None
-    };
-    geometry.is_some_and(|geometry| geometry.area.contains(Position::new(column, row)))
+    let popup = state
+        .slash_menu
+        .as_ref()
+        .map(ComposerPopup::slash)
+        .or_else(|| ComposerPopup::mentions(state));
+    popup
+        .and_then(|popup| composer_popup_geometry(state, &popup))
+        .is_some_and(|geometry| geometry.area.contains(Position::new(column, row)))
 }
 
-/// Row offset within a bordered single-column list popup, if `column`/`row`
-/// land inside its content area.
-fn hit_bordered_list_row(popup: Rect, column: u16, row: u16) -> Option<usize> {
-    if popup.width < 3 || popup.height < 3 {
-        return None;
+fn render_slash_menu(frame: &mut Frame, input: Rect, state: &AppState, theme: &Theme) {
+    if let Some(menu) = &state.slash_menu {
+        render_composer_popup(frame, input, &ComposerPopup::slash(menu), &[], theme);
     }
-    let content_left = popup.x + 1;
-    let content_right = popup.x + popup.width - 1;
-    let content_top = popup.y + 1;
-    let content_bottom = popup.y + popup.height - 1;
-    (column >= content_left && column < content_right && row >= content_top && row < content_bottom)
-        .then(|| (row - content_top) as usize)
 }
 
-fn render_slash_menu(frame: &mut Frame, input_area: Rect, state: &AppState, theme: &Theme) {
-    let menu = match &state.slash_menu {
-        Some(m) => m,
-        None => return,
-    };
+fn render_mention_candidates(frame: &mut Frame, input: Rect, state: &AppState, theme: &Theme) {
+    if let Some(popup) = ComposerPopup::mentions(state) {
+        render_composer_popup(frame, input, &popup, &state.mention.candidates, theme);
+    }
+}
 
-    // Determine items and title based on sub-menu state
-    let (items, selected, title): (Vec<(&str, &str)>, usize, &str) =
-        if let Some(sub) = &menu.sub_menu {
-            let items: Vec<(&str, &str)> = sub.items.iter().map(|s| (s.as_str(), "")).collect();
-            (items, sub.selected, sub.title.as_str())
-        } else {
-            let items: Vec<(&str, &str)> = menu
-                .items
-                .iter()
-                .map(|i| (i.command.as_str(), i.description.as_str()))
-                .collect();
-            (items, menu.selected, "Commands")
-        };
-
-    let Some(geometry) = popup_geometry(frame.area(), input_area, items.len(), selected, true)
-    else {
+fn render_composer_popup(
+    frame: &mut Frame,
+    input: Rect,
+    popup: &ComposerPopup,
+    matches: &[orca_runtime::mentions::MentionCandidate],
+    theme: &Theme,
+) {
+    let Some(geometry) = popup_geometry(frame.area(), input, popup) else {
         return;
     };
-
-    frame.render_widget(Clear, geometry.area);
-    let inner_width = usize::from(geometry.area.width.saturating_sub(4));
-    let command_width = items
-        .iter()
-        .map(|(cmd, _)| UnicodeWidthStr::width(*cmd))
-        .max()
-        .unwrap_or(0);
-
-    let mut lines: Vec<Line> = items[geometry.start..geometry.end]
-        .iter()
-        .enumerate()
-        .map(|(i, (cmd, desc))| {
-            let item_index = geometry.start + i;
-            crate::chrome::option_line(
-                theme,
-                item_index == selected,
-                "",
-                cmd,
-                command_width,
-                desc,
-                inner_width,
-            )
-        })
-        .collect();
-    if geometry.show_status {
-        lines.push(crate::chrome::hint_line(
-            theme,
-            inner_width,
-            &[("↑↓", "move"), ("Enter", "run"), ("Esc", "close")],
+    let area = geometry.area;
+    frame.render_widget(Clear, area);
+    let mut lines = vec![
+        crate::chrome::surface_rule(theme, area.width),
+        crate::chrome::surface_title_line(theme, &popup.title, &[], 0, area.width),
+    ];
+    for entry in geometry.rows {
+        match entry {
+            surface_view::ListRow::Group { item, row } => {
+                lines.resize(usize::from(row) + 2, Line::default());
+                lines.push(crate::chrome::group_line(
+                    theme,
+                    popup.items[item].group.as_deref().unwrap_or_default(),
+                ));
+            }
+            surface_view::ListRow::Item { item, row } => {
+                lines.resize(usize::from(row) + 2, Line::default());
+                let [mut title, metadata] = surface_view::surface_item_lines(
+                    theme,
+                    &popup.items[item],
+                    item == popup.selected,
+                    area.width,
+                );
+                if let Some(candidate) = matches.get(item) {
+                    crate::chrome::highlight_item_matches(theme, &mut title, &candidate.indices);
+                }
+                lines.extend([title, metadata]);
+            }
+        }
+    }
+    if geometry.show_status
+        && let Some(status) = &popup.status
+    {
+        lines.push(Line::styled(
+            truncate_to_display_width(status, usize::from(area.width)),
+            theme.muted_style(),
         ));
     }
-
-    let block = crate::chrome::panel_block(theme, title, theme.border);
-    let paragraph = Paragraph::new(lines).block(block);
-    frame.render_widget(paragraph, geometry.area);
-}
-
-/// Kind column every mention row starts with: a fixed width so the display
-/// text lines up regardless of `file`/`skill`/`plugin`/`resource`.
-const MENTION_KIND_WIDTH: usize = 8;
-
-fn render_mention_candidates(frame: &mut Frame, input_area: Rect, state: &AppState, theme: &Theme) {
-    let candidates = &state.mention.candidates;
-    if state.mention.phase.is_none() {
-        return;
-    }
-
-    let skills_only = state.mention.sigil == Some(orca_runtime::mentions::MentionSigil::Dollar);
-    let status = mention_popup_status(state);
-    let Some(geometry) = popup_geometry(
-        frame.area(),
-        input_area,
-        candidates.len(),
-        state.mention.selected,
-        status.is_some(),
-    ) else {
-        return;
-    };
-
-    frame.render_widget(Clear, geometry.area);
-    let inner_width = usize::from(geometry.area.width.saturating_sub(4));
-
-    let mut lines: Vec<Line> = candidates
-        .iter()
-        .enumerate()
-        .skip(geometry.start)
-        .take(geometry.end.saturating_sub(geometry.start))
-        .map(|(i, candidate)| {
-            let selected = i == state.mention.selected;
-            let marker = if selected {
-                crate::chrome::MARK_SELECTED
-            } else {
-                crate::chrome::MARK_IDLE
-            };
-            let style = if selected {
-                Style::default()
-                    .fg(theme.border)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
-            let kind_color = match candidate.kind {
-                orca_runtime::mentions::MentionKind::File => theme.plan_mode,
-                orca_runtime::mentions::MentionKind::Skill => theme.warning,
-                orca_runtime::mentions::MentionKind::Plugin
-                | orca_runtime::mentions::MentionKind::Resource => theme.approval,
-            };
-            let mut spans = vec![
-                Span::styled(format!("{marker} "), style),
-                Span::styled(
-                    format!("{:<MENTION_KIND_WIDTH$}", candidate.kind.label()),
-                    Style::default().fg(kind_color),
-                ),
-            ];
-            for (index, ch) in candidate.display.chars().enumerate() {
-                let matched = candidate.indices.binary_search(&(index as u32)).is_ok();
-                let char_style = if matched {
-                    Style::default()
-                        .fg(theme.warning)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    style
-                };
-                spans.push(Span::styled(ch.to_string(), char_style));
-            }
-            let used = UnicodeWidthStr::width(marker)
-                + 1
-                + MENTION_KIND_WIDTH
-                + UnicodeWidthStr::width(candidate.display.as_str())
-                + 2;
-            let description =
-                truncate_to_display_width(&candidate.description, inner_width.saturating_sub(used));
-            spans.push(Span::styled(
-                format!("  {description}"),
-                theme.muted_style(),
-            ));
-            Line::from(spans)
-        })
-        .collect();
-    if geometry.show_status
-        && let Some(text) = status
-    {
-        lines.push(Line::from(Span::styled(text, theme.dim_style())));
-    }
-
-    let block = crate::chrome::panel_block(
-        theme,
-        if skills_only { "Skills" } else { "Mentions" },
-        theme.border,
+    lines.extend(
+        crate::chrome::hint_sentences(theme, area.width, popup.hints)
+            .into_iter()
+            .take(geometry.hint_rows),
     );
-    let paragraph = Paragraph::new(lines).block(block);
-    frame.render_widget(paragraph, geometry.area);
-}
-
-fn mention_popup_status(state: &AppState) -> Option<String> {
-    let candidates = &state.mention.candidates;
-    if state.mention.sigil == Some(orca_runtime::mentions::MentionSigil::Dollar) {
-        Some(if candidates.is_empty() {
-            "⋯ No matching skills".to_string()
-        } else {
-            format!(
-                "⋯ {}/{} · ↑↓ select · PgUp/PgDn page · Home/End · Enter insert · Esc close",
-                state.mention.selected.saturating_add(1),
-                candidates.len()
-            )
-        })
-    } else {
-        let phase = state.mention.phase.as_ref()?;
-        mention_status_text(
-            phase,
-            state.mention.progress.scanned_paths,
-            candidates.is_empty(),
-        )
-    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Text for the trailing status row in the mention popup; always rendered in
@@ -12203,7 +12155,7 @@ mod tests {
             })
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
-        assert!(rendered.contains("/command-08"));
+        assert!(rendered.contains("/command-15"));
         assert!(rendered.contains("› /command-19"));
         assert!(!rendered.contains("/command-00"));
 
@@ -12229,8 +12181,8 @@ mod tests {
             })
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
-        assert!(rendered.contains("file-08.rs"));
-        assert!(rendered.contains("› file    file-19.rs"));
+        assert!(rendered.contains("file-15.rs"));
+        assert!(rendered.contains("› file-19.rs"));
         assert!(!rendered.contains("file-00.rs"));
     }
 
@@ -12251,7 +12203,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_menu_aligns_descriptions_in_a_column() {
+    fn slash_menu_aligns_descriptions_under_the_titles() {
         let mut state = test_state();
         state.slash_menu = Some(SlashMenu {
             items: vec![
@@ -12268,21 +12220,16 @@ mod tests {
             sub_menu: None,
         });
         let frame = frame_string(&mut state, 100, 30);
-        let new_row = frame.lines().find(|l| l.contains("/new")).unwrap();
-        let compact_row = frame.lines().find(|l| l.contains("/compact")).unwrap();
-        // Compare display columns, not byte offsets: the selected row's `›`
-        // marker is a 3-byte UTF-8 char while the idle rows' space is 1 byte,
-        // so `str::find` alone would report misaligned columns for a layout
-        // that is visually aligned.
-        let new_col = UnicodeWidthStr::width(&new_row[..new_row.find("Start").unwrap()]);
-        let compact_col =
-            UnicodeWidthStr::width(&compact_row[..compact_row.find("Compress").unwrap()]);
-        assert_eq!(new_col, compact_col, "{frame}");
+        let rows: Vec<_> = frame.lines().collect();
+        for (command, desc) in [("/new", "Start"), ("/compact", "Compress")] {
+            let index = rows.iter().position(|row| row.contains(command)).unwrap();
+            assert!(rows[index + 1].starts_with(&format!("  {desc}")), "{frame}");
+        }
         assert!(frame.contains("› /new"), "{frame}");
     }
 
     #[test]
-    fn mention_popup_shows_kind_column_and_truncates_with_an_ellipsis() {
+    fn mention_popup_shows_kind_in_metadata_and_truncates_with_an_ellipsis() {
         let mut state = test_state();
         state.mention.phase = Some(SearchPhase::Complete);
         state.mention.sigil = Some(orca_runtime::mentions::MentionSigil::At);
@@ -12301,10 +12248,17 @@ mod tests {
             },
         }];
         let frame = frame_string(&mut state, 80, 20);
-        let row = frame.lines().find(|l| l.contains("brainstorming")).unwrap();
-        assert!(row.contains("skill   brainstorming"), "{row}");
-        // One cell of padding sits inside the right border (I2).
-        assert!(row.trim_end().ends_with("… │"), "{row}");
+        let rows: Vec<_> = frame.lines().collect();
+        let index = rows
+            .iter()
+            .position(|row| row.contains("brainstorming"))
+            .unwrap();
+        let metadata = rows[index + 1];
+        assert!(
+            metadata.trim_start().starts_with("skill · You MUST"),
+            "{frame}"
+        );
+        assert!(metadata.ends_with('…'), "{frame}");
     }
 
     #[test]
@@ -12345,10 +12299,10 @@ mod tests {
             .collect::<String>();
 
         assert!(rendered.contains("Skills"));
-        assert!(rendered.contains("› skill   skill-12"));
+        assert!(rendered.contains("› skill-12"));
         assert!(rendered.contains("Skill description 12"));
         assert!(rendered.contains("13/25"));
-        assert!(rendered.contains("PgUp/PgDn page"));
+        assert!(rendered.contains("PgUp/PgDn to page"));
         assert!(!rendered.contains("skill-00"));
         assert!(!rendered.contains("[skill]"));
     }
@@ -12379,10 +12333,8 @@ mod tests {
         });
         let frame = frame_string(&mut state, 40, 16);
         let rows: Vec<&str> = frame.lines().collect();
-        // `selected: 11` scrolls the window (see `popup_window`), so the
-        // popup shows items 3..12; check the first, a middle, and the last
-        // visible command all resolve from the row they actually render on.
-        for &index in &[3usize, 7, 11] {
+        // Check every visible command on both its title and description rows.
+        for index in [10usize, 11] {
             let command = items[index].command.as_str();
             let row = rows
                 .iter()
@@ -12398,7 +12350,7 @@ mod tests {
         // (this is exactly the click that used to run the wrong command).
         let hint_row = rows
             .iter()
-            .position(|line| line.contains("Enter run"))
+            .position(|line| line.contains("Enter to run"))
             .unwrap_or_else(|| panic!("hint row not rendered:\n{frame}"));
         assert_eq!(slash_menu_hit_index(&state, 5, hint_row as u16), None);
 
@@ -12420,7 +12372,7 @@ mod tests {
         state.mention.phase = Some(SearchPhase::Scanning);
         let frame = frame_string(&mut state, 40, 16);
         let rows: Vec<&str> = frame.lines().collect();
-        for &index in &[3usize, 7, 11] {
+        for index in [10usize, 11] {
             let target = format!("file-{index:02}.rs");
             let row = rows
                 .iter()
@@ -12439,15 +12391,18 @@ mod tests {
         let frame = Rect::new(5, 7, 10, 2);
         let input = Rect::new(0, 9, 40, 3);
 
-        let geometry = popup_geometry(frame, input, 0, 0, true).expect("border-only popup");
-
+        let popup = ComposerPopup {
+            title: "Commands".into(),
+            items: Vec::new(),
+            selected: 0,
+            status: Some("Searching…".into()),
+            hints: &[],
+        };
+        let geometry = popup_geometry(frame, input, &popup).expect("header-only popup");
         assert_eq!(geometry.area, frame);
         assert!(!geometry.show_status);
-        assert_eq!(geometry.start, geometry.end);
-        assert_eq!(
-            popup_geometry(frame, Rect::new(0, 7, 40, 3), 12, 11, false),
-            None
-        );
+        assert!(geometry.rows.is_empty());
+        assert!(popup_geometry(frame, Rect::new(0, 7, 40, 3), &popup).is_none());
     }
 
     #[test]
@@ -16499,10 +16454,10 @@ mod tests {
         assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
         let rendered = format!("{:?}", terminal.backend().buffer());
         assert!(rendered.contains("Commands"));
-        assert!(rendered.contains("/command-03"));
+        assert!(rendered.contains("/command-10"));
         assert!(rendered.contains("› /command-11"));
-        assert!(!rendered.contains("/command-02"));
-        assert!(rendered.contains("↑↓ move · Enter run · Esc close"));
+        assert!(!rendered.contains("/command-09"));
+        assert!(rendered.contains("Enter to run · Tab to complete"));
     }
 
     #[test]
@@ -16541,9 +16496,9 @@ mod tests {
         assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
         let rendered = format!("{:?}", terminal.backend().buffer());
         assert!(rendered.contains("Mentions"));
-        assert!(rendered.contains("file-03.rs"));
-        assert!(rendered.contains("› file    file-11.rs"));
-        assert!(!rendered.contains("file-02.rs"));
+        assert!(rendered.contains("file-10.rs"));
+        assert!(rendered.contains("› file-11.rs"));
+        assert!(!rendered.contains("file-09.rs"));
         assert!(rendered.contains("Scanning… 42 paths"));
     }
 
@@ -18155,5 +18110,46 @@ mod tests {
         let mut state = golden_state();
         state.show_shortcuts = true;
         assert_golden("help", &frame_string(&mut state, 110, 40));
+    }
+    #[test]
+    fn slash_list_shows_two_line_items_grouped() {
+        let mut state = test_state();
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let vim = crate::vim::VimState::new(false);
+        let textarea = crate::composer_textarea::make_textarea_with_text("/", &vim, &theme);
+        crate::slash_menu_actions::update_slash_menu(
+            &textarea,
+            &mut state,
+            &crate::test_support::test_run_config(),
+        );
+        let frame = frame_string(&mut state, 100, 40);
+        let rows: Vec<_> = frame.lines().map(str::trim).collect();
+        assert!(rows.contains(&"Session"), "{frame}");
+        assert!(rows.contains(&"Model"), "{frame}");
+        let new = rows.iter().position(|row| row.contains("› /new")).unwrap();
+        assert_eq!(rows[new + 1], "Start a new conversation");
+        assert!(frame.contains("Enter to run · Tab to complete · Esc to close"));
+    }
+
+    #[test]
+    fn skill_candidates_show_the_name_once() {
+        let mut state = test_state();
+        state.mention.phase = Some(SearchPhase::Complete);
+        state.mention.sigil = Some(orca_runtime::mentions::MentionSigil::Dollar);
+        state.mention.candidates = vec![orca_runtime::mentions::MentionCandidate {
+            id: "skill:release-notes".into(),
+            kind: orca_runtime::mentions::MentionKind::Skill,
+            display: "release-notes".into(),
+            description: "release-notes — Prepare a release summary".into(),
+            score: 1,
+            indices: vec![],
+            target: orca_runtime::mentions::MentionTarget::Skill {
+                id: "release-notes".into(),
+                path: "/skills/release-notes/SKILL.md".into(),
+            },
+        }];
+        let frame = frame_string(&mut state, 100, 24);
+        assert_eq!(frame.matches("release-notes").count(), 1, "{frame}");
+        assert!(frame.contains("Prepare a release summary"), "{frame}");
     }
 }

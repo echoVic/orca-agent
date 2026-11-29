@@ -23,7 +23,7 @@ pub(crate) const GUTTER_CONTINUATION: &str = "    ";
 /// read it from here.
 pub(crate) const TAIL_ROW: &str = "    └ ";
 const RULE: &str = "─";
-const HINT_SEPARATOR: &str = " · ";
+pub(crate) const HINT_SEPARATOR: &str = " · ";
 
 /// Rounded panel with a bold, accent-colored title and one cell of interior
 /// padding on each side (border, space, content, space, border — matching
@@ -319,6 +319,29 @@ pub(crate) fn item_lines(
         )
     };
     [Line::from(spans), metadata]
+}
+
+pub(crate) fn highlight_item_matches(theme: &Theme, title: &mut Line<'static>, indices: &[u32]) {
+    if indices.is_empty() {
+        return;
+    }
+    let Some(label) = title.spans.pop() else {
+        return;
+    };
+    let mut index = 0;
+    for grapheme in label.content.graphemes(true) {
+        let end = index + grapheme.chars().count() as u32;
+        let matched = indices
+            .get(indices.partition_point(|matched| *matched < index))
+            .is_some_and(|matched| *matched < end);
+        let style = if matched && grapheme != "…" {
+            label.style.fg(theme.warning).add_modifier(Modifier::BOLD)
+        } else {
+            label.style
+        };
+        title.spans.push(Span::styled(grapheme.to_owned(), style));
+        index = end;
+    }
 }
 
 pub(crate) fn surface_item_marker(style: Style) -> Span<'static> {

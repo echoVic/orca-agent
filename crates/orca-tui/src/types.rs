@@ -767,6 +767,7 @@ pub struct AppState {
     pub(crate) workflow_provider_retries:
         BTreeMap<SurfaceOperationId, orca_core::provider_types::ProviderRetry>,
     pub slash_menu: Option<SlashMenu>,
+    pub(crate) slash_menu_filter: String,
     pub mention: MentionPopupState,
     pub mention_bindings: MentionBindings,
     pub atomic_skill_tokens: MentionBindings,
@@ -1241,6 +1242,7 @@ impl AppState {
             provider_retry: None,
             workflow_provider_retries: BTreeMap::new(),
             slash_menu: None,
+            slash_menu_filter: String::new(),
             mention: MentionPopupState::default(),
             mention_bindings: MentionBindings::default(),
             atomic_skill_tokens: MentionBindings::default(),

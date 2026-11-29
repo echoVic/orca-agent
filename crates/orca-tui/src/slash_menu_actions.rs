@@ -28,7 +28,7 @@ pub(crate) fn update_slash_menu(textarea: &TextArea, state: &mut AppState, confi
             .as_deref()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let items: Vec<SlashMenuItem> =
+        let mut items: Vec<SlashMenuItem> =
             commands::available_commands(&cwd, &state.mcp_catalog.prompts)
                 .into_iter()
                 .filter(|(cmd, _)| cmd.starts_with(filter))
@@ -40,11 +40,32 @@ pub(crate) fn update_slash_menu(textarea: &TextArea, state: &mut AppState, confi
         if items.is_empty() {
             state.slash_menu = None;
         } else {
+            const GROUPS: [&str; 5] = ["Session", "Model", "Tools", "Tasks", "Info"];
+            let exact_group = items
+                .iter()
+                .find(|item| item.command == *filter)
+                .map(|item| commands::command_group(&item.command));
+            // A stable sort keeps the catalog order within each group.
+            items.sort_by_key(|item| {
+                let group = commands::command_group(&item.command);
+                (
+                    item.command != *filter,
+                    Some(group) != exact_group,
+                    GROUPS.iter().position(|name| *name == group),
+                )
+            });
             let selected = state
                 .slash_menu
                 .as_ref()
-                .map(|m| m.selected.min(items.len().saturating_sub(1)))
+                .filter(|_| state.slash_menu_filter == *filter)
+                .and_then(|menu| menu.items.get(menu.selected))
+                .and_then(|previous| {
+                    items
+                        .iter()
+                        .position(|item| item.command == previous.command)
+                })
                 .unwrap_or(0);
+            state.slash_menu_filter = text;
             state.slash_menu = Some(SlashMenu {
                 items,
                 selected,
@@ -146,45 +167,26 @@ pub(crate) fn handle_slash_menu_key(
             }
             true
         }
-        KeyCode::Tab => {
+        KeyCode::Tab | KeyCode::Enter => {
             let selected_cmd = menu.items[menu.selected].command.clone();
-            if selected_cmd == "/goal" {
-                *textarea = make_textarea_with_text("/goal ", vim_state, theme);
+            let takes_arguments =
+                command_takes_arguments(&selected_cmd, &state.mcp_catalog.prompts);
+            let completion = if selected_cmd == "/workflow:<name>" {
+                Some("/workflow:".to_string())
+            } else if takes_arguments
+                || (key.code == KeyCode::Tab && menu_item_is_dynamic(&selected_cmd))
+            {
+                Some(format!("{selected_cmd} "))
+            } else if key.code == KeyCode::Tab {
+                Some(selected_cmd.clone())
+            } else {
+                None
+            };
+            if let Some(completion) = completion {
+                *textarea = make_textarea_with_text(&completion, vim_state, theme);
                 state.slash_menu = None;
                 return true;
             }
-            // skill commands: fill textarea so user can add args before submitting
-            let cwd = config
-                .cwd
-                .as_deref()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            if let Some(id) = selected_cmd.strip_prefix('/') {
-                if let Ok(skills) = orca_tools::skills::discover_from_env(&cwd) {
-                    if skills.iter().any(|s| s.id == id) {
-                        *textarea =
-                            make_textarea_with_text(&format!("{selected_cmd} "), vim_state, theme);
-                        state.slash_menu = None;
-                        return true;
-                    }
-                }
-            }
-            select_slash_menu_command(
-                selected_cmd,
-                menu.items.clone(),
-                menu.selected,
-                state,
-                config,
-                shared_config,
-                action_tx,
-                textarea,
-                vim_state,
-                theme,
-            );
-            true
-        }
-        KeyCode::Enter => {
-            let selected_cmd = menu.items[menu.selected].command.clone();
             select_slash_menu_command(
                 selected_cmd,
                 menu.items.clone(),
@@ -209,6 +211,24 @@ pub(crate) fn handle_slash_menu_key(
             true
         }
     }
+}
+
+fn command_takes_arguments(
+    command: &str,
+    prompts: &[crate::surface_projection::McpPromptView],
+) -> bool {
+    matches!(command, "/goal" | "/remember" | "/side" | "/rename")
+        || command.starts_with("/workflow:")
+        || command.strip_prefix('/').is_some_and(|word| {
+            commands::find_mcp_prompt(prompts, word)
+                .is_some_and(|prompt| !prompt.arguments.is_empty())
+        })
+}
+
+fn menu_item_is_dynamic(command: &str) -> bool {
+    !commands::all_commands()
+        .iter()
+        .any(|(name, _)| *name == command)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,20 +258,6 @@ fn select_slash_menu_command(
                 selected,
                 sub_menu: Some(approval_mode_submenu(state.approval_mode)),
             });
-        }
-        "/remember" => {
-            *textarea = make_textarea_with_text("/remember ", vim_state, theme);
-            state.slash_menu = None;
-        }
-        // An MCP prompt that takes arguments waits for them.
-        command
-            if command.strip_prefix('/').is_some_and(|word| {
-                commands::find_mcp_prompt(&state.mcp_catalog.prompts, word)
-                    .is_some_and(|prompt| !prompt.arguments.is_empty())
-            }) =>
-        {
-            *textarea = make_textarea_with_text(&format!("{command} "), vim_state, theme);
-            state.slash_menu = None;
         }
         _ => {
             *textarea = make_textarea_with_text(&selected_cmd, vim_state, theme);
@@ -503,5 +509,68 @@ mod tests {
 
         let mode = approval_mode_submenu(ApprovalMode::AutoEdit);
         assert_eq!(mode.items[mode.selected], "auto-edit");
+    }
+    fn choose_slash_completion(
+        typed: &str,
+        key: KeyCode,
+    ) -> (AppState, String, mpsc::Receiver<UserAction>) {
+        let (mut state, mut config, actions) = menu_state(vec![]);
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let action_tx = state.event_tx.clone();
+        let theme = Theme::named(ThemeName::Dark);
+        let vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text(typed, &vim, &theme);
+        update_slash_menu(&textarea, &mut state, &config);
+        let key = KeyEvent::new(key, KeyModifiers::NONE);
+        assert!(handle_slash_menu_key(
+            &Event::Key(key),
+            &key,
+            &mut state,
+            &mut config,
+            &shared,
+            &action_tx,
+            &mut textarea,
+            &vim,
+            &theme
+        ));
+        (state, textarea_text(&textarea), actions)
+    }
+
+    #[test]
+    fn typing_an_exact_command_name_selects_it() {
+        let (state, _, actions) = choose_slash_completion("/mode", KeyCode::Enter);
+        assert_eq!(state.slash_menu.unwrap().sub_menu.unwrap().title, "/mode");
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_placeholder_command_prefills_instead_of_running() {
+        let (state, draft, actions) = choose_slash_completion("/workflow:<name>", KeyCode::Enter);
+        assert_eq!(draft, "/workflow:");
+        assert!(state.slash_menu.is_none());
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn slash_tab_completes_a_command_without_running_it() {
+        let (state, draft, actions) = choose_slash_completion("/ne", KeyCode::Tab);
+        assert_eq!(draft, "/new");
+        assert_eq!(state.status, crate::types::AppStatus::Idle);
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn slash_selection_resets_when_the_filter_changes() {
+        let (mut state, config, _) = menu_state(vec![]);
+        let theme = Theme::named(ThemeName::Dark);
+        let vim = VimState::new(false);
+        let partial = make_textarea_with_text("/mo", &vim, &theme);
+        update_slash_menu(&partial, &mut state, &config);
+        state.slash_menu.as_mut().unwrap().selected = 1;
+        update_slash_menu(&partial, &mut state, &config);
+        assert_eq!(state.slash_menu.as_ref().unwrap().selected, 1);
+        let narrower = make_textarea_with_text("/mod", &vim, &theme);
+        update_slash_menu(&narrower, &mut state, &config);
+        assert_eq!(state.slash_menu.as_ref().unwrap().selected, 0);
     }
 }
