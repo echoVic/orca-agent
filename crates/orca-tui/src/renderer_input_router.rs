@@ -263,6 +263,10 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
 #[cfg(test)]
 mod tests {
     use std::io;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1961,16 +1965,11 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn sessions_show_both_spellings_of_a_symlinked_project_in_one_group() {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as symlink_dir;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir;
-
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         let alias = temp.path().join("alias");
         std::fs::create_dir(&project).unwrap();
-        if symlink_dir(&project, &alias).is_err() {
+        if symlink(&project, &alias).is_err() {
             return;
         }
 
@@ -2890,7 +2889,7 @@ mod tests {
         route_surface_event(&mut fixture, Event::Paste("fixture-project-preview".into()));
         assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Original body"));
         std::fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(outside, path).unwrap();
+        symlink(outside, path).unwrap();
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
         assert!(!frame.contains("Outside preview fixture"), "{frame}");
         assert!(frame.contains("outside its allowed root"), "{frame}");
