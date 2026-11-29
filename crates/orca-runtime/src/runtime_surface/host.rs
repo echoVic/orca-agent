@@ -55,6 +55,10 @@ impl RuntimeSurfaceHostHandle {
         crate::history::list_sessions(limit)
     }
 
+    pub fn wait_for_saved_session_index() -> std::io::Result<()> {
+        crate::thread_store::session_index::ensure_backfill_complete()
+    }
+
     pub fn list_saved_session_page(
         offset: usize,
         limit: usize,

@@ -214,7 +214,7 @@ pub struct PlanApprovalDialog {
 /// The entry of `configs` for the MCP server the catalog names `server`:
 /// the one whose name is `server` once made canonical. `None` when no
 /// entry, or more than one, is.
-fn mcp_server_config_in<'a>(
+pub(crate) fn mcp_server_config_in<'a>(
     configs: &'a [McpServerConfig],
     server: &str,
 ) -> Option<&'a McpServerConfig> {

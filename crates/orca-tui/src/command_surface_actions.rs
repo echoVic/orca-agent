@@ -52,7 +52,7 @@ pub(crate) fn handle_command_surface_key(
     };
     if previous_query != surface.query {
         surfaces::sessions::reload(&mut surface);
-        surfaces::sessions::load_more(state, &mut surface, 1);
+        navigate(state, &mut surface, width, 0);
     }
     if command.is_none() {
         surfaces::mcp::sync_add_form(&mut surface);
@@ -119,12 +119,7 @@ fn handle_list_key(
         _ => None,
     };
     if let Some(step) = step {
-        surfaces::sessions::load_more(state, surface, step);
-        let view = surfaces::view(state, surface, width);
-        surface.selected = surface
-            .selected
-            .saturating_add_signed(step)
-            .min(view.items.len().saturating_sub(1));
+        navigate(state, surface, width, step);
         return None;
     }
     match (key.code, ctrl) {
@@ -235,9 +230,18 @@ fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceComma
     None
 }
 
+fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: isize) {
+    surfaces::sessions::ensure_matches(state, surface, step);
+    let view = surfaces::view(state, surface, width);
+    surface.selected = surface
+        .selected
+        .saturating_add_signed(step)
+        .min(view.items.len().saturating_sub(1));
+}
+
 pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
     state.surface_geometry = None;
-    if let Some(surface) = &mut state.command_surface {
+    if let Some(mut surface) = state.command_surface.take() {
         let pasted = single_line(pasted);
         if let Some(form) = &mut surface.form {
             if let Some(field) = form.fields.get_mut(form.focus)
@@ -247,24 +251,29 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
             }
         } else {
             surface.insert_query(&pasted);
-            surfaces::sessions::reload(surface);
+            surfaces::sessions::reload(&mut surface);
+            let width = state.viewport.frame_area.map_or(0, |area| area.width);
+            navigate(state, &mut surface, width, 0);
         }
+        state.command_surface = Some(surface);
     }
 }
 
 pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
-    if let Some(surface) = state.command_surface.as_ref() {
+    if let Some(mut surface) = state.command_surface.take() {
         let width = state.viewport.frame_area.map_or(0, |area| area.width);
-        let view = surfaces::view(state, surface, width);
-        if surface.form.is_some()
-            || (width < DETAIL_MIN_WIDTH && surface.detail_open && !view.detail.is_empty())
+        let view = surfaces::view(state, &surface, width);
+        if surface.form.is_none()
+            && (width >= DETAIL_MIN_WIDTH || !surface.detail_open || view.detail.is_empty())
         {
-            return;
+            navigate(state, &mut surface, width, step);
+            surface.scroll = surface
+                .scroll
+                .saturating_add_signed(step)
+                .min(surface.selected);
+            state.surface_geometry = None;
         }
-        let last = view.items.len().saturating_sub(1);
-        let surface = state.command_surface.as_mut().expect("surface is open");
-        surface.scroll = surface.scroll.saturating_add_signed(step).min(last);
-        surface.selected = surface.selected.saturating_add_signed(step).min(last);
+        state.command_surface = Some(surface);
     }
 }
 

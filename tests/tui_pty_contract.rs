@@ -3474,6 +3474,125 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
 
+fn complete_setup(home: &std::path::Path, cwd: &std::path::Path) {
+    let mut process = PtyProcess::spawn_without_prompt(home, cwd).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+fn launch_resume_picker(home: &std::path::Path, cwd: &std::path::Path) -> PtyProcess {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd)
+        .arg("--resume");
+    PtyProcess::spawn_command(command, home).unwrap()
+}
+
+#[test]
+fn tui_launch_resume_empty_catalog_leaves_the_welcome_composer_ready() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    complete_setup(home.path(), cwd.path());
+    let mut process = launch_resume_picker(home.path(), cwd.path());
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Message Orca",
+        "empty catalog welcome composer",
+    );
+    process.write(b"welcome composer prompt\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        "welcome composer accepted a prompt",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
+#[test]
+fn tui_launch_resume_finds_the_current_project_and_resumes_the_confirmed_id() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    complete_setup(home.path(), cwd.path());
+    let workspace = cwd.path();
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let mut selected = String::new();
+    for index in 0..21 {
+        let (path, title) = if index == 0 {
+            (workspace, "Chosen project session")
+        } else {
+            (
+                std::path::Path::new("/other-project"),
+                "Other project session",
+            )
+        };
+        let meta = orca_runtime::history::create_meta(path, "deepseek", None, title);
+        let id = meta.session_id.clone();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        let path = catalog.join(format!("session-{index:02}-{id}.jsonl"));
+        std::fs::write(&path, format!("{record}\n")).unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(
+            std::time::SystemTime::now() - Duration::from_secs((22 - index) as u64 * 60),
+        )
+        .unwrap();
+        if index == 0 {
+            selected = id;
+        }
+    }
+    let mut process = launch_resume_picker(home.path(), cwd.path());
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Chosen project session",
+        "current project session below the first catalog page",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Resumed saved conversation.",
+        "resume completed",
+    );
+    process.write(b"/status\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        &selected,
+        "the confirmed session ID was resumed",
+    );
+    process.write(&[0x1b]).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface did not close",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
+
 #[test]
 fn tui_saved_mcp_server_changes_only_the_next_conversations_offered_tools() {
     let home = tempfile::tempdir().unwrap();

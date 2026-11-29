@@ -10,9 +10,9 @@ use crate::approval_rules::{PermissionRules, canonical_rule_tool};
 use crate::config::error_text::{data_error_text, syntax_error_text};
 use crate::config::file::USER_CONFIG_FILE;
 use crate::config::toml_text::crlf_to_lf;
-use crate::mcp_types::{McpServerConfig, canonical_mcp_name};
 #[cfg(test)]
-use crate::mcp_types::{McpToolLoading, McpTransportKind};
+use crate::mcp_types::McpTransportKind;
+use crate::mcp_types::{McpServerConfig, McpToolLoading, canonical_mcp_name};
 
 /// Parse the user-owned config file under `dir`, hand the document to `edit`
 /// for in-place mutation, and atomically write the result back, preserving
@@ -194,6 +194,27 @@ pub fn set_user_mcp_server_disabled_in(
     name: &str,
     disabled: bool,
 ) -> io::Result<PathBuf> {
+    set_mcp_server_field_in(dir, name, "disabled", toml_edit::value(disabled))
+}
+
+pub fn set_user_mcp_server_tool_loading_in(
+    dir: &Path,
+    name: &str,
+    policy: McpToolLoading,
+) -> io::Result<PathBuf> {
+    let value = match policy {
+        McpToolLoading::Eager => "eager",
+        McpToolLoading::OnDemand => "on-demand",
+    };
+    set_mcp_server_field_in(dir, name, "tool_loading", toml_edit::value(value))
+}
+
+fn set_mcp_server_field_in(
+    dir: &Path,
+    name: &str,
+    field: &str,
+    value: Item,
+) -> io::Result<PathBuf> {
     let path = user_config_path_in(dir);
     edit_user_config_in(dir, |document| {
         let mut servers = mcp_servers_mut(document, &path)?;
@@ -213,7 +234,7 @@ pub fn set_user_mcp_server_disabled_in(
                 path.display()
             )));
         }
-        server.insert("disabled", toml_edit::value(disabled));
+        server.insert(field, value);
         Ok(())
     })
 }

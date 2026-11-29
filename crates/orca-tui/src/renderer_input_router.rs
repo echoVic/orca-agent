@@ -66,6 +66,47 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
         }
     }
 
+    fn route_scroll(
+        &mut self,
+        lines: i32,
+        position: Option<ratatui::layout::Position>,
+        now: Instant,
+    ) {
+        let layer = self.state.blocking_layer();
+        if layer.is_none() {
+            flush_pending_insert_escape_before_non_key(
+                self.vim_state,
+                self.textarea,
+                self.state,
+                self.config,
+            );
+        }
+        self.vim_state.cancel_pending_command();
+        let over_transcript = position.is_some_and(|position| {
+            matches!(
+                layer,
+                Some(
+                    BlockingLayer::ImageViewer
+                        | BlockingLayer::Setup
+                        | BlockingLayer::FullAccess
+                        | BlockingLayer::Approval
+                        | BlockingLayer::Recovery
+                        | BlockingLayer::Questionnaire
+                )
+            ) || layer == Some(BlockingLayer::CommandSurface)
+                && self
+                    .state
+                    .surface_geometry
+                    .as_ref()
+                    .is_some_and(|geometry| !geometry.area.contains(position))
+        });
+        if over_transcript {
+            crate::input_event_actions::scroll_conversation(self.state, lines, now);
+        } else {
+            handle_scroll_lines(self.state, lines, now);
+        }
+    }
+
     pub(crate) fn route(
         mut self,
         input: BatchedInputEvent,
@@ -74,45 +115,15 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
     ) -> io::Result<Option<i32>> {
         match input {
             BatchedInputEvent::ScrollLines(lines) => {
-                if self.state.blocking_layer().is_none() {
-                    flush_pending_insert_escape_before_non_key(
-                        self.vim_state,
-                        self.textarea,
-                        self.state,
-                        self.config,
-                    );
-                }
-                self.vim_state.cancel_pending_command();
-                handle_scroll_lines(self.state, lines, now);
+                self.route_scroll(lines, None, now);
                 Ok(None)
             }
             BatchedInputEvent::ScrollAt { lines, column, row } => {
-                let layer = self.state.blocking_layer();
-                let over_transcript = matches!(
-                    layer,
-                    Some(
-                        BlockingLayer::ImageViewer
-                            | BlockingLayer::Setup
-                            | BlockingLayer::FullAccess
-                            | BlockingLayer::Approval
-                            | BlockingLayer::Recovery
-                            | BlockingLayer::Questionnaire
-                    )
-                ) || layer == Some(BlockingLayer::CommandSurface)
-                    && self
-                        .state
-                        .surface_geometry
-                        .as_ref()
-                        .is_some_and(|geometry| {
-                            !geometry
-                                .area
-                                .contains(ratatui::layout::Position::new(column, row))
-                        });
-                if over_transcript {
-                    crate::input_event_actions::scroll_conversation(self.state, lines, now);
-                } else {
-                    handle_scroll_lines(self.state, lines, now);
-                }
+                self.route_scroll(
+                    lines,
+                    Some(ratatui::layout::Position::new(column, row)),
+                    now,
+                );
                 Ok(None)
             }
             BatchedInputEvent::Event(event) => {
@@ -591,11 +602,29 @@ mod tests {
         let now = Instant::now();
         fixture.seed_pending_insert_escape(now);
 
+        let wheel = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        for event in crate::input_event_actions::coalesce_input_events([wheel], 3) {
+            fixture
+                .route(event, now, || Ok(()))
+                .expect("scroll routing");
+        }
+        assert!(!fixture.vim.has_pending_command_for_test());
         fixture
-            .route(BatchedInputEvent::ScrollLines(-3), now, || Ok(()))
-            .expect("scroll routing");
-
-        assert_eq!(textarea_text(&fixture.textarea), "j");
+            .route(
+                BatchedInputEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('k'),
+                    KeyModifiers::NONE,
+                ))),
+                now,
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(textarea_text(&fixture.textarea), "jk");
         assert!(!fixture.vim.has_pending_command_for_test());
     }
 
@@ -848,6 +877,7 @@ mod tests {
                 kind: FormFieldKind::Text {
                     value: "First".into(),
                     placeholder: "Title".into(),
+                    masked: false,
                 },
             }],
             focus: 0,
@@ -1893,6 +1923,128 @@ mod tests {
         assert!(project < title && title + metadata < frame.find("Other thread").unwrap());
     }
 
+    fn paged_sessions(
+        ids: &[(&str, &str)],
+        next_offset: Option<usize>,
+        backfill_complete: bool,
+    ) -> orca_runtime::history::SessionSummaryPage {
+        orca_runtime::history::SessionSummaryPage {
+            sessions: ids.iter().map(|(id, cwd)| serde_json::from_value(serde_json::json!({
+                "session_id": id, "storage_identity": id, "title": id, "cwd": cwd,
+                "provider": "deepseek", "created_at": chrono::Utc::now(),
+                "updated_at": "2026-11-29T00:00:00Z", "path": format!("{id}.jsonl"), "archived": false,
+                "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+                "additional_working_directories": [], "network_domain_permissions": {},
+            })).unwrap()).collect(),
+            next_offset,
+            backfill_complete,
+        }
+    }
+
+    fn selected_session_id(fixture: &Fixture) -> String {
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        crate::surfaces::view(&fixture.state, surface, 120).items[surface.selected]
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn sessions_wheel_loads_row_21_and_deduplicates_by_session_id() {
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/project".into();
+        let ids: Vec<_> = (1..=20).map(|i| format!("{i:02}")).collect();
+        let entries: Vec<_> = ids.iter().map(|id| (id.as_str(), "/project")).collect();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            paged_sessions(&entries, Some(20), true),
+        );
+        fixture.state.command_surface.as_mut().unwrap().selected = 19;
+        crate::surfaces::sessions::with_pages(
+            [(
+                20,
+                paged_sessions(&[("20", "/project"), ("21", "/project")], None, true),
+            )],
+            || {
+                crate::command_surface_actions::scroll_command_surface(&mut fixture.state, 1);
+                assert_eq!(selected_session_id(&fixture), "21");
+                let surface = fixture.state.command_surface.as_ref().unwrap();
+                assert_eq!(
+                    crate::surfaces::view(&fixture.state, surface, 120)
+                        .items
+                        .len(),
+                    21
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn sessions_navigation_tracks_the_selected_id_when_a_page_regroups_projects() {
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/project".into();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            paged_sessions(&[("a", "/project"), ("b", "/elsewhere")], Some(2), true),
+        );
+        surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(selected_session_id(&fixture), "b");
+        crate::surfaces::sessions::with_pages(
+            [(
+                2,
+                paged_sessions(&[("c", "/project"), ("d", "/elsewhere")], None, true),
+            )],
+            || {
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                assert_eq!(selected_session_id(&fixture), "d");
+            },
+        );
+    }
+
+    #[test]
+    fn sessions_navigation_retries_backfill_after_a_non_advancing_offset() {
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/project".into();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            paged_sessions(&[("a", "/project")], Some(1), false),
+        );
+        crate::surfaces::sessions::with_pages(
+            [
+                (0, paged_sessions(&[("a", "/project")], Some(1), false)),
+                (1, paged_sessions(&[], Some(1), false)),
+                (
+                    0,
+                    paged_sessions(&[("a", "/project"), ("b", "/project")], None, true),
+                ),
+            ],
+            || {
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                assert_eq!(selected_session_id(&fixture), "a");
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                assert_eq!(selected_session_id(&fixture), "b");
+            },
+        );
+    }
+
+    #[test]
+    fn sessions_ask_before_archiving_the_selected_conversation() {
+        let mut fixture = saved_sessions_fixture();
+        surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert!(fixture.action_rx.is_empty());
+        assert!(
+            draw_surface_fixture(&mut fixture, 120, 34).contains("Archive saved conversation?")
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ArchiveSavedSession { session_id }) if session_id == "second")
+        );
+    }
+
     #[test]
     fn ctrl_d_asks_before_deleting_a_session() {
         let mut fixture = saved_sessions_fixture();
@@ -2126,6 +2278,99 @@ mod tests {
             panic!("model surface")
         };
         data.clock = Some(now);
+    }
+
+    #[test]
+    fn mcp_add_never_shows_url_credentials_in_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        open_mcp_in_test_dir(&mut fixture, dir.path());
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("notes".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        route_surface_event(
+            &mut fixture,
+            Event::Paste(
+                "https://fixture-user:fixture-password@example.invalid/mcp?key=fixture-query-value"
+                    .into(),
+            ),
+        );
+        let before = draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let after = draw_surface_fixture(&mut fixture, 120, 34);
+        for frame in [&before, &after] {
+            for value in ["fixture-user", "fixture-password", "fixture-query-value"] {
+                assert!(!frame.contains(value), "credential was rendered");
+            }
+        }
+        assert!(after.contains("token from the environment"));
+        assert!(
+            orca_core::config::user_edit::list_user_mcp_servers_in(dir.path())
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mcp_add_shows_the_focused_name_and_error_at_80_by_12() {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/mcp");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 80, 12);
+        assert!(frame.contains("Name  server name"), "{frame}");
+        assert!(frame.contains("invalid MCP server name"), "{frame}");
+    }
+
+    #[test]
+    fn mcp_rows_show_pending_saved_changes_and_only_available_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        let mut config = orca_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            command: Some("docs-mcp".into()),
+            ..Default::default()
+        };
+        orca_core::config::user_edit::add_user_mcp_server_in(dir.path(), &config).unwrap();
+        config.name = "saved-only".into();
+        orca_core::config::user_edit::add_user_mcp_server_in(dir.path(), &config).unwrap();
+        fixture
+            .state
+            .mcp_catalog
+            .servers
+            .push(crate::surface_projection::McpServerView {
+                name: "docs".into(),
+                status: crate::surface_projection::McpServerStatusView::Connected,
+                prompts_error: None,
+            });
+        fixture.state.mcp_server_configs = vec![orca_core::mcp_types::McpServerConfig {
+            name: "docs".into(),
+            ..config
+        }];
+        open_mcp_in_test_dir(&mut fixture, dir.path());
+        surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("connected · saved: disabled"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let saved = orca_core::config::user_edit::list_user_mcp_servers_in(dir.path())
+            .unwrap()
+            .servers;
+        assert_eq!(
+            saved[0].tool_loading,
+            orca_core::mcp_types::McpToolLoading::OnDemand
+        );
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Takes effect in new sessions."), "{frame}");
+        assert!(frame.contains("saved: disabled, on demand"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            !frame.contains("to reconnect") && !frame.contains("to log"),
+            "{frame}"
+        );
     }
 
     #[test]

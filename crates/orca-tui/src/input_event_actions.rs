@@ -252,11 +252,13 @@ pub(crate) fn coalesce_input_events(
                         pending: &mut i32,
                         position: &mut Option<(u16, u16)>| {
         if *pending != 0 {
-            let (column, row) = position.take().unwrap_or_default();
-            batched.push(BatchedInputEvent::ScrollAt {
-                lines: *pending,
-                column,
-                row,
+            batched.push(match position.take() {
+                Some((column, row)) => BatchedInputEvent::ScrollAt {
+                    lines: *pending,
+                    column,
+                    row,
+                },
+                None => BatchedInputEvent::ScrollLines(*pending),
             });
             *pending = 0;
         }

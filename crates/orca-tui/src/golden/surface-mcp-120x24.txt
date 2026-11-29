@@ -11,14 +11,14 @@
   › /resume to continue a saved conversation
   › ? keys · / commands · @ files · $ skills
 
+
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 MCP  servers  tools  prompts
 ⌕ Search MCP
 › ● docs                                                          docs
-  new sessions · stdio · 0 tools                                  /mcp__docs__summarize
+  not attached · saved: enabled · stdio · all tools · 0 tools     /mcp__docs__summarize
 
   + Add a server
 
-Tab to switch tabs · Ctrl+R to reconnect · Ctrl+L to log in or cancel login · Ctrl+X to log out
-Ctrl+E to enable or disable · Ctrl+D to remove · Esc to close
+Tab to switch tabs · Esc to close
  auto-edit                                                /tmp                                                mock · max

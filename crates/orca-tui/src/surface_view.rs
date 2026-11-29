@@ -134,10 +134,9 @@ fn preview_replaces_list(width: u16, view: &SurfaceView, surface: &CommandSurfac
 }
 
 fn minimum_body_rows(width: u16, view: &SurfaceView, surface: &CommandSurface) -> u16 {
-    if surface.form.is_some()
-        || view.items.is_empty()
-        || preview_replaces_list(width, view, surface)
-    {
+    if surface.form.is_some() {
+        1 + u16::from(view.form_error.is_some())
+    } else if view.items.is_empty() || preview_replaces_list(width, view, surface) {
         1
     } else {
         2
@@ -465,7 +464,8 @@ fn render_form(
     theme: &Theme,
 ) {
     let mut lines = Vec::new();
-    if !form.title.is_empty() {
+    let required = 1 + u16::from(error.is_some());
+    if !form.title.is_empty() && area.height > required {
         lines.push(chrome::surface_title_line(
             theme,
             &form.title,
@@ -505,7 +505,10 @@ fn render_form(
             }
         }
         let value = match &field.kind {
-            FormFieldKind::Text { value, placeholder } if value.is_empty() => placeholder.as_str(),
+            FormFieldKind::Text {
+                value, placeholder, ..
+            } if value.is_empty() => placeholder.as_str(),
+            FormFieldKind::Text { masked: true, .. } => "••••••••",
             FormFieldKind::Text { value, .. } => value.as_str(),
             FormFieldKind::Choice { options, selected } => {
                 options.get(*selected).map_or("", String::as_str)

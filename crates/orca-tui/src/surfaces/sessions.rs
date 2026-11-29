@@ -17,6 +17,8 @@ fn relative_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use orca_runtime::history::{SessionSummary, SessionSummaryPage, StoredSessionHealth};
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
@@ -55,7 +57,29 @@ pub(crate) struct SessionsSurfaceState {
     rename_target: Option<String>,
 }
 
-pub(crate) fn show_session_page(state: &mut AppState, page: SessionSummaryPage) {
+pub(crate) fn open_at_launch(state: &mut AppState) {
+    let Ok(page) = read_page(0, None) else {
+        return;
+    };
+    show_session_page(state, page);
+    let mut surface = state.command_surface.take().unwrap();
+    ensure_matches(state, &mut surface, 0);
+    if matches!(&surface.data, SurfaceData::Sessions(data) if !data.page.backfill_complete)
+        && RuntimeSurfaceHostHandle::wait_for_saved_session_index().is_ok()
+    {
+        reload(&mut surface);
+        ensure_matches(state, &mut surface, 0);
+    }
+    if matches!(&surface.data, SurfaceData::Sessions(data) if !data.page.sessions.is_empty()) {
+        state.command_surface = Some(surface);
+    }
+}
+
+pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPage) {
+    page.sessions.retain(|session| !session.archived);
+    let mut seen = HashSet::new();
+    page.sessions
+        .retain(|session| seen.insert(session_catalog_identity(session).to_owned()));
     open_surface(state, SurfaceKind::Sessions, 0, "");
     state.command_surface.as_mut().unwrap().data = SurfaceData::Sessions(SessionsSurfaceState {
         all_projects: false,
@@ -75,7 +99,40 @@ pub(crate) fn open(state: &mut AppState, query: &str) {
     let mut surface = state.command_surface.take().unwrap();
     surface.insert_query(&crate::command_surface::single_line(query));
     reload(&mut surface);
+    ensure_matches(state, &mut surface, 0);
     state.command_surface = Some(surface);
+}
+
+fn read_page(offset: usize, query: Option<&str>) -> std::io::Result<SessionSummaryPage> {
+    #[cfg(test)]
+    if let Some(page) =
+        TEST_PAGES.with_borrow_mut(|pages| pages.as_mut().and_then(|pages| pages.pop_front()))
+    {
+        assert_eq!(page.0, offset);
+        return Ok(page.1);
+    }
+    RuntimeSurfaceHostHandle::list_saved_session_page(offset, SESSION_PICKER_PAGE_SIZE, query)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PAGES: std::cell::RefCell<Option<std::collections::VecDeque<(usize, SessionSummaryPage)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_pages(
+    pages: impl IntoIterator<Item = (usize, SessionSummaryPage)>,
+    run: impl FnOnce(),
+) {
+    struct ClearPages;
+    impl Drop for ClearPages {
+        fn drop(&mut self) {
+            TEST_PAGES.with_borrow_mut(|pages| *pages = None);
+        }
+    }
+    TEST_PAGES.with_borrow_mut(|current| *current = Some(pages.into_iter().collect()));
+    let _clear = ClearPages;
+    run();
 }
 
 pub(crate) fn reload(surface: &mut CommandSurface) {
@@ -83,32 +140,73 @@ pub(crate) fn reload(surface: &mut CommandSurface) {
         return;
     };
     let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
-    match RuntimeSurfaceHostHandle::list_saved_session_page(0, SESSION_PICKER_PAGE_SIZE, query) {
+    match read_page(0, query) {
         Ok(page) => data.page = page,
         Err(error) => surface.notice = Some(format!("Could not load saved conversations: {error}")),
     }
 }
 
-pub(crate) fn load_more(state: &AppState, surface: &mut CommandSurface, step: isize) {
-    if step <= 0 || !matches!(surface.data, SurfaceData::Sessions(_)) {
+pub(crate) fn selected_id(state: &AppState, surface: &CommandSurface) -> Option<String> {
+    let SurfaceData::Sessions(data) = &surface.data else {
+        return None;
+    };
+    matching(state, data, &surface.query)
+        .get(surface.selected)
+        .map(|session| session_catalog_identity(session).to_owned())
+}
+
+fn relocate(state: &AppState, surface: &mut CommandSurface, id: Option<&str>) -> usize {
+    let SurfaceData::Sessions(data) = &surface.data else {
+        return 0;
+    };
+    let rows = matching(state, data, &surface.query);
+    surface.selected = id
+        .and_then(|id| {
+            rows.iter()
+                .position(|session| session_catalog_identity(session) == id)
+        })
+        .unwrap_or(0);
+    rows.len()
+}
+
+pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, step: isize) {
+    if step < 0 || !matches!(surface.data, SurfaceData::Sessions(_)) {
         return;
     }
-    let wanted = surface.selected.saturating_add_signed(step);
-    while let SurfaceData::Sessions(data) = &mut surface.data {
-        if wanted < matching(state, data, &surface.query).len() {
+    let id = selected_id(state, surface);
+    let query = (!surface.query.is_empty()).then(|| surface.query.clone());
+    if let SurfaceData::Sessions(data) = &mut surface.data
+        && !data.page.backfill_complete
+        && let Ok(page) = read_page(0, query.as_deref())
+        && page.backfill_complete
+    {
+        data.page = page;
+    }
+    loop {
+        let count = relocate(state, surface, id.as_deref());
+        if (step == 0 && count != 0) || surface.selected.saturating_add_signed(step) < count {
             break;
         }
+        let SurfaceData::Sessions(data) = &mut surface.data else {
+            break;
+        };
         let Some(offset) = data.page.next_offset else {
             break;
         };
-        let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
-        match RuntimeSurfaceHostHandle::list_saved_session_page(
-            offset,
-            SESSION_PICKER_PAGE_SIZE,
-            query,
-        ) {
+        match read_page(offset, query.as_deref()) {
             Ok(page) => {
-                data.page.sessions.extend(page.sessions);
+                let mut seen: HashSet<_> = data
+                    .page
+                    .sessions
+                    .iter()
+                    .map(|session| session_catalog_identity(session).to_owned())
+                    .collect();
+                data.page
+                    .sessions
+                    .extend(page.sessions.into_iter().filter(|session| {
+                        !session.archived
+                            && seen.insert(session_catalog_identity(session).to_owned())
+                    }));
                 data.page.next_offset = page.next_offset.filter(|next| *next > offset);
                 data.page.backfill_complete = page.backfill_complete;
             }
@@ -118,6 +216,7 @@ pub(crate) fn load_more(state: &AppState, surface: &mut CommandSurface, step: is
             }
         }
         if step == isize::MAX {
+            relocate(state, surface, id.as_deref());
             break;
         }
     }
@@ -173,7 +272,7 @@ fn matching<'a>(
         .page
         .sessions
         .iter()
-        .filter(|session| !session.is_child_thread())
+        .filter(|session| !session.archived && !session.is_child_thread())
         .filter(|session| data.show_test_sessions || session.provider != "mock")
         .filter(|session| data.all_projects || session.cwd == state.workspace_path)
         .filter(|session| needle.is_empty() || session.title.to_lowercase().contains(&needle))
@@ -282,6 +381,7 @@ pub(super) fn on_command(
     command: SurfaceCommand,
 ) -> SurfaceOutcome {
     use SessionPickerAction::*;
+    let previous_id = selected_id(state, surface);
     let SurfaceData::Sessions(data) = &mut surface.data else {
         return SurfaceOutcome::Stay;
     };
@@ -380,13 +480,19 @@ pub(super) fn on_command(
                             kind: FormFieldKind::Text {
                                 value: String::new(),
                                 placeholder,
+                                masked: false,
                             },
                         }],
                         focus: 0,
                     });
                     SurfaceOutcome::Stay
                 }
-                Archive => SurfaceOutcome::Dispatch(UserAction::ArchiveSavedSession { session_id }),
+                Archive => SurfaceOutcome::Confirm(ConfirmRequest {
+                    title: "Archive saved conversation?".into(),
+                    body: vec![session.title.clone()],
+                    confirm_label: "Archive".into(),
+                    action: UserAction::ArchiveSavedSession { session_id }.into(),
+                }),
                 Delete => SurfaceOutcome::Confirm(ConfirmRequest {
                     title: "Delete saved conversation?".into(),
                     body: vec![session.title.clone()],
@@ -400,7 +506,7 @@ pub(super) fn on_command(
             };
         }
     }
-    surface.reset_selection();
-    load_more(state, surface, 1);
+    relocate(state, surface, previous_id.as_deref());
+    ensure_matches(state, surface, 0);
     SurfaceOutcome::Stay
 }

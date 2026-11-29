@@ -141,6 +141,7 @@ pub(crate) enum FormFieldKind {
     Text {
         value: String,
         placeholder: String,
+        masked: bool,
     },
     Choice {
         options: Vec<String>,

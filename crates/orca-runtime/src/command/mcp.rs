@@ -129,7 +129,7 @@ fn add(
 ) -> i32 {
     let server = match build_server(request) {
         Ok(server) => server,
-        Err(message) => return fail(stderr, &message),
+        Err((_, message)) => return fail(stderr, &message),
     };
     match orca_core::config::user_edit::add_user_mcp_server_in(config_dir, &server) {
         Ok(path) => success(
@@ -364,18 +364,32 @@ fn auth_status(server: &McpServerConfig, credentials_path: &Path) -> io::Result<
 /// `ArgGroup` member, so `--header`, `--bearer-token-env-var`, `--client-id`,
 /// and `--callback-port` cannot lean on `requires = "url"` there. This
 /// function is the actual enforcement point for "these need --url".
-fn build_server(request: McpAddRequest) -> Result<McpServerConfig, String> {
+pub fn build_server(request: McpAddRequest) -> Result<McpServerConfig, (&'static str, String)> {
+    orca_core::config::user_edit::validate_mcp_server_name(&request.name)
+        .map_err(|error| ("Name", error))?;
     if request.command.is_empty() && request.url.is_none() {
-        return Err("either a command or --url is required".to_string());
+        return Err((
+            "Command",
+            "either a command or --url is required".to_string(),
+        ));
     }
 
-    let env = parse_key_value_pairs(&request.env, '=', "--env", "KEY=VALUE")?;
+    let env = parse_key_value_pairs(&request.env, '=', "--env", "KEY=VALUE")
+        .map_err(|error| ("Env var", error))?;
 
     if let Some((command, args)) = request.command.split_first() {
-        require_absent(&request.headers, "--header")?;
-        require_absent(&request.bearer_token_env_var, "--bearer-token-env-var")?;
-        require_absent(&request.client_id, "--client-id")?;
-        require_absent(&request.callback_port, "--callback-port")?;
+        if command.trim().is_empty() {
+            return Err(("Command", "Enter a command.".into()));
+        }
+        if request.url.is_some() {
+            return Err(("Command", "Choose either a command or a URL.".into()));
+        }
+        require_absent(&request.headers, "--header").map_err(|error| ("Command", error))?;
+        require_absent(&request.bearer_token_env_var, "--bearer-token-env-var")
+            .map_err(|error| ("Command", error))?;
+        require_absent(&request.client_id, "--client-id").map_err(|error| ("Command", error))?;
+        require_absent(&request.callback_port, "--callback-port")
+            .map_err(|error| ("Command", error))?;
         return Ok(McpServerConfig {
             name: request.name,
             transport: McpTransportKind::Stdio,
@@ -390,12 +404,34 @@ fn build_server(request: McpAddRequest) -> Result<McpServerConfig, String> {
         None | Some("http") => McpTransportKind::Http,
         Some("sse") => McpTransportKind::Sse,
         Some(value) => {
-            return Err(format!(
-                "invalid --transport value '{value}': expected 'http' or 'sse'"
+            return Err((
+                "Transport",
+                format!("invalid --transport value '{value}': expected 'http' or 'sse'"),
             ));
         }
     };
-    let headers = parse_key_value_pairs(&request.headers, ':', "--header", "'Name: value'")?
+    let url = request
+        .url
+        .as_deref()
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .ok_or_else(|| ("URL", "Enter an HTTP or HTTPS URL.".into()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err((
+            "URL",
+            "Remove credentials from the URL. Use a token from the environment instead.".into(),
+        ));
+    }
+    if request.bearer_token_env_var.as_deref().is_some_and(|name| {
+        name.is_empty()
+            || name.chars().any(|character| {
+                character.is_whitespace() || character == '=' || character.is_control()
+            })
+    }) {
+        return Err(("Env var", "Enter an environment variable name.".into()));
+    }
+    let headers = parse_key_value_pairs(&request.headers, ':', "--header", "'Name: value'")
+        .map_err(|error| ("Headers", error))?
         .into_iter()
         .map(|(name, value)| (name, value.trim().to_string()))
         .collect();

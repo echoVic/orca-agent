@@ -21,7 +21,6 @@ use orca_runtime::onboarding;
 use orca_runtime::runtime_host::HostedOperationKind;
 #[cfg(test)]
 use orca_runtime::runtime_host::{RuntimeThreadHandle, RuntimeThreadStartRequest};
-use orca_runtime::surface::RuntimeSurfaceHostHandle;
 
 use crate::agent_runtime::TuiAgentRuntime;
 #[cfg(test)]
@@ -225,17 +224,6 @@ fn run_tui_inner(
             config.history_mode,
             HistoryMode::Resume(_) | HistoryMode::Fork(_)
         );
-    let picker_page = if should_show_picker {
-        RuntimeSurfaceHostHandle::list_saved_session_page(
-            0,
-            crate::session_picker_actions::SESSION_PICKER_PAGE_SIZE,
-            None,
-        )
-        .ok()
-    } else {
-        None
-    };
-
     let workspace_status = workspace_status::snapshot(&workspace_root);
     let mut state = AppState::new(
         action_tx.clone(),
@@ -251,8 +239,8 @@ fn run_tui_inner(
     state.reasoning_effort = config.reasoning_effort;
     state.first_run = first_run;
     state.first_run_error = first_run_error;
-    if let Some(page) = picker_page {
-        crate::surfaces::sessions::show_session_page(&mut state, page);
+    if should_show_picker {
+        crate::surfaces::sessions::open_at_launch(&mut state);
     }
 
     if needs_setup {
