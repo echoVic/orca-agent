@@ -3484,6 +3484,18 @@ fn operation_rejection_reports_error_and_returns_idle() {
 #[test]
 fn recovery_projection_is_not_overwritten_by_lifecycle_events() {
     let mut state = state();
+    crate::command_surface::open_surface(
+        &mut state,
+        crate::command_surface::SurfaceKind::Sessions,
+        0,
+        "",
+    );
+    state.confirm = Some(crate::command_surface::ConfirmRequest {
+        title: "Old action?".into(),
+        body: Vec::new(),
+        confirm_label: "Run".into(),
+        action: UserAction::GoalShow,
+    });
     let operation_id = SurfaceOperationId::try_from_bytes([
         0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3,
     ])
@@ -3515,6 +3527,9 @@ fn recovery_projection_is_not_overwritten_by_lifecycle_events() {
     ))));
     assert_eq!(state.recoverable_operation_id(), Some(&operation_id));
     assert!(state.recovery_prompt_visible);
+    assert!(state.command_surface.is_none());
+    assert!(state.confirm.is_none());
+    assert!(state.surface_geometry.is_none());
 
     state.update(TuiEvent::TurnStarted {
         started_at_ms: None,

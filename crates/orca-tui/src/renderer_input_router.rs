@@ -1028,6 +1028,18 @@ mod tests {
                 key: key(TuiInteractionKind::UserInput),
                 questionnaire: TuiUserInputQuestionnaire::single("Choose one", vec!["Yes".into()]),
             },
+            TuiEvent::UserInputRequested {
+                key: key(TuiInteractionKind::UserInput),
+                questionnaire: TuiUserInputQuestionnaire::single("Describe the change", vec![]),
+            },
+            TuiEvent::McpElicitationRequested {
+                key: key(TuiInteractionKind::McpElicitation),
+                server_name: "github".into(),
+                mode: crate::protocol::TuiMcpElicitationMode::Form,
+                message: "Provide a title".into(),
+                url: None,
+                requested_schema_json: None,
+            },
             TuiEvent::SessionCompleted {
                 status: "success".into(),
             },
@@ -1042,16 +1054,21 @@ mod tests {
             });
             assert!(fixture.state.surface_geometry.is_some());
             let expected = match &event {
-                TuiEvent::ApprovalNeeded { .. } => "Approve · bash",
-                TuiEvent::PermissionApprovalNeeded { .. } => "Network Permission Required",
-                TuiEvent::UserInputRequested { .. } => "Choose one",
+                TuiEvent::ApprovalNeeded { .. } => "Approve · bash".to_string(),
+                TuiEvent::PermissionApprovalNeeded { .. } => {
+                    "Network Permission Required".to_string()
+                }
+                TuiEvent::UserInputRequested { questionnaire, .. } => {
+                    questionnaire.questions[0].question.clone()
+                }
+                TuiEvent::McpElicitationRequested { .. } => "Provide a title".to_string(),
                 _ => {
                     fixture.state.approval_mode = ApprovalMode::Plan;
                     fixture.state.enter_running();
                     fixture.state.update(TuiEvent::MessageDelta(
                         "<proposed_plan>\n# Plan\n1. Inspect\n</proposed_plan>".into(),
                     ));
-                    "The plan is ready"
+                    "The plan is ready".to_string()
                 }
             };
             fixture.state.update(event);
@@ -1059,7 +1076,10 @@ mod tests {
             assert!(fixture.state.confirm.is_none(), "{expected}");
             assert!(fixture.state.surface_geometry.is_none(), "{expected}");
             let frame = draw_surface_fixture(&mut fixture, 100, 24);
-            assert!(frame.contains(expected), "{expected} missing from\n{frame}");
+            assert!(
+                frame.contains(&expected),
+                "{expected} missing from\n{frame}"
+            );
             assert_eq!(textarea_text(&fixture.textarea), "hello");
         }
     }
@@ -1374,6 +1394,29 @@ mod tests {
         assert!(fixture.state.command_surface.is_none());
         assert!(fixture.state.confirm.is_none());
         assert!(fixture.state.surface_geometry.is_none());
+    }
+
+    #[test]
+    fn full_access_confirmation_cancels_the_surface_confirmation() {
+        let mut fixture = surface_fixture(2);
+        fixture.state.confirm = Some(ConfirmRequest {
+            title: "Old action?".into(),
+            body: Vec::new(),
+            confirm_label: "Run".into(),
+            action: UserAction::Submit("old".into()),
+        });
+
+        crate::full_access_confirmation_actions::request_settings_change(
+            &mut fixture.state,
+            &fixture.action_tx,
+            None,
+            None,
+            Some(ApprovalMode::FullAuto),
+        );
+
+        assert!(fixture.state.command_surface.is_none());
+        assert!(fixture.state.confirm.is_none());
+        assert!(fixture.state.full_access_confirmation.is_some());
     }
 
     #[test]
