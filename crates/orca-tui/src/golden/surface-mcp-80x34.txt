@@ -26,7 +26,7 @@
 MCP  servers  tools  prompts
 ⌕ Search MCP
 › ● docs
-  not attached · saved: enabled · stdio · all tools · 0 tools
+  not attached · saved: enabled · stdio · 0 tools · all tools
 
   + Add a server
 

@@ -857,7 +857,7 @@ mod tests {
             ("Working directory", "/tmp/project"),
             (
                 "Context left",
-                "750 left before compaction (compacts at 1000)",
+                "750 tokens left before compaction (compacts at 1,000)",
             ),
             ("Recoverable", "yes"),
         ] {

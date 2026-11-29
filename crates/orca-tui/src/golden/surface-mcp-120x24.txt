@@ -16,7 +16,7 @@
 MCP  servers  tools  prompts
 ⌕ Search MCP
 › ● docs                                                          docs
-  not attached · saved: enabled · stdio · all tools · 0 tools     /mcp__docs__summarize
+  not attached · saved: enabled · stdio · 0 tools · all tools     /mcp__docs__summarize
 
   + Add a server
 

@@ -173,15 +173,13 @@ fn rows(state: &AppState, data: &McpSurfaceState, surface: &CommandSurface) -> V
                     let mut fields = vec![meta(status, 5)];
                     if let Some(config) = config {
                         fields.push(meta(transport_name(&config.transport), 4));
+                    }
+                    let tool_count = state.mcp_catalog.server_tools(&server.key).count();
+                    let noun = if tool_count == 1 { "tool" } else { "tools" };
+                    fields.push(meta(format!("{tool_count} {noun}"), 3));
+                    if let Some(config) = config {
                         fields.push(meta(tool_loading_label(config.tool_loading), 2));
                     }
-                    fields.push(meta(
-                        format!(
-                            "{} tools",
-                            state.mcp_catalog.server_tools(&server.key).count()
-                        ),
-                        3,
-                    ));
                     SurfaceItem {
                         id: server.key.clone(),
                         title: server.name.clone(),
@@ -390,6 +388,7 @@ fn choice(label: &str, names: &[&str]) -> FormField {
         kind: FormFieldKind::Choice {
             options: names.iter().map(|name| (*name).into()).collect(),
             selected: 0,
+            inline: false,
         },
     }
 }
@@ -398,7 +397,9 @@ fn value<'a>(form: &'a SurfaceForm, label: &str) -> &'a str {
         .iter()
         .find(|field| field.label == label)
         .map_or("", |field| match &field.kind {
-            FormFieldKind::Choice { options, selected } => &options[*selected],
+            FormFieldKind::Choice {
+                options, selected, ..
+            } => &options[*selected],
             FormFieldKind::Text { value, .. } => value.as_str(),
             FormFieldKind::Toggle { .. } => "",
         })

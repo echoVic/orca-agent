@@ -20,7 +20,7 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-Model & mode                                                                                                                   Off-peak · half price until 09:00
+Model & mode                                                                                                               Off-peak · half price until Mon 09:00
 
   auto
   deepseek-flash for the main conversation
@@ -28,7 +28,7 @@ Model & mode                                                                    
   $0.15/M in · $0.003 cached · $0.6/M out
   deepseek-v4-pro
   $0.66/M in · $0.022 cached · $1.98/M out
-  Effort  max
-  Mode  auto-edit
-↑↓ to change · Tab to move between fields · Enter to apply · Esc to close
+  effort  ○ low  ○ high  ● max
+  mode  ○ suggest  ● auto-edit  ○ full-auto  ○ plan
+↑↓ to choose model · ←→ to change effort or mode · Tab to move between fields · Enter to apply · Esc to close
  auto-edit                                                               /tmp                                                               deepseek-flash · max

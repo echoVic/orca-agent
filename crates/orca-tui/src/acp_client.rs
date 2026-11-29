@@ -1115,12 +1115,9 @@ async fn control_request(
                 let (model, effort) = match crate::slash_command_actions::decode_settings_intent(
                     &value,
                 ) {
-                    Some(intent) if intent.approval_mode.is_none() => (
-                        intent
-                            .model
-                            .ok_or_else(|| "Select a model for the ACP attachment".to_string())?,
-                        intent.reasoning_effort,
-                    ),
+                    Some(intent) if intent.approval_mode.is_none() => {
+                        (intent.model, intent.reasoning_effort)
+                    }
                     Some(_) => return Err(
                         "Approval mode and plan changes are not available on this ACP attachment"
                             .into(),
@@ -1129,15 +1126,18 @@ async fn control_request(
                         orca_core::model::validate_model(&value)
                             .map_err(|error| error.to_string())?;
                         (
-                            orca_core::model::canonical_model_name(&value).to_string(),
+                            Some(orca_core::model::canonical_model_name(&value).to_string()),
                             None,
                         )
                     }
                 };
-                agent
-                    .set_session_model(SetSessionModelRequest::new(session.clone(), model))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let model_changed = model.is_some();
+                if let Some(model) = model {
+                    agent
+                        .set_session_model(SetSessionModelRequest::new(session.clone(), model))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
                 if let Some(effort) = effort {
                     agent
                         .set_session_config_option(SetSessionConfigOptionRequest::new(
@@ -1147,7 +1147,11 @@ async fn control_request(
                         ))
                         .await
                         .map_err(|error| {
-                            format!("ACP model changed, but reasoning update failed: {error}")
+                            if model_changed {
+                                format!("ACP model changed, but reasoning update failed: {error}")
+                            } else {
+                                format!("ACP reasoning update failed: {error}")
+                            }
                         })?;
                 }
                 Ok(())
@@ -2687,6 +2691,11 @@ mod tests {
                 assert_eq!(reasoning["params"]["configId"], "reasoning");
                 assert_eq!(reasoning["params"]["value"], "high");
                 peer.send(json!({"jsonrpc": "2.0", "id": reasoning["id"], "result": {"configOptions": []}})).await;
+                let effort_only = peer.recv().await;
+                assert_eq!(effort_only["method"], "session/set_config_option");
+                assert_eq!(effort_only["params"]["configId"], "reasoning");
+                assert_eq!(effort_only["params"]["value"], "low");
+                peer.send(json!({"jsonrpc": "2.0", "id": effort_only["id"], "result": {"configOptions": []}})).await;
                 let denied = peer.recv().await;
                 assert_eq!(denied["method"], "session/set_model");
                 assert_eq!(denied["params"]["modelId"], orca_core::model::FLASH_MODEL);
@@ -2701,6 +2710,8 @@ mod tests {
             );
             control_request(&connection.agent, SessionId::new(SESSION),
                 UserAction::SetModel(intent)).await.unwrap();
+            let effort = crate::slash_command_actions::encode_settings_intent(None, Some(ReasoningEffort::Low), None);
+            control_request(&connection.agent, SessionId::new(SESSION), UserAction::SetModel(effort)).await.unwrap();
             let error = control_request(&connection.agent, SessionId::new(SESSION),
                 UserAction::SetModel(orca_core::model::LEGACY_FLASH_MODEL.into())).await.unwrap_err();
             assert!(error.contains("settings lease denied"));

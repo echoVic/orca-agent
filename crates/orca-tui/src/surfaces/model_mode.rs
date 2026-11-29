@@ -34,6 +34,8 @@ pub(crate) struct ModelModeState {
     pending: Option<u64>,
     #[cfg(test)]
     pub(crate) clock: Option<DateTime<Utc>>,
+    #[cfg(test)]
+    pub(crate) clock_offset: Option<FixedOffset>,
 }
 
 pub(crate) fn open(state: &mut AppState, focus: usize) {
@@ -50,33 +52,39 @@ pub(crate) fn open(state: &mut AppState, focus: usize) {
     surface.form = Some(SurfaceForm {
         title: "".into(),
         fields: vec![
-            choice("Model", models, &state.model_name),
+            choice("Model", models, &state.model_name, false),
             choice(
-                "Effort",
+                "effort",
                 EFFORTS
                     .iter()
                     .map(|effort| effort.as_str().into())
                     .collect(),
                 state.reasoning_effort.as_str(),
+                true,
             ),
             choice(
-                "Mode",
+                "mode",
                 MODES.iter().map(|mode| mode.as_str().into()).collect(),
                 state.approval_mode.as_str(),
+                true,
             ),
         ],
         focus,
     });
 }
 
-fn choice(label: &str, options: Vec<String>, current: &str) -> FormField {
+fn choice(label: &str, options: Vec<String>, current: &str, inline: bool) -> FormField {
     let selected = options
         .iter()
         .position(|option| option == current)
         .unwrap_or_default();
     FormField {
         label: label.into(),
-        kind: FormFieldKind::Choice { options, selected },
+        kind: FormFieldKind::Choice {
+            options,
+            selected,
+            inline,
+        },
     }
 }
 
@@ -95,9 +103,20 @@ fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> String {
     })
     .find(|hour| is_peak(*hour) != peak)
     .expect("pricing changes on a working day");
+    fn boundary_time<Tz: chrono::TimeZone>(now: DateTime<Tz>, boundary: DateTime<Tz>) -> String
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        let format = if now.date_naive() == boundary.date_naive() {
+            "%H:%M"
+        } else {
+            "%a %H:%M"
+        };
+        boundary.format(format).to_string()
+    }
     let time = local.map_or_else(
-        || boundary.with_timezone(&Local).format("%H:%M").to_string(),
-        |offset| boundary.with_timezone(&offset).format("%H:%M").to_string(),
+        || boundary_time(now.with_timezone(&Local), boundary.with_timezone(&Local)),
+        |offset| boundary_time(now.with_timezone(&offset), boundary.with_timezone(&offset)),
     );
     let label = if peak {
         "Peak · prices are doubled"
@@ -112,7 +131,12 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
     let now = _data.clock.unwrap_or_else(rates::off_peak_instant);
     #[cfg(not(test))]
     let now = Utc::now();
-    let offset = cfg!(test).then(|| FixedOffset::east_opt(8 * 3600).unwrap());
+    #[cfg(test)]
+    let offset = _data
+        .clock_offset
+        .or_else(|| FixedOffset::east_opt(8 * 3600));
+    #[cfg(not(test))]
+    let offset = None;
     let multiplier = rates::time_of_use_multiplier(now);
     let models = surface
         .form
@@ -167,7 +191,8 @@ pub(super) fn view(surface: &CommandSurface, _data: &ModelModeState) -> SurfaceV
         empty_text: String::new(),
         detail: vec![],
         hints: vec![
-            "↑↓ to change".into(),
+            "↑↓ to choose model".into(),
+            "←→ to change effort or mode".into(),
             "Tab to move between fields".into(),
             "Enter to apply".into(),
         ],
@@ -194,7 +219,10 @@ pub(super) fn on_command(
     let [model, effort, mode] = form.fields.as_slice() else {
         return SurfaceOutcome::Stay;
     };
-    let FormFieldKind::Choice { options, selected } = &model.kind else {
+    let FormFieldKind::Choice {
+        options, selected, ..
+    } = &model.kind
+    else {
         return SurfaceOutcome::Stay;
     };
     let model = options[*selected].clone();

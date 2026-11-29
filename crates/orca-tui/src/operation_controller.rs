@@ -545,24 +545,24 @@ impl TuiSurfaceTaskControl {
         };
         let reply_id = queued
             .and_then(|queued| crate::hosted_settings::QueuedSettings::reply_id(&queued.encoded));
-        if target_changed {
-            crate::hosted_settings::report_settings_rejection(
-                thread,
-                event_tx,
-                "settings target is no longer in view".into(),
-                reply_id,
-            );
-            return false;
-        }
-        if restricted
+        let refusal = if target_changed {
+            Some("settings target is no longer in view")
+        } else if restricted
             && patches.contains(&orca_runtime::surface::RuntimeSettingsPatch::EnableFullAccess)
         {
-            crate::hosted_settings::report_settings_rejection(
-                thread,
-                event_tx,
-                "this command is unavailable in a side conversation; return to main first".into(),
-                reply_id,
-            );
+            Some("this command is unavailable in a side conversation; return to main first")
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            let event = match reply_id {
+                Some(id) => TuiEvent::SettingsReply {
+                    id,
+                    result: Err(message.into()),
+                },
+                None => TuiEvent::Error(message.into()),
+            };
+            let _ = event_tx.send(event);
             return false;
         }
         order.commit_hosted_settings(thread, config, event_tx, patches, queued)

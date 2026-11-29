@@ -504,15 +504,31 @@ fn render_form(
                 continue;
             }
         }
+        let inline_value;
         let value = match &field.kind {
             FormFieldKind::Text {
                 value, placeholder, ..
             } if value.is_empty() => placeholder.as_str(),
             FormFieldKind::Text { masked: true, .. } => "••••••••",
             FormFieldKind::Text { value, .. } => value.as_str(),
-            FormFieldKind::Choice { options, selected } => {
-                options.get(*selected).map_or("", String::as_str)
+            FormFieldKind::Choice {
+                options,
+                selected,
+                inline: true,
+            } => {
+                inline_value = options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        format!("{} {option}", if index == *selected { '●' } else { '○' })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                inline_value.as_str()
             }
+            FormFieldKind::Choice {
+                options, selected, ..
+            } => options.get(*selected).map_or("", String::as_str),
             FormFieldKind::Toggle { on } => {
                 if *on {
                     "On"

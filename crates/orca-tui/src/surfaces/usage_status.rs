@@ -78,13 +78,44 @@ fn item(group: &str, label: &str, value: impl Into<String>) -> SurfaceItem {
     }
 }
 
+fn count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut formatted = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(digit);
+    }
+    formatted
+}
+
+fn money(amount: f64) -> String {
+    if amount == 0.0 {
+        return "$0".into();
+    }
+    if amount.abs() >= 0.01 {
+        return format!("${:.2}", (amount * 100.0).round() / 100.0);
+    }
+    let scientific = format!("{amount:.3e}");
+    let precision = scientific
+        .split_once('e')
+        .and_then(|(_, exponent)| exponent.parse::<i32>().ok())
+        .map_or(4, |exponent| (3 - exponent) as usize);
+    format!("${}", format!("{amount:.precision$}").trim_end_matches('0'))
+}
+
 fn remaining_context(state: &AppState) -> String {
     let limit = state.context_limit_tokens();
     if limit == 0 {
         return "Unknown".into();
     }
     let remaining = limit.saturating_sub(state.context_used_tokens());
-    format!("{remaining} left before compaction (compacts at {limit})")
+    format!(
+        "{} tokens left before compaction (compacts at {})",
+        count(remaining as u64),
+        count(limit as u64)
+    )
 }
 
 fn status_items(state: &AppState, data: &UsageStatusState) -> Vec<SurfaceItem> {
@@ -153,18 +184,25 @@ fn usage_items(state: &AppState) -> Vec<SurfaceItem> {
             format!("{:.1}%", 100.0 * hits / usage.input_tokens as f64)
         })
         .unwrap_or_else(|| "No input tokens yet".into());
-    let unit = |count: u64, one: &str, many: &str, service| {
-        let fee = rates::service_cost_usd(service) * count as f64;
+    let unit = |number: u64, one: &str, many: &str, service| {
+        let fee = rates::service_cost_usd(service) * number as f64;
         format!(
-            "{count} {} · ${fee:.6}",
-            if count == 1 { one } else { many }
+            "{} {} · {}",
+            count(number),
+            if number == 1 { one } else { many },
+            money(fee)
         )
     };
     vec![
         item(
             "Session usage",
             "Estimated cost",
-            format!("${:.6}", usage.estimated_cost_usd),
+            money(usage.estimated_cost_usd),
+        ),
+        item(
+            "Session usage",
+            "Token spend",
+            money((usage.estimated_cost_usd - usage.service.cost_usd).max(0.0)),
         ),
         item("Session usage", "Cache hit rate", cache),
         item(
@@ -172,17 +210,17 @@ fn usage_items(state: &AppState) -> Vec<SurfaceItem> {
             "Tokens",
             format!(
                 "{} input · {} output · {} cached · {} uncached",
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_tokens,
-                usage.input_tokens.saturating_sub(usage.cache_tokens)
+                count(usage.input_tokens),
+                count(usage.output_tokens),
+                count(usage.cache_tokens),
+                count(usage.input_tokens.saturating_sub(usage.cache_tokens))
             ),
         ),
         item("Session usage", "Context left", remaining_context(state)),
         item(
             "DeepSeek tool fees",
             "Tool fees included in cost",
-            format!("${:.6}", usage.service.cost_usd),
+            money(usage.service.cost_usd),
         ),
         item(
             "DeepSeek tool fees",
@@ -258,26 +296,38 @@ pub(super) fn view(
     } else {
         "Off-peak"
     };
+    let selected = items.get(surface.selected);
     let detail = if surface.tab == 0 {
         let mut lines = vec![Line::from(format!("DeepSeek pricing  {period}"))];
         lines.extend(
             items
                 .iter()
-                .skip(4)
+                .filter(|item| selected.is_some_and(|selected| item.group == selected.group))
                 .map(|item| Line::from(format!("{}  {}", item.title, item.meta[0].text))),
         );
         lines
     } else {
-        items.get(surface.selected).map_or_else(Vec::new, |item| {
+        selected.map_or_else(Vec::new, |item| {
             vec![
                 Line::from(item.title.clone()),
                 Line::from(item.meta[0].text.clone()),
             ]
         })
     };
+    let usage = state.usage();
+    let title_note = if surface.tab == 0 {
+        format!("DeepSeek · {period}")
+    } else {
+        format!(
+            "{} tokens · {} cost · {} fees",
+            count(usage.total_tokens()),
+            money(usage.estimated_cost_usd),
+            money(usage.service.cost_usd)
+        )
+    };
     SurfaceView {
         title: "Usage & status".into(),
-        title_note: (surface.tab == 0).then(|| format!("DeepSeek · {period}")),
+        title_note: Some(title_note),
         form_error: None,
         tabs: vec!["usage".into(), "status".into()],
         search_placeholder: "Search usage and status".into(),
@@ -302,4 +352,17 @@ pub(super) fn on_command(
         state.stage_clipboard_copy(item.meta[0].text.clone(), Instant::now());
     }
     SurfaceOutcome::Stay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::money;
+
+    #[test]
+    fn money_shows_zero_and_up_to_four_significant_digits_below_one_cent() {
+        assert_eq!(money(0.0), "$0");
+        assert_eq!(money(0.0041), "$0.0041");
+        assert_eq!(money(0.00412349), "$0.004123");
+        assert_eq!(money(0.125), "$0.13");
+    }
 }

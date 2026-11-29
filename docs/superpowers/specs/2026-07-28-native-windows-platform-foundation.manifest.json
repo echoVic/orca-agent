@@ -152,6 +152,20 @@
   ],
   "deferred_boundaries": [
     [
+      "skills-user-link-fixture",
+      "crates/orca-tools/src/skills.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "skills-preview-link-fixture",
+      "crates/orca-tui/src/renderer_input_router.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "fork-history-owner-only-mode-fixture",
       "crates/orca-runtime/src/agent_continuation.rs",
       "unix_std_api",

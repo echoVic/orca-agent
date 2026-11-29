@@ -216,6 +216,15 @@ fn apply_settings_and_reply(
     patches: Vec<RuntimeSettingsPatch>,
     reply_id: Option<u64>,
 ) -> bool {
+    if patches.is_empty() {
+        if let Some(id) = reply_id {
+            let _ = event_tx.send(TuiEvent::SettingsReply {
+                id,
+                result: Err("There are no settings changes to apply.".into()),
+            });
+        }
+        return false;
+    }
     match apply_hosted_settings(thread, config, event_tx, patches) {
         Ok(()) => {
             if let Some(id) = reply_id {
@@ -236,9 +245,6 @@ fn apply_hosted_settings(
     event_tx: &mpsc::Sender<TuiEvent>,
     patches: Vec<orca_runtime::surface::RuntimeSettingsPatch>,
 ) -> Result<(), String> {
-    if patches.is_empty() {
-        return Err("There are no settings changes to apply.".into());
-    }
     let unconfirmed_full_access = patches.iter().any(|patch| {
         matches!(
             patch,

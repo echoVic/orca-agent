@@ -12,7 +12,7 @@
   › ? keys · / commands · @ files · $ skills
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-Usage & status  usage  status
+Usage & status  usage  status                                                   150 tokens · $0.13 cost · $0.002475 fees
 ⌕ Search usage and status
 Session                                                           Title
 › Title                                                           Release triage

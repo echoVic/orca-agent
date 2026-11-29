@@ -51,7 +51,7 @@ pub(crate) fn view(state: &AppState, surface: &CommandSurface, width: u16) -> Su
     let fixture = matches!(surface.data, SurfaceData::Fixture(_));
     #[cfg(not(test))]
     let fixture = false;
-    if !fixture && surface.kind != SurfaceKind::Mcp {
+    if !fixture && !matches!(surface.kind, SurfaceKind::Mcp | SurfaceKind::Sessions) {
         view.hints.extend(
             shortcuts(surface.kind)
                 .iter()

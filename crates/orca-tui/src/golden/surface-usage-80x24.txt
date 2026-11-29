@@ -12,13 +12,13 @@ Usage & status  usage  status                                DeepSeek · Off-pea
 ⌕ Search usage and status
 Session usage
 › Estimated cost
-  $0.127475
+  $0.13
+
+  Token spend
+  $0.13
 
   Cache hit rate
   25.0%
-
-  Tokens
-  100 input · 50 output · 25 cached · 75 uncached
 
 Tab to switch tabs · Ctrl+Y to copy the value · Space to preview · Esc to close
  auto-edit     /work/demo-app     deepseek-flash · max · ctx ◔ 25% · 150 · $0.13

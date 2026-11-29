@@ -62,6 +62,7 @@ impl CommandSurface {
     pub(crate) fn reset_selection(&mut self) {
         self.selected = 0;
         self.scroll = 0;
+        self.detail_scroll = 0;
     }
 
     pub(crate) fn clear_query(&mut self) {
@@ -146,6 +147,7 @@ pub(crate) enum FormFieldKind {
     Choice {
         options: Vec<String>,
         selected: usize,
+        inline: bool,
     },
     Toggle {
         on: bool,

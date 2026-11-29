@@ -15,20 +15,20 @@
 Usage & status  usage  status                                                                                                                DeepSeek · Off-peak
 ⌕ Search usage and status
 Session usage                                                                           DeepSeek pricing Off-peak
-› Estimated cost                                                                        Tool fees included in cost $0.002475
-  $0.127475                                                                             Search 2 searches · $0.001500
-                                                                                        Fetch 1 fetch · $0.000750
-  Cache hit rate                                                                        OCR 1 page · $0.000225
+› Estimated cost                                                                        Estimated cost $0.13
+  $0.13                                                                                 Token spend $0.13
+                                                                                        Cache hit rate 25.0%
+  Token spend                                                                           Tokens 100 input · 50 output · 25 cached · 75 uncached
+  $0.13                                                                                 Context left 750 tokens left before compaction (compacts at 1,000)
+
+  Cache hit rate
   25.0%
 
   Tokens
   100 input · 50 output · 25 cached · 75 uncached
 
   Context left
-  750 left before compaction (compacts at 1000)
+  750 tokens left before compaction (compacts at 1,000)
 
-DeepSeek tool fees
-  Tool fees included in cost
-  $0.002475
 Tab to switch tabs · Ctrl+Y to copy the value · Esc to close
  auto-edit                                             /work/demo-app                                             deepseek-flash · max · ctx ◔ 25% · 150 · $0.13

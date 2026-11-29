@@ -47,7 +47,6 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
     ('y', "copy the ID"),
     ('a', "show all projects"),
     ('t', "show test sessions"),
-    ('n', "start a new session"),
 ];
 
 pub(crate) struct SessionsSurfaceState {
@@ -79,7 +78,7 @@ pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPa
     page.sessions.retain(|session| !session.archived);
     let mut seen = HashSet::new();
     page.sessions
-        .retain(|session| seen.insert(session_catalog_identity(session).to_owned()));
+        .retain(|session| seen.insert(session_key(session).to_owned()));
     open_surface(state, SurfaceKind::Sessions, 0, "");
     state.command_surface.as_mut().unwrap().data = SurfaceData::Sessions(SessionsSurfaceState {
         all_projects: false,
@@ -199,13 +198,12 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
                     .page
                     .sessions
                     .iter()
-                    .map(|session| session_catalog_identity(session).to_owned())
+                    .map(|session| session_key(session).to_owned())
                     .collect();
                 data.page
                     .sessions
                     .extend(page.sessions.into_iter().filter(|session| {
-                        !session.archived
-                            && seen.insert(session_catalog_identity(session).to_owned())
+                        !session.archived && seen.insert(session_key(session).to_owned())
                     }));
                 data.page.next_offset = page.next_offset.filter(|next| *next > offset);
                 data.page.backfill_complete = page.backfill_complete;
@@ -259,6 +257,14 @@ pub(crate) fn report(state: &mut AppState, message: String) {
             text: message,
             expanded: false,
         });
+    }
+}
+
+fn session_key(session: &SessionSummary) -> &str {
+    if session.session_id.is_empty() {
+        session_catalog_identity(session)
+    } else {
+        &session.session_id
     }
 }
 
@@ -371,7 +377,16 @@ pub(super) fn view(
         }
         .into(),
         detail,
-        hints: vec!["Enter to resume".into()],
+        hints: std::iter::once("Enter to resume".into())
+            .chain(SHORTCUTS.iter().map(|(binding, hint)| {
+                let hint = match (*binding, data.all_projects, data.show_test_sessions) {
+                    ('a', true, _) => "show this project only",
+                    ('t', _, true) => "hide test sessions",
+                    _ => hint,
+                };
+                format!("Ctrl+{} to {hint}", binding.to_ascii_uppercase())
+            }))
+            .collect(),
     }
 }
 
@@ -387,14 +402,10 @@ pub(super) fn on_command(
     };
     let idle_only = matches!(
         command,
-        SurfaceCommand::Primary | SurfaceCommand::Shortcut('f' | 'n')
+        SurfaceCommand::Primary | SurfaceCommand::Shortcut('f')
     );
     if idle_only && state.status != AppStatus::Idle {
         return SurfaceOutcome::Notice("Finish or stop the current turn first.".into());
-    }
-    if matches!(command, SurfaceCommand::Shortcut('n')) {
-        state.enter_running();
-        return SurfaceOutcome::CloseAndDispatch(UserAction::NewSession);
     }
     match command {
         SurfaceCommand::Shortcut('a') => {

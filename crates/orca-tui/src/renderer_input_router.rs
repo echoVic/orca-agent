@@ -1959,23 +1959,24 @@ mod tests {
             paged_sessions(&entries, Some(20), true),
         );
         fixture.state.command_surface.as_mut().unwrap().selected = 19;
-        crate::surfaces::sessions::with_pages(
-            [(
-                20,
-                paged_sessions(&[("20", "/project"), ("21", "/project")], None, true),
-            )],
-            || {
-                crate::command_surface_actions::scroll_command_surface(&mut fixture.state, 1);
-                assert_eq!(selected_session_id(&fixture), "21");
-                let surface = fixture.state.command_surface.as_ref().unwrap();
-                assert_eq!(
-                    crate::surfaces::view(&fixture.state, surface, 120)
-                        .items
-                        .len(),
-                    21
-                );
-            },
+        let mut next = paged_sessions(
+            &[("20", "/project"), ("21", "/project"), ("22", "/project")],
+            None,
+            true,
         );
+        next.sessions[0].storage_identity = "same-session-moved".into();
+        next.sessions[2].archived = true;
+        crate::surfaces::sessions::with_pages([(20, next)], || {
+            crate::command_surface_actions::scroll_command_surface(&mut fixture.state, 1);
+            assert_eq!(selected_session_id(&fixture), "21");
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            assert_eq!(
+                crate::surfaces::view(&fixture.state, surface, 120)
+                    .items
+                    .len(),
+                21
+            );
+        });
     }
 
     #[test]
@@ -2066,7 +2067,6 @@ mod tests {
         for (code, modifiers) in [
             (KeyCode::Enter, KeyModifiers::NONE),
             (KeyCode::Char('f'), KeyModifiers::CONTROL),
-            (KeyCode::Char('n'), KeyModifiers::CONTROL),
         ] {
             surface_key(&mut fixture, code, modifiers);
             let frame = draw_surface_fixture(&mut fixture, 80, 12);
@@ -2261,6 +2261,54 @@ mod tests {
     }
 
     #[test]
+    fn model_form_shows_inline_effort_and_mode_choices() {
+        let mut fixture = Fixture::new();
+        fixture.state.reasoning_effort = orca_core::config::ReasoningEffort::Max;
+        fixture.state.approval_mode = ApprovalMode::FullAuto;
+        submit_slash(&mut fixture, "/mode");
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("effort  ○ low  ○ high  ● max"), "{frame}");
+        assert!(
+            frame.contains("› mode  ○ suggest  ○ auto-edit  ● full-auto  ○ plan"),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("› mode  ○ suggest  ○ auto-edit  ○ full-auto  ● plan"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn model_pricing_label_includes_the_local_day_and_fractional_offset() {
+        let mut fixture = Fixture::new();
+        submit_slash(&mut fixture, "/model");
+        set_model_surface_clock(&mut fixture, "2026-11-29T01:00:00Z".parse().unwrap());
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("Off-peak · half price until Mon 09:00"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn sessions_hints_follow_the_project_filter_and_ctrl_n_moves_selection() {
+        let mut fixture = saved_sessions_fixture();
+        surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("Ctrl+A to show this project only"),
+            "{frame}"
+        );
+        assert!(!frame.contains("to start a new session"), "{frame}");
+        let before = selected_session_id(&fixture);
+        surface_key(&mut fixture, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert!(fixture.action_rx.is_empty());
+        assert_ne!(selected_session_id(&fixture), before);
+    }
+
+    #[test]
     fn golden_model_mode_surface() {
         let mut fixture = Fixture::new();
         fixture.state.model_name = orca_core::model::FLASH_MODEL.into();
@@ -2290,18 +2338,20 @@ mod tests {
         surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
         surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
         surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let user = "fixture-user";
+        let password = ["fixture", "password"].join("-");
+        let query = "fixture-query-value";
         route_surface_event(
             &mut fixture,
-            Event::Paste(
-                "https://fixture-user:fixture-password@example.invalid/mcp?key=fixture-query-value"
-                    .into(),
-            ),
+            Event::Paste(format!(
+                "https://{user}:{password}@example.invalid/mcp?key={query}"
+            )),
         );
         let before = draw_surface_fixture(&mut fixture, 120, 34);
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         let after = draw_surface_fixture(&mut fixture, 120, 34);
         for frame in [&before, &after] {
-            for value in ["fixture-user", "fixture-password", "fixture-query-value"] {
+            for value in [user, password.as_str(), query] {
                 assert!(!frame.contains(value), "credential was rendered");
             }
         }
@@ -2593,6 +2643,41 @@ mod tests {
     }
 
     #[test]
+    fn switching_skills_resets_the_preview_scroll() {
+        let (mut fixture, home) = skills_fixture();
+        let skill = home.path().join("skills/fixture-review/SKILL.md");
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(skill)
+            .unwrap()
+            .write_all("More detail\n".repeat(30).as_bytes())
+            .unwrap();
+        draw_surface_fixture(&mut fixture, 120, 24);
+        surface_key(&mut fixture, KeyCode::PageDown, KeyModifiers::SHIFT);
+        assert!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .detail_scroll
+                > 0
+        );
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .detail_scroll,
+            0
+        );
+        assert!(draw_surface_fixture(&mut fixture, 120, 24).contains("Run the focused test."));
+    }
+
+    #[test]
     fn golden_skills_surface() {
         let (mut fixture, _home) = skills_fixture();
         assert_surface_goldens(&mut fixture, "skills");
@@ -2682,8 +2767,8 @@ mod tests {
         let view = crate::surfaces::view(&fixture.state, surface, 120);
         for (label, value) in [
             ("Cache hit rate", "25.0%"),
-            ("Search", "2 searches · $0.001500"),
-            ("Fetch", "1 fetch · $0.000750"),
+            ("Search", "2 searches · $0.0015"),
+            ("Fetch", "1 fetch · $0.00075"),
             ("OCR", "1 page · $0.000225"),
         ] {
             assert_eq!(
@@ -2696,6 +2781,34 @@ mod tests {
                 value
             );
         }
+    }
+
+    #[test]
+    fn usage_shows_token_spend_status_summary_and_the_filtered_ocr_fee() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = usage_fixture();
+        submit_slash(&mut fixture, "/cost");
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        assert!(
+            view.items
+                .iter()
+                .any(|item| item.title == "Token spend" && item.meta[0].text == "$0.13")
+        );
+        route_surface_event(&mut fixture, Event::Paste("OCR".into()));
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("OCR 1 page · $0.000225"), "{frame}");
+        submit_slash(&mut fixture, "/status");
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("150 tokens · $0.13 cost · $0.002475 fees"),
+            "{frame}"
+        );
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        let view = crate::surfaces::view(&fixture.state, surface, 120);
+        assert!(view.items.iter().any(
+            |item| item.meta[0].text == "750 tokens left before compaction (compacts at 1,000)"
+        ));
     }
 
     #[test]

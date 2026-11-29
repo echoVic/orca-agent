@@ -19,6 +19,7 @@ pub(crate) fn handle_command_surface_key(
     let mut surface = state.command_surface.take()?;
     let width = state.viewport.frame_area.map_or(0, |area| area.width);
     let previous_query = surface.query.clone();
+    let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
         if surface.form.take().is_some() {
             None
@@ -84,6 +85,7 @@ pub(crate) fn handle_command_surface_key(
         }
         SurfaceOutcome::Notice(notice) => surface.notice = Some(notice),
     }
+    reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
     state.command_surface = Some(surface);
     state.surface_geometry = None;
     None
@@ -96,15 +98,6 @@ fn handle_list_key(
     width: u16,
 ) -> Option<SurfaceCommand> {
     let ctrl = key.modifiers == KeyModifiers::CONTROL;
-    if ctrl
-        && key.code == KeyCode::Char('n')
-        && matches!(
-            surface.data,
-            crate::command_surface::SurfaceData::Sessions(_)
-        )
-    {
-        return Some(SurfaceCommand::Shortcut('n'));
-    }
     let page = state
         .surface_geometry
         .as_ref()
@@ -211,12 +204,13 @@ fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceComma
             KeyCode::Char(character) if printable(key) => value.push(character),
             _ => {}
         },
-        FormFieldKind::Choice { options, selected }
-            if !options.is_empty()
-                && matches!(
-                    key.code,
-                    KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
-                ) =>
+        FormFieldKind::Choice {
+            options,
+            selected,
+            inline,
+        } if !options.is_empty()
+            && (matches!(key.code, KeyCode::Left | KeyCode::Right)
+                || (!*inline && matches!(key.code, KeyCode::Up | KeyCode::Down))) =>
         {
             *selected = adjacent(*selected, options.len(), key);
         }
@@ -228,6 +222,27 @@ fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceComma
         _ => {}
     }
     None
+}
+
+fn scrolled_item_id(state: &AppState, surface: &CommandSurface, width: u16) -> Option<String> {
+    if surface.detail_scroll == 0 {
+        return None;
+    }
+    surfaces::view(state, surface, width)
+        .items
+        .get(surface.selected)
+        .map(|item| item.id.clone())
+}
+
+fn reset_detail_if_selection_changed(
+    state: &AppState,
+    surface: &mut CommandSurface,
+    width: u16,
+    previous_id: Option<String>,
+) {
+    if previous_id.is_some() && scrolled_item_id(state, surface, width) != previous_id {
+        surface.detail_scroll = 0;
+    }
 }
 
 fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: isize) {
@@ -266,7 +281,9 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
         if surface.form.is_none()
             && (width >= DETAIL_MIN_WIDTH || !surface.detail_open || view.detail.is_empty())
         {
+            let previous_id = scrolled_item_id(state, &surface, width);
             navigate(state, &mut surface, width, step);
+            reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
             surface.scroll = surface
                 .scroll
                 .saturating_add_signed(step)
@@ -312,6 +329,9 @@ pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16)
         && let Some(surface) = state.command_surface.as_mut()
     {
         let accept = index == surface.selected;
+        if !accept {
+            surface.detail_scroll = 0;
+        }
         surface.selected = index;
         return accept;
     }
