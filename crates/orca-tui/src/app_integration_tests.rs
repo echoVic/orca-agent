@@ -2272,9 +2272,10 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
     assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
     press(&mut state, KeyCode::Down, KeyModifiers::NONE);
     assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
-    shortcut(&mut state, 'b');
+    shortcut(&mut state, 'z');
     assert_eq!(state.command_surface.as_ref().unwrap().selected, 0);
-    shortcut(&mut state, 'b');
+    press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+    shortcut(&mut state, 'z');
     let view = crate::surfaces::view(&state, state.command_surface.as_ref().unwrap(), 120);
     assert!(
         !view
@@ -2313,6 +2314,40 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
             .as_ref()
             .and_then(|dialog| dialog.background_task_id.as_deref()),
         Some("child")
+    );
+}
+
+#[test]
+fn workflow_search_selects_a_matching_child_of_a_collapsed_run() {
+    let (mut state, actions) = test_state();
+    let parent = workflow_task("run", "audit");
+    let mut child = workflow_task("step", "verify");
+    child.parent_task_id = Some("run".into());
+    child.status = orca_core::task_types::TaskStatus::Running;
+    state.replace_workflow_tasks_for_test(vec![parent, child]);
+    crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
+    crate::command_surface_actions::paste_into_command_surface(&mut state, "verify");
+    let tx = state.event_tx.clone();
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(
+        frame.contains("audit")
+            && frame
+                .lines()
+                .any(|line| line.trim_start().starts_with("verify")),
+        "{frame}"
+    );
+    for (code, modifiers) in [
+        (KeyCode::Down, KeyModifiers::NONE),
+        (KeyCode::Char('s'), KeyModifiers::CONTROL),
+    ] {
+        crate::command_surface_actions::handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(code, modifiers),
+            &tx,
+        );
+    }
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "step")
     );
 }
 

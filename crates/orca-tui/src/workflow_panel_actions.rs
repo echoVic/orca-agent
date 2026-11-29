@@ -34,7 +34,7 @@ impl WorkflowAction {
             Self::Stop => 's',
             Self::Foreground => 'f',
             Self::Expand => 'x',
-            Self::Collapse => 'b',
+            Self::Collapse => 'z',
         }
     }
 
@@ -73,6 +73,7 @@ pub(crate) fn run(
             }
         }
         WorkflowAction::ReadTranscript => {
+            state.workflow_panel.ensure_task_visible(&task.id);
             state.workflow_panel.select_task_id(&task.id);
             let TaskTreeKeyResult::OpenTranscript(request) =
                 state.handle_workflow_tree_key(KeyCode::Enter)
@@ -89,6 +90,7 @@ pub(crate) fn run(
             SurfaceOutcome::CloseAndDispatch(UserAction::ForegroundTask { task_id: task.id })
         }
         WorkflowAction::Expand | WorkflowAction::Collapse => {
+            state.workflow_panel.ensure_task_visible(&task.id);
             state.workflow_panel.select_task_id(&task.id);
             state.handle_workflow_tree_key(match action {
                 WorkflowAction::Expand => KeyCode::Right,

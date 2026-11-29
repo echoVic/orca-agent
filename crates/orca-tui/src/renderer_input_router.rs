@@ -96,9 +96,13 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
             ) || layer == Some(BlockingLayer::CommandSurface)
                 && self
                     .state
-                    .surface_geometry
-                    .as_ref()
-                    .is_some_and(|geometry| !geometry.area.contains(position))
+                    .viewport
+                    .transcript_area
+                    .is_some_and(|area| area.contains(position))
+                && self
+                    .state
+                    .painted_surface_area
+                    .is_none_or(|area| !area.contains(position))
         });
         if over_transcript {
             crate::input_event_actions::scroll_conversation(self.state, lines, now);
@@ -1226,7 +1230,7 @@ mod tests {
 
     #[test]
     fn wheel_over_the_transcript_scrolls_it_while_a_surface_is_open() {
-        let mut fixture = surface_fixture(40);
+        let mut fixture = saved_sessions_fixture();
         fixture
             .state
             .push_message(crate::transcript_state::ChatMessage::System {
@@ -1241,6 +1245,8 @@ mod tests {
         fixture.state.viewport.total_lines = 100;
         fixture.state.viewport.visible_height = 12;
         fixture.state.viewport.scroll_offset = 20;
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        let selected = selected_session_id(&fixture);
         let event = Event::Mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
             column: 1,
@@ -1253,7 +1259,7 @@ mod tests {
         }
 
         assert_ne!(fixture.state.viewport.scroll_offset, 20);
-        assert_eq!(fixture.state.command_surface.as_ref().unwrap().scroll, 0);
+        assert_eq!(selected_session_id(&fixture), selected);
     }
 
     #[test]
@@ -1305,7 +1311,7 @@ mod tests {
             for &(key, _) in crate::surfaces::shortcuts(kind) {
                 let key = key.to_ascii_lowercase();
                 assert!(
-                    !"cpuo".contains(key) && (key != 'n' || kind == SurfaceKind::Sessions),
+                    !"bcpuo".contains(key) && (key != 'n' || kind == SurfaceKind::Sessions),
                     "{kind:?} uses {key}"
                 );
                 assert!(seen.insert(key), "{kind:?} repeats {key}");
@@ -2174,6 +2180,23 @@ mod tests {
         let mut fixture = saved_sessions_fixture();
         surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
         assert_surface_goldens(&mut fixture, "sessions");
+    }
+
+    #[test]
+    fn form_only_surfaces_close_on_the_first_escape() {
+        for command in ["/config", "/model", "/mode"] {
+            let mut fixture = Fixture::new();
+            submit_slash(&mut fixture, command);
+            assert!(
+                fixture
+                    .state
+                    .command_surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.form.is_some())
+            );
+            surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(fixture.state.command_surface.is_none(), "{command}");
+        }
     }
 
     #[test]

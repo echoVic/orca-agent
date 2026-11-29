@@ -56,6 +56,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     state.viewport.frame_area = Some(frame.area());
     state.viewport.input_area = None;
     state.surface_geometry = None;
+    state.painted_surface_area = None;
     state.confirm_visible = false;
     state.viewport.search_area = None;
     state.viewport.recap_strip_area = None;
@@ -243,6 +244,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
                 surface_focused,
             );
             surface.scroll = geometry.first_item;
+            state.painted_surface_area = Some(geometry.area);
             state.surface_geometry = Some(geometry);
         }
         InputRegion::Composer => {

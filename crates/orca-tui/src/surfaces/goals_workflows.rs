@@ -28,7 +28,7 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
     ('s', "stop the run"),
     ('f', "bring the run to the foreground"),
     ('x', "expand the run"),
-    ('b', "collapse or go to the parent run"),
+    ('z', "collapse or go to the parent run"),
 ];
 
 pub(crate) struct GoalsWorkflowsState {
@@ -118,20 +118,21 @@ fn workflow_rows<'a>(
     query: &str,
 ) -> Vec<WorkflowRow<'a>> {
     let query = query.to_lowercase();
+    let runs = if query.is_empty() {
+        state.workflow_visible_tasks()
+    } else {
+        state
+            .workflow_panel
+            .visible_tasks_matching(Some(&|task: &BackgroundTaskSummary| {
+                task_title(task).to_lowercase().contains(&query)
+                    || crate::ui::task_status_label(task.status).contains(&query)
+            }))
+    };
     data.saved
         .iter()
         .filter(|(name, scope)| name.to_lowercase().contains(&query) || scope.contains(&query))
         .map(|(name, scope)| WorkflowRow::Saved { name, scope })
-        .chain(
-            state
-                .workflow_visible_tasks()
-                .into_iter()
-                .filter(|row| {
-                    task_title(row.task).to_lowercase().contains(&query)
-                        || crate::ui::task_status_label(row.task.status).contains(&query)
-                })
-                .map(WorkflowRow::Run),
-        )
+        .chain(runs.into_iter().map(WorkflowRow::Run))
         .collect()
 }
 

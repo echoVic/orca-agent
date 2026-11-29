@@ -21,7 +21,10 @@ pub(crate) fn handle_command_surface_key(
     let previous_query = surface.query.clone();
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
-        if surface.form.take().is_some() {
+        if surface.kind == crate::command_surface::SurfaceKind::ModelMode {
+            state.surface_geometry = None;
+            return None;
+        } else if surface.form.take().is_some() {
             None
         } else if !surface.query.is_empty() {
             surface.clear_query();

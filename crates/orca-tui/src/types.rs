@@ -611,6 +611,7 @@ pub struct AppState {
     pub(crate) confirm_visible: bool,
     pub(crate) confirm_body_scroll: usize,
     pub(crate) surface_geometry: Option<SurfaceGeometry>,
+    pub(crate) painted_surface_area: Option<ratatui::layout::Rect>,
     pub(crate) user_input_dialog: Option<UserInputDialog>,
     pub(crate) interaction: InteractionState,
     /// Tool / "tool\u{0}target" keys the user chose to always allow this
@@ -1127,6 +1128,7 @@ impl AppState {
             confirm_visible: false,
             confirm_body_scroll: 0,
             surface_geometry: None,
+            painted_surface_area: None,
             user_input_dialog: None,
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
