@@ -690,10 +690,22 @@ impl TuiSurfaceTaskControl {
 
     /// The MCP servers that started with the TUI, while no thread has taken
     /// them.
+    #[cfg(test)]
     pub(crate) fn prestart_mcp_registry(&self) -> Option<orca_mcp::McpRegistry> {
         self.lock_hosted()
             .prestart_mcp
             .as_ref()
+            .map(|prestarted| prestarted.registry().clone())
+    }
+
+    pub(crate) fn prestart_mcp_registry_for(
+        &self,
+        configs: &[orca_core::mcp_types::McpServerConfig],
+    ) -> Option<orca_mcp::McpRegistry> {
+        self.lock_hosted()
+            .prestart_mcp
+            .as_ref()
+            .filter(|prestarted| prestarted.configs == configs)
             .map(|prestarted| prestarted.registry().clone())
     }
 
@@ -704,20 +716,14 @@ impl TuiSurfaceTaskControl {
         &self,
         thread: &orca_runtime::runtime_host::RuntimeThreadHandle,
     ) {
-        let handed = {
-            let mut hosted = self.lock_hosted();
-            let taken = hosted
-                .prestart_mcp
-                .as_ref()
-                .is_some_and(|prestarted| prestarted.registry().is_same(&thread.mcp_registry()));
-            if taken {
-                // The thread owns them before the TUI lets go, so that
-                // they are never left to no one.
+        let prestarted = self.lock_hosted().prestart_mcp.take();
+        if let Some(prestarted) = prestarted {
+            if prestarted.registry().is_same(&thread.mcp_registry()) {
                 thread.adopt_mcp_registry();
+            } else {
+                prestarted.close();
             }
-            taken.then(|| hosted.prestart_mcp.take()).flatten()
-        };
-        drop(handed);
+        }
     }
 
     /// Stops the MCP servers that started with the TUI, those still

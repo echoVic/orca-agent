@@ -39,6 +39,7 @@ pub(crate) fn ensure_hosted_thread(
         let request = offer_prestarted_mcp(
             RuntimeThreadStartRequest::new(next_config.clone(), title),
             control,
+            &next_config.mcp_servers,
         );
         #[cfg(test)]
         let request = if let Some(transcript) = _preloaded.lock().unwrap().clone() {
@@ -108,6 +109,7 @@ pub(crate) fn start_new_hosted_session(
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(next_config.clone(), NEW_CONVERSATION_TITLE),
         control,
+        &next_config.mcp_servers,
     );
     let started = host
         .start_thread_with_request(request)
@@ -290,6 +292,7 @@ pub(crate) fn start_forked_hosted_session(
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(next_config.clone(), fork_title.clone()),
         control,
+        &next_config.mcp_servers,
     );
     let started = host
         .start_thread_with_request(request)
@@ -344,6 +347,7 @@ pub(crate) fn switch_saved_hosted_session(
         RuntimeThreadStartRequest::new(next_config.clone(), switch_title)
             .with_preloaded(transcript),
         control,
+        &next_config.mcp_servers,
     );
     let started = host
         .start_thread_with_request(request)
@@ -687,6 +691,7 @@ pub(crate) fn resume_latest_active_goal_hosted(
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(cfg.clone(), &goal.objective).with_preloaded(transcript),
         control,
+        &cfg.mcp_servers,
     );
     let resumed = match host.start_thread_with_request(request) {
         Ok(thread) => thread,

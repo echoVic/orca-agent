@@ -95,6 +95,7 @@ impl<'a, 'text> RendererIterationEventRouter<'a, 'text> {
                 quit_on_termination_signal(signal, self.state, self.action_tx),
             )),
             IterationEvent::Runtime(tui_event) => {
+                let previous_attachment = self.state.active_session_attachment;
                 self.runtime.handle(
                     tui_event,
                     self.state,
@@ -106,6 +107,11 @@ impl<'a, 'text> RendererIterationEventRouter<'a, 'text> {
                     self.theme,
                     self.presentation,
                 );
+                if self.state.active_session_attachment != previous_attachment
+                    && let Ok(config) = self.shared_config.lock()
+                {
+                    self.config.mcp_servers.clone_from(&config.mcp_servers);
+                }
                 Ok(None)
             }
         }

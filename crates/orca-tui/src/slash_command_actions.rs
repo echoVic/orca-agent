@@ -280,6 +280,7 @@ fn dispatch_slash_command(
             #[cfg(test)]
             let dir = None;
             crate::surfaces::mcp::open(state, dir, config.mcp_servers.clone());
+            crate::surfaces::mcp::prepare_future_config(state, shared_config);
         }
         SlashCommand::McpPrompt {
             server,

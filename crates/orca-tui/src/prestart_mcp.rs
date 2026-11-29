@@ -21,6 +21,7 @@ use crate::surface_projection::McpCatalogView;
 
 /// The MCP servers that started with the TUI, until a thread takes them.
 pub(crate) struct PrestartedMcp {
+    pub(crate) configs: Vec<McpServerConfig>,
     registry: McpRegistry,
     /// Tells the renderer of each change to the servers. Dropping it, as
     /// handing the servers to a thread does, ends that.
@@ -78,6 +79,7 @@ pub(crate) fn start_prestart_mcp(
     // How they stand now, with what changed before the subscription began.
     report.send(&registry);
     Some(PrestartedMcp {
+        configs: configs.to_vec(),
         registry,
         _subscription: subscription,
     })
@@ -138,8 +140,9 @@ pub(crate) enum McpServers {
 pub(crate) fn offer_prestarted_mcp(
     request: RuntimeThreadStartRequest,
     control: &TuiSurfaceTaskControl,
+    configs: &[McpServerConfig],
 ) -> RuntimeThreadStartRequest {
-    match control.prestart_mcp_registry() {
+    match control.prestart_mcp_registry_for(configs) {
         Some(registry) => request.with_mcp_registry(registry),
         None => request,
     }

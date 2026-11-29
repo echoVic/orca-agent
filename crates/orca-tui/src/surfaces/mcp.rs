@@ -1,4 +1,7 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use orca_core::config::RunConfig;
 
 use orca_core::config::user_edit::{
     add_user_mcp_server_in, remove_user_mcp_server_in, set_user_mcp_server_disabled_in,
@@ -33,6 +36,7 @@ pub(crate) struct McpSurfaceState {
     /// Configuration for future sessions. The active catalog keeps its own configuration.
     configured: Vec<McpServerConfig>,
     form_error: Option<String>,
+    next_config: Option<Arc<Mutex<RunConfig>>>,
 }
 
 pub(crate) fn open(
@@ -50,9 +54,18 @@ pub(crate) fn open(
         config_dir,
         configured,
         form_error: None,
+        next_config: None,
     });
     if state.attached_session {
         surface.notice = Some(ATTACHED.into());
+    }
+}
+
+pub(crate) fn prepare_future_config(state: &mut AppState, config: &Arc<Mutex<RunConfig>>) {
+    if let Some(surface) = &mut state.command_surface
+        && let SurfaceData::Mcp(data) = &mut surface.data
+    {
+        data.next_config = Some(Arc::clone(config));
     }
 }
 
@@ -425,6 +438,15 @@ fn save_add(surface: &mut CommandSurface) -> SurfaceOutcome {
     });
     match result {
         Ok(server) => {
+            if let Some(config) = &data.next_config {
+                let mut config = config.lock().unwrap();
+                if !config.mcp_servers.iter().any(|existing| {
+                    orca_mcp::canonical_server_name(&existing.name)
+                        == orca_mcp::canonical_server_name(&server.name)
+                }) {
+                    config.mcp_servers.push(server.clone());
+                }
+            }
             data.configured.push(server);
             data.form_error = None;
             surface.form = None;
@@ -548,6 +570,16 @@ pub(super) fn on_command(
             match set_user_mcp_server_disabled_in(&dir, &config.name, !config.disabled) {
                 Ok(_) => {
                     config.disabled = !config.disabled;
+                    if let Some(next) = &data.next_config
+                        && let Some(server) = next
+                            .lock()
+                            .unwrap()
+                            .mcp_servers
+                            .iter_mut()
+                            .find(|server| server.name == config.name)
+                    {
+                        server.disabled = config.disabled;
+                    }
                     SurfaceOutcome::Notice(NEW_SESSIONS.into())
                 }
                 Err(error) => SurfaceOutcome::Notice(error.to_string()),
@@ -567,6 +599,13 @@ pub(crate) fn remove_confirmed(state: &mut AppState, dir: &std::path::Path, name
     surface.notice = Some(match remove_user_mcp_server_in(dir, name) {
         Ok(_) => {
             data.configured.retain(|server| server.name != name);
+            if let Some(config) = &data.next_config {
+                config
+                    .lock()
+                    .unwrap()
+                    .mcp_servers
+                    .retain(|server| server.name != name);
+            }
             surface.reset_selection();
             NEW_SESSIONS.into()
         }
