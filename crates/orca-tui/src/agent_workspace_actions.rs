@@ -678,6 +678,7 @@ mod tests {
             task_id: "first".into(),
             main_status: crate::types::SideParentStatus::Idle,
             projection: None,
+            closed_queue: None,
         });
         assert_eq!(state.agent_dock_selected_task_id.as_deref(), Some("second"));
         dock_key(

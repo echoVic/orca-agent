@@ -933,6 +933,11 @@ fn tui_return_from_an_agent_keeps_the_running_main() {
 }
 
 #[test]
+fn tui_an_agents_queued_messages_are_listed_above_its_composer() {
+    return_from_marker_held_agent(ReturnScenario::AgentQueue);
+}
+
+#[test]
 fn tui_return_from_an_agent_restores_the_queued_turns_open_text() {
     return_from_marker_held_agent(ReturnScenario::Queued);
 }
@@ -976,6 +981,7 @@ enum ReturnScenario {
     QuitBySignal,
     QuitByKeyboard,
     Running,
+    AgentQueue,
     Queued,
     Interrupt,
     Approval,
@@ -983,11 +989,23 @@ enum ReturnScenario {
     QueuedTool { visit: bool },
 }
 
+fn click_held_agent(process: &mut PtyProcess, frame: &str) {
+    let row = frame
+        .lines()
+        .position(|line| line.contains("mock_stream_release_marker") && !line.contains("subagent"))
+        .unwrap()
+        + 1;
+    process
+        .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
+        .unwrap();
+}
+
 fn return_from_marker_held_agent(scenario: ReturnScenario) {
     let interrupt = matches!(scenario, ReturnScenario::Interrupt);
     let queue_next_turn = !matches!(
         scenario,
         ReturnScenario::Running
+            | ReturnScenario::AgentQueue
             | ReturnScenario::Approval
             | ReturnScenario::QuitBySignal
             | ReturnScenario::QuitByKeyboard
@@ -1064,23 +1082,101 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert_screen_shows(&process, &mut output, "Queued", "main prompt not queued");
     }
     if visit {
-        let frame = reconstruct_screen(&output);
-        let row = frame
-            .lines()
-            .position(|line| {
-                line.contains("mock_stream_release_marker") && !line.contains("subagent")
-            })
-            .unwrap()
-            + 1;
-        process
-            .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
-            .unwrap();
+        click_held_agent(&mut process, &reconstruct_screen(&output));
         assert_screen_has_text(
             &process,
             &mut output,
             "Main is running · Esc return",
             "did not enter the live child",
         );
+    }
+    if matches!(scenario, ReturnScenario::AgentQueue) {
+        let queued_release = cwd.path().join("queued-release");
+        let first = "mock_stage3 second";
+        let second = "mock_stage3 latest child message";
+        for (count, text) in [
+            (1, format!("{first} {}", queued_release.display())),
+            (2, second.to_owned()),
+        ] {
+            process.write(format!("{text}\r").as_bytes()).unwrap();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                &format!("Queued {count}"),
+                "agent prompt not queued on screen",
+            );
+        }
+        let both_rows = |frame: &str| {
+            let first_row = frame.find(&format!("↳ {first}"));
+            let second_row = frame.find(&format!("↳ {second}"));
+            matches!((first_row, second_row), (Some(first), Some(second)) if first < second)
+        };
+        wait_for_screen(
+            &process,
+            &mut output,
+            both_rows,
+            "both queued rows were not listed in order",
+        );
+        process.write(b"\x1b").unwrap();
+        let main = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains("Esc interrupt")
+                    && !frame.contains("Esc return")
+                    && user_lines_showing(frame, "subagent async") == 1
+                    && !frame.contains("↳ mock_stage3")
+            },
+            "Esc did not return to main",
+        );
+        assert!(!main.contains(first) && !main.contains(second), "{main}");
+        click_held_agent(&mut process, &main);
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Esc return") && both_rows(frame),
+            "reopened child did not hydrate both queued rows",
+        );
+
+        std::fs::write(&marker, b"").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains("Queued 1")
+                    && frame.contains(&format!("↳ {second}"))
+                    && !frame.contains(&format!("↳ {first}"))
+                    && user_lines_showing(frame, first) == 1
+            },
+            "the running message stayed in the queue preview",
+        );
+        std::fs::write(&queued_release, b"").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                !frame.contains("↳ mock_stage3")
+                    && user_lines_showing(frame, first) == 1
+                    && user_lines_showing(frame, second) == 1
+            },
+            "the actor did not drain both messages exactly once",
+        );
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "This agent has finished. Its conversation is read-only.",
+            "the child did not settle after draining",
+        );
+        let finished = reconstruct_screen(&output);
+        assert_eq!(user_lines_showing(&finished, first), 1, "{finished}");
+        assert_eq!(user_lines_showing(&finished, second), 1, "{finished}");
+        assert!(!finished.contains("↳ mock_stage3"), "{finished}");
+        process.write(b"\x1b").unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        return;
     }
     if matches!(
         scenario,

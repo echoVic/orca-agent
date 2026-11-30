@@ -979,9 +979,7 @@ fn queued_preview_lines(state: &AppState, width: u16, theme: &Theme) -> Vec<Line
         return preview_strip(header, theme.muted, held, width, theme);
     }
     // The runtime's queue is listed with keys that act from the composer.
-    if !matches!(state.status, AppStatus::Idle | AppStatus::Running)
-        || !state.queued_follow_up_pending_or_in_flight()
-    {
+    if !matches!(state.status, AppStatus::Idle | AppStatus::Running) {
         return Vec::new();
     }
     let Some(view) = state.queued_submission_view() else {
@@ -7010,6 +7008,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_closed_agent_queue_keeps_its_unsent_snapshot_without_showing_rows() {
+        use orca_runtime::prompt_queue::{
+            PromptQueueAction, PromptQueueClosed, PromptQueueState, QueueCloseReason,
+        };
+
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut state = test_state();
+        state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent(
+            "agent",
+        ));
+        let mut queue = PromptQueueState::from_snapshot(Default::default());
+        let snapshot = queue
+            .apply(
+                PromptQueueAction::Add {
+                    input: "unsent agent input".into(),
+                },
+                1,
+            )
+            .unwrap();
+        let paused = queue
+            .apply(
+                PromptQueueAction::Pause {
+                    expected_revision: snapshot.revision,
+                },
+                2,
+            )
+            .unwrap();
+        state
+            .child_queue
+            .replace_runtime_projection(paused.clone(), None);
+        let lines = queued_preview_lines(&state, 80, &theme);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].to_string(), " ↳ unsent agent input");
+
+        let mut closed = paused;
+        closed.closed = Some(PromptQueueClosed {
+            reason: QueueCloseReason::Stopped,
+        });
+        state.child_queue.replace_runtime_projection(closed, None);
+        assert!(queued_preview_lines(&state, 80, &theme).is_empty());
+        assert_eq!(
+            state.child_queue.snapshot().items[0].input.text,
+            "unsent agent input"
+        );
     }
 
     #[test]

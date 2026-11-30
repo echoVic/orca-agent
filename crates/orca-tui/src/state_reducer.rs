@@ -356,21 +356,33 @@ impl AppState {
                 {
                     return;
                 }
-                let context = input_context.or_else(|| {
-                    (self.conversation_target().task_id() == Some(&task_id))
-                        .then(|| self.child_input.clone())
-                        .flatten()
-                });
+                // A gap rebuild keeps the attachment and its queue revision
+                // fence, including an edit that still awaits its receipt.
+                let (context, queue) = if input_context.is_none()
+                    && self.conversation_target().task_id() == Some(&task_id)
+                {
+                    (
+                        self.child_input.take(),
+                        std::mem::take(&mut self.child_queue),
+                    )
+                } else {
+                    (input_context, Default::default())
+                };
                 self.reset_child_view(task_id, main_status, false);
                 self.child_input = context;
+                self.child_queue = queue;
                 self.apply_surface_projection_state(*projection);
             }
             TuiEvent::FinishedChildProjection {
                 task_id,
                 main_status,
                 projection,
+                closed_queue,
             } => {
                 self.reset_child_view(task_id, Some(main_status), true);
+                if let Some(snapshot) = closed_queue {
+                    self.child_queue.replace_runtime_projection(snapshot, None);
+                }
                 if let Some(projection) = projection {
                     self.apply_surface_projection_state(*projection);
                 } else {
@@ -482,14 +494,23 @@ impl AppState {
                 }
                 self.replace_runtime_queue_projection(snapshot);
             }
-            TuiEvent::ChildQueueUpdated(snapshot) => {
-                if self.child_input.is_some()
+            TuiEvent::ChildQueueUpdated {
+                thread_id,
+                attachment,
+                snapshot,
+                edit,
+            } => {
+                if self.active_session_attachment == Some(attachment)
                     && self
-                        .child_queue
+                        .child_input
                         .as_ref()
-                        .is_none_or(|current| current.revision <= snapshot.revision)
+                        .is_some_and(|context| context.thread_id == thread_id)
+                    && let Some(message) = self.child_queue.apply_child_update(snapshot, edit)
                 {
-                    self.child_queue = Some(snapshot);
+                    self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                        DiagnosticContext::Input,
+                        message,
+                    )));
                 }
             }
             TuiEvent::CommittedChildUserMessage(message) => {

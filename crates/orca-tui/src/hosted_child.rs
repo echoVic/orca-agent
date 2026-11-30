@@ -94,6 +94,7 @@ impl HostedChildEventBridge {
     fn prepare(
         thread: &RuntimeThreadHandle,
         agent: FocusedAgent,
+        child_attachment: SessionAttachmentId,
         event_tx: mpsc::Sender<TuiEvent>,
         control: &TuiSurfaceTaskControl,
     ) -> Result<
@@ -180,6 +181,7 @@ impl HostedChildEventBridge {
         let control_for_thread = control.clone();
         let operation_id_for_thread = operation_id.clone();
         let queue = thread.subscribe_prompt_queue();
+        let thread_id = thread.thread_id().to_owned();
         let handle = std::thread::Builder::new()
             .name(format!(
                 "orca-child-surface-{}",
@@ -193,6 +195,8 @@ impl HostedChildEventBridge {
                         surface: surface_for_thread,
                         client: client_for_thread,
                         queue,
+                        thread_id,
+                        attachment: child_attachment,
                     },
                     &mut projection,
                     event_tx,
@@ -281,6 +285,8 @@ struct ChildSurfaceReader {
     surface: RuntimeSurfaceHandle,
     client: RuntimeSurfaceClientHandle,
     queue: tokio::sync::watch::Receiver<orca_runtime::prompt_queue::PromptQueueSnapshot>,
+    thread_id: String,
+    attachment: SessionAttachmentId,
 }
 
 fn run_child_surface_bridge(
@@ -298,7 +304,20 @@ fn run_child_surface_bridge(
         surface,
         mut client,
         mut queue,
+        thread_id,
+        attachment,
     } = reader;
+    let publish_queue = |snapshot| {
+        send_event(
+            &event_tx,
+            TuiEvent::ChildQueueUpdated {
+                thread_id: thread_id.clone(),
+                attachment,
+                snapshot,
+                edit: None,
+            },
+        )
+    };
     let (started_guard, wake) = &*started;
     let mut started_guard = match started_guard.lock() {
         Ok(guard) => guard,
@@ -326,12 +345,7 @@ fn run_child_surface_bridge(
         return;
     }
 
-    if send_event(
-        &event_tx,
-        TuiEvent::ChildQueueUpdated(queue.borrow_and_update().clone()),
-    )
-    .is_err()
-    {
+    if publish_queue(queue.borrow_and_update().clone()).is_err() {
         detach_child_surface(&surface, &client);
         control.clear_any_focused_child_surface();
         return;
@@ -352,11 +366,7 @@ fn run_child_surface_bridge(
             break;
         }
         if matches!(queue.has_changed(), Ok(true))
-            && send_event(
-                &event_tx,
-                TuiEvent::ChildQueueUpdated(queue.borrow_and_update().clone()),
-            )
-            .is_err()
+            && publish_queue(queue.borrow_and_update().clone()).is_err()
         {
             break;
         }
@@ -433,11 +443,7 @@ fn run_child_surface_bridge(
                     &event_tx,
                     &control,
                 ) {
-                    Ok(()) => send_event(
-                        &event_tx,
-                        TuiEvent::ChildQueueUpdated(queue.borrow_and_update().clone()),
-                    )
-                    .is_err(),
+                    Ok(()) => publish_queue(queue.borrow_and_update().clone()).is_err(),
                     Err(error) => {
                         let _ = event_tx.send(TuiEvent::Error(format!(
                             "child live transcript recovery failed after {:?}: {error}",
@@ -937,6 +943,7 @@ fn focus_child(
         match HostedChildEventBridge::prepare(
             &child_thread,
             FocusedAgent::from_parent(&task_id, &current_snapshot),
+            child_attachment,
             child_event_tx.clone(),
             control,
         ) {
@@ -1076,11 +1083,16 @@ fn show_finished_child(
             hosted_projection_batch_from_snapshot(child, &snapshot, HistoryTarget::Conversation);
         Some((Some(Box::new(projection)), conversation))
     });
-    let (projection, mut conversation) = match live_view {
-        Some(view)
+    let (projection, mut conversation, closed_queue) = match live_view {
+        Some((projection, conversation))
             if sole_task_binding(&focus.parent_thread, &focus.task_id, &focus.bound_thread_id) =>
         {
-            view
+            // Finishing retires the live event sender. Read the watch directly
+            // so a close published before the task ends survives that switch.
+            let queue = live
+                .map(|child| child.subscribe_prompt_queue().borrow().clone())
+                .filter(|snapshot| snapshot.closed.is_some());
+            (projection, conversation, queue)
         }
         Some(_) => (
             None,
@@ -1089,6 +1101,7 @@ fn show_finished_child(
                 &focus.task_id,
                 revision,
             )),
+            None,
         ),
         None => (
             None,
@@ -1098,6 +1111,7 @@ fn show_finished_child(
                 revision,
                 &focus.bound_thread_id,
             ),
+            None,
         ),
     };
     conversation
@@ -1129,6 +1143,7 @@ fn show_finished_child(
             task_id: focus.task_id.clone(),
             main_status,
             projection,
+            closed_queue,
         },
     );
     let _ = send_attached_event(root, attachment, conversation.into_event(None));
@@ -1700,6 +1715,7 @@ pub(crate) mod live_child_for_test {
                         task_id: "child".to_string(),
                         started_at_ms: None,
                     },
+                    child_attachment,
                     event_tx.clone(),
                     &control,
                 )
@@ -4619,6 +4635,7 @@ pub(crate) mod tests {
                         task_id: "child".to_string(),
                         started_at_ms: None,
                     },
+                    SessionAttachmentId::new(2),
                     event_tx,
                     control,
                 )
@@ -5025,6 +5042,327 @@ pub(crate) mod tests {
 
     fn count_user(state: &AppState, prompt: &str) -> usize {
         state.transcript.messages.iter().filter(|row| matches!(row, crate::transcript_state::ChatMessage::User(text) if text == prompt)).count()
+    }
+
+    fn apply_until_child_queue(
+        visit: &mut AgentVisit,
+        expected: &orca_runtime::prompt_queue::PromptQueueSnapshot,
+    ) {
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+        while visit.state.child_queue.snapshot() != expected {
+            let event = visit
+                .events
+                .recv_deadline(deadline)
+                .expect("child queue observation");
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                visit.state.update(payload);
+            }
+        }
+    }
+
+    fn add_to_queue(thread: &super::RuntimeThreadHandle, text: &str) {
+        thread
+            .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::Add { input: text.into() })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_agents_queued_messages_are_listed_in_its_view() {
+        let mut test = HeldAgent::start("hold", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let child = test.child(&row);
+        let mut visit = AgentVisit::new(&test.parent);
+        crate::hosted_session::announce_runtime_ready(
+            &test.parent.thread,
+            &visit.view.main_sender(),
+            &visit.control,
+        );
+        add_to_queue(&test.parent.thread, "main only");
+        visit.open(&row);
+        let (actions, source) = crossbeam_channel::unbounded();
+        for text in ["mock_stage3 first for A", "mock_stage3 latest for A"] {
+            enter(&mut visit, &actions, text, false, false);
+            visit
+                .view
+                .send_to_agent(
+                    &visit.state.submission_target(false),
+                    source.try_recv().unwrap(),
+                )
+                .unwrap_or_else(|refused| panic!("{}", refused.message));
+        }
+        let expected = queue(&child);
+        apply_until_child_queue(&mut visit, &expected);
+        let check_child = |state: &mut AppState| {
+            let frame = crate::test_support::frame_string(state, 120, 40);
+            let first = frame
+                .find("↳ mock_stage3 first for A")
+                .unwrap_or_else(|| panic!("missing first queue row:\n{frame}"));
+            let latest = frame
+                .find("↳ mock_stage3 latest for A")
+                .unwrap_or_else(|| panic!("missing latest queue row:\n{frame}"));
+            assert!(frame.contains("Queued 2") && first < latest, "{frame}");
+            assert!(!frame.contains("main only"), "{frame}");
+            assert!(
+                frame
+                    .lines()
+                    .position(|line| line.contains("↳ mock_stage3 latest for A"))
+                    .unwrap()
+                    < usize::from(state.viewport.input_area.unwrap().y)
+            );
+        };
+        check_child(&mut visit.state);
+
+        add_to_queue(&test.parent.thread, "main while hidden");
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        let main = crate::test_support::frame_string(&mut visit.state, 120, 40);
+        assert!(
+            main.contains("↳ main only") && main.contains("↳ main while hidden"),
+            "{main}"
+        );
+        assert!(!main.contains("for A"), "{main}");
+
+        visit.open(&row);
+        apply_until_child_queue(&mut visit, &expected);
+        check_child(&mut visit.state);
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        test.finish_main();
+        drop(visit);
+        test.parent.shutdown();
+    }
+
+    #[test]
+    fn editing_an_agents_queued_message_edits_its_queue() {
+        use crate::composer_textarea::{make_textarea, textarea_text};
+        use crate::terminal_presentation::{TerminalPresentation, TerminalPresentationProfile};
+        use orca_runtime::prompt_queue::PromptQueueAction;
+
+        let mut test = HeldAgent::start("hold", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let child = test.child(&row);
+        add_to_queue(&test.parent.thread, "main only");
+        for text in ["mock_stage3 first for A", "mock_stage3 latest for A"] {
+            add_to_queue(&child, text);
+        }
+        let main = queue(&test.parent.thread);
+        let mut visit = AgentVisit::new(&test.parent);
+        visit.open(&row);
+        let (actions, source) = crossbeam_channel::unbounded();
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = crate::vim::VimState::new(false);
+        let mut textarea = make_textarea(&vim, &theme);
+        let mut config = crate::test_support::test_run_config();
+        let shared = super::Arc::new(super::Mutex::new(config.clone()));
+        let mut presentation =
+            TerminalPresentation::new(false, TerminalPresentationProfile::from_env());
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            visit.view.main_sender(),
+            visit.control.clone(),
+            1,
+            1,
+        )
+        .unwrap();
+        let (edit_tx, edits) = crossbeam_channel::unbounded();
+        for conflict in [false, true] {
+            let before = queue(&child);
+            apply_until_child_queue(&mut visit, &before);
+            use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+            let key = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+            assert!(crate::queued_input_actions::handle_running_key(
+                &Event::Key(key),
+                &key,
+                &mut visit.state,
+                &mut config,
+                &shared,
+                &edit_tx,
+                &mut textarea,
+                &mut vim,
+                &theme,
+            ));
+            let action = edits
+                .try_recv()
+                .expect("Alt+Up should delete from the child queue");
+            let latest = before.items.last().unwrap();
+            assert!(matches!(&action,
+                crate::protocol::UserAction::PromptQueueControl(
+                    PromptQueueAction::Delete { expected_revision, id }, target
+                ) if *expected_revision == before.revision && id == &latest.id
+                    && target == &visit.state.submission_target(false)
+            ));
+            let conflict_message = if conflict {
+                add_to_queue(&child, "mock_stage3 arrived during edit");
+                Some(format!(
+                    "prompt queue revision conflict; current revision is {}",
+                    queue(&child).revision.get()
+                ))
+            } else {
+                None
+            };
+            actions.send(action).unwrap();
+            let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+            while textarea_text(&textarea) != latest.input.text {
+                let event = visit
+                    .events
+                    .recv_deadline(deadline)
+                    .expect("child queue edit receipt");
+                if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                    crate::runtime_event_actions::handle_runtime_event(
+                        payload,
+                        &mut visit.state,
+                        &actions,
+                        &pending,
+                        &mut textarea,
+                        &mut vim,
+                        &theme,
+                        &mut presentation,
+                    );
+                }
+            }
+            let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+            assert!(frame.contains("↳ mock_stage3 first for A"), "{frame}");
+            assert_eq!(
+                queue(&child).items.iter().any(|item| item.id == latest.id),
+                conflict
+            );
+            if let Some(message) = conflict_message {
+                assert!(frame.contains(&message), "{frame}");
+                assert!(
+                    frame.contains("↳ mock_stage3 arrived during edit"),
+                    "{frame}"
+                );
+            } else {
+                assert!(!frame.contains("↳ mock_stage3 latest for A"), "{frame}");
+            }
+            assert_eq!(visit.state.status, crate::types::AppStatus::Running);
+            assert_eq!(queue(&test.parent.thread), main);
+            assert!(commands.is_empty());
+        }
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        test.finish_main();
+        dispatcher.shutdown().unwrap();
+        drop(visit);
+        test.parent.shutdown();
+    }
+
+    #[test]
+    fn the_queue_rows_follow_the_conversation_on_screen_after_a_rebuild() {
+        let mut test = HeldAgent::start("hold", true, false);
+        let rows = test.agents(2);
+        let (a, b) = (&rows[0], &rows[1]);
+        let (child_a, child_b) = (test.child(a), test.child(b));
+        add_to_queue(&child_a, "mock_stage3 only A");
+        add_to_queue(&child_a, "mock_stage3 late A");
+        add_to_queue(&child_b, "mock_stage3 only B");
+        let mut visit = AgentVisit::new(&test.parent);
+        let open = |row: &BackgroundTaskSummary| super::HostedChildAction::Focus {
+            task_id: row.id.clone(),
+            expected_revision: row.publication_revision.unwrap(),
+        };
+        visit.view.handle(open(a), &visit.control);
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+        let mut reset_seen = false;
+        let a_update = loop {
+            let event = visit
+                .events
+                .recv_deadline(deadline)
+                .expect("child reset and queue");
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                if matches!(&payload, super::TuiEvent::ChildProjectionReset { task_id, .. } if task_id == &a.id)
+                {
+                    reset_seen = true;
+                }
+                if matches!(&payload, super::TuiEvent::ChildQueueUpdated { .. }) {
+                    assert!(reset_seen, "queue arrived before the projection reset");
+                    visit.state.update(payload.clone());
+                    break payload;
+                }
+                visit.state.update(payload);
+            }
+        };
+        let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+        assert!(
+            frame.contains("↳ mock_stage3 only A") && frame.contains("↳ mock_stage3 late A"),
+            "{frame}"
+        );
+
+        let super::TuiEvent::ChildQueueUpdated {
+            thread_id,
+            attachment,
+            snapshot,
+            ..
+        } = &a_update
+        else {
+            unreachable!("captured the first queue update");
+        };
+        let newer = {
+            add_to_queue(&child_a, "mock_stage3 newest A");
+            let snapshot = queue(&child_a);
+            apply_until_child_queue(&mut visit, &snapshot);
+            snapshot
+        };
+        let projection = SurfaceProjectionState::from_surface_snapshot(
+            &super::read_parent_snapshot(&child_a).unwrap(),
+        );
+        // Simulate the reset from the gap recovery path, followed by an old
+        // observation and then the reader's current snapshot.
+        visit.state.update(super::TuiEvent::ChildProjectionReset {
+            task_id: a.id.clone(),
+            main_status: None,
+            projection: Box::new(projection),
+            input_context: None,
+        });
+        visit.state.update(a_update.clone());
+        assert_eq!(visit.state.child_queue.snapshot(), &newer);
+        visit.state.update(super::TuiEvent::ChildQueueUpdated {
+            thread_id: thread_id.clone(),
+            attachment: *attachment,
+            snapshot: newer,
+            edit: None,
+        });
+        let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+        assert!(
+            frame.contains("Queued 3") && frame.contains("latest: mock_stage3 newest A"),
+            "{frame}"
+        );
+
+        visit.open(b);
+        let snapshot_b = queue(&child_b);
+        apply_until_child_queue(&mut visit, &snapshot_b);
+        for (thread_id, attachment) in [
+            (thread_id.clone(), *attachment),
+            (
+                thread_id.clone(),
+                visit.state.active_session_attachment.unwrap(),
+            ),
+            (child_b.thread_id().to_owned(), *attachment),
+        ] {
+            visit.state.update(super::TuiEvent::ChildQueueUpdated {
+                thread_id,
+                attachment,
+                snapshot: snapshot.clone(),
+                edit: None,
+            });
+        }
+        assert_eq!(
+            visit.state.child_queue.snapshot(),
+            &snapshot_b,
+            "a retired child overwrote the focused queue"
+        );
+        let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+        assert!(frame.contains("↳ mock_stage3 only B"), "{frame}");
+        assert!(
+            !frame.contains("only A") && !frame.contains("late A"),
+            "{frame}"
+        );
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        std::fs::write(&*test.other_marker, b"").unwrap();
+        test.finish_main();
+        drop(visit);
+        test.parent.shutdown();
     }
 
     fn check_enter_in_agents_view(main_idle: bool) {

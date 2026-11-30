@@ -577,6 +577,7 @@ pub enum TuiEvent {
         task_id: String,
         main_status: crate::types::SideParentStatus,
         projection: Option<Box<crate::surface_projection::SurfaceProjectionState>>,
+        closed_queue: Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
     },
     /// A focused child recovered its subscription from a fresh snapshot. The
     /// reducer resets its visible projection but retains the child focus so
@@ -618,7 +619,12 @@ pub enum TuiEvent {
         generation: u64,
     },
     MentionRuntimeReady(RuntimeSurfaceThreadHandle),
-    ChildQueueUpdated(orca_runtime::prompt_queue::PromptQueueSnapshot),
+    ChildQueueUpdated {
+        thread_id: String,
+        attachment: SessionAttachmentId,
+        snapshot: orca_runtime::prompt_queue::PromptQueueSnapshot,
+        edit: Option<ChildQueueEdit>,
+    },
     CommittedChildUserMessage(ChatMessage),
     ClipboardImagePasteCompleted {
         request_id: u64,
@@ -877,6 +883,15 @@ pub struct ChildInputContext {
     pub(crate) thread_id: String,
     pub(crate) surface: RuntimeSurfaceThreadHandle,
     pub(crate) roots: Vec<std::path::PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ChildQueueEdit {
+    Deleted(orca_runtime::prompt_queue::QueuedSubmissionId),
+    RevisionConflict {
+        id: orca_runtime::prompt_queue::QueuedSubmissionId,
+        message: String,
+    },
 }
 
 /// The destination the renderer accepted before it deferred or sent a message.

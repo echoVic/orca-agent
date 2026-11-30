@@ -702,7 +702,7 @@ pub struct AppState {
     /// `None` when main itself is on screen.
     pub(crate) main_behind_child: Option<SideParentStatus>,
     pub(crate) finished_child: bool,
-    pub(crate) child_queue: Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
+    pub(crate) child_queue: QueuedSubmissionState,
     pub(crate) child_input: Option<crate::protocol::ChildInputContext>,
     pub(crate) child_mcp_catalog: McpCatalogView,
     /// Whether `/tasks` has expanded the background-task dock in the
@@ -1180,7 +1180,7 @@ impl AppState {
             main_behind_child: None,
             finished_child: false,
             child_input: None,
-            child_queue: None,
+            child_queue: QueuedSubmissionState::default(),
             child_mcp_catalog: McpCatalogView::default(),
             tasks_dock_expanded: false,
             announced_startup_warnings: std::collections::HashSet::new(),
@@ -1582,7 +1582,7 @@ impl AppState {
         self.reset_workflow_panel();
         self.agent_dock_selected_task_id = None;
         self.child_input = None;
-        self.child_queue = None;
+        self.child_queue = QueuedSubmissionState::default();
         self.child_mcp_catalog = McpCatalogView::default();
         self.set_conversation_target(ConversationTarget::Main);
         self.announced_startup_warnings.clear();

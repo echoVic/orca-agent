@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::composer_images::{ComposerImageAttachment, ComposerImageState};
 use crate::composer_textarea::{expand_pending_pastes_with_bindings, retain_active_pending_pastes};
-use crate::protocol::{SubmitToken, UserAction};
+use crate::protocol::{ChildQueueEdit, SubmitToken, UserAction};
 #[cfg(test)]
 use crate::transcript_state::ChatMessage;
 use crate::types::AppState;
@@ -76,7 +76,11 @@ impl Default for QueuedSubmissionState {
 }
 
 impl QueuedSubmissionState {
-    fn replace_runtime_projection(
+    pub(crate) fn snapshot(&self) -> &orca_runtime::prompt_queue::PromptQueueSnapshot {
+        &self.projection
+    }
+
+    pub(crate) fn replace_runtime_projection(
         &mut self,
         snapshot: orca_runtime::prompt_queue::PromptQueueSnapshot,
         confirmed_delete: Option<&orca_runtime::prompt_queue::QueuedSubmissionId>,
@@ -129,6 +133,25 @@ impl QueuedSubmissionState {
             .retain(|id, _| snapshot.items.iter().any(|item| item.id == *id));
         self.projection = snapshot;
         self.error = None;
+    }
+
+    pub(crate) fn apply_child_update(
+        &mut self,
+        snapshot: orca_runtime::prompt_queue::PromptQueueSnapshot,
+        edit: Option<ChildQueueEdit>,
+    ) -> Option<String> {
+        let deleted_id = match &edit {
+            Some(ChildQueueEdit::Deleted(id)) => Some(id),
+            _ => None,
+        };
+        self.replace_runtime_projection(snapshot, deleted_id);
+        if let Some(ChildQueueEdit::RevisionConflict { id, message }) = edit
+            && self.pending_edit.as_ref().is_some_and(|edit| edit.id == id)
+        {
+            self.ready_edit = self.pending_edit.take().map(|edit| edit.composer);
+            return Some(message);
+        }
+        None
     }
 
     fn message_for_turn(&self, turn_id: &str) -> Option<(String, Vec<ComposerImageAttachment>)> {
@@ -713,7 +736,7 @@ impl AppState {
     }
 
     pub(crate) fn remember_runtime_queued_message(&mut self, message: QueuedUserMessage) {
-        self.queued_submission.remember_composer(message);
+        self.visible_queue_mut().remember_composer(message);
     }
 
     pub(crate) fn replace_runtime_queue_control_projection(
@@ -741,15 +764,22 @@ impl AppState {
     pub(crate) fn begin_latest_queued_edit(
         &mut self,
     ) -> Option<orca_runtime::prompt_queue::PromptQueueAction> {
-        self.queued_submission.begin_latest_edit()
+        if self.conversation_target().task_id().is_some()
+            && (self.child_input.is_none()
+                || self.finished_child
+                || self.child_queue.snapshot().closed.is_some())
+        {
+            return None;
+        }
+        self.visible_queue_mut().begin_latest_edit()
     }
 
     pub(crate) fn cancel_latest_queued_edit(&mut self) {
-        self.queued_submission.cancel_latest_edit();
+        self.visible_queue_mut().cancel_latest_edit();
     }
 
     pub(crate) fn take_ready_queued_composer_state(&mut self) -> Option<QueuedComposerState> {
-        self.queued_submission.take_ready_edit()
+        self.visible_queue_mut().take_ready_edit()
     }
 
     #[cfg(test)]
@@ -793,7 +823,8 @@ impl AppState {
     }
 
     pub(crate) fn request_runtime_queue_pause(&self) {
-        if self.queued_submission.pending_or_in_flight()
+        if self.conversation_target().task_id().is_none()
+            && self.queued_submission.pending_or_in_flight()
             && !self.queued_submission.projection.paused
         {
             let _ = self.event_tx.send(UserAction::PromptQueueControl(
@@ -810,7 +841,9 @@ impl AppState {
     /// queued later would wait for good and finished agents could not wake
     /// the thread, so the user's next message restarts it either way.
     pub(crate) fn request_runtime_queue_start(&self) {
-        if self.queued_submission.projection.paused {
+        if self.conversation_target().task_id().is_none()
+            && self.queued_submission.projection.paused
+        {
             let _ = self.event_tx.send(UserAction::PromptQueueControl(
                 orca_runtime::prompt_queue::PromptQueueAction::Start {
                     expected_revision: self.runtime_queue_revision(),
@@ -841,11 +874,26 @@ impl AppState {
     }
 
     pub(crate) fn report_queued_input_error(&mut self, error: String) {
-        self.queued_submission.report_error(error);
+        self.visible_queue_mut().report_error(error);
     }
 
     pub(crate) fn queued_submission_view(&self) -> Option<QueuedSubmissionView> {
-        self.queued_submission.view()
+        if self.conversation_target().task_id().is_some() {
+            if self.finished_child || self.child_queue.snapshot().closed.is_some() {
+                return None;
+            }
+            self.child_queue.view()
+        } else {
+            self.queued_submission.view()
+        }
+    }
+
+    fn visible_queue_mut(&mut self) -> &mut QueuedSubmissionState {
+        if self.conversation_target().task_id().is_some() {
+            &mut self.child_queue
+        } else {
+            &mut self.queued_submission
+        }
     }
 
     pub(crate) fn reset_queued_user_messages(&mut self) {

@@ -11,7 +11,9 @@ use orca_runtime::surface::SurfaceOperationId;
 use crate::attachment_routing::AttachmentRouting;
 use crate::hosted_child::{HostedChildAction, HostedChildFocus, handle_hosted_child_action};
 use crate::operation_controller::TuiSurfaceTaskControl;
-use crate::protocol::{MessageTarget, SessionAttachmentId, SubmissionTarget, TuiEvent, UserAction};
+use crate::protocol::{
+    ChildQueueEdit, MessageTarget, SessionAttachmentId, SubmissionTarget, TuiEvent, UserAction,
+};
 use orca_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput, PromptQueueMutationError};
 
 pub(crate) const FINISHED_AGENT: &str =
@@ -292,18 +294,37 @@ impl HostedView {
                 PromptQueueAction::Delete { id, .. } => Some(id.clone()),
                 _ => None,
             };
-            let snapshot = crate::queued_input::settled_queue_action(
+            let result = crate::queued_input::settled_queue_action(
                 action,
                 thread.prompt_queue(action.clone()),
-            )
-            .map_err(agent_queue_error)?;
+            );
+            let (snapshot, edit) = match result {
+                Ok(snapshot) => (snapshot, deleted_id.map(ChildQueueEdit::Deleted)),
+                Err(error) => {
+                    if let (PromptQueueMutationError::RevisionConflict { current }, Some(id)) =
+                        (&error, deleted_id)
+                    {
+                        (
+                            current.clone(),
+                            Some(ChildQueueEdit::RevisionConflict {
+                                id,
+                                message: error.to_string(),
+                            }),
+                        )
+                    } else {
+                        return Err(agent_queue_error(error));
+                    }
+                }
+            };
             if let Some(attachment) = target.attachment {
                 let _ = crate::attachment_routing::send_attached_event(
                     &self.root_event_tx,
                     attachment,
-                    TuiEvent::PromptQueueControlUpdated {
-                        deleted_id,
+                    TuiEvent::ChildQueueUpdated {
+                        thread_id: thread.thread_id().to_owned(),
+                        attachment,
                         snapshot,
+                        edit,
                     },
                 );
             }

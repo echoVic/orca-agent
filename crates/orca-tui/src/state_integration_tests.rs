@@ -928,6 +928,7 @@ mod agent_visit {
                 task_id: "child".into(),
                 main_status: crate::types::SideParentStatus::Idle,
                 projection,
+                closed_queue: None,
             });
             let frame = crate::test_support::frame_string(&mut state, 100, 40);
             assert!(
