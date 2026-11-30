@@ -151,11 +151,11 @@ impl HostedView {
         thread: Option<&RuntimeThreadHandle>,
         event_tx: &mpsc::Sender<TuiEvent>,
         attachment: SessionAttachmentId,
-        side_active: bool,
+        side_exists: bool,
     ) {
         let mut inner = self.lock();
-        inner.side_active = side_active;
-        if !side_active {
+        inner.side_active = side_exists;
+        if !side_exists {
             inner.main = MainBinding {
                 thread: thread.cloned(),
                 event_tx: event_tx.clone(),
@@ -223,11 +223,11 @@ impl HostedView {
         target: &SubmissionTarget,
         thread: Option<&RuntimeThreadHandle>,
         attachment: Option<SessionAttachmentId>,
-        side_active: bool,
+        side_on_screen: bool,
     ) -> bool {
         match &target.destination {
             MessageTarget::Main => {
-                !side_active
+                !side_on_screen
                     && (target.attachment.is_none() || target.attachment == attachment)
                     && target
                         .main_thread
@@ -235,7 +235,7 @@ impl HostedView {
                         .is_none_or(|id| thread.is_some_and(|thread| thread.thread_id() == id))
             }
             MessageTarget::Side { thread: id } => {
-                side_active
+                side_on_screen
                     && target.attachment == attachment
                     && thread.is_some_and(|thread| thread.thread_id() == id)
             }
@@ -260,7 +260,10 @@ impl HostedView {
         let thread = control
             .runtime_thread()
             .or_else(|| inner.main.thread.clone());
-        Self::controller_accepts(target, thread.as_ref(), attachment, inner.side_active)
+        // A parked side still restricts commands and child focus. The active
+        // attachment tells us whether it is the one taking input.
+        let side_on_screen = inner.side_active && attachment != Some(inner.main.attachment);
+        Self::controller_accepts(target, thread.as_ref(), attachment, side_on_screen)
     }
 
     pub(crate) fn send_to_agent(

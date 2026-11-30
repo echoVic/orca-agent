@@ -429,7 +429,11 @@ pub(crate) fn hosted_tui_controller_loop(
                         target,
                         thread.as_ref(),
                         Some(session_attachment),
-                        side_parent.is_some(),
+                        side_parent.as_ref().is_some_and(|side| {
+                            thread.as_ref().is_some_and(|current| {
+                                current.thread_id() == side.side_thread.thread_id()
+                            })
+                        }),
                     )
                 }) =>
             {
@@ -1393,6 +1397,76 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[test]
+    fn a_message_in_main_starts_a_turn_while_a_side_conversation_is_parked() {
+        use crate::test_support::hosted_tui::{Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut tui = Tui::start(config(home.path(), Vec::new()));
+        let completed = |event: &TuiEvent| matches!(event, TuiEvent::SessionCompleted { .. });
+        let runtime_ready = |event: &TuiEvent| matches!(event, TuiEvent::MentionRuntimeReady(_));
+        tui.send("start main");
+        tui.until_event("main's first turn to complete", completed);
+        let main = tui.control().runtime_thread().unwrap();
+        let main_target = tui.state.submission_target(false);
+        let assert_refused = |tui: &mut Tui, target, text: &str| {
+            tui.state
+                .event_tx
+                .send(UserAction::Submit(text.to_string(), target))
+                .unwrap();
+            tui.until_event("stale submit outcome", |event| match event {
+                TuiEvent::SubmissionRejected {
+                    prompt, message, ..
+                } => {
+                    assert_eq!(prompt, text);
+                    assert_eq!(message, "the conversation is unavailable");
+                    true
+                }
+                event if completed(event) => panic!("a stale submission started a turn"),
+                _ => false,
+            });
+        };
+
+        tui.command("/side");
+        tui.until("side to open", |state| state.side_conversation_active());
+        tui.until_event("side runtime to bind", runtime_ready);
+        let side = tui.control().runtime_thread().unwrap();
+        assert_ne!(side.thread_id(), main.thread_id());
+        let side_target = tui.state.submission_target(false);
+        assert_refused(&mut tui, main_target.clone(), "stale main message");
+        tui.send("a turn on the side");
+        tui.until_event("side turn to complete", completed);
+        tui.state
+            .event_tx
+            .send(UserAction::ToggleSideConversation)
+            .unwrap();
+        tui.until("main on screen with side parked", |state| {
+            state.side_conversation_available() && !state.side_conversation_active()
+        });
+        tui.until_event("main runtime to bind again", runtime_ready);
+        assert_eq!(tui.state.submission_target(false), main_target);
+        assert_refused(&mut tui, side_target, "stale side message");
+
+        let prompt = "a new turn on main";
+        tui.send(prompt);
+        tui.until_event("main submit outcome", |event| match event {
+            TuiEvent::SubmissionRejected { message, .. }
+            | TuiEvent::RefusedElsewhere { message, .. } => {
+                panic!("main input was refused: {message}")
+            }
+            event => completed(event),
+        });
+        let saved = orca_runtime::thread_store::load_session(main.session_id().unwrap()).unwrap();
+        assert!(saved.messages.iter().any(|message| matches!(message,
+            orca_core::conversation::Message::User { content, .. } if content == prompt
+        )));
+        assert!(matches!(
+            side.state().unwrap(),
+            orca_runtime::runtime_host::RuntimeThreadState::Idle
+        ));
+        assert!(tui.state.side_conversation_available());
     }
 
     #[test]
