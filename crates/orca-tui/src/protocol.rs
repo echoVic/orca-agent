@@ -575,16 +575,14 @@ pub enum TuiEvent {
     /// Opens a finished task's read-only view without a live child subscription.
     FinishedChildProjection {
         task_id: String,
-        task_revision: u64,
         main_status: crate::types::SideParentStatus,
         projection: Option<Box<crate::surface_projection::SurfaceProjectionState>>,
         closed_queue: Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
     },
     /// Installs a live child projection. Subscription recovery keeps the
-    /// revision from the original open and sends no `task_revision`.
+    /// existing input context and sends no `input_context`.
     ChildProjectionReset {
         task_id: String,
-        task_revision: Option<u64>,
         main_status: Option<SideParentStatus>,
         projection: Box<crate::surface_projection::SurfaceProjectionState>,
         input_context: Option<ChildInputContext>,

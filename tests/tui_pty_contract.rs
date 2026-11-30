@@ -798,10 +798,14 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n").unwrap();
-    let marker = cwd.path().join("release-agents");
+    let sibling_marker = cwd.path().join("release-async");
+    let initial_marker = cwd.path().join("release-sync-first-turn");
+    let final_marker = cwd.path().join("release-sync-last-tool");
+    std::fs::write(cwd.path().join("witness.txt"), "hello").unwrap();
     let prompt = format!(
-        "subagent async_then_sync mock_stream_release_marker {}",
-        marker.display()
+        "subagent async_then_sync mock_stream_release_marker {}\nmock_second_child mock_stream_release_marker {}",
+        sibling_marker.display(),
+        initial_marker.display(),
     );
     let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), &prompt).unwrap();
     let mut output = Vec::new();
@@ -841,6 +845,35 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
     );
     assert!(!child.contains("Esc interrupt"), "{child}");
     assert!(child.contains(" · /stop"), "{child}");
+    let follow_up = format!(
+        "mock_stream_tool_release_marker {}\r",
+        serde_json::json!({
+            "marker": final_marker,
+            "firstToolPrompt": "read witness.txt",
+            "toolPrompt": "read witness.txt"
+        })
+    );
+    process.write(follow_up.as_bytes()).unwrap();
+    assert_screen_has_text(&process, &mut output, "Queued 1", "sync follow-up queued");
+    std::fs::write(initial_marker, b"release").unwrap();
+    let child = wait_for_screen(
+        &process,
+        &mut output,
+        |frame| {
+            frame.contains("Main is running · Esc return")
+                && frame
+                    .lines()
+                    .any(|row| row.contains("✓ read") && row.contains("witness.txt"))
+                && frame
+                    .lines()
+                    .zip(frame.lines().skip(1))
+                    .any(|(row, detail)| {
+                        row.contains("› sync child · running")
+                            && detail.contains("thinking, turn 3")
+                    })
+        },
+        "sync child did not publish progress after reading the file",
+    );
     let elapsed = |frame: &str| {
         frame.lines().find_map(|line| {
             let (_, running) = line.split_once("Running ")?;
@@ -963,7 +996,7 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
         !main.contains("Task cancelled") && !main.contains("Agent cancelled"),
         "{main}"
     );
-    std::fs::write(marker, b"release").unwrap();
+    std::fs::write(final_marker, b"release").unwrap();
     arm_idle_exit(&mut process, &mut output);
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();

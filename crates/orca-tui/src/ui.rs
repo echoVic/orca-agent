@@ -12324,7 +12324,6 @@ mod tests {
             assert!(projection.foreground_operation_id.is_some());
             state.update(TuiEvent::ChildProjectionReset {
                 task_id: "child".into(),
-                task_revision: None,
                 main_status: Some(crate::types::SideParentStatus::Running),
                 input_context: None,
                 projection: Box::new(projection),

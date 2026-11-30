@@ -705,8 +705,6 @@ pub struct AppState {
     /// `None` when main itself is on screen.
     pub(crate) main_behind_child: Option<SideParentStatus>,
     pub(crate) finished_child: bool,
-    /// The parent task's publication revision when the child view was opened.
-    pub(crate) child_view_revision: Option<u64>,
     pub(crate) child_queue: QueuedSubmissionState,
     pub(crate) child_input: Option<crate::protocol::ChildInputContext>,
     pub(crate) child_mcp_catalog: McpCatalogView,
@@ -796,7 +794,6 @@ impl AppState {
 
     pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
         self.finished_child = false;
-        self.child_view_revision = None;
         self.conversation_target = target;
     }
 
@@ -1188,7 +1185,6 @@ impl AppState {
             agent_dock_selected_task_id: None,
             main_behind_child: None,
             finished_child: false,
-            child_view_revision: None,
             child_input: None,
             child_queue: QueuedSubmissionState::default(),
             child_mcp_catalog: McpCatalogView::default(),

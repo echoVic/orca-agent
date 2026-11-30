@@ -609,7 +609,6 @@ fn recover_child_surface(
         event_tx,
         TuiEvent::ChildProjectionReset {
             task_id: agent.task_id.clone(),
-            task_revision: None,
             main_status: None,
             projection: Box::new(projection_state),
             input_context: None,
@@ -645,17 +644,11 @@ pub(crate) fn project_hosted_child_attached(
     root_event_tx: &mpsc::Sender<TuiEvent>,
     input_context: Option<crate::protocol::ChildInputContext>,
 ) -> Result<(), String> {
-    let task_revision = parent
-        .tasks
-        .iter()
-        .find(|task| task.task_id.as_str() == task_id)
-        .map(|task| task.revision.get());
     send_attached_event(
         root_event_tx,
         attachment,
         TuiEvent::ChildProjectionReset {
             task_id,
-            task_revision,
             main_status: Some(main_status_for_child(parent)),
             projection: Box::new(projection),
             input_context,
@@ -1167,7 +1160,6 @@ fn show_finished_child(
         attachment,
         TuiEvent::FinishedChildProjection {
             task_id: focus.task_id.clone(),
-            task_revision: revision,
             main_status,
             projection,
             closed_queue,
@@ -4838,6 +4830,17 @@ pub(crate) mod tests {
             );
         }
 
+        fn assert_reopen_stays_in_conversation(&mut self, task_id: &str) {
+            let (actions, sent) = crossbeam_channel::unbounded();
+            assert!(crate::agent_workspace_actions::open_agent_task(
+                &mut self.state,
+                &actions,
+                task_id,
+            ));
+            assert!(sent.is_empty());
+            assert_eq!(self.state.conversation_target().task_id(), Some(task_id));
+        }
+
         fn assert_finished(&mut self, main: &str) {
             use crate::transcript_state::ChatMessage;
             assert!(self.state.finished_child);
@@ -4982,6 +4985,80 @@ pub(crate) mod tests {
         test.finish_main();
         drop(visit);
         test.parent.shutdown();
+    }
+
+    pub(crate) fn with_progressing_agent_view(
+        exercise: impl FnOnce(&mut AppState, &BackgroundTaskSummary),
+    ) {
+        let mut test = HeldAgent::start("hold", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let child = test.child(&row);
+        let mut operation = wait_for_surface(&child, |snapshot| {
+            (!snapshot.assistant_streams.is_empty()).then(|| {
+                snapshot
+                    .foreground_operation
+                    .as_ref()
+                    .unwrap()
+                    .operation_id
+                    .clone()
+            })
+        });
+        let mut visit = AgentVisit::new(&test.parent);
+        visit.open(&row);
+        let mut revision = agent_row(&test.parent).publication_revision.unwrap();
+        let mut release = ReleaseOnDrop(test.child_marker.to_path_buf());
+        for turn in 2..=3 {
+            let next = ReleaseOnDrop(test.parent.home.path().join(format!("hold-{turn}")));
+            let prompt = format!("mock_stage3 second {}", next.display());
+            add_to_queue(&child, &prompt);
+            std::fs::write(&*release, b"").unwrap();
+            operation = wait_for_surface(&child, |snapshot| {
+                let current = &snapshot.foreground_operation.as_ref()?.operation_id;
+                (current != &operation
+                    && snapshot
+                        .assistant_streams
+                        .iter()
+                        .any(|stream| stream.text.as_str().contains("stage3 started second")))
+                .then(|| current.clone())
+            });
+            let tasks = wait_for_surface(&test.parent.thread, |snapshot| {
+                let tasks = crate::surface_projection::workflow_task_summaries(snapshot);
+                tasks
+                    .iter()
+                    .any(|task| {
+                        task.id == row.id
+                            && task.status.is_active()
+                            && task.subagent_child_thread_id == row.subagent_child_thread_id
+                            && task.publication_revision > Some(revision)
+                    })
+                    .then_some(tasks)
+            });
+            revision = tasks
+                .iter()
+                .find(|task| task.id == row.id)
+                .unwrap()
+                .publication_revision
+                .unwrap();
+            visit
+                .state
+                .update(super::TuiEvent::BackgroundTasksUpdated(tasks));
+            release = next;
+        }
+        let current = visit
+            .state
+            .workflow_tasks()
+            .iter()
+            .find(|task| task.id == row.id)
+            .unwrap()
+            .clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            exercise(&mut visit.state, &current);
+        }));
+        drop(release);
+        test.finish_main();
+        drop(visit);
+        test.parent.shutdown();
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 
     fn wait_for_surface<T>(
@@ -5796,7 +5873,6 @@ pub(crate) mod tests {
             apply(
                 TuiEvent::FinishedChildProjection {
                     task_id: final_row.id,
-                    task_revision: final_row.publication_revision.unwrap(),
                     main_status: super::SideParentStatus::Idle,
                     projection: None,
                     closed_queue: Some(snapshot),
@@ -6035,12 +6111,6 @@ pub(crate) mod tests {
             frame.contains("↳ mock_stage3 only A") && frame.contains("↳ mock_stage3 late A"),
             "{frame}"
         );
-        let opened_revision = visit
-            .state
-            .child_view_revision
-            .expect("opened task revision");
-        assert!(opened_revision >= a.publication_revision.unwrap());
-
         let super::TuiEvent::ChildQueueUpdated {
             thread_id,
             attachment,
@@ -6063,12 +6133,21 @@ pub(crate) mod tests {
         // observation and then the reader's current snapshot.
         visit.state.update(super::TuiEvent::ChildProjectionReset {
             task_id: a.id.clone(),
-            task_revision: None,
             main_status: None,
             projection: Box::new(projection),
             input_context: None,
         });
-        assert_eq!(visit.state.child_view_revision, Some(opened_revision));
+        assert_eq!(
+            visit.state.child_input.as_ref().unwrap().thread_id,
+            child_a.thread_id()
+        );
+        visit
+            .state
+            .update(super::TuiEvent::BackgroundTasksUpdated(vec![
+                a.clone(),
+                b.clone(),
+            ]));
+        visit.assert_reopen_stays_in_conversation(&a.id);
         visit.state.update(a_update.clone());
         assert_eq!(visit.state.child_queue.snapshot(), &newer);
         visit.state.update(super::TuiEvent::ChildQueueUpdated {
@@ -6287,7 +6366,6 @@ pub(crate) mod tests {
         let task_id = "child".to_owned();
         state.update(super::TuiEvent::ChildProjectionReset {
             task_id: task_id.clone(),
-            task_revision: None,
             main_status: None,
             projection: Box::new(projection),
             input_context: Some(ChildInputContext {
@@ -7394,7 +7472,10 @@ pub(crate) mod tests {
         let mut visit = AgentVisit::new(&parent);
         visit.open(&row);
         visit.assert_finished("Main is idle · Esc return");
-        assert_eq!(visit.state.child_view_revision, row.publication_revision);
+        visit
+            .state
+            .update(super::TuiEvent::BackgroundTasksUpdated(vec![row.clone()]));
+        visit.assert_reopen_stays_in_conversation(&row.id);
         let messages = &visit.state.transcript.messages;
         let user_messages: Vec<_> = messages
             .iter()

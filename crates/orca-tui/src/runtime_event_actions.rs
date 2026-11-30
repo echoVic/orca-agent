@@ -1078,7 +1078,6 @@ mod tests {
             (
                 TuiEvent::ChildProjectionReset {
                     task_id: "agent".into(),
-                    task_revision: None,
                     main_status: None,
                     projection: projection(1, "agent-session", "Agent"),
                     input_context: None,

@@ -1702,10 +1702,17 @@ fn mock_call(conversation: &Conversation) -> ProviderResponse {
         };
     }
 
-    // An async child, then a sync child, with the same prompt, started in
-    // one response; each is described as "<mode> child".
+    // An async child, then a sync child, started in one response. Each is
+    // described as "<mode> child". A second line can override the sync prompt.
     if let Some(child_prompt) = prompt.trim().strip_prefix("subagent async_then_sync ") {
-        let requests = [("mock-tool-1", "async"), ("mock-tool-2", "sync")].map(|(id, mode)| {
+        let (first, second) = child_prompt
+            .split_once("\nmock_second_child ")
+            .unwrap_or((child_prompt, child_prompt));
+        let requests = [
+            ("mock-tool-1", "async", first),
+            ("mock-tool-2", "sync", second),
+        ]
+        .map(|(id, mode, child_prompt)| {
             let mut request = parse_mock_prompt(&format!("subagent {mode} {child_prompt}"))
                 .expect("subagent request");
             let mut arguments: serde_json::Value =
