@@ -812,6 +812,7 @@ mod agent_visit {
             ),
             crate::protocol::SessionAttachmentId::new(2),
             &sender,
+            None,
         )
         .unwrap();
         apply_attached(state, events);
@@ -2330,6 +2331,7 @@ fn child_projection_reset_preserves_parent_agent_dock() {
         task_id: child.id.clone(),
         main_status: Some(SideParentStatus::Running),
         projection: Box::new(projection),
+        input_context: None,
     });
 
     assert_eq!(
@@ -3115,6 +3117,7 @@ fn submission_rejection_removes_optimistic_user_and_returns_idle() {
     });
 
     state.update(TuiEvent::SubmissionRejected {
+        reset_turn: true,
         queued_id: None,
         prompt: "review @gone.txt".to_string(),
         bindings: MentionBindings::default(),

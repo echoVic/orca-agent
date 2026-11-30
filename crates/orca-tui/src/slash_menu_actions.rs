@@ -26,7 +26,7 @@ pub(crate) fn update_slash_menu(textarea: &TextArea, state: &mut AppState, confi
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let mut items: Vec<SlashMenuItem> =
-            commands::available_commands(&cwd, &state.mcp_catalog.prompts)
+            commands::available_commands(&cwd, &state.composer_mcp_catalog().prompts)
                 .into_iter()
                 .filter(|(cmd, _)| cmd.starts_with(filter))
                 .map(|(cmd, desc)| SlashMenuItem {
@@ -101,7 +101,7 @@ pub(crate) fn handle_slash_menu_key(
         KeyCode::Tab | KeyCode::Enter => {
             let selected_cmd = menu.items[menu.selected].command.clone();
             let takes_arguments =
-                command_takes_arguments(&selected_cmd, &state.mcp_catalog.prompts);
+                command_takes_arguments(&selected_cmd, &state.composer_mcp_catalog().prompts);
             let completion = if selected_cmd == "/workflow:<name>" {
                 Some("/workflow:".to_string())
             } else if takes_arguments || key.code == KeyCode::Tab {

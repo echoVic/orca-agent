@@ -288,6 +288,7 @@ pub(crate) enum McpActionInFlight {
 /// not come back yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingMcpPrompt {
+    pub(crate) target: crate::protocol::SubmissionTarget,
     /// What its run and its expansion carry, to find each other by.
     pub(crate) token: u64,
     pub(crate) attachment: Option<crate::protocol::SessionAttachmentId>,
@@ -701,6 +702,9 @@ pub struct AppState {
     /// `None` when main itself is on screen.
     pub(crate) main_behind_child: Option<SideParentStatus>,
     pub(crate) finished_child: bool,
+    pub(crate) child_queue: Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
+    pub(crate) child_input: Option<crate::protocol::ChildInputContext>,
+    pub(crate) child_mcp_catalog: McpCatalogView,
     /// Whether `/tasks` has expanded the background-task dock in the
     /// activity area above the composer. Distinct from `panel_mode`: the
     /// dock stays layered above the transcript instead of replacing it.
@@ -1175,6 +1179,9 @@ impl AppState {
             agent_dock_selected_task_id: None,
             main_behind_child: None,
             finished_child: false,
+            child_input: None,
+            child_queue: None,
+            child_mcp_catalog: McpCatalogView::default(),
             tasks_dock_expanded: false,
             announced_startup_warnings: std::collections::HashSet::new(),
             announced_subagent_batches: std::collections::HashSet::new(),
@@ -1574,6 +1581,9 @@ impl AppState {
         self.panel_mode = PanelMode::Conversation;
         self.reset_workflow_panel();
         self.agent_dock_selected_task_id = None;
+        self.child_input = None;
+        self.child_queue = None;
+        self.child_mcp_catalog = McpCatalogView::default();
         self.set_conversation_target(ConversationTarget::Main);
         self.announced_startup_warnings.clear();
         self.announced_subagent_batches.clear();
@@ -2111,3 +2121,64 @@ impl AppState {
 #[cfg(test)]
 #[path = "state_integration_tests.rs"]
 mod tests;
+
+impl AppState {
+    pub(crate) fn submission_target(&self, steer: bool) -> crate::protocol::SubmissionTarget {
+        use crate::protocol::{MessageTarget, SubmissionTarget};
+        use orca_runtime::runtime_host::RuntimeThreadState;
+
+        let thread_id = self.surface_session.thread_id();
+        let mut target = SubmissionTarget {
+            attachment: self.active_session_attachment,
+            ..SubmissionTarget::default()
+        };
+        if let Some(task_id) = self.conversation_target.task_id() {
+            target.destination = MessageTarget::ReadOnly;
+            if let Some(context) = self.child_input.as_ref()
+                && let Some(thread) = thread_id
+                && !self.finished_child
+                && context.thread.thread_id() == thread
+            {
+                target.destination = MessageTarget::Agent {
+                    owner: context.owner.clone(),
+                    task_id: task_id.to_owned(),
+                    thread,
+                };
+                if steer && let Some(expected) = self.foreground_operation_id() {
+                    let actions = crate::surface_actions::TuiSurfaceActions::new(
+                        context.thread.typed_surface(),
+                    );
+                    let matches_operation = || {
+                        actions.read_snapshot().is_ok_and(|snapshot| {
+                            snapshot.foreground_operation.is_some_and(|operation| {
+                                operation.terminal.is_none() && &operation.operation_id == expected
+                            })
+                        })
+                    };
+                    if matches_operation()
+                        && let Ok(RuntimeThreadState::Running { generation, .. }) =
+                            context.thread.state()
+                        && matches_operation()
+                    {
+                        target.operation = Some(generation.operation_id());
+                    }
+                }
+            }
+        } else if self.side_conversation_active()
+            && let Some(thread) = thread_id
+        {
+            target.destination = MessageTarget::Side { thread };
+        } else {
+            target.main_thread = thread_id;
+        }
+        target
+    }
+
+    pub(crate) fn composer_mcp_catalog(&self) -> &McpCatalogView {
+        if self.conversation_target.task_id().is_some() {
+            &self.child_mcp_catalog
+        } else {
+            &self.mcp_catalog
+        }
+    }
+}

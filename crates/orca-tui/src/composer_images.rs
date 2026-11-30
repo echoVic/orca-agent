@@ -10,10 +10,13 @@ use crate::clipboard_image::{
     ClipboardImagePayload, MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGE_COUNT,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeferredImageSubmit {
-    Submit,
-    Queue,
+    Submit(crate::protocol::SubmissionTarget),
+    FollowUp(
+        crate::queued_input_actions::FollowUp,
+        crate::protocol::SubmissionTarget,
+    ),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

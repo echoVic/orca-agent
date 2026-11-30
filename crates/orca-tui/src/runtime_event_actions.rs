@@ -332,6 +332,7 @@ mod tests {
             &mut config,
             &shared_config,
             &action_tx,
+            None,
         ));
         assert!(matches!(
             action_rx.try_recv(),
@@ -397,6 +398,7 @@ mod tests {
             &mut config,
             &shared_config,
             &action_tx,
+            None,
         ));
         assert!(action_rx.try_recv().is_ok());
 
@@ -443,6 +445,7 @@ mod tests {
             &mut config,
             &shared_config,
             &action_tx,
+            None,
         ));
         assert!(action_rx.try_recv().is_ok());
         assert!(state.interaction.pending_submission.is_some());
@@ -848,6 +851,7 @@ mod tests {
 
         handle_runtime_event(
             TuiEvent::SubmissionRejected {
+                reset_turn: true,
                 queued_id: state.queued_in_flight_id(),
                 prompt,
                 bindings: MentionBindings::default(),
@@ -904,6 +908,7 @@ mod tests {
 
         handle_runtime_event(
             TuiEvent::SubmissionRejected {
+                reset_turn: true,
                 queued_id: Some(u64::MAX),
                 prompt: "other prompt".to_string(),
                 bindings: MentionBindings::default(),
@@ -982,6 +987,7 @@ mod tests {
 
         handle_runtime_event(
             TuiEvent::SubmissionRejected {
+                reset_turn: true,
                 queued_id: None,
                 prompt: rejected_prompt.to_string(),
                 bindings,

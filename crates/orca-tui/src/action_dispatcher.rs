@@ -14,15 +14,6 @@ use crate::protocol::{TuiEvent, TuiInteractionKey, UserAction};
 const INTERACTION_ACK_CAPACITY: usize = TUI_EVENT_CAPACITY + USER_ACTION_CAPACITY + 1;
 const INTERACTION_ACK_OVERFLOW: &str =
     "TUI interaction acknowledgement queue is full; response result discarded";
-/// Said when a message is sent from an agent's conversation: until an agent
-/// takes messages of its own, it would go nowhere it should.
-const AGENT_ON_SCREEN: &str =
-    "this is an agent's conversation: return to the main conversation to send a message";
-/// Said when a message is sent while the controller still runs a turn on an
-/// agent that is no longer on screen: it would go to that agent.
-const AGENT_STILL_RUNNING: &str =
-    "the agent you sent a message to is still running: wait for it to finish before sending here";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InteractionResponseAck {
     Committed {
@@ -256,57 +247,35 @@ fn route_action(
     // See `run_dispatcher`: this alias is typed surface presentation state, not
     // the legacy operation controller.
     let controller = surface_control;
-    // An agent's conversation is on screen, which takes no message yet, or
-    // the controller runs a turn on another conversation than the one on
-    // screen: this would go to the wrong place. Hand it back.
-    if matches!(
-        action,
-        UserAction::Submit(_)
-            | UserAction::SubmitWithMentions { .. }
-            | UserAction::QueuePrompt { .. }
-            | UserAction::SubmitNow { .. }
-            | UserAction::SubmitQueued { .. }
-            | UserAction::PromptQueueControl(_)
-    ) && let Some(out_of_step) = controller.message_would_miss_the_conversation_in_view()
-    {
-        let message = match out_of_step {
-            crate::hosted_view::OutOfStep::AgentOnScreen => AGENT_ON_SCREEN,
-            crate::hosted_view::OutOfStep::FinishedAgentOnScreen => {
-                "this agent has finished: return to the main conversation to send a message"
-            }
-            crate::hosted_view::OutOfStep::AgentRuns => AGENT_STILL_RUNNING,
+    if let Some(target) = action.submission_target().cloned() {
+        if target.is_agent_view() {
+            let result = if let Some(view) = controller.view() {
+                view.send_to_agent(&target, action)
+            } else {
+                Err(crate::hosted_view::MessageRefused {
+                    action: Box::new(action),
+                    message: crate::hosted_view::FINISHED_AGENT.to_owned(),
+                })
+            };
+            return match result {
+                Ok(()) => true,
+                Err(refused) => deliver_dispatcher_outcome(
+                    event_tx,
+                    pending,
+                    reject_stamped_action(*refused.action, refused.message),
+                ),
+            };
         }
-        .to_string();
-        let outcome = match action {
-            // Sent while the conversation in view runs: nothing there
-            // stopped, so only the text goes back.
-            UserAction::QueuePrompt {
-                prompt,
-                bindings,
-                images,
-            }
-            | UserAction::SubmitNow {
-                prompt,
-                bindings,
-                images,
-            } => TuiEvent::RefusedElsewhere {
-                prompt: Some(prompt),
-                bindings,
-                images,
-                message,
-            }
-            .into(),
-            UserAction::PromptQueueControl(_) => TuiEvent::RefusedElsewhere {
-                prompt: None,
-                bindings: orca_runtime::mentions::MentionBindings::default(),
-                images: Vec::new(),
-                message,
-            }
-            .into(),
-            // A plain submit: the renderer showed it and waits for its turn.
-            action => reject_action(action, message),
-        };
-        return deliver_dispatcher_outcome(event_tx, pending, outcome);
+        if controller
+            .view()
+            .is_some_and(|view| !view.accepts_dispatch(&target, controller))
+        {
+            return deliver_dispatcher_outcome(
+                event_tx,
+                pending,
+                reject_stamped_action(action, "the conversation is unavailable".to_owned()),
+            );
+        }
     }
     if matches!(
         action,
@@ -389,6 +358,7 @@ fn route_action(
             dispatch_image_paste(request_id, request, event_tx);
         }
         UserAction::QueuePrompt {
+            target,
             prompt,
             bindings,
             images,
@@ -399,10 +369,14 @@ fn route_action(
                 crate::composer_images::ComposerImageState::image_inputs(&images),
             ) {
                 Ok(Some(snapshot)) => {
-                    let _ = event_tx.try_send(TuiEvent::PromptQueueUpdated(snapshot));
+                    let _ = event_tx.try_send(at_submission_attachment(
+                        &target,
+                        TuiEvent::PromptQueueUpdated(snapshot),
+                    ));
                 }
                 Ok(None) => match enqueue_action(
                     UserAction::QueuePrompt {
+                        target,
                         prompt,
                         bindings,
                         images,
@@ -419,6 +393,7 @@ fn route_action(
                 },
                 Err(error) => {
                     let _ = event_tx.try_send(TuiEvent::SubmissionRejected {
+                        reset_turn: true,
                         queued_id: None,
                         prompt,
                         bindings,
@@ -429,6 +404,7 @@ fn route_action(
             }
         }
         UserAction::SubmitNow {
+            target,
             prompt,
             bindings,
             images,
@@ -441,17 +417,21 @@ fn route_action(
                 if !deliver_dispatcher_outcome(
                     event_tx,
                     pending,
-                    TuiEvent::PromptSteered { prompt },
+                    at_submission_attachment(&target, TuiEvent::PromptSteered { prompt }),
                 ) {
                     return false;
                 }
             }
             Ok(crate::operation_controller::SubmitNowOutcome::Queued(snapshot)) => {
-                let _ = event_tx.try_send(TuiEvent::PromptQueueUpdated(snapshot));
+                let _ = event_tx.try_send(at_submission_attachment(
+                    &target,
+                    TuiEvent::PromptQueueUpdated(snapshot),
+                ));
             }
             Ok(crate::operation_controller::SubmitNowOutcome::NoActiveOperation) => {
                 match enqueue_action(
                     UserAction::SubmitNow {
+                        target,
                         prompt,
                         bindings,
                         images,
@@ -469,6 +449,7 @@ fn route_action(
             }
             Err(error) => {
                 let _ = event_tx.try_send(TuiEvent::SubmissionRejected {
+                    reset_turn: true,
                     queued_id: None,
                     prompt,
                     bindings,
@@ -477,7 +458,7 @@ fn route_action(
                 });
             }
         },
-        UserAction::PromptQueueControl(action) => {
+        UserAction::PromptQueueControl(action, target) => {
             let deleted_id = match &action {
                 orca_runtime::prompt_queue::PromptQueueAction::Delete { id, .. } => {
                     Some(id.clone())
@@ -486,13 +467,16 @@ fn route_action(
             };
             match controller.prompt_queue_action(action.clone()) {
                 Ok(Some(snapshot)) => {
-                    let _ = event_tx.try_send(TuiEvent::PromptQueueControlUpdated {
-                        deleted_id,
-                        snapshot,
-                    });
+                    let _ = event_tx.try_send(at_submission_attachment(
+                        &target,
+                        TuiEvent::PromptQueueControlUpdated {
+                            deleted_id,
+                            snapshot,
+                        },
+                    ));
                 }
                 Ok(None) => match enqueue_action(
-                    UserAction::PromptQueueControl(action),
+                    UserAction::PromptQueueControl(action, target),
                     command_tx,
                     &mut pending.commands,
                     backlog_capacity,
@@ -669,6 +653,7 @@ fn route_action(
             }
         }
         UserAction::RunMcpPrompt {
+            target,
             server,
             prompt,
             arguments,
@@ -681,7 +666,18 @@ fn route_action(
                 arguments,
                 attachment,
                 token,
-                controller.mcp_servers(),
+                if target.is_agent_view() {
+                    controller
+                        .view()
+                        .and_then(|view| view.agent_mcp_servers(&target))
+                } else if controller
+                    .view()
+                    .is_none_or(|view| view.accepts_dispatch(&target, controller))
+                {
+                    controller.mcp_servers()
+                } else {
+                    None
+                },
                 event_tx.clone(),
             ) {
                 // No worker will report on the prompt, so this must arrive.
@@ -694,7 +690,7 @@ fn route_action(
         action => {
             let arms_surface_activation = matches!(
                 &action,
-                UserAction::Submit(_)
+                UserAction::Submit(..)
                     | UserAction::SubmitWithMentions { .. }
                     | UserAction::ImplementApprovedPlan { .. }
                     | UserAction::SubmitWorkflowNotification(_)
@@ -795,15 +791,79 @@ fn reject_overflowed_action(
     )
 }
 
+fn at_submission_attachment(
+    target: &crate::protocol::SubmissionTarget,
+    event: TuiEvent,
+) -> TuiEvent {
+    match target.attachment {
+        Some(attachment) => TuiEvent::Attached(Box::new(crate::protocol::AttachedTuiEvent {
+            attachment: Some(attachment),
+            event,
+        })),
+        None => event,
+    }
+}
+
+pub(crate) fn refuse_controller_submission(event_tx: &Sender<TuiEvent>, action: UserAction) {
+    let outcome = reject_stamped_action(action, "the conversation is unavailable".to_owned());
+    let _ = event_tx.send(outcome.event);
+    if let Some(ack) = outcome.acknowledgement {
+        let _ = event_tx.send(ack);
+    }
+}
+
+fn reject_stamped_action(action: UserAction, message: String) -> DispatcherOutcome {
+    match action {
+        UserAction::QueuePrompt {
+            prompt,
+            bindings,
+            images,
+            ..
+        }
+        | UserAction::SubmitNow {
+            prompt,
+            bindings,
+            images,
+            ..
+        } => TuiEvent::RefusedElsewhere {
+            prompt: Some(prompt),
+            bindings,
+            images,
+            message,
+        }
+        .into(),
+        UserAction::PromptQueueControl(..) => {
+            let target = action
+                .submission_target()
+                .expect("queue control has a target");
+            at_submission_attachment(
+                target,
+                TuiEvent::RefusedElsewhere {
+                    prompt: None,
+                    bindings: Default::default(),
+                    images: Vec::new(),
+                    message,
+                },
+            )
+            .into()
+        }
+        action => reject_action(action, message),
+    }
+}
+
 fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
     // A plain submit, with the token it carried: the controller never gets it.
     let plain_submit = match &action {
-        UserAction::Submit(_) => Some(None),
+        UserAction::Submit(..) => Some(None),
         UserAction::SubmitWithMentions { token, .. } => Some(*token),
         _ => None,
     };
+    let reset_turn = !action
+        .submission_target()
+        .is_some_and(|target| target.is_agent_view());
     let event = match action {
-        UserAction::Submit(prompt) => TuiEvent::SubmissionRejected {
+        UserAction::Submit(prompt, ..) => TuiEvent::SubmissionRejected {
+            reset_turn,
             queued_id: None,
             prompt,
             bindings: orca_runtime::mentions::MentionBindings::default(),
@@ -820,12 +880,15 @@ fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
             prompt,
             bindings,
             images,
+            ..
         }
         | UserAction::SubmitNow {
             prompt,
             bindings,
             images,
+            ..
         } => TuiEvent::SubmissionRejected {
+            reset_turn,
             queued_id: None,
             prompt,
             bindings,
@@ -837,14 +900,16 @@ fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
             prompt,
             bindings,
             images,
+            ..
         } => TuiEvent::SubmissionRejected {
+            reset_turn,
             queued_id: Some(id),
             prompt,
             bindings,
             images,
             message,
         },
-        UserAction::PromptQueueControl(_)
+        UserAction::PromptQueueControl(..)
         | UserAction::PasteImages { .. }
         | UserAction::ImplementApprovedPlan { .. }
         | UserAction::NewSession
@@ -909,7 +974,7 @@ fn dispatch_image_paste(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::io;
     use std::io::Cursor;
@@ -933,78 +998,83 @@ mod tests {
 
     #[test]
     fn a_refused_message_comes_back_with_its_text() {
-        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
-        let mut pending = super::DispatcherPending {
-            commands: Default::default(),
-            event: None,
-        };
-        let mut reject = |action| {
-            let outcome = super::reject_action(action, super::AGENT_ON_SCREEN.to_string());
-            assert!(super::deliver_dispatcher_outcome(
-                &event_tx,
-                &mut pending,
-                outcome
-            ));
-        };
-        reject(UserAction::Submit("one".to_string()));
+        let plain = drain_child_refusal(UserAction::Submit("one".into(), finished_target()));
         assert!(matches!(
-            event_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(TuiEvent::SubmissionRejected { prompt, message, .. })
-                if prompt == "one" && message == super::AGENT_ON_SCREEN
+            plain.as_slice(),
+            [TuiEvent::SubmissionRejected { prompt, message, .. }, TuiEvent::TurnNotStarted { token: None }]
+                if prompt == "one" && message == crate::hosted_view::FINISHED_AGENT
         ));
-        assert!(matches!(
-            event_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(TuiEvent::TurnNotStarted { token: None })
-        ));
-        reject(UserAction::QueuePrompt {
+        let follow_up = drain_child_refusal(UserAction::QueuePrompt {
+            target: finished_target(),
             prompt: "two".to_string(),
             bindings: Default::default(),
             images: Vec::new(),
         });
         assert!(matches!(
-            event_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(TuiEvent::SubmissionRejected { prompt, message, .. })
-                if prompt == "two" && message == super::AGENT_ON_SCREEN
+            follow_up.as_slice(),
+            [TuiEvent::RefusedElsewhere { prompt: Some(prompt), message, .. }]
+                if prompt == "two" && message == crate::hosted_view::FINISHED_AGENT
         ));
     }
 
     #[test]
-    fn a_message_typed_in_an_agents_view_comes_back_with_its_text() {
-        let on_child = crate::hosted_child::live_child_for_test::ViewOnChild::start();
-        assert!(on_child.view.has_focus(), "a child is on screen");
-        let (raw_tx, raw_rx) = mpsc::unbounded();
-        let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
-        let (mut dispatcher, command_rx) =
-            TuiActionDispatcher::spawn(raw_rx, event_tx, on_child.control.clone(), 1, 1)
-                .expect("spawn dispatcher");
+    fn a_message_typed_in_an_agents_view_reaches_that_agent() {
+        crate::hosted_child::tests::with_bound_agent(|control, target, child| {
+            let (raw_tx, raw_rx) = mpsc::unbounded();
+            let (event_tx, event_rx) = mpsc::unbounded::<TuiEvent>();
+            let (mut dispatcher, command_rx) =
+                TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1)
+                    .expect("spawn dispatcher");
 
-        raw_tx
-            .send(UserAction::Submit("hello".to_string()))
-            .expect("submit");
+            let mut stale = target.clone();
+            let crate::protocol::MessageTarget::Agent { thread, .. } = &mut stale.destination
+            else {
+                panic!("expected a bound agent");
+            };
+            *thread = uuid::Uuid::now_v7().to_string();
+            raw_tx
+                .send(UserAction::Submit("stale draft".into(), stale))
+                .unwrap();
+            raw_tx
+                .send(UserAction::Submit("hello".to_string(), target))
+                .expect("submit");
 
-        match event_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(TuiEvent::SubmissionRejected {
-                prompt, message, ..
-            }) => {
-                assert_eq!(prompt, "hello");
-                assert_eq!(message, super::AGENT_ON_SCREEN);
-            }
-            other => panic!("expected the message to come back, got {other:?}"),
+            raw_tx
+                .send(UserAction::OpenToolImages {
+                    call_id: "barrier".into(),
+                })
+                .unwrap();
+            assert!(matches!(
+                command_rx.recv_timeout(Duration::from_secs(5)),
+                Ok(UserAction::OpenToolImages { .. })
+            ));
+            let queue = child
+                .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+                .unwrap();
+            assert_eq!(queue.items.len(), 1);
+            assert_eq!(queue.items[0].input.text, "hello");
+            let events: Vec<_> = event_rx.try_iter().collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [TuiEvent::SubmissionRejected { prompt, message, .. }, TuiEvent::TurnNotStarted { token: None }]
+                        if prompt == "stale draft" && message == "the conversation is unavailable"
+                ),
+                "{events:?}"
+            );
+            dispatcher.shutdown().expect("shutdown dispatcher");
+        });
+    }
+
+    fn finished_target() -> crate::protocol::SubmissionTarget {
+        crate::protocol::SubmissionTarget {
+            destination: crate::protocol::MessageTarget::ReadOnly,
+            ..Default::default()
         }
-        assert!(matches!(
-            event_rx.recv_timeout(Duration::from_secs(5)),
-            Ok(TuiEvent::TurnNotStarted { token: None })
-        ));
-        assert!(
-            command_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-            "nothing reached the controller's command channel"
-        );
-        dispatcher.shutdown().expect("shutdown dispatcher");
-        on_child.shutdown();
     }
 
     fn drain_child_refusal(action: UserAction) -> Vec<TuiEvent> {
-        let on_child = crate::hosted_child::live_child_for_test::ViewOnChild::start();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
         let (event_tx, event_rx) = mpsc::bounded(1);
         let (command_tx, command_rx) = mpsc::bounded(1);
         let (ack_tx, _ack_rx) = mpsc::bounded(1);
@@ -1020,7 +1090,7 @@ mod tests {
             &command_tx,
             &event_tx,
             &ack_tx,
-            &on_child.control,
+            &control,
             &mut pending,
             1,
         );
@@ -1033,7 +1103,6 @@ mod tests {
             ));
             events.extend(event_rx.try_iter());
         }
-        on_child.shutdown();
 
         assert!(routed);
         assert!(matches!(initial, Ok(TuiEvent::Notice(text)) if text == "occupy mailbox"));
@@ -1042,31 +1111,15 @@ mod tests {
         events
     }
 
-    #[test]
-    fn full_event_mailbox_retains_complete_child_drafts_in_order() {
+    pub(crate) fn paste_test_image(
+        composer: &mut crate::composer_images::ComposerImageState,
+        text: &str,
+    ) -> (String, Vec<crate::composer_images::ComposerImageAttachment>) {
         use crate::clipboard_image::ClipboardImagePayload;
-        use crate::composer_images::ComposerImageState;
-        use orca_runtime::mentions::{MentionBinding, MentionBindings, MentionTarget};
-
-        let text = "read @notes";
-        let bindings = MentionBindings::from_bindings(
-            text,
-            vec![MentionBinding {
-                start: "read ".len(),
-                end: text.len(),
-                visible: "@notes".into(),
-                target: MentionTarget::Resource {
-                    server: "docs".into(),
-                    uri: "notes://draft".into(),
-                },
-            }],
-        );
-        assert!(!bindings.is_empty());
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
             .write_image(&[0, 0xff, 0, 0xff], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
-        let mut composer = ComposerImageState::default();
         let paste = composer.begin_paste().unwrap();
         let (insertion, _, _) = composer
             .complete_paste(
@@ -1084,18 +1137,44 @@ mod tests {
             .unwrap();
         let images = composer.attachments_for_text(&format!("{text}{insertion}"));
         assert_eq!(images.len(), 1);
+        (insertion, images)
+    }
+
+    #[test]
+    fn full_event_mailbox_retains_complete_child_drafts_in_order() {
+        use crate::composer_images::ComposerImageState;
+        use orca_runtime::mentions::{MentionBinding, MentionBindings, MentionTarget};
+
+        let text = "read @notes";
+        let bindings = MentionBindings::from_bindings(
+            text,
+            vec![MentionBinding {
+                start: "read ".len(),
+                end: text.len(),
+                visible: "@notes".into(),
+                target: MentionTarget::Resource {
+                    server: "docs".into(),
+                    uri: "notes://draft".into(),
+                },
+            }],
+        );
+        assert!(!bindings.is_empty());
+        let (_, images) = paste_test_image(&mut ComposerImageState::default(), text);
         let token = crate::protocol::SubmitToken::new(5);
         let queued = drain_child_refusal(UserAction::QueuePrompt {
+            target: finished_target(),
             prompt: text.into(),
             bindings: bindings.clone(),
             images: images.clone(),
         });
         let steered = drain_child_refusal(UserAction::SubmitNow {
+            target: finished_target(),
             prompt: text.into(),
             bindings: bindings.clone(),
             images: images.clone(),
         });
         let plain = drain_child_refusal(UserAction::SubmitWithMentions {
+            target: finished_target(),
             prompt: text.into(),
             bindings: bindings.clone(),
             images: images.clone(),
@@ -1103,10 +1182,10 @@ mod tests {
         });
         let follow_ups_restored = [&queued, &steered].into_iter().all(|events| {
             matches!(events.as_slice(), [TuiEvent::RefusedElsewhere { prompt: Some(prompt), bindings: got_bindings, images: got_images, message }]
-                if prompt == text && got_bindings == &bindings && got_images == &images && message == super::AGENT_ON_SCREEN)
+                if prompt == text && got_bindings == &bindings && got_images == &images && message == crate::hosted_view::FINISHED_AGENT)
         });
-        let plain_restored = matches!(plain.as_slice(), [TuiEvent::SubmissionRejected { queued_id: None, prompt, bindings: got_bindings, images: got_images, message }, TuiEvent::TurnNotStarted { token: Some(got_token) }]
-            if prompt == text && got_bindings == &bindings && got_images == &images && message == super::AGENT_ON_SCREEN && *got_token == token);
+        let plain_restored = matches!(plain.as_slice(), [TuiEvent::SubmissionRejected { reset_turn: false, queued_id: None, prompt, bindings: got_bindings, images: got_images, message }, TuiEvent::TurnNotStarted { token: Some(got_token) }]
+            if prompt == text && got_bindings == &bindings && got_images == &images && message == crate::hosted_view::FINISHED_AGENT && *got_token == token);
         assert!(
             follow_ups_restored && plain_restored,
             "expected each draft once and the token after the plain rejection; QueuePrompt={queued:?}, SubmitNow={steered:?}, SubmitWithMentions={plain:?}"
@@ -1124,7 +1203,9 @@ mod tests {
         let (_finished_tx, finished_rx) = mpsc::unbounded();
         let (ack_tx, _ack_rx) = mpsc::unbounded();
         let prompt = "a turn pending in the controller mailbox";
-        command_tx.send(UserAction::Submit(prompt.into())).unwrap();
+        command_tx
+            .send(UserAction::Submit(prompt.into(), Default::default()))
+            .unwrap();
         let control = on_child.control.clone();
         let dispatcher = std::thread::spawn(move || {
             super::run_dispatcher(
@@ -1164,7 +1245,7 @@ mod tests {
         );
         assert!(!still_focused, "Return did not clear child focus");
         assert!(
-            matches!(commands.as_slice(), [UserAction::Submit(queued)] if queued == prompt),
+            matches!(commands.as_slice(), [UserAction::Submit(queued, ..)] if queued == prompt),
             "expected only the original submit, got {commands:?}"
         );
     }
@@ -1213,7 +1294,10 @@ mod tests {
 
         // The controller is busy: nobody takes this from the mailbox.
         raw_tx
-            .send(UserAction::Submit("a turn the controller runs".to_string()))
+            .send(UserAction::Submit(
+                "a turn the controller runs".to_string(),
+                Default::default(),
+            ))
             .expect("submit");
         raw_tx
             .send(UserAction::FocusChildThread {
@@ -1231,7 +1315,7 @@ mod tests {
         ));
         assert!(matches!(
             command_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(UserAction::Submit(prompt)) if prompt == "a turn the controller runs"
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "a turn the controller runs"
         ));
         assert!(
             command_rx.try_recv().is_err(),
@@ -1262,12 +1346,15 @@ mod tests {
             })
             .unwrap();
         raw_tx
-            .send(UserAction::Submit("still responsive".to_string()))
+            .send(UserAction::Submit(
+                "still responsive".to_string(),
+                Default::default(),
+            ))
             .unwrap();
 
         assert!(matches!(
             command_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(UserAction::Submit(prompt)) if prompt == "still responsive"
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "still responsive"
         ));
 
         assert!(matches!(
@@ -1322,6 +1409,7 @@ mod tests {
         let attachment = Some(crate::protocol::SessionAttachmentId::new(3));
         raw_tx
             .send(UserAction::RunMcpPrompt {
+                target: Default::default(),
                 server: "github".to_string(),
                 prompt: "review_pr".to_string(),
                 arguments: vec![("pr".to_string(), "12".to_string())],
@@ -1366,10 +1454,10 @@ mod tests {
         let interaction_ack_rx = dispatcher.interaction_ack_receiver();
 
         raw_tx
-            .send(UserAction::Submit("first".to_string()))
+            .send(UserAction::Submit("first".to_string(), Default::default()))
             .expect("queue first command");
         raw_tx
-            .send(UserAction::Submit("second".to_string()))
+            .send(UserAction::Submit("second".to_string(), Default::default()))
             .expect("queue second command");
         raw_tx
             .send(UserAction::RespondToInteraction {
@@ -1386,11 +1474,11 @@ mod tests {
         assert!(event_rx.try_recv().is_err());
         assert!(matches!(
             command_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(UserAction::Submit(prompt)) if prompt == "first"
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "first"
         ));
         assert!(matches!(
             command_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(UserAction::Submit(prompt)) if prompt == "second"
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "second"
         ));
         dispatcher.shutdown().expect("shutdown dispatcher");
     }
@@ -1601,10 +1689,10 @@ mod tests {
                 .expect("spawn dispatcher");
 
         raw_tx
-            .send(UserAction::Submit("first".to_string()))
+            .send(UserAction::Submit("first".to_string(), Default::default()))
             .expect("queue first command");
         raw_tx
-            .send(UserAction::Submit("second".to_string()))
+            .send(UserAction::Submit("second".to_string(), Default::default()))
             .expect("queue second command");
         raw_tx.send(UserAction::Interrupt).expect("queue interrupt");
 
@@ -1765,7 +1853,10 @@ mod tests {
             TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
         raw_tx.send(UserAction::Interrupt).expect("queue interrupt");
         raw_tx
-            .send(UserAction::Submit("delivery barrier".to_string()))
+            .send(UserAction::Submit(
+                "delivery barrier".to_string(),
+                Default::default(),
+            ))
             .expect("queue delivery barrier");
         assert!(
             command_rx.recv_timeout(Duration::from_millis(50)).is_err(),
@@ -1783,7 +1874,7 @@ mod tests {
         ));
         assert!(matches!(
             command_rx.recv_timeout(Duration::from_secs(1)),
-            Ok(UserAction::Submit(prompt)) if prompt == "delivery barrier"
+            Ok(UserAction::Submit(prompt, ..)) if prompt == "delivery barrier"
         ));
 
         dispatcher.shutdown().expect("shutdown dispatcher");
@@ -1872,7 +1963,7 @@ mod tests {
             TuiActionDispatcher::spawn(raw_rx, event_tx, control.clone(), 1, 1)
                 .expect("spawn dispatcher");
         raw_tx
-            .send(UserAction::Submit("fill".to_string()))
+            .send(UserAction::Submit("fill".to_string(), Default::default()))
             .expect("fill command mailbox");
         raw_tx.send(UserAction::Cancel).expect("queue cancel");
 
@@ -1893,13 +1984,13 @@ mod tests {
             TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
 
         raw_tx
-            .send(UserAction::Submit("first".to_string()))
+            .send(UserAction::Submit("first".to_string(), Default::default()))
             .unwrap();
         raw_tx
-            .send(UserAction::Submit("second".to_string()))
+            .send(UserAction::Submit("second".to_string(), Default::default()))
             .unwrap();
         raw_tx
-            .send(UserAction::Submit("third".to_string()))
+            .send(UserAction::Submit("third".to_string(), Default::default()))
             .unwrap();
 
         assert!(matches!(
@@ -1928,13 +2019,14 @@ mod tests {
         let token = crate::protocol::SubmitToken::new(5);
 
         raw_tx
-            .send(UserAction::Submit("first".to_string()))
+            .send(UserAction::Submit("first".to_string(), Default::default()))
             .unwrap();
         raw_tx
-            .send(UserAction::Submit("second".to_string()))
+            .send(UserAction::Submit("second".to_string(), Default::default()))
             .unwrap();
         raw_tx
             .send(UserAction::SubmitWithMentions {
+                target: Default::default(),
                 prompt: "third".to_string(),
                 bindings: orca_runtime::mentions::MentionBindings::new("third"),
                 images: Vec::new(),
@@ -1970,6 +2062,7 @@ mod tests {
                     expected_revision: orca_runtime::prompt_queue::QueueRevision::ZERO,
                     id: orca_runtime::prompt_queue::QueuedSubmissionId::new(),
                 },
+                Default::default(),
             ))
             .expect("queue control action");
 

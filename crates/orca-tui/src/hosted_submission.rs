@@ -98,6 +98,7 @@ pub(crate) fn handle_hosted_queued_prompt(
         control,
     ) {
         let _ = event_tx.send(TuiEvent::SubmissionRejected {
+            reset_turn: true,
             queued_id: None,
             prompt: rejection_prompt,
             bindings: rejection_bindings,
@@ -129,6 +130,7 @@ pub(crate) fn handle_hosted_queued_prompt(
         Ok(input) => input,
         Err(error) => {
             let _ = event_tx.send(TuiEvent::SubmissionRejected {
+                reset_turn: true,
                 queued_id: None,
                 prompt: rejection_prompt,
                 bindings: rejection_bindings,
@@ -150,6 +152,7 @@ pub(crate) fn handle_hosted_queued_prompt(
         }
         Err(error) => {
             let _ = event_tx.send(TuiEvent::SubmissionRejected {
+                reset_turn: true,
                 queued_id: None,
                 prompt: rejection_prompt,
                 bindings: rejection_bindings,

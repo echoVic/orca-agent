@@ -1,11 +1,4 @@
-//! What is on screen, kept apart from what the controller operates on.
-//!
-//! The controller takes one action at a time, and a turn keeps it until the
-//! turn ends. Showing a child's conversation must not wait for that: the
-//! focus and the return are done here, on the thread that asks (the
-//! dispatcher's), and the controller only follows between actions
-//! ([`HostedView::adopt`]). Until it has followed, the controller still
-//! operates on the main conversation and the prompt queue stays bound to it.
+//! Child presentation and message routing, independent of the main controller.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -15,53 +8,16 @@ use orca_runtime::runtime_host::{RuntimeHostHandle, RuntimeThreadHandle};
 use crate::attachment_routing::AttachmentRouting;
 use crate::hosted_child::{HostedChildAction, HostedChildFocus, handle_hosted_child_action};
 use crate::operation_controller::TuiSurfaceTaskControl;
-use crate::protocol::{SessionAttachmentId, TuiEvent};
+use crate::protocol::{MessageTarget, SessionAttachmentId, SubmissionTarget, TuiEvent, UserAction};
+use orca_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput, PromptQueueMutationError};
 
-/// How the controller's operating thread must move to match the screen.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Adoption {
-    Unchanged,
-    /// Take up the child on screen.
-    Child,
-    /// Go back to the main conversation.
-    Main,
-}
+pub(crate) const FINISHED_AGENT: &str =
+    "this agent has finished: return to the main conversation to send a message";
+const STALE_MESSAGE: &str = "the conversation is unavailable";
 
-/// `on_screen` is the attachment of the child in view, `adopted` that of
-/// the child the controller operates on; `None` is the main conversation.
-pub(crate) fn adoption(
-    on_screen: Option<SessionAttachmentId>,
-    adopted: Option<SessionAttachmentId>,
-) -> Adoption {
-    match (on_screen, adopted) {
-        (Some(on_screen), Some(adopted)) if on_screen == adopted => Adoption::Unchanged,
-        (Some(_), _) => Adoption::Child,
-        (None, Some(_)) => Adoption::Main,
-        (None, None) => Adoption::Unchanged,
-    }
-}
-
-/// Why a message sent now would not reach the conversation on screen.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OutOfStep {
-    /// A child is on screen; a message typed there has nowhere to go.
-    AgentOnScreen,
-    FinishedAgentOnScreen,
-    /// The controller still operates on a child that is not on screen.
-    AgentRuns,
-}
-
-/// `on_screen` is the attachment of the child in view, `adopted` that of
-/// the child the controller operates on; `None` is the main conversation.
-pub(crate) fn out_of_step(
-    on_screen: Option<SessionAttachmentId>,
-    adopted: Option<SessionAttachmentId>,
-) -> Option<OutOfStep> {
-    match (on_screen, adopted) {
-        (Some(_), _) => Some(OutOfStep::AgentOnScreen),
-        (None, Some(_)) => Some(OutOfStep::AgentRuns),
-        (None, None) => None,
-    }
+pub(crate) struct MessageRefused {
+    pub(crate) action: Box<UserAction>,
+    pub(crate) message: String,
 }
 
 /// The main conversation as the controller last held it.
@@ -75,7 +31,6 @@ struct Inner {
     main: MainBinding,
     side_active: bool,
     focus: Option<HostedChildFocus>,
-    adopted: Option<SessionAttachmentId>,
     closed: bool,
 }
 
@@ -110,7 +65,6 @@ impl HostedView {
                 },
                 side_active: false,
                 focus: None,
-                adopted: None,
                 closed: false,
             })),
             host,
@@ -147,13 +101,11 @@ impl HostedView {
                 // Only a turn that started the very first thread has not let
                 // the controller record it, and then the control's bound
                 // thread is that one.
-                inner.main.thread.clone().or_else(|| {
-                    inner
-                        .adopted
-                        .is_none()
-                        .then(|| control.runtime_thread())
-                        .flatten()
-                }),
+                inner
+                    .main
+                    .thread
+                    .clone()
+                    .or_else(|| control.runtime_thread()),
                 inner.main.event_tx.clone(),
                 inner.main.attachment,
             ),
@@ -194,62 +146,219 @@ impl HostedView {
         control.restrict_hosted_settings(inner.side_active || inner.focus.is_some());
     }
 
-    /// Moves the controller's operating thread to what is on screen. Called
-    /// by the controller between actions only. It records whether a side
-    /// conversation is active at every call; while it operates on main it
-    /// also records main here, for the next focus to start from.
-    pub(crate) fn adopt(
+    pub(crate) fn record_controller_binding(
         &self,
-        thread: &mut Option<RuntimeThreadHandle>,
-        event_tx: &mut mpsc::Sender<TuiEvent>,
-        attachment: &mut SessionAttachmentId,
+        thread: Option<&RuntimeThreadHandle>,
+        event_tx: &mpsc::Sender<TuiEvent>,
+        attachment: SessionAttachmentId,
         side_active: bool,
-    ) -> Adoption {
-        let mut guard = self.lock();
-        let inner = &mut *guard;
-        // The controller says what is true at every pass, whichever way the
-        // operating thread moves: what was said ahead of a check
-        // ([`Self::set_side_active`]) lasts only until the next pass.
+    ) {
+        let mut inner = self.lock();
         inner.side_active = side_active;
-        let on_screen = inner
-            .focus
-            .as_ref()
-            .filter(|focus| focus.interactive.is_some())
-            .map(|focus| focus.child_attachment);
-        let change = adoption(on_screen, inner.adopted);
-        match change {
-            Adoption::Child => {
-                if inner.adopted.is_none() {
-                    // The controller is about to leave main: keep it.
-                    inner.main = MainBinding {
-                        thread: thread.clone(),
-                        event_tx: event_tx.clone(),
-                        attachment: *attachment,
-                    };
-                }
-                let focus = inner.focus.as_ref().expect("a child is on screen");
-                *thread = focus.interactive.as_ref().map(|(child, _)| child.clone());
-                *event_tx = focus.child_event_tx.clone();
-                *attachment = focus.child_attachment;
-                inner.adopted = on_screen;
-            }
-            Adoption::Main => {
-                *thread = inner.main.thread.clone();
-                *event_tx = inner.main.event_tx.clone();
-                *attachment = inner.main.attachment;
-                inner.adopted = None;
-            }
-            Adoption::Unchanged => {
-                if inner.adopted.is_none() && !side_active {
-                    inner.main = MainBinding {
-                        thread: thread.clone(),
-                        event_tx: event_tx.clone(),
-                        attachment: *attachment,
-                    };
-                }
-            }
+        if !side_active {
+            inner.main = MainBinding {
+                thread: thread.cloned(),
+                event_tx: event_tx.clone(),
+                attachment,
+            };
         }
-        change
+    }
+
+    pub(crate) fn visible_binding(
+        &self,
+        thread: Option<RuntimeThreadHandle>,
+        event_tx: &mpsc::Sender<TuiEvent>,
+        attachment: SessionAttachmentId,
+    ) -> (
+        Option<RuntimeThreadHandle>,
+        mpsc::Sender<TuiEvent>,
+        SessionAttachmentId,
+    ) {
+        let inner = self.lock();
+        if let Some(focus) = inner.focus.as_ref() {
+            (
+                focus.interactive.as_ref().map(|(child, _)| child.clone()),
+                focus.child_event_tx.clone(),
+                focus.child_attachment,
+            )
+        } else {
+            (thread, event_tx.clone(), attachment)
+        }
+    }
+
+    fn agent_runtime(&self, target: &SubmissionTarget) -> Result<RuntimeThreadHandle, String> {
+        let MessageTarget::Agent {
+            owner,
+            task_id,
+            thread,
+        } = &target.destination
+        else {
+            return Err(FINISHED_AGENT.to_owned());
+        };
+        let parent = self
+            .host
+            .resolve_live_thread(owner)
+            .map_err(|_| STALE_MESSAGE.to_owned())?;
+        crate::hosted_child::validate_message_binding(&parent, task_id, thread)?;
+        let child = self
+            .host
+            .resolve_live_thread(thread)
+            .map_err(|_| FINISHED_AGENT.to_owned())?;
+        if child.parent_thread_id() != Some(parent.thread_id()) {
+            return Err(STALE_MESSAGE.to_owned());
+        }
+        Ok(child)
+    }
+
+    pub(crate) fn agent_mcp_servers(
+        &self,
+        target: &SubmissionTarget,
+    ) -> Option<crate::prestart_mcp::McpServers> {
+        self.agent_runtime(target)
+            .ok()
+            .map(|thread| crate::prestart_mcp::McpServers::Thread(Box::new(thread)))
+    }
+
+    pub(crate) fn controller_accepts(
+        target: &SubmissionTarget,
+        thread: Option<&RuntimeThreadHandle>,
+        attachment: Option<SessionAttachmentId>,
+        side_active: bool,
+    ) -> bool {
+        match &target.destination {
+            MessageTarget::Main => {
+                !side_active
+                    && (target.attachment.is_none() || target.attachment == attachment)
+                    && target
+                        .main_thread
+                        .as_deref()
+                        .is_none_or(|id| thread.is_some_and(|thread| thread.thread_id() == id))
+            }
+            MessageTarget::Side { thread: id } => {
+                side_active
+                    && target.attachment == attachment
+                    && thread.is_some_and(|thread| thread.thread_id() == id)
+            }
+            MessageTarget::Agent { .. } | MessageTarget::ReadOnly => false,
+        }
+    }
+
+    pub(crate) fn accepts_dispatch(
+        &self,
+        target: &SubmissionTarget,
+        control: &TuiSurfaceTaskControl,
+    ) -> bool {
+        let inner = self.lock();
+        let attachment = if inner.side_active {
+            self.routing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .active_attachment()
+        } else {
+            Some(inner.main.attachment)
+        };
+        let thread = control
+            .runtime_thread()
+            .or_else(|| inner.main.thread.clone());
+        Self::controller_accepts(target, thread.as_ref(), attachment, inner.side_active)
+    }
+
+    pub(crate) fn send_to_agent(
+        &self,
+        target: &SubmissionTarget,
+        action: UserAction,
+    ) -> Result<(), MessageRefused> {
+        self.deliver_agent_input(target, &action)
+            .map_err(|message| MessageRefused {
+                action: Box::new(action),
+                message,
+            })
+    }
+
+    fn deliver_agent_input(
+        &self,
+        target: &SubmissionTarget,
+        action: &UserAction,
+    ) -> Result<(), String> {
+        let thread = self.agent_runtime(target)?;
+        if let UserAction::PromptQueueControl(action, _) = action {
+            let deleted_id = match action {
+                PromptQueueAction::Delete { id, .. } => Some(id.clone()),
+                _ => None,
+            };
+            let snapshot = crate::queued_input::settled_queue_action(
+                action,
+                thread.prompt_queue(action.clone()),
+            )
+            .map_err(agent_queue_error)?;
+            if let Some(attachment) = target.attachment {
+                let _ = crate::attachment_routing::send_attached_event(
+                    &self.root_event_tx,
+                    attachment,
+                    TuiEvent::PromptQueueControlUpdated {
+                        deleted_id,
+                        snapshot,
+                    },
+                );
+            }
+            return Ok(());
+        }
+        let input = match action {
+            UserAction::Submit(prompt, _) => PromptQueueInput::text(prompt.clone()),
+            UserAction::SubmitWithMentions {
+                prompt,
+                bindings,
+                images,
+                ..
+            }
+            | UserAction::QueuePrompt {
+                prompt,
+                bindings,
+                images,
+                ..
+            }
+            | UserAction::SubmitNow {
+                prompt,
+                bindings,
+                images,
+                ..
+            }
+            | UserAction::SubmitQueued {
+                prompt,
+                bindings,
+                images,
+                ..
+            } => PromptQueueInput {
+                text: prompt.clone(),
+                mention_bindings: bindings.clone(),
+                images: crate::composer_images::ComposerImageState::image_inputs(images),
+            },
+            _ => return Err(STALE_MESSAGE.to_owned()),
+        };
+        let urgent = matches!(action, UserAction::SubmitNow { .. });
+        if urgent
+            && input.mention_bindings.is_empty()
+            && input.images.is_empty()
+            && let Some(operation) = target.operation
+            && matches!(
+                thread.steer_operation(operation, &input.text),
+                Ok(orca_runtime::runtime_host::SteerOperationResult::Accepted { .. })
+            )
+        {
+            return Ok(());
+        }
+        let queued = thread
+            .prompt_queue(PromptQueueAction::Add { input })
+            .map_err(agent_queue_error)?;
+        if urgent
+            && let Some(ordered_ids) = crate::operation_controller::newest_first_order(&queued)
+        {
+            let _ = thread.prompt_queue(PromptQueueAction::Reorder {
+                expected_revision: queued.revision,
+                ordered_ids,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn has_focus(&self) -> bool {
@@ -265,7 +374,7 @@ impl HostedView {
         if let Some(focus) = &inner.focus {
             return Some(focus.parent_thread.clone());
         }
-        if inner.adopted.is_some() || inner.side_active {
+        if inner.side_active {
             return inner.main.thread.clone();
         }
         inner
@@ -308,23 +417,6 @@ impl HostedView {
         self.lock().focus = Some(focus);
     }
 
-    /// Whether, and how, the screen is ahead of the controller: what the
-    /// controller is sent now still goes to the conversation it operates on.
-    pub(crate) fn out_of_step(&self) -> Option<OutOfStep> {
-        let inner = self.lock();
-        if inner
-            .focus
-            .as_ref()
-            .is_some_and(|focus| focus.interactive.is_none())
-        {
-            return Some(OutOfStep::FinishedAgentOnScreen);
-        }
-        out_of_step(
-            inner.focus.as_ref().map(|focus| focus.child_attachment),
-            inner.adopted,
-        )
-    }
-
     /// Ends the view as the controller ends: nothing can be shown through
     /// it afterwards, and the child still on screen is handed back to be
     /// shut down.
@@ -338,31 +430,12 @@ impl HostedView {
     /// (a session installed, then a turn run on it): a focus made during
     /// that turn must start from the new thread.
     pub(crate) fn note_main_thread(&self, thread: &RuntimeThreadHandle) {
-        let mut inner = self.lock();
-        if inner.adopted.is_none() {
-            inner.main.thread = Some(thread.clone());
-        }
-    }
-
-    pub(crate) fn returned_to_parent_of(
-        &self,
-        bound: &RuntimeThreadHandle,
-    ) -> Option<RuntimeThreadHandle> {
-        let inner = self.lock();
-        if inner.focus.is_some() || inner.side_active {
-            return None;
-        }
-        inner
-            .main
-            .thread
-            .as_ref()
-            .filter(|main| Some(main.thread_id()) == bound.parent_thread_id())
-            .cloned()
+        self.lock().main.thread = Some(thread.clone());
     }
 
     /// Said by the controller before it starts or switches to a side
     /// conversation, so that no child is focused meanwhile. The controller
-    /// records the truth again as it next follows the view.
+    /// records the truth again as it next records its binding.
     pub(crate) fn set_side_active(&self, active: bool) {
         self.lock().side_active = active;
     }
@@ -372,45 +445,48 @@ impl HostedView {
     }
 }
 
+fn agent_queue_error(error: PromptQueueMutationError) -> String {
+    match error {
+        PromptQueueMutationError::AgentFinished { .. } => FINISHED_AGENT.to_owned(),
+        _ => format!("runtime prompt queue failed: {error:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Adoption, OutOfStep, adoption, out_of_step};
+    use super::HostedView;
     use crate::protocol::SessionAttachmentId;
+    use crate::protocol::{MessageTarget, SubmissionTarget};
 
     fn id(value: u64) -> SessionAttachmentId {
         SessionAttachmentId::new(value)
     }
 
     #[test]
-    fn the_controller_follows_what_is_on_screen() {
-        // Nothing focused, nothing adopted: the controller stays on main.
-        assert_eq!(adoption(None, None), Adoption::Unchanged);
-        // A child came on screen while the controller was on main.
-        assert_eq!(adoption(Some(id(2)), None), Adoption::Child);
-        // The controller already operates on the child on screen.
-        assert_eq!(adoption(Some(id(2)), Some(id(2))), Adoption::Unchanged);
-        // Another child replaced it while the controller was busy.
-        assert_eq!(adoption(Some(id(3)), Some(id(2))), Adoption::Child);
-        // The view went back to main; the controller still holds the child.
-        assert_eq!(adoption(None, Some(id(2))), Adoption::Main);
-    }
-
-    #[test]
-    fn a_message_misses_the_screen_when_the_controller_is_elsewhere() {
-        assert_eq!(out_of_step(None, None), None);
-        assert_eq!(
-            out_of_step(Some(id(2)), Some(id(2))),
-            Some(OutOfStep::AgentOnScreen)
-        );
-        assert_eq!(
-            out_of_step(Some(id(2)), None),
-            Some(OutOfStep::AgentOnScreen)
-        );
-        assert_eq!(out_of_step(None, Some(id(2))), Some(OutOfStep::AgentRuns));
-        assert_eq!(
-            out_of_step(Some(id(3)), Some(id(2))),
-            Some(OutOfStep::AgentOnScreen)
-        );
+    fn only_the_stamped_controller_attachment_accepts_a_main_message() {
+        let mut target = SubmissionTarget {
+            attachment: Some(id(1)),
+            ..Default::default()
+        };
+        assert!(HostedView::controller_accepts(
+            &target,
+            None,
+            Some(id(1)),
+            false
+        ));
+        assert!(!HostedView::controller_accepts(
+            &target,
+            None,
+            Some(id(2)),
+            false
+        ));
+        target.destination = MessageTarget::ReadOnly;
+        assert!(!HostedView::controller_accepts(
+            &target,
+            None,
+            Some(id(1)),
+            false
+        ));
     }
 
     fn view_for_test() -> (
@@ -461,9 +537,9 @@ mod tests {
             .handle()
             .start_side_thread(&main, config, "side")
             .unwrap();
-        let (mut sender, _events) = crossbeam_channel::unbounded();
-        let mut attachment = id(1);
-        view.adopt(&mut Some(main.clone()), &mut sender, &mut attachment, false);
+        let (sender, _events) = crossbeam_channel::unbounded();
+        let attachment = id(1);
+        view.record_controller_binding(Some(&main), &sender, attachment, false);
         let start = |runtime: &orca_runtime::runtime_host::RuntimeThreadHandle, sender: &_| {
             crate::hosted_session::announce_runtime_ready(runtime, sender, &control);
             runtime
@@ -484,7 +560,7 @@ mod tests {
         };
         let main_op = start(&main, &sender);
         view.set_side_active(true);
-        view.adopt(&mut Some(side.clone()), &mut sender, &mut attachment, true);
+        view.record_controller_binding(Some(&side), &sender, attachment, true);
         let side_op = start(&side, &sender);
         let (actions, keys) = crossbeam_channel::unbounded();
         let mut state = crate::types::AppState::new(
@@ -551,12 +627,12 @@ mod tests {
             .handle()
             .start_side_thread(&main, config, "side")
             .unwrap();
-        let (mut sender, _events) = crossbeam_channel::unbounded();
-        let mut attachment = id(1);
-        view.adopt(&mut Some(main.clone()), &mut sender, &mut attachment, false);
+        let (sender, _events) = crossbeam_channel::unbounded();
+        let attachment = id(1);
+        view.record_controller_binding(Some(&main), &sender, attachment, false);
         view.set_side_active(true);
         let _ = control.bind_prompt_queue_runtime(side.clone(), &sender);
-        view.adopt(&mut Some(side.clone()), &mut sender, &mut attachment, true);
+        view.record_controller_binding(Some(&side), &sender, attachment, true);
         assert_eq!(
             control.runtime_thread().unwrap().thread_id(),
             side.thread_id()
@@ -612,12 +688,9 @@ mod tests {
     fn what_the_controller_says_at_a_pass_replaces_what_was_said_ahead_of_a_check() {
         let (view, control, _unused, _host) = view_for_test();
         view.set_side_active(true);
-        let (mut event_tx, events) = crossbeam_channel::unbounded();
-        let mut attachment = id(1);
-        assert_eq!(
-            view.adopt(&mut None, &mut event_tx, &mut attachment, false),
-            Adoption::Unchanged
-        );
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        view.record_controller_binding(None, &event_tx, id(1), false);
+        assert!(!view.side_active());
         view.handle(focus_action(), &control);
         match events.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(crate::protocol::TuiEvent::OperationRejected(message)) => {

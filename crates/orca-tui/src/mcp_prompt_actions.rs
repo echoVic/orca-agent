@@ -232,6 +232,7 @@ impl AppState {
         self.next_mcp_prompt_token += 1;
         self.pending_mcp_prompts.push(PendingMcpPrompt {
             token,
+            target: self.submission_target(false),
             attachment: self.active_session_attachment,
             command,
             cancelled: false,
@@ -264,15 +265,12 @@ impl AppState {
 
     /// The expansion of the run `token` has come back: whether `Esc`
     /// cancelled that run.
-    fn finish_mcp_prompt(&mut self, token: u64) -> bool {
-        let Some(index) = self
+    fn finish_mcp_prompt(&mut self, token: u64) -> Option<PendingMcpPrompt> {
+        let index = self
             .pending_mcp_prompts
             .iter()
-            .position(|pending| pending.token == token)
-        else {
-            return false;
-        };
-        self.pending_mcp_prompts.remove(index).cancelled
+            .position(|pending| pending.token == token)?;
+        Some(self.pending_mcp_prompts.remove(index))
     }
 
     /// What the worker for `/mcp__{server}__{prompt}`, run in the
@@ -290,7 +288,10 @@ impl AppState {
         token: u64,
         message: McpPromptMessage,
     ) {
-        if self.finish_mcp_prompt(token) {
+        let Some(pending) = self.finish_mcp_prompt(token) else {
+            return;
+        };
+        if pending.cancelled {
             return;
         }
         let command = mcp_prompt_command(server, prompt);
@@ -306,7 +307,9 @@ impl AppState {
             });
         }
         match message {
-            Ok((text, images)) => self.send_mcp_prompt_message(&command, text, images),
+            Ok((text, images)) => {
+                self.send_mcp_prompt_message(&command, text, images, pending.target)
+            }
             Err(not_sent) => self.say_mcp_prompt_not_sent(not_sent),
         }
     }
@@ -320,6 +323,7 @@ impl AppState {
         command: &str,
         text: String,
         images: Vec<ComposerImageAttachment>,
+        target: crate::protocol::SubmissionTarget,
     ) {
         let action_tx = self.event_tx.clone();
         let bindings = MentionBindings::new(&text);
@@ -329,11 +333,14 @@ impl AppState {
             return submit_user_message(
                 self,
                 &action_tx,
-                text.clone(),
-                text,
-                bindings,
-                images,
+                crate::idle_submit_actions::ComposerSubmission {
+                    visible_text: text.clone(),
+                    prompt: text,
+                    bindings,
+                    images,
+                },
                 Vec::new(),
+                target,
             );
         }
         let message =
@@ -344,7 +351,7 @@ impl AppState {
         );
         let not_sent = match message {
             Some(message) => {
-                if dispatch_follow_up(self, &action_tx, message, FollowUp::Queue) {
+                if dispatch_follow_up(self, &action_tx, message, FollowUp::Queue, target) {
                     return;
                 }
                 "follow-up action queue is unavailable"
@@ -456,6 +463,10 @@ mod tests {
         }))
     }
 
+    fn begin_expansion(state: &mut AppState) {
+        assert_eq!(state.start_mcp_prompt("/mcp__github__review_pr".into()), 1);
+    }
+
     fn last_message(state: &AppState) -> Option<&ChatMessage> {
         state.transcript.messages.last()
     }
@@ -481,6 +492,7 @@ mod tests {
             arguments,
             attachment,
             token,
+            ..
         }) = action_rx.try_recv()
         else {
             panic!("the prompt did not run");
@@ -576,6 +588,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
 
         assert!(matches!(
@@ -602,6 +615,7 @@ mod tests {
         // prompt's: its text is the server's, as it is.
         state.pending_pastes = vec![("[Pasted Content 1001 chars]".to_string(), "x".repeat(1001))];
 
+        begin_expansion(&mut state);
         state.update(expanded("Review pull request 123.", Vec::new()));
 
         assert!(action_rx.try_recv().is_err(), "nothing is sent yet");
@@ -623,6 +637,7 @@ mod tests {
             let (mut state, action_rx) = prompt_state();
             state.set_status(status);
             let shown = state.transcript.messages.len();
+            begin_expansion(&mut state);
 
             // The server's `@` path is text, not a file for Orca to read,
             // and its image label is text too.
@@ -635,6 +650,7 @@ mod tests {
                 prompt,
                 bindings,
                 images,
+                ..
             }) = action_rx.try_recv()
             else {
                 panic!("{status:?}: the expansion was not queued");
@@ -658,6 +674,7 @@ mod tests {
             .try_send(UserAction::Interrupt)
             .expect("fill the action queue");
 
+        begin_expansion(&mut state);
         state.update(expanded("Review pull request 123.", Vec::new()));
 
         assert!(matches!(action_rx.try_recv(), Ok(UserAction::Interrupt)));
@@ -672,6 +689,7 @@ mod tests {
     #[test]
     fn an_expansion_for_a_conversation_no_longer_in_view_is_not_sent() {
         let (mut state, action_rx) = prompt_state();
+        begin_expansion(&mut state);
         // `/new`, a fork, a resume or a side conversation gives the view a
         // new attachment.
         crate::attachment_routing::accept_attached_tui_event(
@@ -698,6 +716,7 @@ mod tests {
     fn an_expansion_is_not_sent_while_the_session_picker_or_setup_is_open() {
         for sessions_open in [true, false] {
             let (mut state, action_rx) = prompt_state();
+            begin_expansion(&mut state);
             if sessions_open {
                 crate::command_surface::open_surface(
                     &mut state,
@@ -762,6 +781,7 @@ mod tests {
         ] {
             let (mut state, action_rx) = prompt_state();
 
+            begin_expansion(&mut state);
             state.update(expanded(&text, images));
 
             assert!(action_rx.try_recv().is_err(), "{reason}");
@@ -780,6 +800,7 @@ mod tests {
 
         // Right at the limits, it is sent.
         let (mut state, action_rx) = prompt_state();
+        begin_expansion(&mut state);
         state.update(expanded(
             &"x".repeat(MAX_USER_INPUT_TEXT_CHARS),
             vec![image_of(five_mib / 2), image_of(five_mib / 2)],
@@ -811,6 +832,7 @@ mod tests {
         for text in ["", " \n\t "] {
             let (mut state, action_rx) = prompt_state();
 
+            begin_expansion(&mut state);
             state.update(expanded(text, Vec::new()));
 
             assert!(action_rx.try_recv().is_err());
@@ -827,6 +849,7 @@ mod tests {
     fn a_prompt_its_server_cannot_expand_says_why_and_sends_nothing() {
         let (mut state, action_rx) = prompt_state();
 
+        begin_expansion(&mut state);
         state.update(report(Err(
             "MCP server 'github' has no prompt named 'review_pr'".to_string(),
         )));
@@ -842,6 +865,8 @@ mod tests {
 
     #[test]
     fn a_prompt_worker_that_panics_still_reports_back() {
+        let (mut state, action_rx) = prompt_state();
+        let token = state.start_mcp_prompt("/mcp__github__review_pr".into());
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
 
         let worker = std::thread::spawn(move || {
@@ -849,7 +874,7 @@ mod tests {
                 "github".to_string(),
                 "review_pr".to_string(),
                 Some(ATTACHMENT),
-                1,
+                token,
                 &event_tx,
                 |_, _| -> Result<SurfaceMcpPromptExpansion, String> {
                     panic!("the MCP prompt worker panicked")
@@ -858,7 +883,6 @@ mod tests {
         });
 
         assert!(worker.join().is_err(), "the worker did not panic");
-        let (mut state, action_rx) = prompt_state();
         let events = event_rx.try_iter().collect::<Vec<_>>();
         assert_eq!(events.len(), 1, "{events:?}");
         for event in events {
@@ -983,6 +1007,7 @@ done
             arguments,
             attachment,
             token,
+            ..
         }) = action_rx.try_recv()
         else {
             panic!("the prompt did not run");

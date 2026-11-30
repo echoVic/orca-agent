@@ -110,6 +110,10 @@ impl AttachmentRouting {
         self.parent_lifecycle.clone()
     }
 
+    pub(crate) fn active_attachment(&self) -> Option<SessionAttachmentId> {
+        self.active
+    }
+
     pub(crate) fn new(active: SessionAttachmentId) -> Self {
         Self {
             active: Some(active),

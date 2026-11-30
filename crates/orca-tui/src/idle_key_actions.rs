@@ -92,6 +92,7 @@ pub(crate) fn handle_idle_key(
                 config,
                 shared_config,
                 action_tx,
+                None,
             );
         }
         Some(ShortcutAction::Idle(IdleShortcut::Newline)) => {

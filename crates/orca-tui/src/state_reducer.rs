@@ -349,13 +349,20 @@ impl AppState {
                 task_id,
                 main_status,
                 projection,
+                input_context,
             } => {
                 if !SurfaceSessionProjectionState::accepts_reset(&projection)
                     || !SurfaceOperationProjectionState::accepts_reset(&projection)
                 {
                     return;
                 }
+                let context = input_context.or_else(|| {
+                    (self.conversation_target().task_id() == Some(&task_id))
+                        .then(|| self.child_input.clone())
+                        .flatten()
+                });
                 self.reset_child_view(task_id, main_status, false);
+                self.child_input = context;
                 self.apply_surface_projection_state(*projection);
             }
             TuiEvent::FinishedChildProjection {
@@ -474,6 +481,21 @@ impl AppState {
                     self.enter_running();
                 }
                 self.replace_runtime_queue_projection(snapshot);
+            }
+            TuiEvent::ChildQueueUpdated(snapshot) => {
+                if self.child_input.is_some()
+                    && self
+                        .child_queue
+                        .as_ref()
+                        .is_none_or(|current| current.revision <= snapshot.revision)
+                {
+                    self.child_queue = Some(snapshot);
+                }
+            }
+            TuiEvent::CommittedChildUserMessage(message) => {
+                self.finish_assistant_stream();
+                self.push_message(message);
+                self.scroll_to_bottom();
             }
             TuiEvent::PromptSteered { prompt } => {
                 // The reply streamed so far stays above the follow-up; what the
@@ -992,21 +1014,23 @@ impl AppState {
                 });
             }
             TuiEvent::SubmissionRejected {
-                queued_id: _,
-                prompt: _,
-                bindings: _,
-                images: _,
+                reset_turn,
                 message,
+                ..
             } => {
-                self.remove_after_last_user();
-                self.mention_bindings.clear();
-                self.atomic_skill_tokens.clear();
-                self.clear_receiving_tool_progress();
+                if reset_turn {
+                    self.remove_after_last_user();
+                    self.mention_bindings.clear();
+                    self.atomic_skill_tokens.clear();
+                    self.clear_receiving_tool_progress();
+                }
                 self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
                     DiagnosticContext::Input,
                     message,
                 )));
-                self.set_status(AppStatus::Idle);
+                if reset_turn {
+                    self.set_status(AppStatus::Idle);
+                }
             }
             TuiEvent::CommandRefused(text) => {
                 self.push_message(ChatMessage::System {
@@ -1660,6 +1684,7 @@ impl AppState {
             return false;
         }
         if self.conversation_target().task_id().is_some() {
+            self.child_mcp_catalog.clone_from(&projection.mcp_catalog);
             self.focused_workflow_tasks
                 .clone_from(&projection.workflow_tasks);
             projection.workflow_tasks = merge_background_task_snapshots(

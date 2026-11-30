@@ -585,6 +585,7 @@ pub enum TuiEvent {
         task_id: String,
         main_status: Option<SideParentStatus>,
         projection: Box<crate::surface_projection::SurfaceProjectionState>,
+        input_context: Option<ChildInputContext>,
     },
     SavedSessionsUpdated {
         sessions: Vec<orca_runtime::history::SessionSummary>,
@@ -617,11 +618,15 @@ pub enum TuiEvent {
         generation: u64,
     },
     MentionRuntimeReady(RuntimeSurfaceThreadHandle),
+    ChildQueueUpdated(orca_runtime::prompt_queue::PromptQueueSnapshot),
+    CommittedChildUserMessage(ChatMessage),
     ClipboardImagePasteCompleted {
         request_id: u64,
         result: Result<Vec<crate::clipboard_image::ClipboardImagePayload>, String>,
     },
     SubmissionRejected {
+        /// Roll back the local turn presentation when the submit entered it.
+        reset_turn: bool,
         queued_id: Option<u64>,
         prompt: String,
         bindings: MentionBindings,
@@ -866,6 +871,46 @@ impl SubmitToken {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ChildInputContext {
+    pub(crate) owner: String,
+    pub(crate) thread: orca_runtime::runtime_host::RuntimeThreadHandle,
+    pub(crate) roots: Vec<std::path::PathBuf>,
+}
+
+/// The destination the renderer accepted before it deferred or sent a message.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubmissionTarget {
+    pub(crate) destination: MessageTarget,
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) main_thread: Option<String>,
+    pub(crate) operation: Option<OperationId>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MessageTarget {
+    #[default]
+    Main,
+    Side {
+        thread: String,
+    },
+    Agent {
+        owner: String,
+        task_id: String,
+        thread: String,
+    },
+    ReadOnly,
+}
+
+impl SubmissionTarget {
+    pub(crate) fn is_agent_view(&self) -> bool {
+        matches!(
+            self.destination,
+            MessageTarget::Agent { .. } | MessageTarget::ReadOnly
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UserAction {
     OpenToolImages {
@@ -911,8 +956,9 @@ pub enum UserAction {
     DeleteSavedSession {
         session_id: String,
     },
-    Submit(String),
+    Submit(String, SubmissionTarget),
     SubmitWithMentions {
+        target: SubmissionTarget,
         prompt: String,
         bindings: MentionBindings,
         images: Vec<ComposerImageAttachment>,
@@ -923,6 +969,7 @@ pub enum UserAction {
         token: Option<SubmitToken>,
     },
     QueuePrompt {
+        target: SubmissionTarget,
         prompt: String,
         bindings: MentionBindings,
         images: Vec<ComposerImageAttachment>,
@@ -930,12 +977,17 @@ pub enum UserAction {
     /// `Ctrl+Enter` while a turn runs: steer the follow-up into the running
     /// turn when it can take it, else queue it ahead of every other one.
     SubmitNow {
+        target: SubmissionTarget,
         prompt: String,
         bindings: MentionBindings,
         images: Vec<ComposerImageAttachment>,
     },
-    PromptQueueControl(orca_runtime::prompt_queue::PromptQueueAction),
+    PromptQueueControl(
+        orca_runtime::prompt_queue::PromptQueueAction,
+        SubmissionTarget,
+    ),
     SubmitQueued {
+        target: SubmissionTarget,
         id: u64,
         prompt: String,
         bindings: MentionBindings,
@@ -1038,6 +1090,7 @@ pub enum UserAction {
     /// `prompt` with `arguments` (name, value), which `McpPromptExpanded`
     /// brings back with the run's `token`.
     RunMcpPrompt {
+        target: SubmissionTarget,
         server: String,
         prompt: String,
         arguments: Vec<(String, String)>,
@@ -1048,4 +1101,18 @@ pub enum UserAction {
     /// accepted and an API key is set. The MCP servers held back until then
     /// start connecting.
     SetupFinished,
+}
+
+impl UserAction {
+    pub(crate) fn submission_target(&self) -> Option<&SubmissionTarget> {
+        match self {
+            Self::Submit(_, target)
+            | Self::SubmitWithMentions { target, .. }
+            | Self::QueuePrompt { target, .. }
+            | Self::SubmitNow { target, .. }
+            | Self::SubmitQueued { target, .. }
+            | Self::PromptQueueControl(_, target) => Some(target),
+            _ => None,
+        }
+    }
 }

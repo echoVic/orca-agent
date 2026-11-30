@@ -16,7 +16,7 @@ use crate::composer_textarea::{
     textarea_text,
 };
 use crate::mention_menu_actions::handle_mention_menu_key;
-use crate::protocol::UserAction;
+use crate::protocol::{SubmissionTarget, UserAction};
 use crate::queued_input::{HeldSubmission, QueuedUserMessage};
 use crate::running_actions::handle_running_shortcut;
 use crate::shortcuts::{RunningShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
@@ -71,6 +71,7 @@ pub(crate) fn enqueue_composer_follow_up(
     true
 }
 
+#[cfg(test)]
 pub(crate) fn enqueue_composer_follow_up_to_runtime(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
@@ -85,12 +86,14 @@ pub(crate) fn enqueue_composer_follow_up_to_runtime(
         vim_state,
         theme,
         FollowUp::Queue,
+        state.submission_target(false),
     )
 }
 
 /// `Ctrl+Enter`: hands the composer's text to the dispatcher as `SubmitNow`,
 /// which steers it into the running turn when it can and otherwise queues it
 /// ahead of every other follow-up.
+#[cfg(test)]
 pub(crate) fn submit_composer_follow_up_now(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
@@ -98,10 +101,18 @@ pub(crate) fn submit_composer_follow_up_now(
     vim_state: &mut VimState,
     theme: &Theme,
 ) -> bool {
-    send_composer_follow_up(state, action_tx, textarea, vim_state, theme, FollowUp::Now)
+    send_composer_follow_up(
+        state,
+        action_tx,
+        textarea,
+        vim_state,
+        theme,
+        FollowUp::Now,
+        state.submission_target(true),
+    )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FollowUp {
     Queue,
     Now,
@@ -119,23 +130,28 @@ pub(crate) fn dispatch_follow_up(
     action_tx: &mpsc::Sender<UserAction>,
     message: QueuedUserMessage,
     follow_up: FollowUp,
+    target: SubmissionTarget,
 ) -> bool {
     if state.holds_submissions() {
         state
             .held_submissions
-            .push(HeldSubmission::FollowUp(message));
+            .push(HeldSubmission::FollowUp(message, target, follow_up));
         return true;
     }
     let prompt = message.submission_text().to_string();
     let bindings = message.submission_bindings().clone();
     let images = message.images().to_vec();
+    let remember =
+        follow_up == FollowUp::Queue && target.attachment == state.active_session_attachment;
     let action = match follow_up {
         FollowUp::Queue => UserAction::QueuePrompt {
+            target,
             prompt,
             bindings,
             images,
         },
         FollowUp::Now => UserAction::SubmitNow {
+            target,
             prompt,
             bindings,
             images,
@@ -146,19 +162,20 @@ pub(crate) fn dispatch_follow_up(
     }
     // Only a queued follow-up is sure to become a queue item whose composer
     // Alt+Up can restore; one sent now usually joins the running turn instead.
-    if follow_up == FollowUp::Queue {
+    if remember {
         state.remember_runtime_queued_message(message);
     }
     true
 }
 
-fn send_composer_follow_up(
+pub(crate) fn send_composer_follow_up(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
     textarea: &mut TextArea,
     vim_state: &mut VimState,
     theme: &Theme,
     follow_up: FollowUp,
+    target: SubmissionTarget,
 ) -> bool {
     let visible_text = textarea_text(textarea);
     let images = state.composer_images.attachments_for_text(&visible_text);
@@ -177,7 +194,7 @@ fn send_composer_follow_up(
         ));
         return false;
     }
-    if !dispatch_follow_up(state, action_tx, message, follow_up) {
+    if !dispatch_follow_up(state, action_tx, message, follow_up, target) {
         state.report_queued_input_error("follow-up action queue is unavailable".to_string());
         return false;
     }
@@ -212,7 +229,10 @@ pub(crate) fn restore_latest_queued_message(
         return false;
     };
     if action_tx
-        .try_send(UserAction::PromptQueueControl(delete_action))
+        .try_send(UserAction::PromptQueueControl(
+            delete_action,
+            state.submission_target(false),
+        ))
         .is_err()
     {
         state.cancel_latest_queued_edit();
@@ -290,10 +310,16 @@ pub(crate) fn handle_running_key(
                 if state.panel_mode != PanelMode::Conversation {
                     return false;
                 }
+                let follow_up = if shortcut == RunningShortcut::SubmitNow {
+                    FollowUp::Now
+                } else {
+                    FollowUp::Queue
+                };
+                let target = state.submission_target(follow_up == FollowUp::Now);
                 if state.composer_images.is_paste_in_flight() {
                     state
                         .composer_images
-                        .defer_submit(DeferredImageSubmit::Queue);
+                        .defer_submit(DeferredImageSubmit::FollowUp(follow_up, target));
                     return true;
                 }
                 let text = textarea_text(textarea).trim().to_string();
@@ -326,13 +352,9 @@ pub(crate) fn handle_running_key(
                     }
                     return true;
                 }
-                if shortcut == RunningShortcut::SubmitNow {
-                    submit_composer_follow_up_now(state, action_tx, textarea, vim_state, theme);
-                } else {
-                    enqueue_composer_follow_up_to_runtime(
-                        state, action_tx, textarea, vim_state, theme,
-                    );
-                }
+                send_composer_follow_up(
+                    state, action_tx, textarea, vim_state, theme, follow_up, target,
+                );
             }
             RunningShortcut::Newline => {
                 if state.panel_mode != PanelMode::Conversation {
@@ -682,7 +704,7 @@ mod tests {
         assert!(restore_latest_queued_message(&mut state, &action_tx));
         assert!(state.take_ready_queued_composer_state().is_none());
         let (deleted_id, delete) = match action_rx.try_recv() {
-            Ok(UserAction::PromptQueueControl(action)) => {
+            Ok(UserAction::PromptQueueControl(action, _)) => {
                 let orca_runtime::prompt_queue::PromptQueueAction::Delete { id, .. } = &action
                 else {
                     panic!("unexpected queue control action: {action:?}");
@@ -762,7 +784,7 @@ mod tests {
 
         assert!(restore_latest_queued_message(&mut state, &action_tx));
         let (deleted_id, delete) = match action_rx.try_recv() {
-            Ok(UserAction::PromptQueueControl(action)) => {
+            Ok(UserAction::PromptQueueControl(action, _)) => {
                 let orca_runtime::prompt_queue::PromptQueueAction::Delete { id, .. } = &action
                 else {
                     panic!("unexpected queue control action: {action:?}");
@@ -796,7 +818,8 @@ mod tests {
         assert!(matches!(
             action_rx.try_recv(),
             Ok(UserAction::PromptQueueControl(
-                orca_runtime::prompt_queue::PromptQueueAction::Delete { .. }
+                orca_runtime::prompt_queue::PromptQueueAction::Delete { .. },
+                _
             ))
         ));
         state.update(crate::protocol::TuiEvent::OperationRejected(
@@ -807,7 +830,8 @@ mod tests {
         assert!(matches!(
             action_rx.try_recv(),
             Ok(UserAction::PromptQueueControl(
-                orca_runtime::prompt_queue::PromptQueueAction::Delete { .. }
+                orca_runtime::prompt_queue::PromptQueueAction::Delete { .. },
+                _
             ))
         ));
     }

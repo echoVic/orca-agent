@@ -7020,7 +7020,11 @@ mod tests {
         for text in ["first", "second", "third"] {
             state
                 .held_submissions
-                .push(crate::queued_input::HeldSubmission::FollowUp(queued(text)));
+                .push(crate::queued_input::HeldSubmission::FollowUp(
+                    queued(text),
+                    Default::default(),
+                    crate::queued_input_actions::FollowUp::Queue,
+                ));
         }
 
         let lines = queued_preview_lines(&state, 80, &theme)
@@ -7072,9 +7076,11 @@ mod tests {
         state.awaited_turn = Some(crate::protocol::SubmitToken::new(1));
         state
             .held_submissions
-            .push(crate::queued_input::HeldSubmission::FollowUp(queued(
-                "held",
-            )));
+            .push(crate::queued_input::HeldSubmission::FollowUp(
+                queued("held"),
+                Default::default(),
+                crate::queued_input_actions::FollowUp::Queue,
+            ));
         assert!(
             queued_preview_lines(&state, 80, &theme)[0]
                 .to_string()
@@ -7141,9 +7147,11 @@ mod tests {
             state.startup_history_pending = true;
             state
                 .held_submissions
-                .push(crate::queued_input::HeldSubmission::FollowUp(queued(
-                    "typed before the history",
-                )));
+                .push(crate::queued_input::HeldSubmission::FollowUp(
+                    queued("typed before the history"),
+                    Default::default(),
+                    crate::queued_input_actions::FollowUp::Queue,
+                ));
             enter(&mut state);
 
             let frame = frame_string(&mut state, 80, 24);
@@ -12247,6 +12255,7 @@ mod tests {
             state.update(TuiEvent::ChildProjectionReset {
                 task_id: "child".into(),
                 main_status: Some(crate::types::SideParentStatus::Running),
+                input_context: None,
                 projection: Box::new(projection),
             });
             for event in

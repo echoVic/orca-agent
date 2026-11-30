@@ -58,7 +58,7 @@ fn run_mcp_prompt(
 ) {
     let command = commands::mcp_prompt_command(&server, &prompt);
     let view = state
-        .mcp_catalog
+        .composer_mcp_catalog()
         .prompts
         .iter()
         .find(|view| view.server == server && view.name == prompt);
@@ -88,6 +88,7 @@ fn run_mcp_prompt(
                 arguments,
                 attachment: state.active_session_attachment,
                 token,
+                target: state.submission_target(false),
             });
         }
         Err(usage) => state.push_message(ChatMessage::Error(usage)),
@@ -143,7 +144,8 @@ pub(crate) fn handle_slash_command(
         .as_deref()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let Some(command) = commands::parse_with_cwd(text, &cwd, &state.mcp_catalog.prompts) else {
+    let Some(command) = commands::parse_with_cwd(text, &cwd, &state.composer_mcp_catalog().prompts)
+    else {
         return mcp_prompt_server_connecting(text, config, state);
     };
     dispatch_slash_command(command, None, config, shared_config, state, action_tx)
@@ -163,7 +165,7 @@ pub(crate) fn handle_composer_slash_command(
         .as_deref()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    match commands::parse_with_cwd(visible_text, &cwd, &state.mcp_catalog.prompts) {
+    match commands::parse_with_cwd(visible_text, &cwd, &state.composer_mcp_catalog().prompts) {
         Some(SlashCommand::Goal(GoalSlashCommand::Set(objective))) => {
             let draft = GoalDraft {
                 objective: objective.clone(),
@@ -193,9 +195,11 @@ pub(crate) fn handle_composer_slash_command(
             )
         }
         _ => {
-            let Some(command) =
-                commands::parse_with_cwd(expanded_text, &cwd, &state.mcp_catalog.prompts)
-            else {
+            let Some(command) = commands::parse_with_cwd(
+                expanded_text,
+                &cwd,
+                &state.composer_mcp_catalog().prompts,
+            ) else {
                 return mcp_prompt_server_connecting(expanded_text, config, state);
             };
             dispatch_slash_command(command, None, config, shared_config, state, action_tx)
@@ -346,7 +350,10 @@ fn dispatch_slash_command(
                     expected_revision: revision,
                 },
             };
-            let _ = action_tx.send(UserAction::PromptQueueControl(action));
+            let _ = action_tx.send(UserAction::PromptQueueControl(
+                action,
+                state.submission_target(false),
+            ));
         }
         SlashCommand::SkillRun { id, args } => {
             let prompt = match args {
@@ -360,11 +367,14 @@ fn dispatch_slash_command(
             crate::idle_submit_actions::submit_user_message(
                 state,
                 action_tx,
-                prompt.clone(),
-                prompt,
-                bindings,
+                crate::idle_submit_actions::ComposerSubmission {
+                    visible_text: prompt.clone(),
+                    prompt,
+                    bindings,
+                    images: Vec::new(),
+                },
                 Vec::new(),
-                Vec::new(),
+                state.submission_target(false),
             );
         }
         SlashCommand::WorkflowList => {

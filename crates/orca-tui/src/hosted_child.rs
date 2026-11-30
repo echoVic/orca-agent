@@ -52,7 +52,7 @@ impl FocusedAgent {
     }
 
     pub(crate) fn projection(&self, child: &SurfaceSnapshot) -> TuiSurfaceProjection {
-        TuiSurfaceProjection::for_conversation(child, self.started_at_ms)
+        TuiSurfaceProjection::for_child(child, self.started_at_ms)
     }
 }
 
@@ -80,6 +80,7 @@ pub(crate) struct HostedChildFocus {
 /// then each the child starts. It ends when it is stopped, when the TUI stops
 /// receiving, or when the child's thread closes.
 pub(crate) struct HostedChildEventBridge {
+    roots: Vec<std::path::PathBuf>,
     main_mcp_subscription: Option<orca_mcp::McpChangeSubscription>,
     stop: Arc<AtomicBool>,
     started: Arc<(Mutex<bool>, Condvar)>,
@@ -138,6 +139,16 @@ impl HostedChildEventBridge {
         let snapshot = attachment.baseline.snapshot.clone();
         let (initial_projection, conversation) =
             hosted_projection_batch_from_snapshot(thread, &snapshot, HistoryTarget::Conversation);
+        let settings = &snapshot.settings.effective;
+        let roots = if settings.workspace_roots.is_empty() {
+            vec![settings.cwd.as_path().to_owned()]
+        } else {
+            settings
+                .workspace_roots
+                .iter()
+                .map(|root| root.as_path().to_owned())
+                .collect()
+        };
         let mut projection = agent.projection(&snapshot);
         let operation_id = snapshot
             .foreground_operation
@@ -168,6 +179,7 @@ impl HostedChildEventBridge {
         let client_for_thread = client.clone();
         let control_for_thread = control.clone();
         let operation_id_for_thread = operation_id.clone();
+        let queue = thread.subscribe_prompt_queue();
         let handle = std::thread::Builder::new()
             .name(format!(
                 "orca-child-surface-{}",
@@ -175,14 +187,17 @@ impl HostedChildEventBridge {
             ))
             .spawn(move || {
                 run_child_surface_bridge(
-                    subscription,
+                    ChildSurfaceReader {
+                        subscription,
+                        operation_id: operation_id_for_thread,
+                        surface: surface_for_thread,
+                        client: client_for_thread,
+                        queue,
+                    },
                     &mut projection,
-                    operation_id_for_thread,
                     event_tx,
                     stop_for_thread,
                     started_for_thread,
-                    surface_for_thread,
-                    client_for_thread,
                     control_for_thread,
                     agent,
                 );
@@ -193,6 +208,7 @@ impl HostedChildEventBridge {
             })?;
         Ok((
             Self {
+                roots,
                 main_mcp_subscription: None,
                 stop,
                 started,
@@ -259,18 +275,30 @@ impl Drop for HostedChildEventBridge {
     }
 }
 
-fn run_child_surface_bridge(
-    mut subscription: orca_runtime::surface::SurfaceSubscriptionReceiver,
-    projection: &mut TuiSurfaceProjection,
+struct ChildSurfaceReader {
+    subscription: orca_runtime::surface::SurfaceSubscriptionReceiver,
     operation_id: Option<SurfaceOperationId>,
+    surface: RuntimeSurfaceHandle,
+    client: RuntimeSurfaceClientHandle,
+    queue: tokio::sync::watch::Receiver<orca_runtime::prompt_queue::PromptQueueSnapshot>,
+}
+
+fn run_child_surface_bridge(
+    reader: ChildSurfaceReader,
+    projection: &mut TuiSurfaceProjection,
     event_tx: mpsc::Sender<TuiEvent>,
     stop: Arc<AtomicBool>,
     started: Arc<(Mutex<bool>, Condvar)>,
-    surface: RuntimeSurfaceHandle,
-    mut client: RuntimeSurfaceClientHandle,
     control: TuiSurfaceTaskControl,
     agent: FocusedAgent,
 ) {
+    let ChildSurfaceReader {
+        mut subscription,
+        operation_id,
+        surface,
+        mut client,
+        mut queue,
+    } = reader;
     let (started_guard, wake) = &*started;
     let mut started_guard = match started_guard.lock() {
         Ok(guard) => guard,
@@ -298,6 +326,16 @@ fn run_child_surface_bridge(
         return;
     }
 
+    if send_event(
+        &event_tx,
+        TuiEvent::ChildQueueUpdated(queue.borrow_and_update().clone()),
+    )
+    .is_err()
+    {
+        detach_child_surface(&surface, &client);
+        control.clear_any_focused_child_surface();
+        return;
+    }
     for event in projection.hydrate_open_streams() {
         if event_tx.send(event).is_err() {
             detach_child_surface(&surface, &client);
@@ -311,6 +349,15 @@ fn run_child_surface_bridge(
     let mut followed = operation_id;
     loop {
         if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if matches!(queue.has_changed(), Ok(true))
+            && send_event(
+                &event_tx,
+                TuiEvent::ChildQueueUpdated(queue.borrow_and_update().clone()),
+            )
+            .is_err()
+        {
             break;
         }
         let Some(item) = subscription.recv_timeout(Duration::from_millis(50)) else {
@@ -386,7 +433,11 @@ fn run_child_surface_bridge(
                     &event_tx,
                     &control,
                 ) {
-                    Ok(()) => false,
+                    Ok(()) => send_event(
+                        &event_tx,
+                        TuiEvent::ChildQueueUpdated(queue.borrow_and_update().clone()),
+                    )
+                    .is_err(),
                     Err(error) => {
                         let _ = event_tx.send(TuiEvent::Error(format!(
                             "child live transcript recovery failed after {:?}: {error}",
@@ -540,6 +591,7 @@ fn recover_child_surface(
             task_id: agent.task_id.clone(),
             main_status: None,
             projection: Box::new(projection_state),
+            input_context: None,
         },
     )?;
     send_event(event_tx, conversation.into_event(None))?;
@@ -570,6 +622,7 @@ pub(crate) fn project_hosted_child_attached(
     conversation: HostedConversation,
     attachment: SessionAttachmentId,
     root_event_tx: &mpsc::Sender<TuiEvent>,
+    input_context: Option<crate::protocol::ChildInputContext>,
 ) -> Result<(), String> {
     send_attached_event(
         root_event_tx,
@@ -578,6 +631,7 @@ pub(crate) fn project_hosted_child_attached(
             task_id,
             main_status: Some(main_status_for_child(parent)),
             projection: Box::new(projection),
+            input_context,
         },
     )
     .map_err(|error| error.to_string())?;
@@ -915,6 +969,11 @@ fn focus_child(
         child_messages,
         child_attachment,
         root_event_tx,
+        Some(crate::protocol::ChildInputContext {
+            owner: parent_thread.thread_id().to_owned(),
+            thread: child_thread.clone(),
+            roots: child_bridge.roots.clone(),
+        }),
     ) {
         // Projection is the commit point for a focus transition. If the
         // child snapshot cannot be installed, restore the parent attachment
@@ -960,8 +1019,6 @@ fn focus_child(
     });
     // Start the relay only after the child reset is queued so hydration and
     // live child events cannot race ahead of the visible focus transition.
-    // The prompt queue is not rebound here: the controller does that when
-    // it takes up the child, which is not while it runs another turn.
     for interaction in child_interactions {
         let _ = send_attached_event(root_event_tx, child_attachment, interaction);
     }
@@ -1394,6 +1451,12 @@ pub(crate) fn project_returned_main_with_label(
     for event in streams.hydrate_conversation() {
         send_attached_event(sender, attachment, event).map_err(|error| error.to_string())?;
     }
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::MentionRuntimeReady(thread.typed_surface()),
+    )
+    .map_err(|error| error.to_string())?;
     if let Ok(queue) = thread.prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List) {
         send_attached_event(sender, attachment, TuiEvent::PromptQueueUpdated(queue))
             .map_err(|error| error.to_string())?;
@@ -1490,6 +1553,24 @@ fn resolve_child_open(
         Ok((binding, ChildOpen::Interactive))
     } else {
         Err("the selected child is no longer running".to_owned())
+    }
+}
+
+pub(crate) fn validate_message_binding(
+    parent: &RuntimeThreadHandle,
+    task_id: &str,
+    bound_thread: &str,
+) -> Result<(), String> {
+    let stale = || "the conversation is unavailable".to_owned();
+    let snapshot = read_parent_snapshot(parent).map_err(|_| stale())?;
+    let binding = child_binding(&snapshot, task_id, 0).map_err(|_| stale())?;
+    if binding.child_thread_id != bound_thread {
+        return Err(stale());
+    }
+    match resolve_child_open(&snapshot, task_id, 0) {
+        Ok((_, ChildOpen::Interactive)) => Ok(()),
+        Ok((_, ChildOpen::Finished { .. })) => Err(crate::hosted_view::FINISHED_AGENT.to_owned()),
+        Err(_) => Err(stale()),
     }
 }
 
@@ -1652,18 +1733,21 @@ pub(crate) mod live_child_for_test {
             self.host.shutdown().expect("host shutdown");
         }
 
-        fn adopt(&self) {
-            let (mut sender, _events) = crossbeam_channel::unbounded();
-            let mut thread = Some(self.parent.clone());
-            let mut attachment = SessionAttachmentId::new(1);
-            assert_eq!(
-                self.view
-                    .adopt(&mut thread, &mut sender, &mut attachment, false),
-                crate::hosted_view::Adoption::Child
+        fn bind_main_controller(&self) {
+            let sender = self.view.main_sender();
+            self.view.record_controller_binding(
+                Some(&self.parent),
+                &sender,
+                SessionAttachmentId::new(1),
+                false,
             );
-            let thread = thread.unwrap();
-            assert_eq!(thread.thread_id(), self.child.thread_id());
-            crate::hosted_session::announce_runtime_ready(&thread, &sender, &self.control);
+            if self.control.runtime_thread().is_none() {
+                crate::hosted_session::announce_runtime_ready(&self.parent, &sender, &self.control);
+            }
+            assert_eq!(
+                self.control.runtime_thread().unwrap().thread_id(),
+                self.parent.thread_id()
+            );
         }
 
         fn enqueue(&self, prompt: impl Into<String>) -> crossbeam_channel::Receiver<TuiEvent> {
@@ -1962,9 +2046,9 @@ pub(crate) mod live_child_for_test {
     }
 
     #[test]
-    fn settings_after_return_target_main_before_the_controller_adopts_it() {
+    fn settings_after_return_target_main_while_the_child_keeps_running() {
         let fixture = ViewOnChild::start();
-        fixture.adopt();
+        fixture.bind_main_controller();
         fixture
             .control
             .bind_hosted_settings_config(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1995,7 +2079,7 @@ pub(crate) mod live_child_for_test {
         );
         assert_eq!(
             fixture.control.runtime_thread().unwrap().thread_id(),
-            fixture.child.thread_id()
+            fixture.parent.thread_id()
         );
         std::fs::write(marker, "").unwrap();
         operation
@@ -2007,8 +2091,8 @@ pub(crate) mod live_child_for_test {
     #[derive(Clone, Copy)]
     enum RequestTiming {
         BeforeVisit,
-        BeforeAdoption,
-        AfterAdoption,
+        BeforeControllerBindingCheck,
+        AfterControllerBindingCheck,
         Cancelled,
         LegacyTerminal,
     }
@@ -2038,8 +2122,8 @@ pub(crate) mod live_child_for_test {
         if !matches!(timing, RequestTiming::BeforeVisit) {
             visit();
         }
-        if matches!(timing, RequestTiming::AfterAdoption) {
-            fixture.adopt();
+        if matches!(timing, RequestTiming::AfterControllerBindingCheck) {
+            fixture.bind_main_controller();
         }
         std::fs::write(marker, "").unwrap();
         let request = loop {
@@ -2071,6 +2155,7 @@ pub(crate) mod live_child_for_test {
                 conversation,
                 parent.next(),
                 &root,
+                None,
             )
             .unwrap();
             let mut entering = fresh_state();
@@ -2216,11 +2301,11 @@ pub(crate) mod live_child_for_test {
     }
     #[test]
     fn queued_approval_before_adoption_stays_on_main() {
-        queued_approval(RequestTiming::BeforeAdoption);
+        queued_approval(RequestTiming::BeforeControllerBindingCheck);
     }
     #[test]
     fn queued_approval_after_adoption_stays_on_main() {
-        queued_approval(RequestTiming::AfterAdoption);
+        queued_approval(RequestTiming::AfterControllerBindingCheck);
     }
 
     #[test]
@@ -3802,7 +3887,7 @@ pub(crate) mod live_child_for_test {
                 .then_some(snapshot.foreground_operation)?
                 .filter(|op| op.terminal.is_none())
         });
-        fixture.adopt();
+        fixture.bind_main_controller();
         assert!(!fixture.child.is_busy());
         if shutdown {
             fixture.control.shutdown();
@@ -3911,7 +3996,7 @@ pub(crate) mod live_child_for_test {
         assert!(
             matches!(crate::surface_client::read_task_transcript(&fixture.parent.typed_surface(), &request), TaskTranscriptResult::Found(record) if !record.items.is_empty())
         );
-        fixture.adopt();
+        fixture.bind_main_controller();
         let result = fixture.control.read_task_transcript(&request);
         fixture.shutdown();
         assert!(
@@ -3921,24 +4006,19 @@ pub(crate) mod live_child_for_test {
     }
 
     #[test]
-    fn main_lookup_stays_on_main_until_the_returned_thread_is_announced() {
+    fn main_lookup_stays_on_main_during_a_visit_and_after_return() {
         let fixture = ViewOnChild::start();
-        fixture.adopt();
+        fixture.bind_main_controller();
+        assert_eq!(
+            fixture.control.main_runtime().unwrap().thread_id(),
+            fixture.parent.thread_id()
+        );
         fixture
             .view
             .handle(super::HostedChildAction::Return, &fixture.control);
-        let mut thread = Some(fixture.child.clone());
-        let (mut sender, _events) = crossbeam_channel::unbounded();
-        let mut attachment = SessionAttachmentId::new(2);
-        assert_eq!(
-            fixture
-                .view
-                .adopt(&mut thread, &mut sender, &mut attachment, false),
-            crate::hosted_view::Adoption::Main
-        );
         assert_eq!(
             fixture.control.runtime_thread().unwrap().thread_id(),
-            fixture.child.thread_id()
+            fixture.parent.thread_id()
         );
         let owner = fixture.control.main_runtime().unwrap();
         assert_eq!(owner.thread_id(), fixture.parent.thread_id());
@@ -3958,7 +4038,7 @@ pub(crate) mod live_child_for_test {
                     && task.status == SurfaceTaskStatus::Running
             })
         });
-        fixture.adopt();
+        fixture.bind_main_controller();
         let (sender, screen) = crossbeam_channel::unbounded();
         let (actions, source) = crossbeam_channel::unbounded();
         let (_dispatcher, _backlog) = crate::action_dispatcher::TuiActionDispatcher::spawn(
@@ -4040,7 +4120,7 @@ pub(crate) mod live_child_for_test {
                     ..Default::default()
                 })
         });
-        fixture.adopt();
+        fixture.bind_main_controller();
         let Some(crate::prestart_mcp::McpServers::Thread(thread)) = fixture.control.mcp_servers()
         else {
             panic!("no thread")
@@ -4434,6 +4514,7 @@ pub(crate) mod tests {
             },
             attachment,
             &root_tx,
+            None,
         )
         .expect("project child");
         for index in 0..2 {
@@ -4704,6 +4785,786 @@ pub(crate) mod tests {
         });
         parent.host.handle().keep_subagents_in_process();
         parent
+    }
+
+    struct HeldAgent {
+        child_marker: ReleaseOnDrop,
+        other_marker: ReleaseOnDrop,
+        parent_marker: ReleaseOnDrop,
+        parent: ChildThread,
+        worker: Option<std::thread::JoinHandle<String>>,
+    }
+
+    impl HeldAgent {
+        fn start(case: &str, batch: bool, idle: bool) -> Self {
+            let parent = parent_with_kept_agents();
+            let child_marker = parent.home.path().join("release-child");
+            let other_marker = parent.home.path().join("release-sibling");
+            let parent_marker = parent.home.path().join("release-main");
+            let prompt = if batch {
+                format!(
+                    "subagent batch async mock_stage3 {case} {}\nmock_second_child mock_stage3 {case} {}",
+                    child_marker.display(),
+                    other_marker.display()
+                )
+            } else if idle {
+                format!(
+                    "mock_stage3_textless_parent {} mock_stage3 {case} {}",
+                    parent_marker.display(),
+                    child_marker.display()
+                )
+            } else {
+                format!(
+                    "subagent async mock_stage3 {case} {}",
+                    child_marker.display()
+                )
+            };
+            let mut test = Self {
+                parent,
+                child_marker: ReleaseOnDrop(child_marker),
+                other_marker: ReleaseOnDrop(other_marker),
+                parent_marker: ReleaseOnDrop(parent_marker),
+                worker: None,
+            };
+            test.start_main(prompt);
+            test.agents(if batch { 2 } else { 1 });
+            test
+        }
+
+        fn start_main(&mut self, prompt: String) {
+            let main = self.parent.thread.clone();
+            let config = self.parent.config.clone();
+            self.worker = Some(std::thread::spawn(move || {
+                let (send, _events) = crossbeam_channel::unbounded();
+                child_turn_status(&main, config, &prompt, &send)
+            }));
+        }
+
+        fn agents(&self, count: usize) -> Vec<BackgroundTaskSummary> {
+            wait_for_surface(&self.parent.thread, |snapshot| {
+                let rows: Vec<_> = SurfaceProjectionState::from_surface_snapshot(snapshot)
+                    .workflow_tasks
+                    .into_iter()
+                    .filter(|row| {
+                        row.status == TaskStatus::Running && row.subagent_child_thread_id.is_some()
+                    })
+                    .collect();
+                (rows.len() == count).then_some(rows)
+            })
+        }
+
+        fn child(&self, row: &BackgroundTaskSummary) -> super::RuntimeThreadHandle {
+            self.parent
+                .host
+                .handle()
+                .resolve_live_thread(row.subagent_child_thread_id.as_deref().unwrap())
+                .unwrap()
+        }
+
+        fn finish_main(&mut self) {
+            std::fs::write(&*self.parent_marker, b"").unwrap();
+            if let Some(worker) = self.worker.take() {
+                worker.join().unwrap();
+            }
+        }
+    }
+
+    struct ReleaseOnDrop(std::path::PathBuf);
+
+    impl std::ops::Deref for ReleaseOnDrop {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, b"");
+        }
+    }
+
+    pub(crate) fn with_bound_agent(
+        exercise: impl FnOnce(
+            super::TuiSurfaceTaskControl,
+            crate::protocol::SubmissionTarget,
+            super::RuntimeThreadHandle,
+        ),
+    ) {
+        let mut test = HeldAgent::start("hold", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let child = test.child(&row);
+        let mut visit = AgentVisit::new(&test.parent);
+        visit.open(&row);
+        let target = visit.state.submission_target(false);
+        assert!(matches!(
+            target.destination,
+            crate::protocol::MessageTarget::Agent { .. }
+        ));
+        exercise(visit.control.clone(), target, child);
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        test.finish_main();
+        drop(visit);
+        test.parent.shutdown();
+    }
+
+    fn wait_for_surface<T>(
+        thread: &super::RuntimeThreadHandle,
+        mut check: impl FnMut(&super::SurfaceSnapshot) -> Option<T>,
+    ) -> T {
+        use orca_runtime::surface::{
+            AttachResult, FreshAttachRequest, SurfaceAttachmentRole, SurfaceCapability,
+        };
+        let surface = thread.surface();
+        let AttachResult::FreshAttached { attachment } = surface.attach_fresh(FreshAttachRequest {
+            request_id: super::SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: [SurfaceCapability::ReadSnapshot].into(),
+            interaction_capabilities: Default::default(),
+        }) else {
+            panic!("attach surface witness")
+        };
+        let mut subscription = surface
+            .claim_subscription(&attachment.subscription)
+            .unwrap();
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+        let result = loop {
+            if let Some(value) = check(&super::read_parent_snapshot(thread).unwrap()) {
+                break value;
+            }
+            assert!(
+                subscription
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .is_some(),
+                "missing surface effect on {}: {:?}",
+                thread.thread_id(),
+                thread
+                    .task_registry()
+                    .list()
+                    .iter()
+                    .map(|task| (&task.description, &task.status, &task.error))
+                    .collect::<Vec<_>>()
+            );
+        };
+        super::detach_child_surface(&surface, &attachment.client);
+        result
+    }
+
+    fn wait_for_queue(
+        thread: &super::RuntimeThreadHandle,
+        predicate: impl Fn(&orca_runtime::prompt_queue::PromptQueueSnapshot) -> bool,
+    ) -> orca_runtime::prompt_queue::PromptQueueSnapshot {
+        let mut watch = thread.subscribe_prompt_queue();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(super::Duration::from_secs(5), watch.wait_for(predicate))
+                    .await
+                    .expect("missing queue revision")
+                    .expect("queue watch closed")
+                    .clone()
+            })
+    }
+
+    fn queue(
+        thread: &super::RuntimeThreadHandle,
+    ) -> orca_runtime::prompt_queue::PromptQueueSnapshot {
+        thread
+            .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+            .unwrap()
+    }
+
+    fn enter(
+        visit: &mut AgentVisit,
+        actions: &crossbeam_channel::Sender<crate::protocol::UserAction>,
+        prompt: &str,
+        idle: bool,
+        now: bool,
+    ) {
+        use crate::{composer_textarea::make_textarea_with_text, theme::Theme, vim::VimState};
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text(prompt, &vim, &theme);
+        if idle {
+            let mut config = crate::test_support::test_run_config();
+            let shared = super::Arc::new(super::Mutex::new(config.clone()));
+            assert!(crate::idle_submit_actions::handle_idle_submit(
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut visit.state,
+                &mut config,
+                &shared,
+                actions,
+                None
+            ));
+        } else if now {
+            assert!(crate::queued_input_actions::submit_composer_follow_up_now(
+                &mut visit.state,
+                actions,
+                &mut textarea,
+                &mut vim,
+                &theme
+            ));
+        } else {
+            assert!(
+                crate::queued_input_actions::enqueue_composer_follow_up_to_runtime(
+                    &mut visit.state,
+                    actions,
+                    &mut textarea,
+                    &mut vim,
+                    &theme
+                )
+            );
+        }
+    }
+
+    fn count_user(state: &AppState, prompt: &str) -> usize {
+        state.transcript.messages.iter().filter(|row| matches!(row, crate::transcript_state::ChatMessage::User(text) if text == prompt)).count()
+    }
+
+    fn check_enter_in_agents_view(main_idle: bool) {
+        let mut test = HeldAgent::start("hold", false, main_idle);
+        let row = test.agents(1).pop().unwrap();
+        let child = test.child(&row);
+        wait_for_surface(&child, |snapshot| {
+            snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains("stage3 started hold"))
+                .then_some(())
+        });
+        if main_idle {
+            test.finish_main();
+            assert!(!test.parent.thread.is_busy());
+        } else {
+            assert!(test.parent.thread.is_busy());
+        }
+        let mut visit = AgentVisit::new(&test.parent);
+        let (events_tx, receipts) = crossbeam_channel::unbounded();
+        crate::hosted_session::announce_runtime_ready(
+            &test.parent.thread,
+            &visit.view.main_sender(),
+            &visit.control,
+        );
+        visit.open(&row);
+        let (actions, source) = crossbeam_channel::unbounded();
+        let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            events_tx,
+            visit.control.clone(),
+            1,
+            1,
+        )
+        .unwrap();
+        let before = queue(&test.parent.thread);
+        let main_operations = super::read_parent_snapshot(&test.parent.thread)
+            .unwrap()
+            .operation_history
+            .len();
+        let prompt = "mock_stage3 last for A";
+        enter(&mut visit, &actions, prompt, main_idle, false);
+        actions
+            .send(crate::protocol::UserAction::OpenToolImages {
+                call_id: "barrier".into(),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+        assert!(
+            commands.recv_deadline(deadline).is_ok(),
+            "dispatcher did not reach the barrier"
+        );
+        let received: Vec<_> = receipts.try_iter().collect();
+        assert!(
+            !received.iter().any(|event| matches!(
+                event,
+                super::TuiEvent::RefusedElsewhere { .. }
+                    | super::TuiEvent::SubmissionRejected { .. }
+            )),
+            "{received:?}"
+        );
+        wait_for_queue(&child, |snapshot| {
+            snapshot.items.iter().any(|item| item.input.text == prompt)
+        });
+        assert_eq!(queue(&test.parent.thread), before);
+        if main_idle {
+            assert!(!test.parent.thread.is_busy());
+            let snapshot = super::read_parent_snapshot(&test.parent.thread).unwrap();
+            assert_eq!(snapshot.operation_history.len(), main_operations);
+            assert!(snapshot.foreground_operation.is_none());
+            assert!(
+                matches!(&snapshot.operation_history.last().unwrap().terminal.as_ref().unwrap().terminal,
+                orca_runtime::surface::OperationTerminal::Failed { message, .. }
+                    if message.as_str() == "assistant response did not contain content or tool calls")
+            );
+        }
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        if main_idle {
+            let closed = wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
+            let surface = super::read_parent_snapshot(&child).unwrap();
+            let terminals: Vec<_> = surface
+                .operation_history
+                .iter()
+                .map(|op| (&op.operation_id, &op.terminal))
+                .collect();
+            assert_eq!(
+                closed.closed.as_ref().unwrap().reason,
+                orca_runtime::prompt_queue::QueueCloseReason::Finished,
+                "child queue: {closed:?}; child terminals: {terminals:?}"
+            );
+        }
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+        while count_user(&visit.state, prompt) == 0 {
+            let event = visit.events.recv_deadline(deadline).expect("live user row");
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                visit.state.update(payload);
+            }
+        }
+        visit.apply();
+        assert_eq!(count_user(&visit.state, prompt), 1);
+        let finished = wait_for_surface(&test.parent.thread, |snapshot| {
+            SurfaceProjectionState::from_surface_snapshot(snapshot)
+                .workflow_tasks
+                .into_iter()
+                .find(|task| task.id == row.id && task.status == TaskStatus::Completed)
+        });
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        assert_eq!(count_user(&visit.state, prompt), 0);
+        visit.open(&finished);
+        test.finish_main();
+        assert_eq!(count_user(&visit.state, prompt), 1);
+        dispatcher.shutdown().unwrap();
+        drop(visit);
+        let ChildThread {
+            thread,
+            host,
+            mut config,
+            home,
+        } = test.parent;
+        let main_id = thread.thread_id().to_owned();
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
+        config.history_mode = orca_core::config::HistoryMode::Resume("latest".into());
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "latest").unwrap();
+        assert_eq!(thread.thread_id(), main_id);
+        let cold_parent = ChildThread {
+            config,
+            thread,
+            host,
+            home,
+        };
+        let mut visit = AgentVisit::new(&cold_parent);
+        visit.open(&agent_row(&cold_parent));
+        assert_eq!(count_user(&visit.state, prompt), 1);
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        assert_eq!(count_user(&visit.state, prompt), 0);
+        cold_parent.shutdown();
+    }
+
+    #[test]
+    fn enter_in_a_running_agents_view_queues_for_that_agent() {
+        check_enter_in_agents_view(false);
+    }
+
+    #[test]
+    fn enter_in_a_running_agents_view_queues_for_the_agent_while_main_is_idle() {
+        check_enter_in_agents_view(true);
+    }
+
+    #[test]
+    fn ctrl_enter_in_a_running_agents_view_steers_its_operation() {
+        let mut test = HeldAgent::start("steer", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let child = test.child(&row);
+        wait_for_surface(&child, |snapshot| {
+            snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains("stage3 started steer"))
+                .then_some(())
+        });
+        let mut visit = AgentVisit::new(&test.parent);
+        visit.open(&row);
+        let (actions, source) = crossbeam_channel::unbounded();
+        let (send, events) = crossbeam_channel::unbounded();
+        let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            send,
+            visit.control.clone(),
+            1,
+            1,
+        )
+        .unwrap();
+        let before = queue(&test.parent.thread);
+        let prompt = "steer for A only\nmock_history_echo";
+        enter(&mut visit, &actions, prompt, false, true);
+        actions
+            .send(crate::protocol::UserAction::OpenToolImages {
+                call_id: "barrier".into(),
+            })
+            .unwrap();
+        commands
+            .recv_timeout(super::Duration::from_secs(5))
+            .unwrap();
+        let receipts: Vec<_> = events.try_iter().collect();
+        assert!(
+            !receipts.iter().any(|event| matches!(
+                event,
+                super::TuiEvent::RefusedElsewhere { .. }
+                    | super::TuiEvent::SubmissionRejected { .. }
+            )),
+            "{receipts:?}"
+        );
+        assert!(queue(&child).items.is_empty());
+        let normal = "regular follow-up";
+        enter(&mut visit, &actions, normal, false, false);
+        wait_for_queue(&child, |snapshot| {
+            snapshot.items.iter().any(|item| item.input.text == normal)
+        });
+        let text = "Read @child.txt";
+        let bindings = orca_runtime::mentions::MentionBindings::from_bindings(
+            text,
+            vec![orca_runtime::mentions::MentionBinding {
+                start: "Read ".len(),
+                end: text.len(),
+                visible: "@child.txt".into(),
+                target: orca_runtime::mentions::MentionTarget::File {
+                    root: test.parent.home.path().to_path_buf(),
+                    path: "child.txt".into(),
+                    kind: orca_runtime::mentions::MentionFileKind::File,
+                },
+            }],
+        );
+        std::fs::write(
+            test.parent.home.path().join("child.txt"),
+            "child workspace contents",
+        )
+        .unwrap();
+        visit.state.mention_bindings = bindings;
+        let (insertion, expected_images) = crate::action_dispatcher::tests::paste_test_image(
+            &mut visit.state.composer_images,
+            text,
+        );
+        let with_image = format!("{text}{insertion}");
+        enter(&mut visit, &actions, &with_image, false, true);
+        actions
+            .send(crate::protocol::UserAction::OpenToolImages {
+                call_id: "image barrier".into(),
+            })
+            .unwrap();
+        commands
+            .recv_timeout(super::Duration::from_secs(5))
+            .unwrap();
+        let queued = wait_for_queue(&child, |snapshot| {
+            snapshot
+                .items
+                .first()
+                .is_some_and(|item| !item.input.images.is_empty())
+        });
+        assert_eq!(queued.items.len(), 2);
+        assert_eq!(queued.items[0].input.text, text);
+        assert_eq!(
+            queued.items[0].input.images,
+            crate::composer_images::ComposerImageState::image_inputs(&expected_images)
+        );
+        assert!(!queued.items[0].input.mention_bindings.is_empty());
+        assert_eq!(queued.items[1].input.text, normal);
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        let finished = wait_for_surface(&test.parent.thread, |snapshot| {
+            SurfaceProjectionState::from_surface_snapshot(snapshot)
+                .workflow_tasks
+                .into_iter()
+                .find(|task| task.id == row.id && task.status == TaskStatus::Completed)
+        });
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        visit.open(&finished);
+        assert!(visit.state.transcript.messages.iter().any(|row| matches!(row, crate::transcript_state::ChatMessage::Assistant(text) if text.starts_with("Mock history users:") && text.ends_with(prompt))), "{:?}", visit.state.transcript.messages);
+        let saved = orca_runtime::thread_store::load_session(child.session_id().unwrap()).unwrap();
+        assert!(saved.messages.iter().any(|message| matches!(message, orca_core::conversation::Message::User { content, .. } if content.contains("child workspace contents"))));
+        assert_eq!(queue(&test.parent.thread), before);
+        dispatcher.shutdown().unwrap();
+        test.finish_main();
+        let main =
+            orca_runtime::thread_store::load_session(test.parent.thread.session_id().unwrap())
+                .unwrap();
+        assert!(!main.messages.iter().any(|message| matches!(message, orca_core::conversation::Message::User { content, .. } if content.contains(prompt))));
+    }
+
+    #[test]
+    fn a_held_message_keeps_its_target_across_a_return() {
+        let mut test = HeldAgent::start("hold", true, false);
+        let rows = test.agents(2);
+        let a = rows
+            .iter()
+            .find(|row| row.description.contains("release-child"))
+            .unwrap();
+        let b = rows
+            .iter()
+            .find(|row| row.description.contains("release-sibling"))
+            .unwrap();
+        let child = test.child(a);
+        let other = test.child(b);
+        for runtime in [&child, &other] {
+            wait_for_surface(runtime, |snapshot| {
+                (!snapshot.assistant_streams.is_empty()).then_some(())
+            });
+        }
+        let mut visit = AgentVisit::new(&test.parent);
+        crate::hosted_session::announce_runtime_ready(
+            &test.parent.thread,
+            &visit.view.main_sender(),
+            &visit.control,
+        );
+        visit.apply();
+        let (actions, source) = crossbeam_channel::unbounded();
+        let (send, events) = crossbeam_channel::unbounded();
+        let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            send,
+            visit.control.clone(),
+            1,
+            1,
+        )
+        .unwrap();
+        let config = super::Arc::new(super::Mutex::new(test.parent.config.clone()));
+        let preloaded = super::Arc::new(super::Mutex::new(None));
+        let host = test.parent.host.handle();
+        let mut main = Some(test.parent.thread.clone());
+        for (from, to, prompt) in [
+            (Some(a), None, "child to main"),
+            (None, Some(a), "main to child"),
+            (Some(a), Some(b), "agent to sibling"),
+            (Some(a), Some(a), "agent ended"),
+        ] {
+            visit
+                .view
+                .handle(super::HostedChildAction::Return, &visit.control);
+            visit.apply();
+            if let Some(from) = from {
+                visit.open(from);
+            }
+            actions
+                .send(crate::protocol::UserAction::OpenToolImages {
+                    call_id: "barrier".into(),
+                })
+                .unwrap();
+            let token = visit.state.new_submit_token();
+            visit.state.awaited_turn = Some(token);
+            enter(&mut visit, &actions, prompt, false, false);
+            assert_eq!(visit.state.held_submissions.len(), 1);
+            if prompt == "agent ended" {
+                std::fs::write(&*test.child_marker, b"").unwrap();
+                wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
+            } else if let Some(to) = to {
+                visit.open(to);
+            } else {
+                visit
+                    .view
+                    .handle(super::HostedChildAction::Return, &visit.control);
+                visit.apply();
+            }
+            let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+            while commands.is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "dispatcher never filled controller mailbox"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                commands.is_full(),
+                "controller command must still occupy its only mailbox slot"
+            );
+            crate::idle_submit_actions::release_held_submissions(
+                &mut visit.state,
+                &actions,
+                Some(token),
+            );
+            assert!(matches!(
+                commands.recv_timeout(super::Duration::from_secs(5)),
+                Ok(crate::protocol::UserAction::OpenToolImages { .. })
+            ));
+            if prompt == "agent ended" {
+                let event = events.recv_timeout(super::Duration::from_secs(5)).unwrap();
+                assert!(
+                    matches!(event, super::TuiEvent::RefusedElsewhere { prompt: Some(text), message, .. } if text == prompt && message == "this agent has finished: return to the main conversation to send a message")
+                );
+                assert!(
+                    test.parent
+                        .thread
+                        .task_registry()
+                        .list()
+                        .iter()
+                        .any(|record| record.id == b.id && record.status == TaskStatus::Running)
+                );
+                assert!(
+                    super::read_parent_snapshot(&other)
+                        .unwrap()
+                        .foreground_operation
+                        .is_some()
+                );
+            } else {
+                if from.is_none() {
+                    let crate::protocol::UserAction::QueuePrompt {
+                        target,
+                        prompt,
+                        bindings,
+                        images,
+                    } = commands
+                        .recv_timeout(super::Duration::from_secs(5))
+                        .unwrap()
+                    else {
+                        panic!("main follow-up did not reach controller")
+                    };
+                    assert_eq!(
+                        target.main_thread.as_deref(),
+                        Some(test.parent.thread.thread_id())
+                    );
+                    assert!(crate::hosted_view::HostedView::controller_accepts(
+                        &target,
+                        main.as_ref(),
+                        Some(SessionAttachmentId::new(1)),
+                        false
+                    ));
+                    crate::hosted_submission::handle_hosted_queued_prompt(
+                        prompt,
+                        bindings,
+                        images,
+                        &config,
+                        &preloaded,
+                        &mut main,
+                        &visit.view.main_sender(),
+                        &visit.control,
+                        &host,
+                    );
+                }
+                let destination = if from.is_some() {
+                    &child
+                } else {
+                    &test.parent.thread
+                };
+                wait_for_queue(destination, |snapshot| {
+                    snapshot.items.iter().any(|item| item.input.text == prompt)
+                });
+                assert!(
+                    !queue(&other)
+                        .items
+                        .iter()
+                        .any(|item| item.input.text == prompt)
+                );
+                assert!(
+                    !queue(if from.is_some() {
+                        &test.parent.thread
+                    } else {
+                        &child
+                    })
+                    .items
+                    .iter()
+                    .any(|item| item.input.text == prompt)
+                );
+            }
+        }
+        dispatcher.shutdown().unwrap();
+        std::fs::write(&*test.other_marker, b"").unwrap();
+        test.finish_main();
+    }
+
+    #[test]
+    fn the_controller_stays_on_main_while_an_agent_is_on_screen() {
+        use crate::protocol::UserAction;
+        use crate::test_support::hosted_tui::Tui;
+        let home = crate::test_support::isolate_orca_home();
+        let a = ReleaseOnDrop(home.path().join("release-first"));
+        let b = ReleaseOnDrop(home.path().join("release-second"));
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = orca_core::config::HistoryMode::Record;
+        config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        config.subagents.max_depth = 3;
+        let mut tui = Tui::start(config);
+        tui.send(&format!(
+            "subagent batch async mock_stage3 hold {}\nmock_second_child mock_stage3 hold {}",
+            a.display(),
+            b.display()
+        ));
+        tui.until("two bound agents", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .filter(|row| {
+                    row.status == TaskStatus::Running && row.subagent_child_thread_id.is_some()
+                })
+                .count()
+                == 2
+        });
+        let control = tui.control();
+        let main = control.runtime_thread().unwrap();
+        let assert_main = || {
+            assert_eq!(
+                control.runtime_thread().unwrap().thread_id(),
+                main.thread_id()
+            )
+        };
+        assert!(tui.state.conversation_target().task_id().is_none());
+        assert_main();
+        let row = |marker: &str| {
+            tui.state
+                .workflow_tasks()
+                .iter()
+                .find(|row| row.description.contains(marker))
+                .unwrap()
+                .clone()
+        };
+        let first = row("release-first");
+        let second = row("release-second");
+        for row in [&first, &first, &second] {
+            let before = tui.state.active_session_attachment;
+            tui.state
+                .event_tx
+                .send(UserAction::FocusChildThread {
+                    task_id: row.id.clone(),
+                    expected_revision: row.publication_revision.unwrap(),
+                })
+                .unwrap();
+            tui.until("focused agent attachment", |state| {
+                state.conversation_target().task_id() == Some(row.id.as_str())
+                    && state.active_session_attachment != before
+            });
+            assert_main();
+        }
+        tui.state
+            .event_tx
+            .send(UserAction::ReturnToParentThread)
+            .unwrap();
+        tui.until("return to main", |state| {
+            state.conversation_target().task_id().is_none()
+        });
+        assert_main();
+        std::fs::write(&*a, b"").unwrap();
+        std::fs::write(&*b, b"").unwrap();
+        tui.until("main turn ends", |state| {
+            state.status == crate::types::AppStatus::Idle
+        });
+        let prompt = "mock_stage3 last after returning";
+        tui.send(prompt);
+        tui.until("main reply after returning", |state| state.transcript.messages.iter().any(|row| matches!(row, crate::transcript_state::ChatMessage::Assistant(text) if text == "stage3 reply last")) && state.status == crate::types::AppStatus::Idle);
+        let saved = orca_runtime::thread_store::load_session(main.session_id().unwrap()).unwrap();
+        assert_eq!(saved.messages.iter().filter(|message| matches!(message, orca_core::conversation::Message::User { content, .. } if content == prompt)).count(), 1);
+        assert_main();
+        tui.quit();
     }
 
     #[test]
@@ -5196,18 +6057,10 @@ pub(crate) mod tests {
             notes,
             ["Delegating to 1 agent", "Agent completed: mock_usage"]
         );
-        let mut operating = Some(parent.thread.clone());
-        let mut attachment = SessionAttachmentId::new(1);
         assert_eq!(
-            visit.view.adopt(
-                &mut operating,
-                &mut visit.view.main_sender(),
-                &mut attachment,
-                false
-            ),
-            crate::hosted_view::Adoption::Unchanged
+            visit.control.main_runtime().unwrap().thread_id(),
+            parent.thread.thread_id()
         );
-        assert_eq!(operating.unwrap().thread_id(), parent.thread.thread_id());
         assert!(visit.view.close().unwrap().interactive.is_none());
         parent.shutdown();
     }
@@ -5430,16 +6283,23 @@ pub(crate) mod tests {
                 visit.state.update(payload);
             }
         }
-        let mut operating = Some(parent.thread.clone());
-        let mut sender = visit.view.main_sender();
-        let mut attachment = SessionAttachmentId::new(1);
-        assert_eq!(
-            visit
-                .view
-                .adopt(&mut operating, &mut sender, &mut attachment, false),
-            crate::hosted_view::Adoption::Child
+        crate::hosted_session::announce_runtime_ready(
+            &parent.thread,
+            &visit.view.main_sender(),
+            &visit.control,
         );
-        let old = attachment;
+        assert_eq!(
+            visit.control.runtime_thread().unwrap().thread_id(),
+            parent.thread.thread_id()
+        );
+        let old = visit.state.active_session_attachment.unwrap();
+        let visible = || {
+            visit.view.visible_binding(
+                Some(parent.thread.clone()),
+                &visit.view.main_sender(),
+                SessionAttachmentId::new(1),
+            )
+        };
         let ended = agent_row(&parent);
         assert_eq!(ended.status, TaskStatus::Completed);
         let notice = || super::FinishedTask {
@@ -5456,14 +6316,21 @@ pub(crate) mod tests {
                 bound_thread_id: "other".into(),
                 ..notice()
             },
+            super::FinishedTask {
+                attachment: old.next(),
+                ..notice()
+            },
         ] {
             visit
                 .view
                 .handle(super::HostedChildAction::Finished(wrong), &visit.control);
+            assert!(visit.control.has_focused_child_surface());
+            let (child, _, attachment) = visible();
             assert_eq!(
-                visit.view.out_of_step(),
-                Some(crate::hosted_view::OutOfStep::AgentOnScreen)
+                child.unwrap().thread_id(),
+                row.subagent_child_thread_id.as_deref().unwrap()
             );
+            assert_eq!(attachment, old);
         }
         crate::renderer_runtime::tests::deliver_to_hosted_view(&runtime,&mut visit.state,end_event.expect("an end committed during open is delivered after reset without another main publication"));
         while !matches!(visit.state.transcript.messages.last(),Some(crate::transcript_state::ChatMessage::System{text,..}) if text==super::READ_ONLY)
@@ -5499,12 +6366,9 @@ pub(crate) mod tests {
         assert!(super::FinishedTask::for_view(&visit.state, &[ended]).is_none());
         assert!(visit.events.is_empty());
         assert_eq!(
-            visit
-                .view
-                .adopt(&mut operating, &mut sender, &mut attachment, false),
-            crate::hosted_view::Adoption::Main
+            visit.control.runtime_thread().unwrap().thread_id(),
+            parent.thread.thread_id()
         );
-        assert_eq!(operating.unwrap().thread_id(), parent.thread.thread_id());
         assert_ne!(visit.state.active_session_attachment, Some(old));
         runtime.shutdown().unwrap();
         drop(actions);

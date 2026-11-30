@@ -12,7 +12,7 @@ use orca_core::task_types::{
 };
 use orca_core::workflow_types::{WorkflowAgentStatus, WorkflowRunStatus};
 use orca_runtime::surface::{
-    AssistantChannel, AssistantPatch, ByteOffset, OperationPatch, OperationTerminal,
+    AssistantChannel, AssistantPatch, ByteOffset, ItemPatch, OperationPatch, OperationTerminal,
     SurfaceAssistantStream, SurfaceAssistantStreamState, SurfaceCommitBatch,
     SurfaceCompletedModelResponse, SurfaceCursor, SurfaceEvent, SurfaceFileChange, SurfaceGoal,
     SurfaceGoalPauseReason, SurfaceGoalReceiptState, SurfaceGoalState, SurfaceInputPresentation,
@@ -244,6 +244,12 @@ impl SurfaceSessionProjectionState {
 
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn thread_id(&self) -> Option<String> {
+        self.cursor
+            .as_ref()
+            .map(|cursor| uuid::Uuid::from_bytes(*cursor.thread_id.as_bytes()).to_string())
     }
 
     pub(crate) fn session_id(&self) -> Option<&str> {
@@ -1095,6 +1101,7 @@ pub(crate) struct TuiSurfaceProjection {
     assistant_streams: BTreeMap<SurfaceStreamId, SurfaceAssistantStream>,
     assistant_stream_order: Vec<SurfaceStreamId>,
     completed_items: Vec<SurfaceItem>,
+    project_user_messages: bool,
     operation_turn_ids: BTreeMap<SurfaceOperationId, Vec<orca_runtime::surface::SurfaceTurnId>>,
     focused_operation: Option<SurfaceOperationId>,
     pending_turn_started: Option<PendingTurnStart>,
@@ -1115,6 +1122,7 @@ impl TuiSurfaceProjection {
                 .map(|stream| (stream.stream_id.clone(), stream.clone()))
                 .collect(),
             completed_items: Vec::new(),
+            project_user_messages: false,
             operation_turn_ids: BTreeMap::new(),
             focused_operation: None,
             pending_turn_started: None,
@@ -1132,6 +1140,15 @@ impl TuiSurfaceProjection {
         started_at_ms: Option<u64>,
     ) -> Self {
         Self::from_surface_snapshot_with_clock(snapshot, started_at_ms, true)
+    }
+
+    pub(crate) fn for_child(
+        snapshot: &orca_runtime::surface::SurfaceSnapshot,
+        started_at_ms: Option<u64>,
+    ) -> Self {
+        let mut projection = Self::for_conversation(snapshot, started_at_ms);
+        projection.project_user_messages = true;
+        projection
     }
 
     fn from_surface_snapshot_with_clock(
@@ -1633,6 +1650,13 @@ impl TuiSurfaceProjection {
                         diff,
                         kind,
                     });
+                }
+                SurfaceEvent::Item(ItemPatch::Added {
+                    item: item @ SurfaceItem::UserMessage { .. },
+                }) if self.project_user_messages => {
+                    if let Some(message) = history_message_from_surface_item(item, &[]) {
+                        projected.push(TuiEvent::CommittedChildUserMessage(message));
+                    }
                 }
                 SurfaceEvent::Plan(plan) => projected.push(TuiEvent::PlanUpdated {
                     explanation: plan
@@ -5084,6 +5108,7 @@ mod tests {
             cursor: cursor(0, 1),
             assistant_streams: BTreeMap::new(),
             assistant_stream_order: Vec::new(),
+            project_user_messages: false,
             completed_items: Vec::new(),
             operation_turn_ids: BTreeMap::new(),
             focused_operation: None,
@@ -5380,6 +5405,7 @@ mod tests {
                 (plan.stream_id.clone(), plan.clone()),
             ]),
             assistant_stream_order: vec![message.stream_id.clone(), plan.stream_id.clone()],
+            project_user_messages: false,
             completed_items: vec![
                 SurfaceItem::AssistantMessage {
                     cut_short: None,
@@ -5480,6 +5506,7 @@ mod tests {
             cursor: cursor(0, 1),
             assistant_streams: BTreeMap::from([(stream_id.clone(), stream)]),
             assistant_stream_order: vec![stream_id],
+            project_user_messages: false,
             completed_items: vec![SurfaceItem::AssistantMessage {
                 cut_short: None,
                 id: item_id,

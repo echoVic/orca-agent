@@ -463,6 +463,7 @@ pub(crate) enum HeldSubmission {
     /// Sent from the composer while the conversation was idle, or by an MCP
     /// prompt then: a plain submit, which starts a turn of its own.
     Plain {
+        target: crate::protocol::SubmissionTarget,
         visible_text: String,
         prompt: String,
         bindings: MentionBindings,
@@ -471,15 +472,32 @@ pub(crate) enum HeldSubmission {
     },
     /// Queued, or sent now, while a turn was running: a follow-up queued
     /// behind it.
-    FollowUp(QueuedUserMessage),
+    FollowUp(
+        QueuedUserMessage,
+        crate::protocol::SubmissionTarget,
+        crate::queued_input_actions::FollowUp,
+    ),
 }
 
 impl HeldSubmission {
+    pub(crate) fn target(&self) -> &crate::protocol::SubmissionTarget {
+        match self {
+            Self::Plain { target, .. } | Self::FollowUp(_, target, _) => target,
+        }
+    }
+
+    pub(crate) fn follow_up(&self) -> crate::queued_input_actions::FollowUp {
+        match self {
+            Self::FollowUp(_, target, follow_up) if target.is_agent_view() => *follow_up,
+            _ => crate::queued_input_actions::FollowUp::Queue,
+        }
+    }
+
     /// What the conversation shows for it.
     pub(crate) fn visible_text(&self) -> &str {
         match self {
             Self::Plain { visible_text, .. } => visible_text,
-            Self::FollowUp(message) => message.visible_text(),
+            Self::FollowUp(message, ..) => message.visible_text(),
         }
     }
 
@@ -503,7 +521,7 @@ impl HeldSubmission {
                 bindings,
                 images,
             ),
-            Self::FollowUp(message) => Some(message),
+            Self::FollowUp(message, ..) => Some(message),
         }
     }
 
@@ -525,7 +543,7 @@ impl HeldSubmission {
                 images,
                 ..
             } => (visible_text, prompt, bindings, images),
-            Self::FollowUp(message) => (
+            Self::FollowUp(message, ..) => (
                 message.visible_text().to_string(),
                 message.submission_text().to_string(),
                 message.submission_bindings().clone(),
@@ -739,11 +757,13 @@ impl AppState {
         if self.status != AppStatus::Idle {
             return None;
         }
+        let target = self.submission_target(false);
         let message = self.queued_submission.begin_next()?;
         self.push_user_message_with_images(message.visible_text().to_string(), message.images());
         self.enter_running();
         self.scroll_to_bottom();
         Some(UserAction::SubmitQueued {
+            target,
             id: message.id(),
             prompt: message.submission_text().to_string(),
             bindings: message.submission_bindings().clone(),
@@ -780,6 +800,7 @@ impl AppState {
                 orca_runtime::prompt_queue::PromptQueueAction::Pause {
                     expected_revision: self.runtime_queue_revision(),
                 },
+                self.submission_target(false),
             ));
         }
     }
@@ -794,6 +815,7 @@ impl AppState {
                 orca_runtime::prompt_queue::PromptQueueAction::Start {
                     expected_revision: self.runtime_queue_revision(),
                 },
+                self.submission_target(false),
             ));
         }
     }
@@ -1158,13 +1180,13 @@ mod tests {
         assert!(matches!(
             &pause,
             UserAction::PromptQueueControl(
-                orca_runtime::prompt_queue::PromptQueueAction::Pause { expected_revision }
+                orca_runtime::prompt_queue::PromptQueueAction::Pause { expected_revision }, _
             ) if *expected_revision == pause_revision
         ));
         let snapshot = runtime
             .apply(
                 match pause {
-                    UserAction::PromptQueueControl(action) => action,
+                    UserAction::PromptQueueControl(action, _) => action,
                     other => panic!("unexpected pause action: {other:?}"),
                 },
                 2,
@@ -1183,13 +1205,13 @@ mod tests {
         assert!(matches!(
             &start,
             UserAction::PromptQueueControl(
-                orca_runtime::prompt_queue::PromptQueueAction::Start { expected_revision }
+                orca_runtime::prompt_queue::PromptQueueAction::Start { expected_revision }, _
             ) if *expected_revision == start_revision
         ));
         let snapshot = runtime
             .apply(
                 match start {
-                    UserAction::PromptQueueControl(action) => action,
+                    UserAction::PromptQueueControl(action, _) => action,
                     other => panic!("unexpected start action: {other:?}"),
                 },
                 3,
@@ -1233,7 +1255,8 @@ mod tests {
             matches!(
                 rx.try_recv(),
                 Ok(UserAction::PromptQueueControl(
-                    orca_runtime::prompt_queue::PromptQueueAction::Start { .. }
+                    orca_runtime::prompt_queue::PromptQueueAction::Start { .. },
+                    _
                 ))
             ),
             "the queue would stay paused, and follow-ups queued later would never send"
@@ -1422,6 +1445,7 @@ mod tests {
 
         state.begin_next_queued_message().unwrap();
         state.update(TuiEvent::SubmissionRejected {
+            reset_turn: true,
             queued_id: state.queued_in_flight_id(),
             prompt: "first".to_string(),
             bindings: MentionBindings::default(),
@@ -1454,6 +1478,7 @@ mod tests {
         assert_eq!(state.queued_in_flight_id(), Some(live_id));
 
         state.update(TuiEvent::SubmissionRejected {
+            reset_turn: true,
             queued_id: Some(u64::MAX),
             prompt: "other prompt".to_string(),
             bindings: MentionBindings::default(),

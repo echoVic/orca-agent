@@ -91,6 +91,7 @@ pub(crate) fn send_submission_error_with_images(
 ) {
     if let Some(prompt) = rejection_prompt {
         let _ = event_tx.send(TuiEvent::SubmissionRejected {
+            reset_turn: true,
             queued_id,
             prompt: prompt.to_string(),
             bindings,

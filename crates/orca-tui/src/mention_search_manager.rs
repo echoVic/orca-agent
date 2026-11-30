@@ -135,7 +135,18 @@ impl MentionSearchManager {
         self.catalog_generation
     }
 
-    pub(crate) fn install_runtime_actions(&mut self, actions: TuiSurfaceActions) {
+    pub(crate) fn install_runtime_actions(
+        &mut self,
+        actions: TuiSurfaceActions,
+        state: &mut AppState,
+    ) {
+        // A different runtime can have a different MCP registry even with
+        // the same workspace roots. Drop the old candidates immediately.
+        if self.catalog_actions.is_some() {
+            self.catalog = MentionCatalog::discover_skills(&self.roots);
+            self.deactivate(state, Instant::now());
+            state.mention.dismissed_query = None;
+        }
         self.catalog_actions = Some(actions);
         self.refresh_catalog_async();
     }
@@ -574,6 +585,75 @@ mod tests {
             "model".to_string(),
             "/tmp".to_string(),
         )
+    }
+
+    #[test]
+    fn switching_runtimes_with_the_same_roots_replaces_resource_mentions() {
+        use orca_core::mcp_types::McpResource;
+        use orca_mcp::McpRegistry;
+        use orca_runtime::runtime_host::{RuntimeHost, RuntimeThreadStartRequest};
+
+        let home = crate::test_support::isolate_orca_home();
+        let root = home.path().to_path_buf();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(root.clone());
+        let host = RuntimeHost::start().unwrap();
+        let start = |name: &str| {
+            let registry = McpRegistry::from_static_resources_for_test(
+                vec![McpResource {
+                    server: name.into(),
+                    uri: format!("memo://{name}"),
+                    name: name.into(),
+                    description: None,
+                    mime_type: None,
+                }],
+                Default::default(),
+            );
+            host.start_thread_with_request(
+                RuntimeThreadStartRequest::new(config.clone(), name).with_mcp_registry(registry),
+            )
+            .unwrap()
+        };
+        let main = start("main-only");
+        let child = start("child-only");
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let mut manager = MentionSearchManager::new(root.clone(), event_tx);
+        let mut state = state();
+
+        let apply_catalog = |manager: &mut MentionSearchManager, state: &mut AppState| {
+            let crate::protocol::TuiEvent::MentionCatalogDirty { generation } =
+                event_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected mention catalog discovery");
+            };
+            manager.consume_catalog_dirty(generation, state);
+        };
+        manager.install_runtime_actions(
+            super::TuiSurfaceActions::new(main.typed_surface()),
+            &mut state,
+        );
+        apply_catalog(&mut manager, &mut state);
+        state.mention.candidates = manager.catalog.search("main-only", 12);
+        assert_eq!(state.mention.candidates[0].display, "main-only");
+
+        manager.set_roots(vec![root], &mut state);
+        manager.install_runtime_actions(
+            super::TuiSurfaceActions::new(child.typed_surface()),
+            &mut state,
+        );
+        assert!(state.mention.candidates.is_empty());
+        assert!(manager.catalog.search("main-only", 12).is_empty());
+        apply_catalog(&mut manager, &mut state);
+        assert!(manager.catalog.search("main-only", 12).is_empty());
+        assert_eq!(
+            manager.catalog.search("child-only", 12)[0].display,
+            "child-only"
+        );
+
+        manager.shutdown();
+        child.shutdown().unwrap();
+        main.shutdown().unwrap();
+        host.shutdown().unwrap();
     }
 
     #[test]

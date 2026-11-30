@@ -566,6 +566,7 @@ mod tests {
         state.update(crate::protocol::TuiEvent::ChildProjectionReset {
             task_id: id.into(),
             main_status: Some(crate::types::SideParentStatus::Running),
+            input_context: None,
             projection: Box::new(
                 crate::surface_projection::SurfaceProjectionState::from_surface_snapshot(&snapshot),
             ),
@@ -957,6 +958,7 @@ mod tests {
         state.update(crate::protocol::TuiEvent::ChildProjectionReset {
             task_id: "child".to_string(),
             main_status: Some(crate::types::SideParentStatus::Running),
+            input_context: None,
             projection: Box::new(
                 crate::surface_projection::SurfaceProjectionState::from_surface_snapshot(
                     &crate::hosted_child::tests::snapshot_with_child(1, 6),

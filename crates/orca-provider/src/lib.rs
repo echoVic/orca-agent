@@ -1672,14 +1672,19 @@ fn mock_call(conversation: &Conversation) -> ProviderResponse {
         };
     }
 
-    // Two async children with the same prompt, started in one response.
+    // Two async children started in one response. A second line can give
+    // the second child its own release marker.
     if let Some(child_prompt) = prompt.trim().strip_prefix("subagent batch async ") {
-        let requests = ["mock-tool-1", "mock-tool-2"].map(|id| {
-            let mut request = parse_mock_prompt(&format!("subagent async {child_prompt}"))
-                .expect("async subagent request");
-            request.id = id.to_string();
-            request
-        });
+        let (first, second) = child_prompt
+            .split_once("\nmock_second_child ")
+            .unwrap_or((child_prompt, child_prompt));
+        let requests =
+            [("mock-tool-1", first), ("mock-tool-2", second)].map(|(id, child_prompt)| {
+                let mut request = parse_mock_prompt(&format!("subagent async {child_prompt}"))
+                    .expect("async subagent request");
+                request.id = id.to_string();
+                request
+            });
         let tool_calls = requests
             .iter()
             .map(|request| RawToolCall {

@@ -15,10 +15,11 @@ use crate::composer_textarea::{
 };
 use crate::protocol::TuiUserInputResponse;
 use crate::protocol::{
-    PendingTuiInput, SubmitToken, TuiInteractionResponse, TuiMcpElicitationMode, UserAction,
+    PendingTuiInput, SubmissionTarget, SubmitToken, TuiInteractionResponse, TuiMcpElicitationMode,
+    UserAction,
 };
 use crate::queued_input::HeldSubmission;
-use crate::queued_input_actions::{FollowUp, dispatch_follow_up};
+use crate::queued_input_actions::dispatch_follow_up;
 use crate::slash_command_actions::{SlashOutcome, handle_composer_slash_command};
 use crate::theme::Theme;
 use crate::transcript_state::ChatMessage;
@@ -34,11 +35,13 @@ pub(crate) fn handle_idle_submit(
     config: &mut RunConfig,
     shared_config: &Arc<Mutex<RunConfig>>,
     action_tx: &mpsc::Sender<UserAction>,
+    deferred_target: Option<SubmissionTarget>,
 ) -> bool {
+    let target = deferred_target.unwrap_or_else(|| state.submission_target(false));
     if state.composer_images.is_paste_in_flight() {
         state
             .composer_images
-            .defer_submit(DeferredImageSubmit::Submit);
+            .defer_submit(DeferredImageSubmit::Submit(target));
         return true;
     }
     state.slash_menu = None;
@@ -186,11 +189,14 @@ pub(crate) fn handle_idle_submit(
         submit_user_message(
             state,
             action_tx,
-            visible_text,
-            text,
-            bindings,
-            images,
+            ComposerSubmission {
+                visible_text,
+                prompt: text,
+                bindings,
+                images,
+            },
             pending_pastes,
+            target,
         );
     }
     state.pending_pastes.clear();
@@ -250,14 +256,19 @@ pub(crate) fn submit_pending_user_input_response(
 pub(crate) fn submit_user_message(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
-    visible_text: String,
-    prompt: String,
-    bindings: MentionBindings,
-    images: Vec<ComposerImageAttachment>,
+    message: ComposerSubmission,
     pending_pastes: Vec<(String, String)>,
+    target: SubmissionTarget,
 ) {
     if state.holds_submissions() {
+        let ComposerSubmission {
+            visible_text,
+            prompt,
+            bindings,
+            images,
+        } = message;
         state.held_submissions.push(HeldSubmission::Plain {
+            target,
             visible_text,
             prompt,
             bindings,
@@ -269,19 +280,19 @@ pub(crate) fn submit_user_message(
     // What is sent before the turn this starts is active waits for it (see
     // `AppState::awaited_turn`). An attached session's turns are the
     // daemon's: no word of them comes back by token.
-    let token = (!state.attached_session).then(|| state.new_submit_token());
+    let token =
+        (!state.attached_session && !target.is_agent_view()).then(|| state.new_submit_token());
     if token.is_some() {
         state.awaited_turn = token;
     }
-    send_user_message(
-        state,
-        action_tx,
-        visible_text,
-        prompt,
-        bindings,
-        images,
-        token,
-    );
+    send_user_message(state, action_tx, message, token, target);
+}
+
+pub(crate) struct ComposerSubmission {
+    pub(crate) visible_text: String,
+    pub(crate) prompt: String,
+    pub(crate) bindings: MentionBindings,
+    pub(crate) images: Vec<ComposerImageAttachment>,
 }
 
 /// Sends the prompt given on the command line to start a new conversation,
@@ -292,15 +303,17 @@ pub(crate) fn submit_command_line_prompt(
     action_tx: &mpsc::Sender<UserAction>,
     prompt: String,
 ) {
-    let bindings = MentionBindings::new(&prompt);
     submit_user_message(
         state,
         action_tx,
-        prompt.clone(),
-        prompt,
-        bindings,
+        ComposerSubmission {
+            visible_text: prompt.clone(),
+            bindings: MentionBindings::new(&prompt),
+            prompt,
+            images: Vec::new(),
+        },
         Vec::new(),
-        Vec::new(),
+        state.submission_target(false),
     );
 }
 
@@ -310,23 +323,34 @@ pub(crate) fn submit_command_line_prompt(
 fn send_user_message(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
-    visible_text: String,
-    prompt: String,
-    bindings: MentionBindings,
-    images: Vec<ComposerImageAttachment>,
+    message: ComposerSubmission,
     token: Option<SubmitToken>,
+    target: SubmissionTarget,
 ) {
-    state.push_user_message_with_images(visible_text, &images);
-    state.enter_running();
-    state.scroll_to_bottom();
+    let ComposerSubmission {
+        visible_text,
+        prompt,
+        bindings,
+        images,
+    } = message;
+    let optimistic =
+        !target.is_agent_view() && target.attachment == state.active_session_attachment;
+    if optimistic {
+        state.push_user_message_with_images(visible_text, &images);
+        state.enter_running();
+        state.scroll_to_bottom();
+    }
     let _ = action_tx.send(UserAction::SubmitWithMentions {
         prompt,
         bindings,
         images,
         token,
+        target,
     });
-    state.request_runtime_queue_start();
-    state.resume_queued_follow_up_autosend();
+    if optimistic {
+        state.request_runtime_queue_start();
+        state.resume_queued_follow_up_autosend();
+    }
 }
 
 /// The wait for the history of the conversation resumed at launch is over: it
@@ -348,15 +372,17 @@ pub(crate) fn start_turn_after_history(
             if token.is_some() {
                 state.awaited_turn = token;
             }
-            let bindings = MentionBindings::new(&prompt);
             send_user_message(
                 state,
                 action_tx,
-                prompt.clone(),
-                prompt,
-                bindings,
-                Vec::new(),
+                ComposerSubmission {
+                    visible_text: prompt.clone(),
+                    bindings: MentionBindings::new(&prompt),
+                    prompt,
+                    images: Vec::new(),
+                },
                 token,
+                state.submission_target(false),
             );
         }
         None if waited_for_history => start_held_turn(state, action_tx),
@@ -376,17 +402,43 @@ pub(crate) fn start_held_turn(state: &mut AppState, action_tx: &mpsc::Sender<Use
         state.awaited_turn = None;
         return;
     }
-    let (visible_text, prompt, bindings, images) = state.held_submissions.remove(0).into_plain();
+    while state
+        .held_submissions
+        .first()
+        .is_some_and(|held| held.target().is_agent_view())
+    {
+        let held = state.held_submissions.remove(0);
+        let text = held.visible_text().to_string();
+        let target = held.target().clone();
+        let follow_up = held.follow_up();
+        state.awaited_turn = None;
+        if !held
+            .into_follow_up()
+            .is_some_and(|message| dispatch_follow_up(state, action_tx, message, follow_up, target))
+        {
+            state.report_queued_input_error(format!("could not queue \"{text}\""));
+        }
+    }
+    if state.held_submissions.is_empty() {
+        state.awaited_turn = None;
+        return;
+    }
+    let held = state.held_submissions.remove(0);
+    let target = held.target().clone();
+    let (visible_text, prompt, bindings, images) = held.into_plain();
     let token = state.new_submit_token();
     state.awaited_turn = Some(token);
     send_user_message(
         state,
         action_tx,
-        visible_text,
-        prompt,
-        bindings,
-        images,
+        ComposerSubmission {
+            visible_text,
+            prompt,
+            bindings,
+            images,
+        },
         Some(token),
+        target,
     );
 }
 
@@ -406,9 +458,11 @@ pub(crate) fn release_held_submissions(
     state.awaited_turn = None;
     for held in std::mem::take(&mut state.held_submissions) {
         let text = held.visible_text().to_string();
-        let queued = held
-            .into_follow_up()
-            .is_some_and(|message| dispatch_follow_up(state, action_tx, message, FollowUp::Queue));
+        let target = held.target().clone();
+        let follow_up = held.follow_up();
+        let queued = held.into_follow_up().is_some_and(|message| {
+            dispatch_follow_up(state, action_tx, message, follow_up, target)
+        });
         if !queued {
             // The composer was cleared when it was sent: say what was lost.
             state.report_queued_input_error(format!("could not queue \"{text}\""));
@@ -528,6 +582,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
         assert!(state.queued_autosend_enabled());
         assert!(matches!(
@@ -562,6 +617,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
         assert!(matches!(
             action_rx.try_recv(),
@@ -602,6 +658,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
         assert!(matches!(
             action_rx.try_recv(),
@@ -639,6 +696,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
         assert!(action_rx.try_recv().is_err());
         assert!(matches!(
@@ -672,6 +730,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
         assert!(action_rx.try_recv().is_err());
         assert!(matches!(
@@ -713,6 +772,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
 
         assert!(matches!(
@@ -759,6 +819,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
 
         assert!(action_rx.try_recv().is_err());
@@ -807,6 +868,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
 
         assert!(matches!(
@@ -877,6 +939,7 @@ mod tests {
                 &mut config,
                 &shared,
                 &action_tx,
+                None,
             ));
 
             assert!(action_rx.try_recv().is_err());
@@ -925,6 +988,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
 
         assert!(action_rx.try_recv().is_err());
@@ -975,6 +1039,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
 
         assert!(action_rx.try_recv().is_err(), "nothing is sent yet");
@@ -1047,6 +1112,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
 
         assert!(action_rx.try_recv().is_err(), "nothing is sent yet");
@@ -1095,6 +1161,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
         assert!(state.pending_pastes.is_empty(), "the composer is cleared");
 
@@ -1142,6 +1209,7 @@ mod tests {
             &mut config,
             &shared,
             &action_tx,
+            None,
         ));
         assert!(action_rx.try_recv().is_err());
         release_held_submissions(&mut state, &action_tx, Some(token));
@@ -1165,6 +1233,7 @@ mod tests {
         let token = state.new_submit_token();
         state.awaited_turn = Some(token);
         state.held_submissions.push(HeldSubmission::Plain {
+            target: Default::default(),
             visible_text: "review the diff".to_string(),
             prompt: "review the diff".to_string(),
             bindings: MentionBindings::default(),
@@ -1204,11 +1273,14 @@ mod tests {
             submit_user_message(
                 state,
                 &action_tx,
-                text.to_string(),
-                text.to_string(),
-                MentionBindings::new(text),
+                ComposerSubmission {
+                    visible_text: text.to_string(),
+                    prompt: text.to_string(),
+                    bindings: MentionBindings::new(text),
+                    images: Vec::new(),
+                },
                 Vec::new(),
-                Vec::new(),
+                state.submission_target(false),
             );
         };
 
@@ -1229,6 +1301,7 @@ mod tests {
             &action_tx,
             follow_up,
             crate::queued_input_actions::FollowUp::Queue,
+            Default::default(),
         ));
         assert!(
             action_rx
@@ -1262,6 +1335,7 @@ mod tests {
         let token = state.new_submit_token();
         state.awaited_turn = Some(token);
         state.held_submissions.push(HeldSubmission::Plain {
+            target: Default::default(),
             visible_text: "still waiting".to_string(),
             prompt: "still waiting".to_string(),
             bindings: MentionBindings::default(),

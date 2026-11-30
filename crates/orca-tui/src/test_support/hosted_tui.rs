@@ -361,14 +361,18 @@ impl Tui {
     /// Sends `text` as the user's message, as the composer does.
     pub(crate) fn send(&mut self, text: &str) {
         let action_tx = self.state.event_tx.clone();
+        let target = self.state.submission_target(false);
         crate::idle_submit_actions::submit_user_message(
             &mut self.state,
             &action_tx,
-            text.to_string(),
-            text.to_string(),
-            orca_runtime::mentions::MentionBindings::new(text),
+            crate::idle_submit_actions::ComposerSubmission {
+                visible_text: text.to_string(),
+                prompt: text.to_string(),
+                bindings: orca_runtime::mentions::MentionBindings::new(text),
+                images: Vec::new(),
+            },
             Vec::new(),
-            Vec::new(),
+            target,
         );
     }
 

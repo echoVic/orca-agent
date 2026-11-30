@@ -17,7 +17,6 @@ use crate::idle_submit_actions::{
 };
 use crate::mention_search_manager::MentionSearchManager;
 use crate::protocol::{TuiEvent, UserAction};
-use crate::queued_input_actions::enqueue_composer_follow_up_to_runtime;
 use crate::runtime_event_actions::handle_runtime_event;
 use crate::surface_actions::TuiSurfaceActions;
 use crate::surface_projection::{McpServerStatusView, McpServerView};
@@ -154,9 +153,31 @@ impl RendererRuntimeEventOwner {
             TuiEvent::MentionCatalogDirty { generation } => {
                 self.mention_search.consume_catalog_dirty(generation, state);
             }
+            event @ TuiEvent::ChildProjectionReset {
+                input_context: Some(_),
+                ..
+            } => {
+                handle_runtime_event(
+                    event,
+                    state,
+                    action_tx,
+                    pending_workflow_notifications,
+                    textarea,
+                    vim_state,
+                    theme,
+                    presentation,
+                );
+                if let Some(context) = state.child_input.clone() {
+                    self.mention_search.set_roots(context.roots, state);
+                    self.mention_search.install_runtime_actions(
+                        TuiSurfaceActions::new(context.thread.typed_surface()),
+                        state,
+                    );
+                }
+            }
             TuiEvent::MentionRuntimeReady(thread) => {
                 self.mention_search
-                    .install_runtime_actions(TuiSurfaceActions::new(thread));
+                    .install_runtime_actions(TuiSurfaceActions::new(thread), state);
             }
             TuiEvent::SettingsUpdated {
                 model,
@@ -223,10 +244,11 @@ impl RendererRuntimeEventOwner {
     /// have changed and none is still connecting: a server that connected
     /// after it was discovered offers resources it lacks.
     fn discover_mentions_after_mcp_changes(&mut self, state: &AppState) {
-        if state.mcp_catalog.servers == self.mcp_servers_seen {
+        if state.composer_mcp_catalog().servers == self.mcp_servers_seen {
             return;
         }
-        self.mcp_servers_seen.clone_from(&state.mcp_catalog.servers);
+        self.mcp_servers_seen
+            .clone_from(&state.composer_mcp_catalog().servers);
         if !self
             .mcp_servers_seen
             .iter()
@@ -306,14 +328,23 @@ impl RendererRuntimeEventOwner {
         refresh_input_menus(textarea, state, config);
 
         match deferred {
-            Some(DeferredImageSubmit::Submit) => {
+            Some(DeferredImageSubmit::Submit(target)) => {
                 let shared = Arc::new(Mutex::new(config.clone()));
                 handle_idle_submit(
-                    textarea, vim_state, theme, state, config, &shared, action_tx,
+                    textarea,
+                    vim_state,
+                    theme,
+                    state,
+                    config,
+                    &shared,
+                    action_tx,
+                    Some(target),
                 );
             }
-            Some(DeferredImageSubmit::Queue) => {
-                enqueue_composer_follow_up_to_runtime(state, action_tx, textarea, vim_state, theme);
+            Some(DeferredImageSubmit::FollowUp(follow_up, target)) => {
+                crate::queued_input_actions::send_composer_follow_up(
+                    state, action_tx, textarea, vim_state, theme, follow_up, target,
+                );
             }
             None => {}
         }
@@ -328,8 +359,10 @@ impl RendererRuntimeEventOwner {
         now: Instant,
     ) {
         let mention_enabled = MentionSearchManager::is_enabled(state);
-        self.mention_search
-            .set_roots(mention_search_roots(config, workspace_root), state);
+        if state.conversation_target().task_id().is_none() {
+            self.mention_search
+                .set_roots(mention_search_roots(config, workspace_root), state);
+        }
         let text = textarea_text(textarea);
         let cursor = textarea_cursor_byte_index(textarea);
         state.mention_bindings.reconcile(&text);
@@ -495,7 +528,9 @@ pub(crate) mod tests {
         let request_id = state.composer_images.begin_paste().unwrap();
         state
             .composer_images
-            .defer_submit(crate::composer_images::DeferredImageSubmit::Submit);
+            .defer_submit(crate::composer_images::DeferredImageSubmit::Submit(
+                Default::default(),
+            ));
         let mut config = crate::test_support::test_run_config();
         let pending = bridge::PendingWorkflowNotifications::new();
         let theme = Theme::named(ThemeName::Dark);
@@ -917,6 +952,7 @@ pub(crate) mod tests {
                 &mut self.config,
                 &shared,
                 &self.action_tx,
+                None,
             ));
             assert_eq!(textarea_text(&self.textarea), "", "the composer is cleared");
         }
@@ -1006,6 +1042,7 @@ pub(crate) mod tests {
     fn refused(prompt: &str, token: Option<SubmitToken>) -> [TuiEvent; 2] {
         [
             TuiEvent::SubmissionRejected {
+                reset_turn: true,
                 queued_id: None,
                 prompt: prompt.to_string(),
                 bindings: Default::default(),
@@ -1044,6 +1081,7 @@ pub(crate) mod tests {
             prompt,
             bindings,
             images,
+            ..
         } = action
         else {
             panic!("expected a queued prompt, got {action:?}");
