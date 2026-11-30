@@ -140,8 +140,8 @@ In the TUI:
 - Where main started its agents, it shows one launch line per batch: `Delegating to 1 agent` or
   `Delegating to N agents in parallel`. Each agent gets one end line:
   `Agent completed: <name>`, `Agent stopped: <name>`, `Agent cancelled: <name>`,
-  `Agent failed: <error>` or `Agent blocked: <error>` (the name if there is no
-  error). These lines belong to main wherever you were looking. They are
+  `Agent failed: <name>` or `Agent blocked: <name>` (with the reason in the task details).
+  These lines belong to main wherever you were looking. They are
   there when you return or resume. Main's running row and timer continue
   across the visit.
 - Esc or Ctrl+C on the running main turn stops its subagents with it. Their

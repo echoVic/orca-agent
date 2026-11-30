@@ -1998,6 +1998,15 @@ fn agent_workspace_focus_lines<'a>(
                 };
                 lines.push(line(recovery, theme.muted));
             }
+            if matches!(task.status, TaskStatus::Failed | TaskStatus::Blocked)
+                && let Some(error) = visible_task_error(task)
+            {
+                lines.extend(
+                    task_detail_text_rows(" error", error)
+                        .into_iter()
+                        .map(|detail| line(detail.to_string(), theme.error)),
+                );
+            }
             lines
         }
         AgentWorkspaceRow::BackgroundTask { task, parent } => {

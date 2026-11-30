@@ -7640,6 +7640,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_and_blocked_agent_end_lines_name_the_agent_live_and_after_resume() {
+        use crate::transcript_state::ChatMessage;
+        let parent = ChildThread::configured(|config| {
+            config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        });
+        parent.host.handle().keep_subagents_in_process();
+        let (sender, events) = crossbeam_channel::unbounded();
+        run_child_turn(
+            &parent.thread,
+            parent.config.clone(),
+            "subagent sync mock_fail",
+            &sender,
+        );
+        let mut state = AgentVisit::new(&parent).state;
+        for event in events.try_iter() {
+            state.update(event.into_test_payload());
+        }
+        let resumed = resume_parent(parent);
+        let snapshot = super::read_parent_snapshot(&resumed.thread).unwrap();
+        let rebuilt = crate::surface_projection::history_messages_from_surface_snapshot(&snapshot);
+        let mut blocked = snapshot.clone();
+        let task = blocked
+            .tasks
+            .iter_mut()
+            .find(|task| task.task_type == orca_runtime::surface::SurfaceTaskType::Subagent)
+            .unwrap();
+        task.status = orca_runtime::surface::SurfaceTaskStatus::Blocked;
+        task.description = orca_runtime::surface::DisplayText::new("scout");
+        task.error = Some(orca_runtime::surface::DisplayText::new("offline"));
+        let mut blocked_live = AgentVisit::new(&resumed).state;
+        blocked_live.update(crate::protocol::TuiEvent::SurfaceProjectionSynced(
+            Box::new(SurfaceProjectionState::from_surface_snapshot(&blocked)),
+        ));
+        let blocked_rebuilt =
+            crate::surface_projection::history_messages_from_surface_snapshot(&blocked);
+        let lines = [
+            &state.transcript.messages,
+            &rebuilt,
+            &blocked_live.transcript.messages,
+            &blocked_rebuilt,
+        ]
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    ChatMessage::System { text, .. }
+                        if text.starts_with("Agent failed: ")
+                            || text.starts_with("Agent blocked: ") =>
+                    {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            lines,
+            [
+                ["Agent failed: mock_fail"],
+                ["Agent failed: mock_fail"],
+                ["Agent blocked: scout"],
+                ["Agent blocked: scout"]
+            ]
+        );
+        for (app, reason) in [
+            (&mut state, "mock child failure requested"),
+            (&mut blocked_live, "offline"),
+        ] {
+            app.panel_mode = crate::types::PanelMode::Agents;
+            let frame = crate::test_support::frame_string(app, 120, 40);
+            assert!(frame.contains(&format!("error {reason}")), "{frame}");
+        }
+        resumed.shutdown();
+    }
+
+    #[test]
     fn a_uuid_sync_batch_has_no_launch_item_live_or_rebuilt() {
         use crate::transcript_state::ChatMessage;
         let child = ChildThread::configured(|config| {

@@ -14,15 +14,11 @@ pub(crate) fn delegating_line(batch_size: usize) -> String {
     }
 }
 
-pub(crate) fn agent_ended_line(
-    status: TaskStatus,
-    name: &str,
-    error: Option<&str>,
-) -> Option<String> {
+pub(crate) fn agent_ended_line(status: TaskStatus, name: &str) -> Option<String> {
     Some(match status {
         TaskStatus::Completed => format!("Agent completed: {name}"),
-        TaskStatus::Failed => format!("Agent failed: {}", error.unwrap_or(name)),
-        TaskStatus::Blocked => format!("Agent blocked: {}", error.unwrap_or(name)),
+        TaskStatus::Failed => format!("Agent failed: {name}"),
+        TaskStatus::Blocked => format!("Agent blocked: {name}"),
         TaskStatus::Cancelled => format!("Agent cancelled: {name}"),
         TaskStatus::Stopped => format!("Agent stopped: {name}"),
         _ => return None,
@@ -57,7 +53,6 @@ pub(crate) fn ended(task: &BackgroundTaskSummary) -> Option<String> {
     agent_ended_line(
         task.status,
         task.name.as_deref().unwrap_or(&task.description),
-        task.error.as_deref(),
     )
 }
 
@@ -239,26 +234,15 @@ mod tests {
             (Completed, Some("Agent completed: scout")),
             (Cancelled, Some("Agent cancelled: scout")),
             (Stopped, Some("Agent stopped: scout")),
-            (Blocked, Some("Agent blocked: offline")),
-            (Failed, Some("Agent failed: offline")),
+            (Blocked, Some("Agent blocked: scout")),
+            (Failed, Some("Agent failed: scout")),
             (Queued, None),
             (Running, None),
             (ApprovalRequired, None),
             (Paused, None),
             (Stopping, None),
         ] {
-            assert_eq!(
-                agent_ended_line(status, "scout", Some("offline")).as_deref(),
-                expected
-            );
+            assert_eq!(agent_ended_line(status, "scout").as_deref(), expected);
         }
-        assert_eq!(
-            agent_ended_line(Failed, "scout", None).as_deref(),
-            Some("Agent failed: scout")
-        );
-        assert_eq!(
-            agent_ended_line(Blocked, "scout", None).as_deref(),
-            Some("Agent blocked: scout")
-        );
     }
 }
