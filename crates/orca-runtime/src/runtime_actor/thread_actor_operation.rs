@@ -2120,25 +2120,7 @@ impl ThreadActor {
         })
     }
 
-    /// Whether a person's stop names a child, running on this surface, that
-    /// the turn `active` keeps on a thread of this process; see
-    /// [`is_running_kept_subagent`].
-    fn is_running_kept_subagent(
-        &self,
-        active: &ActiveOperation,
-        subagent: &surface::SurfaceSubagent,
-    ) -> bool {
-        is_running_kept_subagent(
-            active.surface_operation.as_ref(),
-            subagent,
-            self.agent_controller
-                .as_ref()
-                .is_some_and(|controller| controller.keeps_subagents_in_process()),
-            active.task_registry.get(subagent.task_id.as_str()).as_ref(),
-        )
-    }
-
-    /// Stops one child the running turn keeps on a thread of this process.
+    /// Stops one child this thread keeps on a thread of this process.
     ///
     /// The registry marks the child stopping and cancels its turn, and
     /// returns at once; this actor does not wait for the child, whose end
@@ -2157,7 +2139,7 @@ impl ThreadActor {
     /// remembered, or stopping and remembered.
     fn stop_kept_subagent(
         &mut self,
-        active: &ActiveOperation,
+        registry: &crate::tasks::TaskRegistry,
         request_id: surface::SurfaceRequestId,
         target: surface::MutationTarget,
         task: &surface::SurfaceTask,
@@ -2167,8 +2149,7 @@ impl ThreadActor {
         surface::SurfaceClientCommandError,
     > {
         let task_id = task.task_id.as_str();
-        let record = active
-            .task_registry
+        let record = registry
             .get(task_id)
             .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
         if !record.status.is_active() {
@@ -2196,11 +2177,10 @@ impl ThreadActor {
                 return Err(error);
             }
         };
-        if remember && active.task_registry.request_stop(task_id).is_err() {
+        if remember && registry.request_stop(task_id).is_err() {
             self.subagents_stopped_by_person.remove(task_id);
             record.control.forget_stopped_by_person();
-            let ended = active
-                .task_registry
+            let ended = registry
                 .get(task_id)
                 .is_none_or(|record| !record.status.is_active());
             if !ended {
@@ -2224,8 +2204,8 @@ impl ThreadActor {
         Ok(reply)
     }
 
-    /// `active` is the turn running on this thread, if one is: a child it
-    /// keeps on a thread of this process can be stopped only while it runs.
+    /// Before a kept child's thread is bound, its running parent generation
+    /// still identifies it. After binding, the child can outlive that turn.
     pub(super) fn control_surface_task(
         &mut self,
         client: &surface::RuntimeSurfaceClientHandle,
@@ -2351,11 +2331,19 @@ impl ThreadActor {
             else {
                 return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
             };
-            if let Some(active) = active
-                && self.is_running_kept_subagent(active, &subagent)
+            let task_registry = self.handle.task_registry();
+            let registry = active.map_or(&task_registry, |active| &active.task_registry);
+            let record = registry.get(task.task_id.as_str());
+            let running = active.and_then(|active| active.surface_operation.as_ref());
+            let kept = self
+                .agent_controller
+                .as_ref()
+                .is_some_and(|controller| controller.keeps_subagents_in_process());
+            if is_running_kept_subagent(running, &subagent, kept, record.as_ref())
+                || has_kept_subagent_binding(&snapshot, &subagent, kept, record.as_ref())
             {
                 return self.stop_kept_subagent(
-                    active,
+                    registry,
                     request_id,
                     target,
                     &task,
@@ -2383,7 +2371,6 @@ impl ThreadActor {
                 });
             }
 
-            let task_registry = self.handle.task_registry();
             task_registry
                 .request_stop_detached(task.task_id.as_str())
                 .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
@@ -9702,13 +9689,39 @@ fn is_running_kept_subagent(
     let surface::SurfaceSubagentOwner::Generation { fence } = &subagent.owner else {
         return false;
     };
-    running == Some(fence)
-        && subagent.status == surface::SurfaceSubagentStatus::Running
+    running == Some(fence) && is_local_kept_subagent(subagent, keeps, record)
+}
+
+fn is_local_kept_subagent(
+    subagent: &surface::SurfaceSubagent,
+    keeps: bool,
+    record: Option<&crate::tasks::TaskRecord>,
+) -> bool {
+    subagent.status == surface::SurfaceSubagentStatus::Running
         && keeps
         && record.is_some_and(|record| {
             record.task_type == orca_core::task_types::TaskType::Subagent
                 && record.worker_pid.is_none()
                 && record.control.runs_on_its_own_thread()
+        })
+}
+
+fn has_kept_subagent_binding(
+    snapshot: &surface::SurfaceSnapshot,
+    subagent: &surface::SurfaceSubagent,
+    keeps: bool,
+    record: Option<&crate::tasks::TaskRecord>,
+) -> bool {
+    let surface::SurfaceSubagentOwner::Generation { fence } = &subagent.owner else {
+        return false;
+    };
+    fence.thread_id == snapshot.thread.thread_id
+        && fence.thread_owner_epoch == snapshot.thread.owner_epoch
+        && is_local_kept_subagent(subagent, keeps, record)
+        && subagent.child_thread_id.as_ref().is_some_and(|child| {
+            let thread_id = uuid::Uuid::from_bytes(*child.as_bytes()).to_string();
+            record.and_then(|record| record.subagent_child_thread_id.as_deref())
+                == Some(thread_id.as_str())
         })
 }
 

@@ -464,6 +464,20 @@ async fn call_streaming_async_with_output_budget(
             }
             let gated_tool = mock_stream_tool_release_marker(conversation);
             let results = current_turn_tool_results(conversation).count();
+            if results > 0
+                && let Some((marker, _)) = mock_stage3_textless_parent(conversation)
+            {
+                while !std::path::Path::new(marker).exists()
+                    && sleep_with_cancel(Duration::from_millis(10), cancel).await
+                {}
+                return ProviderResponse {
+                    steps: Vec::new(),
+                    assistant_content: None,
+                    assistant_reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: None,
+                };
+            }
             let first_tool = gated_tool
                 .as_ref()
                 .and_then(|fixture| fixture.first_tool_prompt.as_deref());
@@ -1032,6 +1046,13 @@ fn mock_stream_usage_delay_ms(conversation: &Conversation) -> Option<u64> {
         .map(|delay| delay.min(10_000))
 }
 
+fn mock_stage3_textless_parent(conversation: &Conversation) -> Option<(&str, &str)> {
+    conversation
+        .last_user_message()?
+        .strip_prefix("mock_stage3_textless_parent ")?
+        .split_once(' ')
+}
+
 fn current_turn_tool_results(conversation: &Conversation) -> impl Iterator<Item = &Message> {
     conversation
         .messages
@@ -1115,6 +1136,15 @@ fn mock_offered_tools(
 fn mock_call(conversation: &Conversation) -> ProviderResponse {
     let has_tool_results = current_turn_tool_results(conversation).next().is_some();
     let prompt = conversation.last_user_message().unwrap_or("");
+    if let Some((_, child)) = mock_stage3_textless_parent(conversation)
+        && let Some(response) = mock_stream_tool_response(
+            ProviderStep::ReasoningDelta("Mock launches a child.".into()),
+            &format!("subagent async {child}"),
+            "mock-tool-1",
+        )
+    {
+        return response;
+    }
 
     if prompt == "mock_echo_task_notifications" {
         let message = conversation

@@ -285,7 +285,9 @@ pub struct PromptQueueState {
 
 impl PromptQueueState {
     pub fn from_snapshot(mut snapshot: PromptQueueSnapshot) -> Self {
-        snapshot.items.truncate(PROMPT_QUEUE_CAPACITY);
+        if snapshot.closed.is_none() {
+            snapshot.items.truncate(PROMPT_QUEUE_CAPACITY);
+        }
         Self { snapshot }
     }
 
@@ -399,7 +401,26 @@ impl PromptQueueState {
         Ok(self.snapshot())
     }
 
-    pub(crate) fn close(&mut self, reason: QueueCloseReason) -> PromptQueueSnapshot {
+    pub(crate) fn close(
+        &mut self,
+        reason: QueueCloseReason,
+        unapplied_steers: Vec<String>,
+        now_unix_ms: i64,
+    ) -> PromptQueueSnapshot {
+        self.consume_accepted();
+        self.snapshot.dispatch = None;
+        // These inputs were already accepted by the running operation. The
+        // capacity limit for new queue entries cannot discard them now.
+        self.snapshot.items.splice(
+            ..0,
+            unapplied_steers.into_iter().map(|text| QueuedSubmission {
+                id: QueuedSubmissionId::new(),
+                client_user_message_id: ClientUserMessageId::new(),
+                input: PromptQueueInput::text(text),
+                created_at_unix_ms: now_unix_ms,
+                updated_at_unix_ms: now_unix_ms,
+            }),
+        );
         self.snapshot.revision = self.snapshot.revision.next();
         self.snapshot.paused = false;
         self.snapshot.closed = Some(PromptQueueClosed { reason });

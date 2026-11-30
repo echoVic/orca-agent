@@ -538,7 +538,7 @@ impl AgentController {
                 .name(format!("orca-agent-wait-{}", request.agent_id))
                 .spawn(move || {
                     let result = if let Some(receipt) = queue_close {
-                        settle_task_queue(&completion_child, receipt, &request.cancel)
+                        settle_task_queue(&completion_child, receipt)
                     } else {
                         settle_operation(&completion_child, operation, None)
                     };
@@ -580,7 +580,7 @@ impl AgentController {
         }
 
         let result = if let Some(receipt) = queue_close {
-            settle_task_queue(&child, receipt, &request.cancel)
+            settle_task_queue(&child, receipt)
         } else {
             settle_operation(&child, operation, Some(&request.cancel))
         };
@@ -1072,27 +1072,16 @@ pub(crate) fn agent_operation_result(
 fn settle_task_queue(
     child: &RuntimeThreadHandle,
     receipt: mpsc::Receiver<TaskQueueClosed>,
-    cancel: &CancelToken,
 ) -> AgentLaunchResult {
-    let closed = loop {
-        match receipt.recv_timeout(Duration::from_millis(50)) {
-            Ok(closed) => break closed,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_cancelled() {
-                    let _ = child.interrupt_active();
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return AgentLaunchResult {
-                    thread_id: child.thread_id().to_string(),
-                    status: RunStatus::Failed,
-                    final_message: None,
-                    error: Some("the agent's prompt queue did not close".into()),
-                    usage: Default::default(),
-                    running: false,
-                };
-            }
-        }
+    let Ok(closed) = receipt.recv() else {
+        return AgentLaunchResult {
+            thread_id: child.thread_id().to_string(),
+            status: RunStatus::Failed,
+            final_message: None,
+            error: Some("the agent's prompt queue did not close".into()),
+            usage: Default::default(),
+            running: false,
+        };
     };
     debug_assert!(closed.reason != QueueCloseReason::Finished || closed.last_operation.is_some());
     let (status, error) = match closed.reason {
