@@ -2125,7 +2125,6 @@ mod tests;
 impl AppState {
     pub(crate) fn submission_target(&self, steer: bool) -> crate::protocol::SubmissionTarget {
         use crate::protocol::{MessageTarget, SubmissionTarget};
-        use orca_runtime::runtime_host::RuntimeThreadState;
 
         let thread_id = self.surface_session.thread_id();
         let mut target = SubmissionTarget {
@@ -2137,31 +2136,15 @@ impl AppState {
             if let Some(context) = self.child_input.as_ref()
                 && let Some(thread) = thread_id
                 && !self.finished_child
-                && context.thread.thread_id() == thread
+                && context.thread_id == thread
             {
                 target.destination = MessageTarget::Agent {
                     owner: context.owner.clone(),
                     task_id: task_id.to_owned(),
                     thread,
                 };
-                if steer && let Some(expected) = self.foreground_operation_id() {
-                    let actions = crate::surface_actions::TuiSurfaceActions::new(
-                        context.thread.typed_surface(),
-                    );
-                    let matches_operation = || {
-                        actions.read_snapshot().is_ok_and(|snapshot| {
-                            snapshot.foreground_operation.is_some_and(|operation| {
-                                operation.terminal.is_none() && &operation.operation_id == expected
-                            })
-                        })
-                    };
-                    if matches_operation()
-                        && let Ok(RuntimeThreadState::Running { generation, .. }) =
-                            context.thread.state()
-                        && matches_operation()
-                    {
-                        target.operation = Some(generation.operation_id());
-                    }
+                if steer {
+                    target.operation = self.foreground_operation_id().cloned();
                 }
             }
         } else if self.side_conversation_active()

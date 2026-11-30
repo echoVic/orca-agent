@@ -971,7 +971,8 @@ fn focus_child(
         root_event_tx,
         Some(crate::protocol::ChildInputContext {
             owner: parent_thread.thread_id().to_owned(),
-            thread: child_thread.clone(),
+            thread_id: child_thread.thread_id().to_owned(),
+            surface: child_thread.typed_surface(),
             roots: child_bridge.roots.clone(),
         }),
     ) {
@@ -5179,6 +5180,133 @@ pub(crate) mod tests {
     #[test]
     fn enter_in_a_running_agents_view_queues_for_the_agent_while_main_is_idle() {
         check_enter_in_agents_view(true);
+    }
+
+    #[test]
+    fn an_agent_steer_stamp_uses_the_displayed_operation_after_the_runtime_shuts_down() {
+        use crate::protocol::{ChildInputContext, MessageTarget};
+
+        let child = ChildThread::start();
+        let mut state = AgentVisit::new(&child).state;
+        let projection = SurfaceProjectionState::from_surface_snapshot(
+            &super::read_parent_snapshot(&child.thread).unwrap(),
+        );
+        let thread = child.thread.thread_id().to_owned();
+        let task_id = "child".to_owned();
+        state.update(super::TuiEvent::ChildProjectionReset {
+            task_id: task_id.clone(),
+            main_status: None,
+            projection: Box::new(projection),
+            input_context: Some(ChildInputContext {
+                owner: "main".into(),
+                thread_id: thread.clone(),
+                surface: child.thread.typed_surface(),
+                roots: Vec::new(),
+            }),
+        });
+        child.shutdown();
+        let displayed = orca_runtime::surface::SurfaceOperationId::try_from_bytes([
+            0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 5,
+        ])
+        .unwrap();
+        state.replace_surface_operation_for_test(Some(displayed.clone()), None);
+
+        let target = state.submission_target(true);
+        assert_eq!(
+            target.destination,
+            MessageTarget::Agent {
+                owner: "main".into(),
+                task_id,
+                thread,
+            }
+        );
+        assert_eq!(target.operation, Some(displayed));
+        assert_eq!(state.submission_target(false).operation, None);
+    }
+
+    #[test]
+    fn a_delayed_agent_steer_queues_first_when_the_child_runs_a_later_operation() {
+        use orca_runtime::prompt_queue::PromptQueueAction;
+
+        let mut test = HeldAgent::start("hold", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let child = test.child(&row);
+        let first = wait_for_surface(&child, |snapshot| {
+            let operation = snapshot.foreground_operation.as_ref()?;
+            snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains("stage3 started hold"))
+                .then(|| operation.operation_id.clone())
+        });
+        let mut visit = AgentVisit::new(&test.parent);
+        visit.open(&row);
+        assert_eq!(visit.state.foreground_operation_id(), Some(&first));
+        let (hold, held) = crossbeam_channel::bounded(1);
+        let urgent = "delayed steer for the first operation";
+        enter(&mut visit, &hold, urgent, false, true);
+        let action = held.try_recv().unwrap();
+        assert_eq!(
+            action.submission_target().unwrap().operation.as_ref(),
+            Some(&first)
+        );
+
+        let second_marker = ReleaseOnDrop(test.parent.home.path().join("release-second"));
+        child
+            .prompt_queue(PromptQueueAction::Add {
+                input: format!("mock_stage3 second {}", second_marker.display()).into(),
+            })
+            .unwrap();
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        wait_for_surface(&child, |snapshot| {
+            let operation = snapshot.foreground_operation.as_ref()?;
+            (operation.operation_id != first
+                && operation.terminal.is_none()
+                && snapshot
+                    .assistant_streams
+                    .iter()
+                    .any(|stream| stream.text.as_str().contains("stage3 started second")))
+            .then_some(())
+        });
+        let (actions, source) = crossbeam_channel::unbounded();
+        let (send, _events) = crossbeam_channel::unbounded();
+        let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            send,
+            visit.control.clone(),
+            1,
+            1,
+        )
+        .unwrap();
+        let ordinary = "ordinary queued follow-up";
+        enter(&mut visit, &actions, ordinary, false, false);
+        wait_for_queue(&child, |snapshot| {
+            snapshot
+                .items
+                .iter()
+                .any(|item| item.input.text == ordinary)
+        });
+        actions.send(action).unwrap();
+        actions
+            .send(crate::protocol::UserAction::OpenToolImages {
+                call_id: "delayed steer barrier".into(),
+            })
+            .unwrap();
+        commands
+            .recv_timeout(super::Duration::from_secs(5))
+            .unwrap();
+        let queued = queue(&child);
+        let pending: Vec<_> = queued.items[usize::from(queued.running_item().is_some())..]
+            .iter()
+            .map(|item| item.input.text.as_str())
+            .collect();
+        assert_eq!(pending, [urgent, ordinary]);
+
+        std::fs::write(&*second_marker, b"").unwrap();
+        dispatcher.shutdown().unwrap();
+        test.finish_main();
+        drop(visit);
+        test.parent.shutdown();
     }
 
     #[test]

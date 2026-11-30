@@ -874,7 +874,8 @@ impl SubmitToken {
 #[derive(Clone, Debug)]
 pub struct ChildInputContext {
     pub(crate) owner: String,
-    pub(crate) thread: orca_runtime::runtime_host::RuntimeThreadHandle,
+    pub(crate) thread_id: String,
+    pub(crate) surface: RuntimeSurfaceThreadHandle,
     pub(crate) roots: Vec<std::path::PathBuf>,
 }
 
@@ -884,7 +885,7 @@ pub struct SubmissionTarget {
     pub(crate) destination: MessageTarget,
     pub(crate) attachment: Option<SessionAttachmentId>,
     pub(crate) main_thread: Option<String>,
-    pub(crate) operation: Option<OperationId>,
+    pub(crate) operation: Option<SurfaceOperationId>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

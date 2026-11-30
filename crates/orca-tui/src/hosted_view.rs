@@ -3,7 +3,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crossbeam_channel as mpsc;
-use orca_runtime::runtime_host::{RuntimeHostHandle, RuntimeThreadHandle};
+use orca_runtime::runtime_host::{
+    RuntimeHostHandle, RuntimeThreadHandle, RuntimeThreadState, SteerOperationResult,
+};
+use orca_runtime::surface::SurfaceOperationId;
 
 use crate::attachment_routing::AttachmentRouting;
 use crate::hosted_child::{HostedChildAction, HostedChildFocus, handle_hosted_child_action};
@@ -342,11 +345,8 @@ impl HostedView {
         if urgent
             && input.mention_bindings.is_empty()
             && input.images.is_empty()
-            && let Some(operation) = target.operation
-            && matches!(
-                thread.steer_operation(operation, &input.text),
-                Ok(orca_runtime::runtime_host::SteerOperationResult::Accepted { .. })
-            )
+            && let Some(operation) = target.operation.as_ref()
+            && steer_displayed_operation(&thread, operation, &input.text)
         {
             return Ok(());
         }
@@ -446,6 +446,34 @@ impl HostedView {
     pub(crate) fn side_active(&self) -> bool {
         self.lock().side_active
     }
+}
+
+fn steer_displayed_operation(
+    thread: &RuntimeThreadHandle,
+    expected: &SurfaceOperationId,
+    prompt: &str,
+) -> bool {
+    let actions = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface());
+    let matches_operation = || {
+        actions.read_snapshot().is_ok_and(|snapshot| {
+            snapshot.foreground_operation.is_some_and(|operation| {
+                operation.terminal.is_none() && &operation.operation_id == expected
+            })
+        })
+    };
+    // The surface and actor reads are separate. Check the displayed operation
+    // on both sides of the actor lookup before using its generation's ID.
+    if !matches_operation() {
+        return false;
+    }
+    let Ok(RuntimeThreadState::Running { generation, .. }) = thread.state() else {
+        return false;
+    };
+    matches_operation()
+        && matches!(
+            thread.steer_operation(generation.operation_id(), prompt),
+            Ok(SteerOperationResult::Accepted { .. })
+        )
 }
 
 fn agent_queue_error(error: PromptQueueMutationError) -> String {

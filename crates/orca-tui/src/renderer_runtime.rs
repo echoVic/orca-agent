@@ -169,10 +169,8 @@ impl RendererRuntimeEventOwner {
                 );
                 if let Some(context) = state.child_input.clone() {
                     self.mention_search.set_roots(context.roots, state);
-                    self.mention_search.install_runtime_actions(
-                        TuiSurfaceActions::new(context.thread.typed_surface()),
-                        state,
-                    );
+                    self.mention_search
+                        .install_runtime_actions(TuiSurfaceActions::new(context.surface), state);
                 }
             }
             TuiEvent::MentionRuntimeReady(thread) => {

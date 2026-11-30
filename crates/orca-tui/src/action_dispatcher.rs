@@ -832,21 +832,16 @@ fn reject_stamped_action(action: UserAction, message: String) -> DispatcherOutco
             message,
         }
         .into(),
-        UserAction::PromptQueueControl(..) => {
-            let target = action
-                .submission_target()
-                .expect("queue control has a target");
-            at_submission_attachment(
-                target,
-                TuiEvent::RefusedElsewhere {
-                    prompt: None,
-                    bindings: Default::default(),
-                    images: Vec::new(),
-                    message,
-                },
-            )
-            .into()
-        }
+        UserAction::PromptQueueControl(_, target) => at_submission_attachment(
+            &target,
+            TuiEvent::RefusedElsewhere {
+                prompt: None,
+                bindings: Default::default(),
+                images: Vec::new(),
+                message,
+            },
+        )
+        .into(),
         action => reject_action(action, message),
     }
 }
