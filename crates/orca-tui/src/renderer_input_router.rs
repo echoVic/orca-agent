@@ -3056,12 +3056,19 @@ mod tests {
     }
 
     #[test]
-    fn enter_prefills_the_skill_token() {
+    fn skills_panel_prefills_a_reference_that_backspace_removes_whole() {
         let (mut fixture, _home) = skills_fixture();
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(textarea_text(&fixture.textarea), "$fixture-review ");
         assert!(fixture.state.command_surface.is_none());
         assert!(fixture.action_rx.is_empty());
+        assert_eq!(fixture.state.atomic_skill_tokens.bindings().len(), 1);
+
+        surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(textarea_text(&fixture.textarea), "$fixture-review");
+        surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(textarea_text(&fixture.textarea), "");
+        assert!(fixture.state.atomic_skill_tokens.is_empty());
     }
 
     #[test]

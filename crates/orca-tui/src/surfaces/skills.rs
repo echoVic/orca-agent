@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use orca_core::config::RunConfig;
+use orca_runtime::mentions::{MentionTarget, apply_mention_selection_at_cursor};
 use orca_tools::skills::{Skill, SkillSource, discover_metadata_from_env, read_skill_preview};
 use ratatui::text::Line;
 
@@ -113,6 +114,7 @@ pub(super) fn view(surface: &CommandSurface, data: &SkillsSurfaceState) -> Surfa
 }
 
 pub(super) fn on_command(
+    state: &mut AppState,
     surface: &CommandSurface,
     data: &SkillsSurfaceState,
     command: SurfaceCommand,
@@ -123,6 +125,19 @@ pub(super) fn on_command(
     matching(data, &surface.query)
         .nth(surface.selected)
         .map_or(SurfaceOutcome::Stay, |skill| {
-            SurfaceOutcome::CloseAndPrefill(format!("${} ", skill.id))
+            let prefix = "$";
+            let Some(edit) = apply_mention_selection_at_cursor(prefix, prefix.len(), &skill.id)
+            else {
+                return SurfaceOutcome::Stay;
+            };
+            state.atomic_skill_tokens.apply_selection(
+                prefix,
+                &edit,
+                MentionTarget::Skill {
+                    id: skill.id.clone(),
+                    path: skill.path.clone(),
+                },
+            );
+            SurfaceOutcome::CloseAndPrefill(edit.text)
         })
 }
