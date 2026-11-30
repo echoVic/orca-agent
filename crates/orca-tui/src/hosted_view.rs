@@ -16,7 +16,8 @@ use crate::protocol::{
     ChildQueueEdit, MessageTarget, SessionAttachmentId, SubmissionTarget, TuiEvent, UserAction,
 };
 use orca_runtime::prompt_queue::{
-    PromptQueueAction, PromptQueueInput, PromptQueueMutationError, QueueCloseReason,
+    PromptQueueAction, PromptQueueInput, PromptQueueMutationError, PromptQueueSnapshot,
+    QueueCloseReason,
 };
 
 pub(crate) const FINISHED_AGENT: &str =
@@ -55,6 +56,17 @@ struct Inner {
     queue_watches: Option<QueueWatches>,
 }
 
+impl Inner {
+    fn accepts_agent_owner(&self, owner: &str) -> bool {
+        !self.closed
+            && self
+                .main
+                .thread
+                .as_ref()
+                .is_none_or(|main| main.thread_id() == owner)
+    }
+}
+
 // Only the queue receivers remain subscribed when an agent goes off screen.
 struct QueueWatches {
     watches: HashMap<String, tokio::task::JoinHandle<()>>,
@@ -79,46 +91,43 @@ impl QueueWatches {
 
     fn watch(
         &mut self,
-        thread: &RuntimeThreadHandle,
+        thread_id: &str,
+        mut queue: tokio::sync::watch::Receiver<PromptQueueSnapshot>,
         task_id: &str,
         label: String,
         event_tx: mpsc::Sender<TuiEvent>,
     ) {
         self.watches.retain(|_, watch| !watch.is_finished());
-        self.watches
-            .entry(thread.thread_id().to_owned())
-            .or_insert_with(|| {
-                let mut queue = thread.subscribe_prompt_queue();
-                let task_id = task_id.to_owned();
-                let cancelled = self.cancelled.clone();
-                self.runtime.spawn(async move {
-                    let entries = {
-                        let Ok(snapshot) =
-                            queue.wait_for(|snapshot| snapshot.closed.is_some()).await
-                        else {
-                            return;
-                        };
-                        if snapshot.items.is_empty()
-                            || snapshot
-                                .closed
-                                .as_ref()
-                                .is_some_and(|close| close.reason == QueueCloseReason::Finished)
-                        {
-                            return;
-                        }
-                        snapshot.items.clone()
+        self.watches.entry(thread_id.to_owned()).or_insert_with(|| {
+            let task_id = task_id.to_owned();
+            let cancelled = self.cancelled.clone();
+            self.runtime.spawn(async move {
+                let entries = {
+                    let Ok(snapshot) = queue.wait_for(|snapshot| snapshot.closed.is_some()).await
+                    else {
+                        return;
                     };
-                    let event = TuiEvent::QueuedMessagesReturned {
-                        task_id,
-                        label,
-                        entries,
-                    };
-                    mpsc::select! {
-                        send(event_tx, event) -> _ => {},
-                        recv(cancelled) -> _ => {},
+                    if snapshot.items.is_empty()
+                        || snapshot
+                            .closed
+                            .as_ref()
+                            .is_some_and(|close| close.reason == QueueCloseReason::Finished)
+                    {
+                        return;
                     }
-                })
-            });
+                    snapshot.items.clone()
+                };
+                let event = TuiEvent::QueuedMessagesReturned {
+                    task_id,
+                    label,
+                    entries,
+                };
+                mpsc::select! {
+                    send(event_tx, event) -> _ => {},
+                    recv(cancelled) -> _ => {},
+                }
+            })
+        });
     }
 }
 
@@ -398,18 +407,14 @@ impl HostedView {
         let MessageTarget::Agent { owner, task_id, .. } = &target.destination else {
             return Err(STALE_MESSAGE.to_owned().into());
         };
-        let (thread, label) = self.agent_runtime(target)?;
-        let mut inner = self.lock();
-        if inner.closed
-            || inner
-                .main
-                .thread
-                .as_ref()
-                .is_some_and(|main| main.thread_id() != owner)
-        {
+        if !self.lock().accepts_agent_owner(owner) {
             return Err(STALE_MESSAGE.to_owned().into());
         }
+        let (thread, label) = self.agent_runtime(target)?;
         if let UserAction::PromptQueueControl(action, _) = action {
+            if !self.lock().accepts_agent_owner(owner) {
+                return Err(STALE_MESSAGE.to_owned().into());
+            }
             let deleted_id = match action {
                 PromptQueueAction::Delete { id, .. } => Some(id.clone()),
                 _ => None,
@@ -436,7 +441,6 @@ impl HostedView {
                     }
                 }
             };
-            drop(inner);
             if let Some(attachment) = target.attachment {
                 let _ = crate::attachment_routing::send_attached_event(
                     &self.root_event_tx,
@@ -484,10 +488,18 @@ impl HostedView {
             _ => return Err(STALE_MESSAGE.to_owned().into()),
         };
         let urgent = matches!(action, UserAction::SubmitNow { .. });
-        let watches = match &mut inner.queue_watches {
-            Some(watches) => watches,
-            slot => slot.insert(QueueWatches::new().map_err(|error| error.to_string())?),
-        };
+        {
+            // Resolution may have waited on the runtimes. Recheck the stamp
+            // and prepare the watcher before an input can be accepted.
+            let mut inner = self.lock();
+            if !inner.accepts_agent_owner(owner) {
+                return Err(STALE_MESSAGE.to_owned().into());
+            }
+            let _ = match &mut inner.queue_watches {
+                Some(watches) => watches,
+                slot => slot.insert(QueueWatches::new().map_err(|error| error.to_string())?),
+            };
+        }
         let steered = urgent
             && input.mention_bindings.is_empty()
             && input.images.is_empty()
@@ -495,6 +507,8 @@ impl HostedView {
                 steer_displayed_operation(&thread, operation, &input.text)
             });
         if !steered {
+            #[cfg(test)]
+            tests::before_agent_add();
             let queued = thread
                 .prompt_queue(PromptQueueAction::Add { input })
                 .map_err(agent_queue_error)?;
@@ -507,7 +521,16 @@ impl HostedView {
                 });
             }
         }
-        watches.watch(&thread, task_id, label, self.root_event_tx.clone());
+        let queue = thread.subscribe_prompt_queue();
+        let thread_id = thread.thread_id();
+        let mut inner = self.lock();
+        // The actor accepted the input even if the view closed or main changed
+        // while it was answering.
+        if inner.accepts_agent_owner(owner)
+            && let Some(watches) = &mut inner.queue_watches
+        {
+            watches.watch(thread_id, queue, task_id, label, self.root_event_tx.clone());
+        }
         Ok(())
     }
 
@@ -571,26 +594,35 @@ impl HostedView {
     /// it afterwards, and the child still on screen is handed back to be
     /// shut down.
     pub(crate) fn close(&self) -> Option<HostedChildFocus> {
-        let mut inner = self.lock();
-        inner.closed = true;
-        inner.queue_watches = None;
-        inner.focus.take()
+        let (focus, watches) = {
+            let mut inner = self.lock();
+            inner.closed = true;
+            (inner.focus.take(), inner.queue_watches.take())
+        };
+        drop(watches);
+        focus
     }
 
     /// The controller replaced its main thread in the middle of an action
     /// (a session installed, then a turn run on it): a focus made during
     /// that turn must start from the new thread.
     pub(crate) fn note_main_thread(&self, thread: &RuntimeThreadHandle) {
-        let mut inner = self.lock();
-        if inner
-            .main
-            .thread
-            .as_ref()
-            .is_some_and(|main| main.thread_id() != thread.thread_id())
-        {
-            inner.queue_watches = None;
-        }
-        inner.main.thread = Some(thread.clone());
+        let watches = {
+            let mut inner = self.lock();
+            let watches = if inner
+                .main
+                .thread
+                .as_ref()
+                .is_some_and(|main| main.thread_id() != thread.thread_id())
+            {
+                inner.queue_watches.take()
+            } else {
+                None
+            };
+            inner.main.thread = Some(thread.clone());
+            watches
+        };
+        drop(watches);
     }
 
     /// Said by the controller before it starts or switches to a side
@@ -646,8 +678,59 @@ fn agent_queue_error(error: PromptQueueMutationError) -> AgentDeliveryError {
 #[cfg(test)]
 mod tests {
     use super::HostedView;
+    use super::mpsc;
     use crate::protocol::SessionAttachmentId;
-    use crate::protocol::{MessageTarget, SubmissionTarget};
+    use crate::protocol::{MessageTarget, SubmissionTarget, UserAction};
+
+    thread_local! {
+        static BEFORE_AGENT_ADD: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_agent_add() {
+        if let Some(entered) = BEFORE_AGENT_ADD.take() {
+            entered.send(()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_view_remains_available_while_an_agent_queue_add_waits() {
+        use std::time::Duration;
+
+        crate::hosted_child::tests::with_bound_agent(|control, target, child| {
+            let view = control.view().unwrap();
+            let queue = child.subscribe_prompt_queue();
+            let (entered_tx, entered_rx) = mpsc::bounded(1);
+            let (view_tx, view_rx) = mpsc::bounded(1);
+            let timeout = Duration::from_secs(5);
+            let (view_while_pending, delivery) = std::thread::scope(|scope| {
+                // The actor must publish the new revision before answering Add.
+                // A borrowed watch snapshot holds that publication until dropped.
+                let held_snapshot = queue.borrow();
+                let sender = view.clone();
+                let delivery = scope.spawn(move || {
+                    BEFORE_AGENT_ADD.set(Some(entered_tx));
+                    let action = UserAction::Submit("accepted draft".into(), target.clone());
+                    sender.send_to_agent(&target, action)
+                });
+                entered_rx.recv_timeout(timeout).expect("send reached Add");
+                let reader = view.clone();
+                scope.spawn(move || {
+                    let focused = reader.has_focus();
+                    view_tx.send((focused, reader.close())).unwrap();
+                });
+                let view_while_pending = view_rx.recv_timeout(timeout);
+                drop(held_snapshot);
+                (view_while_pending, delivery.join().unwrap())
+            });
+
+            let (focused, closed_focus) = view_while_pending.expect("view locked during Add");
+            assert!(focused);
+            assert!(closed_focus.is_some());
+            delivery.unwrap_or_else(|refused| panic!("{}", refused.message));
+            assert_eq!(queue.borrow().items[0].input.text, "accepted draft");
+            assert!(view.lock().queue_watches.is_none());
+        });
+    }
 
     fn id(value: u64) -> SessionAttachmentId {
         SessionAttachmentId::new(value)
