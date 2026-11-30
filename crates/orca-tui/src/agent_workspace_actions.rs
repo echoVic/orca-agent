@@ -24,6 +24,12 @@ pub(crate) fn open_agent_task(
     let Some(expected_revision) = task.publication_revision else {
         return false;
     };
+    if state.conversation_target().task_id() == Some(task_id)
+        && state.child_view_revision == Some(expected_revision)
+    {
+        state.show_conversation();
+        return true;
+    }
     if agent_open_target(state, task) != AgentOpenTarget::Panel {
         let _ = action_tx.send(UserAction::FocusChildThread {
             task_id: task_id.to_string(),
@@ -565,6 +571,7 @@ mod tests {
         snapshot.subagents.clear();
         state.update(crate::protocol::TuiEvent::ChildProjectionReset {
             task_id: id.into(),
+            task_revision: Some(7),
             main_status: Some(crate::types::SideParentStatus::Running),
             input_context: None,
             projection: Box::new(
@@ -611,6 +618,157 @@ mod tests {
             || Ok(()),
         )
         .unwrap()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ReopenVia {
+        DockEnter,
+        DockClick,
+        PanelEnter,
+    }
+
+    fn reopen_visible_agent(status: TaskStatus, via: ReopenVia) -> Option<UserAction> {
+        use crate::input_event_actions::BatchedInputEvent;
+        use crate::protocol::TuiEvent;
+        use crate::terminal_presentation::{TerminalPresentation, TerminalPresentationProfile};
+        use crossterm::event::{
+            Event, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let (mut state, events, mut tasks) = dock_visit();
+        if status == TaskStatus::Completed {
+            tasks[0].status = status;
+            state.update(TuiEvent::BackgroundTasksUpdated(tasks));
+            state.update(TuiEvent::FinishedChildProjection {
+                task_id: "first".into(),
+                task_revision: 7,
+                main_status: crate::types::SideParentStatus::Running,
+                projection: None,
+                closed_queue: None,
+            });
+        }
+        state.push_message(crate::transcript_state::ChatMessage::System {
+            text: "already visible in the child".into(),
+            expanded: false,
+        });
+        let input = match via {
+            ReopenVia::DockEnter => Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ReopenVia::PanelEnter => {
+                state.show_agents();
+                assert!(state.select_agent_workspace_task("first"));
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            }
+            ReopenVia::DockClick => {
+                render_once(&mut state);
+                let (column, row) =
+                    clicks_on(&state, &AgentHitTarget::DockAgent("first".into()))[0];
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            }
+        };
+        state.viewport.scroll_offset = 3;
+        state.viewport.auto_scroll = false;
+        let mut textarea = if matches!(via, ReopenVia::DockEnter) {
+            ratatui_textarea::TextArea::default()
+        } else {
+            ratatui_textarea::TextArea::from(["draft stays here"])
+        };
+        let draft = textarea.lines().to_vec();
+        let cursor = textarea.cursor();
+        let mut config = crate::test_support::test_run_config();
+        let shared_config = Arc::new(Mutex::new(config.clone()));
+        let actions = state.event_tx.clone();
+        crate::renderer_input_router::RendererInputRouter::new(
+            &mut state,
+            &mut config,
+            &shared_config,
+            &actions,
+            &Arc::new(Mutex::new(None)),
+            &mut textarea,
+            &mut crate::vim::VimState::new(false),
+            &crate::theme::Theme::named(orca_core::config::ThemeName::Dark),
+            &mut TerminalPresentation::new(
+                false,
+                TerminalPresentationProfile {
+                    osc9_supported: false,
+                    tmux_passthrough: false,
+                },
+            ),
+            &None,
+        )
+        .route(
+            BatchedInputEvent::Event(input),
+            std::time::Instant::now(),
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(state.conversation_target().task_id(), Some("first"));
+        assert_eq!(state.finished_child, status == TaskStatus::Completed);
+        assert_eq!(state.viewport.scroll_offset, 3);
+        assert!(!state.viewport.auto_scroll);
+        assert_eq!(textarea.lines(), draft);
+        assert_eq!(textarea.cursor(), cursor);
+        assert!(matches!(state.transcript.messages.last(),
+            Some(crate::transcript_state::ChatMessage::System { text, .. }) if text == "already visible in the child"));
+        let action = events.try_recv().ok();
+        if action.is_none() {
+            assert_eq!(state.panel_mode, PanelMode::Conversation);
+        }
+        action
+    }
+
+    #[test]
+    fn reopening_the_visible_agent_leaves_its_live_conversation_alone() {
+        let actions = [
+            ReopenVia::DockEnter,
+            ReopenVia::DockClick,
+            ReopenVia::PanelEnter,
+        ]
+        .map(|via| reopen_visible_agent(TaskStatus::Running, via));
+        assert!(
+            actions.iter().all(Option::is_none),
+            "unexpected actions: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn reopening_the_visible_agent_leaves_its_read_only_conversation_alone() {
+        let actions = [
+            ReopenVia::DockEnter,
+            ReopenVia::DockClick,
+            ReopenVia::PanelEnter,
+        ]
+        .map(|via| reopen_visible_agent(TaskStatus::Completed, via));
+        assert!(
+            actions.iter().all(Option::is_none),
+            "unexpected actions: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn reopening_the_visible_agent_with_a_new_row_revision_still_focuses_it() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let (mut state, events, mut tasks) = dock_visit();
+        tasks[0].publication_revision = Some(8);
+        state.update(crate::protocol::TuiEvent::BackgroundTasksUpdated(tasks));
+
+        dock_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+        );
+
+        assert!(
+            matches!(events.try_recv(), Ok(UserAction::FocusChildThread {
+            task_id, expected_revision: 8,
+        }) if task_id == "first")
+        );
     }
 
     #[test]
@@ -676,6 +834,7 @@ mod tests {
         state.update(crate::protocol::TuiEvent::BackgroundTasksUpdated(tasks));
         state.update(crate::protocol::TuiEvent::FinishedChildProjection {
             task_id: "first".into(),
+            task_revision: 7,
             main_status: crate::types::SideParentStatus::Idle,
             projection: None,
             closed_queue: None,
@@ -958,6 +1117,7 @@ mod tests {
         let (mut state, _rx) = conversation_with(vec![child]);
         state.update(crate::protocol::TuiEvent::ChildProjectionReset {
             task_id: "child".to_string(),
+            task_revision: Some(7),
             main_status: Some(crate::types::SideParentStatus::Running),
             input_context: None,
             projection: Box::new(

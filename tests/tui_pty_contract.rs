@@ -835,11 +835,47 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
             child_text(frame)
                 && frame.contains("Main is running · Esc return")
                 && frame.contains("Running ")
+                && frame.contains("› sync child · running")
         },
         "did not visit the sync child's own conversation",
     );
     assert!(!child.contains("Esc interrupt"), "{child}");
     assert!(child.contains(" · /stop"), "{child}");
+    let elapsed = |frame: &str| {
+        frame.lines().find_map(|line| {
+            let (_, running) = line.split_once("Running ")?;
+            let (elapsed, _) = running.split_once(" · ")?;
+            Some(elapsed.to_owned())
+        })
+    };
+    let before_enter = output.len();
+    let before_elapsed = elapsed(&child).expect("visible child timer");
+    process.write(b"\r").expect("reopen the marked child");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |frame| {
+            frame.contains("Main is running · Esc return")
+                && elapsed(frame).is_some_and(|elapsed| elapsed != before_elapsed)
+        },
+        "the visible child timer did not advance after Enter",
+    );
+    // Ratatui ends each draw by resetting terminal styles. Check every
+    // completed draw even when the PTY reader batches several together.
+    let draw_end = b"\x1b[m\x1b[m\x1b[m\x1b[0m";
+    let mut frames = 0;
+    for (start, window) in output[before_enter..].windows(draw_end.len()).enumerate() {
+        if window != draw_end {
+            continue;
+        }
+        frames += 1;
+        let frame = reconstruct_screen(&output[..before_enter + start]);
+        assert!(
+            !frame.contains("Esc interrupt"),
+            "Enter showed main:\n{frame}"
+        );
+    }
+    assert!(frames > 0, "no completed draws after Enter");
     process.write(b"/agents\r").unwrap();
     let sibling_selected = |frame: &str| {
         frame.lines().any(|line| {

@@ -353,6 +353,7 @@ impl AppState {
             }
             TuiEvent::ChildProjectionReset {
                 task_id,
+                task_revision,
                 main_status,
                 projection,
                 input_context,
@@ -364,28 +365,31 @@ impl AppState {
                 }
                 // A gap rebuild keeps the attachment and its queue revision
                 // fence, including an edit that still awaits its receipt.
-                let (context, queue) = if input_context.is_none()
+                // It also keeps the parent's task revision from the open.
+                let (context, queue, revision) = if input_context.is_none()
                     && self.conversation_target().task_id() == Some(&task_id)
                 {
                     (
                         self.child_input.take(),
                         std::mem::take(&mut self.child_queue),
+                        task_revision.or(self.child_view_revision),
                     )
                 } else {
-                    (input_context, Default::default())
+                    (input_context, Default::default(), task_revision)
                 };
-                self.reset_child_view(task_id, main_status, false);
+                self.reset_child_view(task_id, revision, main_status, false);
                 self.child_input = context;
                 self.child_queue = queue;
                 self.apply_surface_projection_state(*projection);
             }
             TuiEvent::FinishedChildProjection {
                 task_id,
+                task_revision,
                 main_status,
                 projection,
                 closed_queue,
             } => {
-                self.reset_child_view(task_id, Some(main_status), true);
+                self.reset_child_view(task_id, Some(task_revision), Some(main_status), true);
                 if let Some(snapshot) = closed_queue {
                     self.child_queue.replace_runtime_projection(snapshot, None);
                 }
@@ -1691,6 +1695,7 @@ impl AppState {
     fn reset_child_view(
         &mut self,
         task_id: String,
+        task_revision: Option<u64>,
         main_status: Option<SideParentStatus>,
         finished: bool,
     ) {
@@ -1709,6 +1714,7 @@ impl AppState {
         self.invalidate_recap();
         self.background_workflow_tasks = background_tasks;
         self.set_conversation_target(ConversationTarget::subagent(task_id));
+        self.child_view_revision = task_revision;
         self.agent_dock_selected_task_id = selected;
         self.finished_child = finished;
         self.task_transcript = None;

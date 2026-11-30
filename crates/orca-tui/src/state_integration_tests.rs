@@ -926,6 +926,7 @@ mod agent_visit {
             );
             state.update(TuiEvent::FinishedChildProjection {
                 task_id: "child".into(),
+                task_revision: main.tasks[0].revision.get(),
                 main_status: crate::types::SideParentStatus::Idle,
                 projection,
                 closed_queue: None,
@@ -2330,6 +2331,7 @@ fn child_projection_reset_preserves_parent_agent_dock() {
     projection.cursor = crate::surface_projection::test_surface_cursor(2);
     state.update(TuiEvent::ChildProjectionReset {
         task_id: child.id.clone(),
+        task_revision: child.publication_revision,
         main_status: Some(SideParentStatus::Running),
         projection: Box::new(projection),
         input_context: None,

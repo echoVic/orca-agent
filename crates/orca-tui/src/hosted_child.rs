@@ -609,6 +609,7 @@ fn recover_child_surface(
         event_tx,
         TuiEvent::ChildProjectionReset {
             task_id: agent.task_id.clone(),
+            task_revision: None,
             main_status: None,
             projection: Box::new(projection_state),
             input_context: None,
@@ -644,11 +645,17 @@ pub(crate) fn project_hosted_child_attached(
     root_event_tx: &mpsc::Sender<TuiEvent>,
     input_context: Option<crate::protocol::ChildInputContext>,
 ) -> Result<(), String> {
+    let task_revision = parent
+        .tasks
+        .iter()
+        .find(|task| task.task_id.as_str() == task_id)
+        .map(|task| task.revision.get());
     send_attached_event(
         root_event_tx,
         attachment,
         TuiEvent::ChildProjectionReset {
             task_id,
+            task_revision,
             main_status: Some(main_status_for_child(parent)),
             projection: Box::new(projection),
             input_context,
@@ -1160,6 +1167,7 @@ fn show_finished_child(
         attachment,
         TuiEvent::FinishedChildProjection {
             task_id: focus.task_id.clone(),
+            task_revision: revision,
             main_status,
             projection,
             closed_queue,
@@ -5788,6 +5796,7 @@ pub(crate) mod tests {
             apply(
                 TuiEvent::FinishedChildProjection {
                     task_id: final_row.id,
+                    task_revision: final_row.publication_revision.unwrap(),
                     main_status: super::SideParentStatus::Idle,
                     projection: None,
                     closed_queue: Some(snapshot),
@@ -6026,6 +6035,11 @@ pub(crate) mod tests {
             frame.contains("↳ mock_stage3 only A") && frame.contains("↳ mock_stage3 late A"),
             "{frame}"
         );
+        let opened_revision = visit
+            .state
+            .child_view_revision
+            .expect("opened task revision");
+        assert!(opened_revision >= a.publication_revision.unwrap());
 
         let super::TuiEvent::ChildQueueUpdated {
             thread_id,
@@ -6049,10 +6063,12 @@ pub(crate) mod tests {
         // observation and then the reader's current snapshot.
         visit.state.update(super::TuiEvent::ChildProjectionReset {
             task_id: a.id.clone(),
+            task_revision: None,
             main_status: None,
             projection: Box::new(projection),
             input_context: None,
         });
+        assert_eq!(visit.state.child_view_revision, Some(opened_revision));
         visit.state.update(a_update.clone());
         assert_eq!(visit.state.child_queue.snapshot(), &newer);
         visit.state.update(super::TuiEvent::ChildQueueUpdated {
@@ -6271,6 +6287,7 @@ pub(crate) mod tests {
         let task_id = "child".to_owned();
         state.update(super::TuiEvent::ChildProjectionReset {
             task_id: task_id.clone(),
+            task_revision: None,
             main_status: None,
             projection: Box::new(projection),
             input_context: Some(ChildInputContext {
@@ -7377,6 +7394,7 @@ pub(crate) mod tests {
         let mut visit = AgentVisit::new(&parent);
         visit.open(&row);
         visit.assert_finished("Main is idle · Esc return");
+        assert_eq!(visit.state.child_view_revision, row.publication_revision);
         let messages = &visit.state.transcript.messages;
         let user_messages: Vec<_> = messages
             .iter()
