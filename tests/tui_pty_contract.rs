@@ -652,6 +652,7 @@ fn stop_one_subagent_without_terminal_spam(from_conversation: bool) {
         "parent did not expose the running child",
     );
 
+    let mut cancellation_frames = Vec::new();
     if from_conversation {
         let dock = wait_for_screen(
             &process,
@@ -674,12 +675,12 @@ fn stop_one_subagent_without_terminal_spam(from_conversation: bool) {
             "child was not focused",
         );
         process.write(b"/stop\r").expect("stop the focused child");
-        assert_screen_has_text(
+        cancellation_frames.push(wait_for_screen(
             &process,
             &mut output,
-            "This agent has finished. Its conversation is read-only.",
+            |frame| frame.contains("This agent has finished. Its conversation is read-only."),
             "the focused child did not stop",
-        );
+        ));
     } else {
         process.write(b"/agents\r").expect("open Tasks workspace");
         assert_screen_shows(
@@ -749,6 +750,47 @@ fn stop_one_subagent_without_terminal_spam(from_conversation: bool) {
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+    if from_conversation {
+        let mut process =
+            PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), "latest").unwrap();
+        let mut output = Vec::new();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Resumed saved conversation.",
+            "main did not resume",
+        );
+        process.write(b"/agents\r").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Tasks Workspace") && frame.contains("stopped by user"),
+            "stopped agent did not appear after resume",
+        );
+        process.write(b"\r").unwrap();
+        cancellation_frames.push(wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("This agent has finished. Its conversation is read-only."),
+            "stopped agent did not open after resume",
+        ));
+        process.write(&[0x1b]).unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        assert_eq!(
+            process.wait_for_exit(Duration::from_secs(5)).code(),
+            Some(130)
+        );
+        process.close_io_and_join();
+
+        for frame in &cancellation_frames {
+            assert!(
+                frame.contains("Task cancelled")
+                    && frame.contains("The current task was cancelled before completion.")
+                    && !frame.contains("Submit the request again to retry."),
+                "finished and resumed frames: {cancellation_frames:#?}"
+            );
+        }
+    }
 }
 
 #[test]

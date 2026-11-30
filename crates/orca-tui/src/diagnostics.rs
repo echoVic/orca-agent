@@ -468,6 +468,12 @@ impl TuiDiagnostic {
     pub(crate) fn action(&self) -> Option<&str> {
         self.action
     }
+
+    pub(crate) fn for_read_only_child(&mut self) {
+        if self.code == "operation.cancelled_by_user" {
+            self.action = None;
+        }
+    }
 }
 
 fn failure_presentation(class: FailureClass) -> (&'static str, &'static str, &'static str) {

@@ -1128,6 +1128,11 @@ fn show_finished_child(
             None,
         ),
     };
+    for message in &mut conversation.messages {
+        if let crate::transcript_state::ChatMessage::Diagnostic(diagnostic) = message {
+            diagnostic.for_read_only_child();
+        }
+    }
     conversation
         .messages
         .push(crate::transcript_state::ChatMessage::System {
@@ -1233,12 +1238,35 @@ fn cold_conversation(
         saved.meta.session_id == child_id && saved.meta.parent_id.as_deref() == Some(parent_id)
     }) {
         let mut replay = crate::hosted_session::HistoryReplay::default();
+        let terminal = saved
+            .semantic_events
+            .iter()
+            .rev()
+            .find(|event| event.event_type == orca_core::event_schema::EventType::SessionCompleted)
+            .and_then(|event| event.payload.get("terminal"))
+            .and_then(|terminal| {
+                serde_json::from_value::<orca_core::budget::OperationTerminal>(terminal.clone())
+                    .ok()
+            });
+        let cancellation = match terminal {
+            Some(orca_core::budget::OperationTerminal::Cancelled {
+                reason: orca_core::budget::CancelReason::User,
+                ..
+            }) => crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+                &orca_runtime::surface::OperationTerminal::Cancelled {
+                    reason: orca_runtime::surface::CancelReason::User,
+                },
+            )
+            .map(crate::transcript_state::ChatMessage::Diagnostic),
+            _ => None,
+        };
         return HostedConversation {
             messages: saved
                 .messages
                 .into_iter()
                 .filter(|message| !matches!(message, Message::User { content, .. } if is_delegated_child_context(content)))
                 .flat_map(|message| replay.convert(message))
+                .chain(cancellation)
                 .collect(),
             plan: saved.plan,
             agent_lines: Default::default(),
