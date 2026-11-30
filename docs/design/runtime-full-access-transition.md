@@ -52,7 +52,7 @@ The following TUI paths use the same confirmation owner:
 
 - Shift+Tab mode cycling;
 - `/mode full-auto`;
-- the `/mode` submenu;
+- the approval mode field in **Model & mode**, opened with `/mode`;
 - the `/config` settings panel.
 
 The confirmation defaults to Cancel. A pending `/config` change keeps its model

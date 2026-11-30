@@ -13,8 +13,9 @@ orca --fork SESSION_ID
 orca --continue
 ~~~
 
-Omit the selector after --resume to open the interactive picker. Use the picker
-to browse recorded conversations and select the one to resume or fork.
+Run `orca --resume` without a session ID to open **Sessions** for the current
+project. Type to search, press `Ctrl+A` to show all projects, and select a
+conversation to resume or fork.
 
 ## Headless startup
 
@@ -36,7 +37,7 @@ durability is not a claim that every in-flight external effect completed. After
 a crash or interruption, inspect a tool that started without a terminal result
 before issuing the same write, network request, or command again.
 
-The interactive picker is the supported surface for browsing local history. For
+Use **Sessions** to browse local history. For
 automation, keep the chosen session ID with the job metadata and pass it back
 through one of the commands above.
 
@@ -50,7 +51,7 @@ report `inspection_limited`, which is not corruption and does not disable
 resume or fork. Resume independently validates the complete history.
 
 If a session uses a newer transcript schema or contains a required record this
-version does not recognize, the picker shows **Newer version** (`newer_version`).
+version does not recognize, **Sessions** shows **Newer version** (`newer_version`).
 The session can be opened after upgrading Orca. In the meantime, resume, fork,
 and transcript edits are blocked.
 
