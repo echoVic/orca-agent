@@ -78,6 +78,69 @@ These answer research "Open questions for the controller" 1–6.
    - Under this plan no new task is created on a hosted child's thread; Task 2 disables the continuation branch for a gated queue. So the general immutable end boundary and the saved-snapshot reader stay later work.
    - E3 (end-line order) and E6 (a replayed write's diff) are fixed in Task 8 only if Task 1 (A7, A8) shows that the saved data holds what the fix needs. Otherwise they are recorded and deferred.
 
+## Amendments after Task 1 (the controller's; they win over a task's own text)
+
+Task 1's answers are in `.superpowers/sdd/2026-11-30-live-subagent-conversations-stage-3/task-1-report.md` (probe branch `probe/stage-3`, a02574dc, from 14c88b29; never merged). Line numbers cited from it are at 14c88b29.
+
+**M1. Ruling 1: the gate is built; the fallback is not taken.**
+- A1: a kept child's thread drains its own queue in FIFO order on both kept paths, scheduled async and sync. Every operation runs on the child's thread.
+- A2: each operation's end can be observed on both paths, even with typed admission forced onto the raw fallback.
+- What is missing is the payload. The raw `OperationHandle` the worker holds carries an ID and an outcome only. The worker's later snapshot read misses when the next operation is already active (`Err(OperationActive)`). Task 2's receipt is therefore built in the child's actor, as Task 2 already says, and never from the worker's handle or a thread snapshot.
+
+**M2. Task 2: what the receipt holds, and when it is built.**
+- **Built at each operation's end.** The child's actor builds each operation's outcome when that operation terminalizes (the actor checkpoint near `R/runtime_host.rs:23794`), before the next entry is admitted. This holds on the typed path, the raw fallback and a failure alike.
+  - `reply` is that operation's own last assistant text, taken from that operation's own items. For a steered operation that made two provider requests, it is the last request's text. It is never the thread's last assistant line, and never anything read after the next admission.
+  - The usage delta is that operation's own, from the actor's accounting. For a steered operation it is the sum of both requests (A2: input 33 + 44 = 77). It is never a whole-thread snapshot and never a difference of cumulative counters.
+- **`TaskQueueClosed.usage`** sums every admitted operation's delta, including a failed one's. That spend is real: A2's textless case shows actor usage `55/56/1` that the failed typed terminal does not carry.
+- **A failed operation closes the gate `Failed`** (ruling 4) and keeps the entries it had not sent.
+  - This includes a provider response with no content and no tool calls. Today that is `Failed { class: RuntimeInvariant, message: "assistant response did not contain content or tool calls" }`.
+  - `TaskQueueClosed` gains `failure: Option<…>`, of the type the worker maps today for one failed operation. The record's failure and the parent's result text are then exactly what one failed operation gives today.
+  - The fallback `agent <id> completed` is only for a *successful* last operation with no text. It is never used for a failure.
+- **One delivery, after close.** A4: today the original task settles while operation two is still held, and the parent already has its result at that point. For async that is `<task-notification>` with result revision 1; for sync it is the in-band tool result `agent mock-tool-1 completed`.
+  - With the gate, the record's settlement, the async notification and the sync tool result each happen once, after close.
+  - The tests assert at the hold point that the parent's history holds no result or notification for the agent, and after close that it holds exactly one.
+- **One record.** A1: today operation two takes the original `Running` record (`managed=false`), but which side of settlement it lands on is a race. Operation three creates a second, managed continuation record (`managed=true`).
+  - The tests assert that the registry holds exactly one record bound to the child's thread throughout, and that it stays active until close.
+- **The close is published.** A10: today a queue watcher sees dispatch and pause revisions and never a close. Closing publishes a new revision with `closed: Some(..)` to every watcher of that queue.
+- **The raw path is tested too.** Add `a_kept_agent_on_the_raw_path_reports_its_last_reply_and_summed_usage`. It forces the raw fallback with a `#[cfg(test)]` seam that refuses the first delegated typed start, as the probe's seam at `R/runtime_actor/thread_actor_operation.rs:4066` did. Name the seam in the report.
+- **Also add** `a_failed_queued_operation_fails_the_task_with_its_own_error`: the textless mock as the second operation. It asserts that the gate closes `Failed`, the record's failure, that the summed usage includes the failed operation, and that the third entry is still listed.
+- **Fixtures.** Copy only what a test needs from the probe branch, for example the mock-provider markers in `crates/orca-provider/src/lib.rs` (hold, second, steer, textless, known usage). The probe's diagnostics (`stage3 admission …`, the actor delta logger) do not land.
+
+**M3. Task 3.**
+- **Stop closes; it does not pause.** A3: today `StopTask` pauses the child's queue (revision 2, `paused`, the entry kept, `dispatch: None`), and the parent gets the panel sentence exactly. Task 3 replaces the pause with a close `Stopped` that keeps the same entries listed.
+- **`a_kept_agent_stops_while_main_is_idle` depends on a state that may not exist.**
+  - A9 showed that a stop is refused today when main has no active generation: `Uncommitted::Invalid`, code `IllegalState`, `this subagent cannot be stopped independently` (`R/runtime_actor/thread_actor_operation.rs:2354`). The probe only reached that with a child that was already `Stopping`.
+  - Main's natural end waits for active child tasks (`settle_children_before_return`, `R/runtime_turn_loop.rs:620`), and Esc or Ctrl+C on main stops its children. After Task 2 the task stays active until close, so main may never be idle while a kept agent drains.
+  - First, with Task 2 in place, find whether any production path leaves main idle while a kept child's task is active.
+  - **If one does,** it is the RED fixture: today's refusal above. The stop then routes by the child's active task binding, not by an active parent operation and not through the detached-task exception.
+  - **If none does,** replace the test with `a_kept_agent_stops_while_main_waits_for_it`. Main's turn stays active in `settle_children_before_return` until the agent's gate closes, and a `StopTask` in that window is accepted and closes the gate `Stopped`. Keep the `:2354` requirement, and say in the report which path you checked.
+  - Never build a state only a fixture can reach.
+- **Failed expansion.** A6: an expansion that fails at drain is reported as a `String` from `R/mentions.rs:728`. The drain uses the child's workspace and registry (`R/runtime_host.rs:18154`). The two texts are:
+  - `failed to resolve bound @<path>: No such file or directory (os error 2)`;
+  - `MCP server '<name>' is not connected`.
+
+  Today either one rolls back and pauses (`:18167`). Under ruling 4 it closes `Failed` with that text and keeps the entry for hand-back. `a_failed_queued_turn_closes_the_gate_and_fails_the_task` uses the missing-file case.
+
+**M4. Task 4.**
+- A5 confirms one composer across views: one textarea (`T/app.rs:329`), with bindings and images in the shared `AppState` (`T/types.rs:659`).
+- A6: the view-side mention context in an agent's view is the child's (its workspace and MCP registry), so completion offers only what the child can expand. A main-only MCP server's resources are not offered there.
+
+**M5. Tasks 5 and 6:** as planned. A hand-back comes only from a snapshot with `closed: Some(..)`, never from a paused or empty queue (A10).
+
+**M6. Task 7:** as planned (A3 confirms the panel sentence exactly).
+
+**M7. Task 8: E6 and E3 are in, E3 last.**
+- **E6.** A7: the child's session file commits `Tool.Completed.result.file_change.UnifiedDiff` with the path, digest and hunk. The cold child view goes through `saved_or_checkpoint` (`T/hosted_child.rs:1086`) and `HistoryReplay` (`:1145`, `T/hosted_session.rs:970`), and drops it.
+  - The fix feeds the cold view the diff from the saved typed records, with a bounded read of committed records. It never re-diffs the workspace. The checkpoint fallback stays without a diff.
+  - RED is today's resumed row `✎ write  stage3-patch.txt` with no counts and no hunk. GREEN is `+1 −0` and the same hunk as the live row.
+- **E3.** A8: main's committed records order the child's end (`Subagent.Completed`, cursor 33→35) before the later reply (`Assistant.ResponseCompleted`, cursor 39→40) in the same operation. The reduced snapshot keeps neither position (`R/runtime_surface/projection.rs:1460`, `:1497`; `R/runtime_surface/reducer.rs:8940`), and the rebuilt view puts the end below the reply.
+  - The fix carries the main commit position into the reduced subagent item and the reply item, and places end lines by it.
+  - This may add one surface field, recorded in the surface contract manifest and its digests (Global Constraints).
+  - If it needs more than one new surface field, or changes the frozen JSONL counts, stop and report instead of building it; E3 is then deferred.
+  - Test within one turn and across two dated turns, after return and after resume, with no duplicate lines.
+
+**M8. Task 9:** as planned. The docs describe the gate, not today's early result or pause.
+
 ## File Structure
 
 | File | Responsibility in this plan |
