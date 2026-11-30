@@ -17852,7 +17852,7 @@ impl ThreadActor {
         };
         let mut prompt_queue =
             crate::prompt_queue::PromptQueueState::from_snapshot(prompt_queue_snapshot);
-        if let Some(recovered) = prompt_queue.recover_dispatch(accepted_turn)
+        if let Some(recovered) = prompt_queue.restore_for_actor(accepted_turn)
             && let Some(path) = prompt_queue_path.as_deref()
             && let Err(error) = crate::thread_store::write_prompt_queue_snapshot(path, &recovered)
         {
@@ -38636,20 +38636,69 @@ mod tests {
                 "resume kept child",
             )
             .unwrap();
+        let opened = resumed_child.prompt_queue(PromptQueueAction::List).unwrap();
+        assert!(opened.closed.is_none(), "resumed queue: {opened:?}");
+        assert!(opened.items.is_empty());
+        assert!(!opened.paused);
+        assert!(opened.dispatch.is_none());
+        assert!(opened.revision > closed.revision);
+        let session_id = resumed_child.session_id().unwrap();
+        let saved = crate::thread_store::load_session(session_id).unwrap();
         assert_eq!(
-            resumed_child.prompt_queue(PromptQueueAction::List).unwrap(),
-            closed
+            crate::thread_store::read_prompt_queue_snapshot(&saved.path).unwrap(),
+            opened
         );
-        assert_eq!(
-            resumed_child.prompt_queue(PromptQueueAction::Add {
-                input: "late".into()
-            }),
-            Err(PromptQueueMutationError::AgentFinished { current: closed })
-        );
+        let user_inputs = |messages: &[Message]| {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected_inputs = user_inputs(&saved.messages);
+        for item in &closed.items {
+            assert!(!expected_inputs.contains(&item.input.text));
+        }
         assert!(matches!(
             resumed_child.state().unwrap(),
             RuntimeThreadState::Idle
         ));
+
+        let fresh = ReleaseMarker(test.home.path().join("after-resume"));
+        let fresh_prompt = format!("mock_stage3 second {}", fresh.0.display());
+        let added = resumed_child
+            .prompt_queue(PromptQueueAction::Add {
+                input: fresh_prompt.clone().into(),
+            })
+            .expect("add a new message to the resumed session");
+        assert_eq!(added.items.len(), 1);
+        assert_eq!(added.items[0].input.text, fresh_prompt);
+        let turn_id = added.items[0].client_user_message_id.turn_id();
+        wait_for_kept_surface_effect(&resumed_child, |snapshot| {
+            snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains("stage3 started second"))
+                .then_some(())
+        });
+        fresh.release();
+        let terminal = wait_for_kept_surface_effect(&resumed_child, |snapshot| {
+            snapshot
+                .operation_history
+                .iter()
+                .find(|op| op.initial_logical_turn_id.as_ref() == Some(&turn_id))?
+                .terminal
+                .clone()
+        });
+        assert!(matches!(
+            terminal.terminal,
+            surface::OperationTerminal::Succeeded { .. }
+        ));
+        let saved = crate::thread_store::load_session(session_id).unwrap();
+        expected_inputs.push(fresh_prompt);
+        assert_eq!(user_inputs(&saved.messages), expected_inputs);
         let resumed_main = resumed_host
             .start_thread(
                 surface_test_config(test.home.path().to_path_buf(), HistoryMode::Resume(main_id)),

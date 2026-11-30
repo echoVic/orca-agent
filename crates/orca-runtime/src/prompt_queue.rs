@@ -485,6 +485,20 @@ impl PromptQueueState {
         self.snapshot()
     }
 
+    /// A closed queue and its unsent drafts belong to the live task that
+    /// closed it. A new actor for the saved session starts with an open queue.
+    pub(crate) fn restore_for_actor(&mut self, accepted_turn: bool) -> Option<PromptQueueSnapshot> {
+        if self.snapshot.closed.is_some() {
+            self.snapshot = PromptQueueSnapshot {
+                revision: self.snapshot.revision.next(),
+                ..PromptQueueSnapshot::default()
+            };
+            Some(self.snapshot())
+        } else {
+            self.recover_dispatch(accepted_turn)
+        }
+    }
+
     pub(crate) fn recover_dispatch(&mut self, accepted_turn: bool) -> Option<PromptQueueSnapshot> {
         match self.snapshot.dispatch.clone()? {
             QueueDispatchFence::Prepared { submission_id, .. } if accepted_turn => {
