@@ -1937,6 +1937,35 @@ mod tests {
         assert!(project < title && title + metadata < frame.find("Other thread").unwrap());
     }
 
+    #[test]
+    fn sessions_show_readable_history_health_labels() {
+        use orca_runtime::history::StoredSessionHealth;
+
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        for (health, label) in [
+            (StoredSessionHealth::Healthy, "Healthy"),
+            (StoredSessionHealth::RecoverableTail, "Recoverable tail"),
+            (StoredSessionHealth::Quarantined, "Quarantined"),
+            (StoredSessionHealth::InspectionLimited, "Inspection limited"),
+            (StoredSessionHealth::NewerVersion, "Newer version"),
+        ] {
+            let mut page = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+            page.sessions[0].health = health;
+            crate::surfaces::sessions::show_session_page(&mut fixture.state, page);
+
+            let frame = draw_surface_fixture(&mut fixture, 160, 34);
+            assert!(frame.contains(&format!("History {label}")), "{frame}");
+            if health != StoredSessionHealth::Healthy {
+                assert!(frame.contains(&format!("· {label}")), "{frame}");
+            }
+            let variant = format!("{health:?}");
+            if variant != label {
+                assert!(!frame.contains(&variant), "{frame}");
+            }
+        }
+    }
+
     fn paged_sessions(
         ids: &[(&str, &str)],
         next_offset: Option<usize>,
@@ -3027,12 +3056,19 @@ mod tests {
     }
 
     #[test]
-    fn enter_prefills_the_skill_token() {
+    fn skills_panel_prefills_a_reference_that_backspace_removes_whole() {
         let (mut fixture, _home) = skills_fixture();
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(textarea_text(&fixture.textarea), "$fixture-review ");
         assert!(fixture.state.command_surface.is_none());
         assert!(fixture.action_rx.is_empty());
+        assert_eq!(fixture.state.atomic_skill_tokens.bindings().len(), 1);
+
+        surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(textarea_text(&fixture.textarea), "$fixture-review");
+        surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(textarea_text(&fixture.textarea), "");
+        assert!(fixture.state.atomic_skill_tokens.is_empty());
     }
 
     #[test]

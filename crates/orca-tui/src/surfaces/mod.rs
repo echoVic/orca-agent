@@ -109,7 +109,7 @@ pub(crate) fn on_command(
     match &surface.data {
         SurfaceData::ModelMode(_) => model_mode::on_command(state, surface, command),
         SurfaceData::UsageStatus(data) => usage_status::on_command(state, surface, data, command),
-        SurfaceData::Skills(data) => skills::on_command(surface, data, command),
+        SurfaceData::Skills(data) => skills::on_command(state, surface, data, command),
         SurfaceData::Mcp(_) => mcp::on_command(state, surface, command),
         SurfaceData::Sessions(_) => sessions::on_command(state, surface, command),
         SurfaceData::GoalsWorkflows(_) => goals_workflows::on_command(state, surface, command),

@@ -151,7 +151,7 @@ Orca 的 skills 和结构化问答共用 runtime-owned 交互边界：
 
 - Orca 从受信任的 Git 根目录查找项目的 `.orca/skills` 和 `.agents/skills`；工作区不在 Git 仓库中时，从受信任的工作区根目录查找。用户级路径为 `$ORCA_HOME/skills`（未设置 `ORCA_HOME` 时用 `~/.orca/skills`）和 `~/.agents/skills`。ID 相同时优先使用项目定义。
 - 模型会收到可用 skill 的 ID 和描述。任务匹配时可调用 `read_skill`，需要完整目录时可调用 `list_skills`。
-- TUI `/skills` 会打开可搜索的 `$` picker；选择后的 `$skill_id` 作为原子 composer token 处理，退格或删除不会留下半个 skill 引用。
+- TUI 的 `/skills` 打开可搜索的 Skills 面板，可预览技能说明。按 `Enter` 插入完整的 `$skill_id`，退格或删除时会移除整个引用。
 - 提及 `$skill_id` 时，Orca 会将对应的 `SKILL.md` 正文按版本加入对话。后续轮次可以继续使用，直到上下文压缩。
 - `ask_user_question` 是唯一注册且模型可见的澄清工具：单次接受 1-4 个问题，每题需要短 header、问题正文和 2-4 个 `label`/`description` 选项，可附 `preview` 并用 `multiSelect` 标记多选。runtime 将整份 questionnaire 作为一个 typed interaction 发布并等待一次提交，最后返回 `answers` JSON；任一题可留空，取消会取消整次工具调用。
 - headless 路径确定性失败而不阻塞。TUI 在 composer 槽位内联显示整份 questionnaire，支持翻页、单选、多选、自定义答案、preview、未答确认及 `Ctrl+T` Chat；提交 ACK 后才在 transcript 回显答案，失败时恢复完整问卷和原 composer 草稿。
