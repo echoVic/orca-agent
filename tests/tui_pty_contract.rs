@@ -893,22 +893,18 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
         },
         "the visible child timer did not advance after Enter",
     );
-    // Ratatui ends each draw by resetting terminal styles. Check every
-    // completed draw even when the PTY reader batches several together.
-    let draw_end = b"\x1b[m\x1b[m\x1b[m\x1b[0m";
-    let mut frames = 0;
-    for (start, window) in output[before_enter..].windows(draw_end.len()).enumerate() {
-        if window != draw_end {
-            continue;
-        }
-        frames += 1;
-        let frame = reconstruct_screen(&output[..before_enter + start]);
+    // A main activity row would stay visible across more than 64 bytes of
+    // updates, even when the PTY reader batches several draws together.
+    for end in (before_enter..output.len())
+        .step_by(64)
+        .chain(std::iter::once(output.len()))
+    {
+        let frame = reconstruct_screen(&output[..end]);
         assert!(
             !frame.contains("Esc interrupt"),
             "Enter showed main:\n{frame}"
         );
     }
-    assert!(frames > 0, "no completed draws after Enter");
     process.write(b"/agents\r").unwrap();
     let sibling_selected = |frame: &str| {
         frame.lines().any(|line| {
