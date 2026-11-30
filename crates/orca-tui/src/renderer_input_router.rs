@@ -1937,6 +1937,35 @@ mod tests {
         assert!(project < title && title + metadata < frame.find("Other thread").unwrap());
     }
 
+    #[test]
+    fn sessions_show_readable_history_health_labels() {
+        use orca_runtime::history::StoredSessionHealth;
+
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        for (health, label) in [
+            (StoredSessionHealth::Healthy, "Healthy"),
+            (StoredSessionHealth::RecoverableTail, "Recoverable tail"),
+            (StoredSessionHealth::Quarantined, "Quarantined"),
+            (StoredSessionHealth::InspectionLimited, "Inspection limited"),
+            (StoredSessionHealth::NewerVersion, "Newer version"),
+        ] {
+            let mut page = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+            page.sessions[0].health = health;
+            crate::surfaces::sessions::show_session_page(&mut fixture.state, page);
+
+            let frame = draw_surface_fixture(&mut fixture, 160, 34);
+            assert!(frame.contains(&format!("History {label}")), "{frame}");
+            if health != StoredSessionHealth::Healthy {
+                assert!(frame.contains(&format!("· {label}")), "{frame}");
+            }
+            let variant = format!("{health:?}");
+            if variant != label {
+                assert!(!frame.contains(&variant), "{frame}");
+            }
+        }
+    }
+
     fn paged_sessions(
         ids: &[(&str, &str)],
         next_offset: Option<usize>,

@@ -366,6 +366,16 @@ fn matching<'a>(
     rows
 }
 
+fn health_label(health: StoredSessionHealth) -> &'static str {
+    match health {
+        StoredSessionHealth::Healthy => "Healthy",
+        StoredSessionHealth::RecoverableTail => "Recoverable tail",
+        StoredSessionHealth::Quarantined => "Quarantined",
+        StoredSessionHealth::InspectionLimited => "Inspection limited",
+        StoredSessionHealth::NewerVersion => "Newer version",
+    }
+}
+
 pub(super) fn view(
     state: &AppState,
     surface: &CommandSurface,
@@ -396,7 +406,7 @@ pub(super) fn view(
             }
             if session.health != StoredSessionHealth::Healthy {
                 meta.push(MetaField {
-                    text: format!("{:?}", session.health),
+                    text: health_label(session.health).into(),
                     priority: 4,
                 });
             }
@@ -425,7 +435,7 @@ pub(super) fn view(
                     .map_or("Default".to_string(), |mode| mode.as_str().to_string())
             ),
             format!("Permission rules  {}", session.permission_rule_count),
-            format!("History  {:?}", session.health),
+            format!("History  {}", health_label(session.health)),
         ]
         .into_iter()
         .map(Line::from)
