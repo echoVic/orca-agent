@@ -12306,6 +12306,7 @@ fn initial_surface_snapshot(
         background_operations: Vec::new(),
         operation_history: Vec::new(),
         items: Vec::new(),
+        transcript_positions: Default::default(),
         assistant_streams: Vec::new(),
         tools: Vec::new(),
         plan: surface::SurfacePlanSnapshot {

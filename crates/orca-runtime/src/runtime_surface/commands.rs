@@ -53,7 +53,7 @@ use super::projection::{
 use super::reducer::canonical_replayability_digest;
 use orca_core::budget::BudgetUsage;
 use orca_core::conversation::ImageInput;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
@@ -175,6 +175,9 @@ pub struct SurfaceSnapshot {
     pub background_operations: Vec<SurfaceBackgroundOperation>,
     pub operation_history: Vec<OperationRecord>,
     pub items: Vec<SurfaceItem>,
+    /// Main-ledger event positions keyed by `item:<id>`, `start:<subagent-id>`,
+    /// or `end:<subagent-id>`. Items emitted by one response share its position.
+    pub transcript_positions: Arc<BTreeMap<String, SequenceNumber>>,
     pub assistant_streams: Vec<SurfaceAssistantStream>,
     pub tools: Vec<SurfaceToolView>,
     pub plan: SurfacePlanSnapshot,

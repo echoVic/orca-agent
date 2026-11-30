@@ -4321,6 +4321,7 @@ pub(crate) mod tests {
             background_operations: Vec::new(),
             operation_history: Vec::new(),
             items: Vec::new(),
+            transcript_positions: Default::default(),
             assistant_streams: Vec::new(),
             tools: Vec::new(),
             plan: SurfacePlanSnapshot {
@@ -4731,14 +4732,10 @@ pub(crate) mod tests {
         prompt: &str,
         event_tx: &crossbeam_channel::Sender<crate::protocol::TuiEvent>,
     ) -> String {
+        let request = orca_runtime::runtime_host::HostedTurnRequest::new(prompt);
         let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
         let outcome = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface())
-            .run_turn(
-                orca_runtime::runtime_host::HostedTurnRequest::new(prompt),
-                config,
-                &control,
-                event_tx,
-            )
+            .run_turn(request, config, &control, event_tx)
             .expect("the child's turn");
         let crate::hosted_runtime::TuiHostedOperationOutcome::Turn { status } = outcome else {
             panic!("expected a turn")
@@ -7859,12 +7856,272 @@ pub(crate) mod tests {
             rows(&crate::surface_projection::history_messages_from_surface_snapshot(&snapshot));
         assert_eq!(live.len(), 4, "{live:?}");
         assert_eq!((live[0], live[3]), ("launch", "reply"));
-        assert_eq!(&rebuilt[..2], ["reply", "launch"]);
-        for ends in [&live[1..3], &rebuilt[2..]] {
+        let saved =
+            crate::hosted_session::load_saved_history_fallback(child.thread.thread_id()).unwrap();
+        let records = std::fs::read_to_string(saved.path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let mut launches = Vec::new();
+        let mut ends = Vec::new();
+        let mut replies = Vec::new();
+        for pair in records.windows(2) {
+            let [prepared, committed] = pair else {
+                unreachable!()
+            };
+            if prepared["type"] != "runtime.surface_commit.prepared"
+                || committed["type"] != "runtime.surface_commit.committed"
+                || prepared["commit_id"] != committed["commit_id"]
+                || prepared["batch_digest"] != committed["batch_digest"]
+            {
+                continue;
+            }
+            for envelope in prepared["batch"]["events"].as_array().unwrap() {
+                let seq = prepared["cursor_before"].as_u64().unwrap()
+                    + envelope["ordinal"].as_u64().unwrap();
+                let event = &envelope["event"];
+                if event["Subagent"]["Started"].is_object() {
+                    launches.push(seq);
+                }
+                if event["Subagent"]["Completed"].is_object() {
+                    ends.push(seq);
+                }
+                if event["Assistant"]["ResponseCompleted"]["response"]["message_item"]["text"]
+                    == "Mock completed after tool execution."
+                {
+                    replies.push(seq);
+                }
+            }
+        }
+        assert_eq!((launches.len(), ends.len(), replies.len()), (2, 2, 1));
+        assert!(launches[1] < ends[0] && ends[1] < replies[0]);
+
+        let (returned, cold) = returned_and_resumed_main(child, &state);
+        assert_eq!(
+            [&rebuilt, &rows(&returned), &rows(&cold)],
+            [&live, &live, &live],
+            "main commit positions: launches={launches:?}, ends={ends:?}, reply={replies:?}"
+        );
+        for ends in [&live[1..3], &rebuilt[1..3]] {
             assert_eq!(ends.len(), 2);
             assert!(ends.contains(&"success") && ends.contains(&"failure"));
         }
-        child.shutdown();
+    }
+
+    fn returned_and_resumed_main(
+        main: ChildThread,
+        live: &AppState,
+    ) -> (
+        Vec<crate::transcript_state::ChatMessage>,
+        Vec<crate::transcript_state::ChatMessage>,
+    ) {
+        let agents = |state: &AppState| {
+            state
+                .workflow_tasks()
+                .iter()
+                .filter(|row| row.task_type == TaskType::Subagent)
+                .map(|row| (row.id.clone(), row.description.clone(), row.status))
+                .collect::<Vec<_>>()
+        };
+        let row = agent_row(&main);
+        let return_to_main = |main: &ChildThread| {
+            let mut visit = AgentVisit::new(main);
+            visit.open(&row);
+            visit
+                .view
+                .handle(super::HostedChildAction::Return, &visit.control);
+            visit.apply();
+            (agents(&visit.state), visit.state.transcript.messages)
+        };
+        let (returned_agents, returned) = return_to_main(&main);
+        let resumed = resume_parent(main);
+        let (resumed_agents, cold) = return_to_main(&resumed);
+        resumed.shutdown();
+        assert_eq!(returned_agents, agents(live), "Agents after return");
+        assert_eq!(resumed_agents, returned_agents, "Agents after resume");
+        (returned, cold)
+    }
+
+    fn main_agent_line_order(messages: &[crate::transcript_state::ChatMessage]) -> Vec<&str> {
+        use crate::transcript_state::ChatMessage;
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::System { text, .. } if text.starts_with("Delegating") => {
+                    Some("launch")
+                }
+                ChatMessage::System { text, .. } if text.starts_with("Agent completed:") => {
+                    Some("end")
+                }
+                ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. }
+                    if text.contains("Mock completed after tool execution.")
+                        || text.contains("Mock release-marker stream completed.") =>
+                {
+                    Some("reply")
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_kept_agents_end_after_mains_reply_keeps_its_committed_order() {
+        use crate::protocol::TuiEvent;
+        let main = parent_with_kept_agents();
+        let release = ReleaseOnDrop(main.home.path().join("release-late-agent"));
+        let (sender, events) = crossbeam_channel::unbounded();
+        let worker = {
+            let thread = main.thread.clone();
+            let config = main.config.clone();
+            let prompt = format!("subagent async mock_stage3 hold {}", release.display());
+            std::thread::spawn(move || run_child_turn(&thread, config, &prompt, &sender))
+        };
+        // Release only after the first main reply is a committed item.
+        wait_for_surface(&main.thread, |snapshot| {
+            snapshot
+                .items
+                .iter()
+                .any(|item| {
+                    matches!(item,
+            orca_runtime::surface::SurfaceItem::AssistantMessage { text, .. }
+                if text.as_str() == "Mock completed after tool execution." )
+                })
+                .then_some(())
+        });
+        std::fs::write(&*release, b"").unwrap();
+        worker.join().unwrap();
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        for event in events.try_iter() {
+            let event: TuiEvent = event.into_test_payload();
+            state.update(event);
+        }
+        let (returned, cold) = returned_and_resumed_main(main, &state);
+        let live = main_agent_line_order(&state.transcript.messages);
+        assert_eq!(live, ["launch", "reply", "end", "reply"], "live");
+        assert_eq!(main_agent_line_order(&returned), live, "return");
+        assert_eq!(main_agent_line_order(&cold), live, "resume");
+    }
+
+    #[test]
+    fn a_kept_agents_end_committed_during_the_next_dated_turn_stays_there() {
+        use orca_runtime::surface::{SurfaceAssistantStreamState, SurfaceSubagentStatus};
+        let main = parent_with_kept_agents();
+        let child_release = ReleaseOnDrop(main.home.path().join("release-agent-from-first-turn"));
+        let first_release = ReleaseOnDrop(main.home.path().join("release-first-turn"));
+        let release = ReleaseOnDrop(main.home.path().join("release-next-turn"));
+        let (sender, events) = crossbeam_channel::unbounded();
+        let spawn = |prompt: String| {
+            let thread = main.thread.clone();
+            let config = main.config.clone();
+            let sender = sender.clone();
+            std::thread::spawn(move || child_turn_status(&thread, config, &prompt, &sender))
+        };
+        let first_turn = spawn(format!(
+            "mock_stage3_textless_parent {} mock_stage3 hold {}",
+            first_release.display(),
+            child_release.display()
+        ));
+        let first = wait_for_surface(&main.thread, |snapshot| {
+            crate::surface_projection::workflow_task_summaries(snapshot)
+                .into_iter()
+                .find(|row| {
+                    row.task_type == TaskType::Subagent
+                        && row.status == TaskStatus::Running
+                        && row.subagent_child_thread_id.is_some()
+                })
+        });
+        std::fs::write(&*first_release, b"").unwrap();
+        assert_eq!(
+            first_turn.join().unwrap(),
+            "failed",
+            "textless first turn leaves its kept child running"
+        );
+        assert!(!main.thread.is_busy());
+        let first_operation = super::read_parent_snapshot(&main.thread)
+            .unwrap()
+            .operation_history
+            .last()
+            .unwrap()
+            .operation_id
+            .clone();
+        let worker = spawn(format!("mock_stream_release_marker {}", release.display()));
+        let turn_tasks = wait_for_surface(&main.thread, |snapshot| {
+            snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| {
+                    stream.state == SurfaceAssistantStreamState::Open
+                        && stream
+                            .text
+                            .as_str()
+                            .contains("Mock release-marker stream started.")
+                })
+                .then(|| {
+                    snapshot
+                        .operation_history
+                        .iter()
+                        .chain(&snapshot.foreground_operation)
+                        .flat_map(|operation| &operation.agent_loop_turns)
+                        .filter_map(|turn| turn.admitted_main_task_id.clone())
+                        .collect::<Vec<_>>()
+                })
+        });
+        let registry = main.thread.task_registry();
+        let dates = turn_tasks
+            .iter()
+            .map(|id| {
+                let row = registry.get(id.as_str()).unwrap();
+                assert_eq!(row.task_type, TaskType::MainSession);
+                row.started_at_ms.unwrap()
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(&*child_release, b"").unwrap();
+        let ended = wait_for_surface(&main.thread, |snapshot| {
+            snapshot
+                .subagents
+                .iter()
+                .any(|agent| {
+                    agent.task_id.as_str() == first.id
+                        && agent.status == SurfaceSubagentStatus::Completed
+                })
+                .then_some(())?;
+            snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id.as_str() == first.id)?
+                .completed_at
+        });
+        std::fs::write(&*release, b"").unwrap();
+        assert_eq!(worker.join().unwrap(), "success");
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        for event in events.try_iter() {
+            state.update(event.into_test_payload());
+        }
+        let snapshot = super::read_parent_snapshot(&main.thread).unwrap();
+        assert_eq!(dates.len(), 2, "dated main turns: {dates:?}");
+        assert!(dates[0] < dates[1] && dates[1] <= ended.get());
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id.as_str() == first.id)
+            .unwrap();
+        assert_eq!(task.parent_operation.as_ref(), Some(&first_operation));
+        let (returned, cold) = returned_and_resumed_main(main, &state);
+        let live = main_agent_line_order(&state.transcript.messages);
+        assert_eq!(live, ["launch", "end", "reply"], "live");
+        assert_eq!(main_agent_line_order(&returned), live, "return");
+        assert_eq!(main_agent_line_order(&cold), live, "resume");
     }
 
     /// What the view was sent for one turn of the child.

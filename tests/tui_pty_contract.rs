@@ -1869,6 +1869,18 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n").unwrap();
+    let check_order = |frame: &str| {
+        let launch = "Delegating to 1 agent";
+        let end = "Agent completed: mock_usage";
+        let reply = "Mock completed after tool execution.";
+        for row in [launch, end, reply] {
+            assert_eq!(frame.matches(row).count(), 1, "{frame}");
+        }
+        assert!(
+            frame.find(launch) < frame.find(end) && frame.find(end) < frame.find(reply),
+            "{frame}"
+        );
+    };
     for resumed in [false, true] {
         let mut output = Vec::new();
         let mut process = if resumed {
@@ -1887,7 +1899,7 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
                 PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "subagent sync mock_usage")
                     .unwrap();
             accept_new_workspace(&mut process, &mut output);
-            wait_for_screen(
+            let frame = wait_for_screen(
                 &process,
                 &mut output,
                 |frame| {
@@ -1897,6 +1909,7 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
                 },
                 "main did not finish the delegation",
             );
+            check_order(&frame);
             process
         };
         process.write(b"/agents\r").unwrap();
@@ -1958,7 +1971,7 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
             "{frame}"
         );
         process.write(&[0x1b]).unwrap();
-        wait_for_screen(
+        let returned = wait_for_screen(
             &process,
             &mut output,
             |frame| {
@@ -1974,6 +1987,7 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
             Some(130)
         );
         process.close_io_and_join();
+        check_order(&returned);
     }
 }
 

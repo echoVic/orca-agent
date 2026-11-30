@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use orca_core::task_types::{BackgroundTaskSummary, TaskStatus, TaskType};
 use orca_runtime::surface::{
-    SurfaceItem, SurfaceSnapshot, SurfaceSubagent, SurfaceSubagentOwner, SurfaceTask,
-    SurfaceTaskType,
+    SequenceNumber, SurfaceItem, SurfaceSnapshot, SurfaceSubagent, SurfaceSubagentOwner,
+    SurfaceTask, SurfaceTaskType,
 };
 
 pub(crate) fn delegating_line(batch_size: usize) -> String {
@@ -114,6 +114,32 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
         };
         last_item.insert(turn, index + 1);
     }
+    // Skip system items, including summaries placed ahead of retained items by
+    // compaction. Find the first later item without moving any existing item.
+    let item_positions = snapshot
+        .items
+        .iter()
+        .map(|item| {
+            let id = match item {
+                SurfaceItem::UserMessage { id, .. }
+                | SurfaceItem::AssistantMessage { id, .. }
+                | SurfaceItem::AssistantReasoning { id, .. }
+                | SurfaceItem::AssistantPlan { id, .. }
+                | SurfaceItem::ToolResultMessage { id, .. } => id,
+                SurfaceItem::SystemMessage { .. } => return None,
+            };
+            snapshot
+                .transcript_positions
+                .get(&format!("item:{}", id.as_str()))
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    let boundary_at = |position: SequenceNumber| {
+        item_positions
+            .iter()
+            .position(|item| item.is_some_and(|item| item > position))
+            .unwrap_or(snapshot.items.len())
+    };
     let ordered = snapshot
         .operation_history
         .iter()
@@ -144,18 +170,34 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
     }
     dated_turns.sort_unstable();
     let summaries = crate::surface_projection::workflow_task_summaries(snapshot);
-    let mut rows = Vec::new();
-    let mut batches = HashSet::new();
-    for (task, summary) in snapshot
+    let agents: HashMap<_, _> = snapshot
+        .subagents
+        .iter()
+        .map(|agent| (&agent.task_id, agent))
+        .collect();
+    let tasks = snapshot
         .tasks
         .iter()
         .zip(&summaries)
-        .filter(|(task, _)| task.task_type == SurfaceTaskType::Subagent)
-    {
-        let agent = snapshot
-            .subagents
-            .iter()
-            .find(|agent| agent.task_id == task.task_id);
+        .filter(|(task, _)| task.task_type == SurfaceTaskType::Subagent);
+    let mut batch_starts = HashMap::new();
+    for (task, summary) in tasks.clone() {
+        if let Some(agent) = agents.get(&task.task_id)
+            && let Some(start) = snapshot
+                .transcript_positions
+                .get(&format!("start:{}", agent.subagent_id.as_str()))
+                .copied()
+        {
+            batch_starts
+                .entry(batch_key(summary))
+                .and_modify(|first: &mut SequenceNumber| *first = (*first).min(start))
+                .or_insert(start);
+        }
+    }
+    let mut rows = Vec::new();
+    let mut batches = HashSet::new();
+    for (task, summary) in tasks {
+        let agent = agents.get(&task.task_id).copied();
         let operation = owner(task, agent).and_then(|id| operations.get(id));
         let turns = operation.into_iter().flat_map(|(_, op)| {
             op.initial_logical_turn_id
@@ -181,8 +223,16 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
         });
         let key = batch_key(summary);
         if batches.insert(key) {
+            let (boundary, position) = match launch_item {
+                Some(boundary) => (boundary, item_positions[boundary - 1]),
+                None => {
+                    let position = batch_starts.get(key).copied();
+                    (position.map_or(owning_end, boundary_at), position)
+                }
+            };
             rows.push((
-                launch_item.unwrap_or(owning_end),
+                boundary,
+                position,
                 task.created_at.get(),
                 false,
                 key,
@@ -191,23 +241,38 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
         }
         if let Some(text) = ended(summary) {
             let time = task.completed_at.map(|time| time.get());
-            let boundary = time
-                .and_then(|end| {
-                    dated_turns[..dated_turns.partition_point(|(start, ..)| *start <= end)].last()
-                })
-                .filter(|(_, position, _)| {
-                    !last_undated.is_some_and(|undated| {
-                        undated > *position
-                            && operation.is_some_and(|(owner_index, _)| undated.0 >= *owner_index)
-                    })
-                })
-                .map_or(owning_end, |(_, _, boundary)| *boundary);
-            rows.push((
-                if launch_item.is_some() {
-                    boundary
-                } else {
-                    boundary.max(owning_end)
+            let position = agent.and_then(|agent| {
+                snapshot
+                    .transcript_positions
+                    .get(&format!("end:{}", agent.subagent_id.as_str()))
+                    .copied()
+            });
+            let boundary = position.map_or_else(
+                || {
+                    let boundary = time
+                        .and_then(|end| {
+                            dated_turns[..dated_turns.partition_point(|(start, ..)| *start <= end)]
+                                .last()
+                        })
+                        .filter(|(_, position, _)| {
+                            !last_undated.is_some_and(|undated| {
+                                undated > *position
+                                    && operation
+                                        .is_some_and(|(owner_index, _)| undated.0 >= *owner_index)
+                            })
+                        })
+                        .map_or(owning_end, |(_, _, boundary)| *boundary);
+                    if launch_item.is_some() {
+                        boundary
+                    } else {
+                        boundary.max(owning_end)
+                    }
                 },
+                boundary_at,
+            );
+            rows.push((
+                boundary,
+                position,
                 time.unwrap_or(i64::MAX).max(task.created_at.get()),
                 true,
                 summary.id.as_str(),
@@ -217,7 +282,7 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
     }
     rows.sort_unstable();
     rows.into_iter()
-        .map(|(boundary, _, _, _, text)| (boundary, text))
+        .map(|(boundary, _, _, _, _, text)| (boundary, text))
         .collect()
 }
 
