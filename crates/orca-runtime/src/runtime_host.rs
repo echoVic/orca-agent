@@ -22833,16 +22833,14 @@ impl ThreadActor {
         };
         let join = tokio::task::spawn_blocking(move || {
             let mut state = state;
-            let usage_before = if reply.is_some() {
+            let usage_before = state.thread.session().aggregate_usage_totals();
+            if reply.is_some() {
                 state
                     .thread
                     .session_mut()
                     .cost_tracker_mut()
                     .start_generation_usage();
-                None
-            } else {
-                Some(state.thread.session().aggregate_usage_totals())
-            };
+            }
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 run_hosted_operation(
                     executor.as_ref(),
@@ -22864,15 +22862,14 @@ impl ThreadActor {
                     message: panic_message(payload),
                 },
             };
-            let usage = if let Some(before) = usage_before {
-                usage_totals_delta(before, state.thread.session().aggregate_usage_totals())
-            } else {
-                state
-                    .thread
-                    .session_mut()
-                    .cost_tracker_mut()
-                    .take_generation_usage()
-            };
+            let usage = state
+                .thread
+                .session_mut()
+                .cost_tracker_mut()
+                .take_generation_usage()
+                .unwrap_or_else(|| {
+                    usage_totals_delta(usage_before, state.thread.session().aggregate_usage_totals())
+                });
             let usage_delta = subtract_usage_totals(usage, usage_credit);
             OperationTaskResult {
                 state,
@@ -38259,7 +38256,12 @@ mod tests {
 
     #[test]
     fn a_failed_queued_operation_fails_the_task_with_its_own_error() {
-        let test = KeptQueueTest::start("sync", "hold");
+        assert_failed_queued_operation("sync");
+        assert_failed_queued_operation("async");
+    }
+
+    fn assert_failed_queued_operation(mode: &str) {
+        let test = KeptQueueTest::start(mode, "hold");
         let unsent = ReleaseMarker(test.home.path().join("unsent"));
         let mut queue = test.child.subscribe_prompt_queue();
         test.add("mock_stage3 textless second");
@@ -38267,7 +38269,7 @@ mod tests {
         test.assert_not_reported();
         test.first.release();
         test.assert_reported(
-            "sync",
+            mode,
             TaskStatus::Failed,
             "assistant response did not contain content or tool calls",
             (66, 68, 2),

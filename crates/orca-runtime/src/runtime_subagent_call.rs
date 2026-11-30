@@ -1445,12 +1445,7 @@ fn run_threaded_agent_worker(
             // the turn is told it was stopped and goes on. A stop that came
             // with the parent's own cancel is the turn's, and still ends it.
             let stopped_alone = stopped_by_person && !cancel.is_cancelled();
-            let mut output = if kept_in_process && !launch.running && status != RunStatus::Success {
-                launch
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| status.as_str().to_string())
-            } else if launch.running {
+            let mut output = if launch.running {
                 let agent_id = registry_task_id
                     .as_deref()
                     .unwrap_or(tool_request.id.as_str());

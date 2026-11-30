@@ -136,10 +136,8 @@ impl CostTracker {
         self.generation_usage = Some(UsageTotals::default());
     }
 
-    pub(crate) fn take_generation_usage(&mut self) -> UsageTotals {
-        self.generation_usage
-            .take()
-            .expect("generation usage is being tracked")
+    pub(crate) fn take_generation_usage(&mut self) -> Option<UsageTotals> {
+        self.generation_usage.take()
     }
 
     pub fn totals(&self) -> UsageTotals {
