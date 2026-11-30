@@ -1914,7 +1914,10 @@ fn agent_workspace_list_item<'a>(
         }
     };
     let icon = if running { spinner_frame(tick) } else { "●" };
-    let text = truncate_to_display_width(&format!("{icon} {name} · {status} · {detail}"), width);
+    let text = truncate_to_display_width(
+        &one_line_label(&format!("{icon} {name} · {status} · {detail}")),
+        width,
+    );
     ListItem::new(Line::from(Span::styled(text, Style::default().fg(color))))
 }
 
@@ -2365,10 +2368,11 @@ fn subagent_progress_label_with_activity_limit(
 ) -> String {
     let mut parts = Vec::new();
     if let Some(activity) = live_activity(task) {
+        let activity = one_line_label(activity);
         parts.push(
             activity_limit
-                .map(|limit| clamp_label(activity, limit))
-                .unwrap_or_else(|| activity.to_string()),
+                .map(|limit| clamp_label(&activity, limit))
+                .unwrap_or(activity),
         );
     }
     if let Some(agent_type) = task.agent_type.as_deref() {
@@ -2398,6 +2402,10 @@ fn subagent_progress_label_with_activity_limit(
         }
     }
     parts.join(", ")
+}
+
+fn one_line_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn clamp_label(text: &str, max_chars: usize) -> String {
@@ -5042,7 +5050,13 @@ fn background_task_activity_rows(
             };
             let target = Some(AgentHitTarget::DockAgent(task.id.clone()));
             lines.push((
-                activity_row(format!("  {marker} {name} · {status}"), color),
+                activity_row(
+                    format!(
+                        "  {}",
+                        one_line_label(&format!("{marker} {name} · {status}"))
+                    ),
+                    color,
+                ),
                 target.clone(),
             ));
             let detail = if live_activity(task).is_some() || !is_live(task) {
@@ -12562,6 +12576,58 @@ mod tests {
             activity_line(&state, &theme).is_none(),
             "idle sessions must not render an activity line above the composer"
         );
+    }
+
+    #[test]
+    fn compact_agent_labels_collapse_multiline_activity_before_clamping() {
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        for (activity, expected) in [
+            ("line1\nline2".to_string(), "line1 line2"),
+            (
+                format!("bash: cat <<'EOF'\r\n{}hello\r\nEOF", "\t ".repeat(40)),
+                "bash: cat <<'EOF' hello EOF",
+            ),
+        ] {
+            let mut task = workflow_task_for_agent_dashboard(
+                "child",
+                "agent",
+                orca_core::workflow_types::WorkflowAgentStatus::Running,
+            );
+            task.task_type = TaskType::Subagent;
+            task.workflow_agents.clear();
+            task.subagent_current_activity = Some(activity.clone());
+            task.subagent_activity_history = vec![orca_core::task_types::SubagentActivityEntry {
+                occurred_at_ms: 1,
+                activity: activity.clone(),
+                turn: None,
+            }];
+            let row = AgentWorkspaceRow::Subagent {
+                task: &task,
+                parent: None,
+            };
+            let list = format!("{:?}", agent_workspace_list_item(row, &theme, 80, 0));
+            let focus = agent_workspace_focus_lines(row, &theme, 160, 0);
+            let mut state = test_state();
+            state.replace_workflow_tasks_for_test(vec![task]);
+            let dock = format!("{:?}", activity_lines(&state, &theme, 120));
+
+            assert!(
+                focus[2].spans[0]
+                    .content
+                    .ends_with(&format!("now {activity}")),
+                "{focus:?}"
+            );
+            assert!(
+                focus[3].spans[0]
+                    .content
+                    .ends_with(&format!("history {activity}")),
+                "{focus:?}"
+            );
+            assert!(
+                list.contains(expected) && dock.contains(expected),
+                "{list}\n{dock}"
+            );
+        }
     }
 
     #[test]
