@@ -1230,7 +1230,7 @@ mod tests {
         assert_eq!(scope.running(), 0);
     }
     use crate::agent_continuation::AgentAttemptId;
-    use crate::child_agent_types::SubagentActivityIdentity;
+    use crate::child_agent_types::{SubagentActivityIdentity, SubagentActivityReceipt};
     use crate::runtime_subagent_call::RuntimeSubagentActivitySink;
     use crate::runtime_surface::{
         RuntimeSubagentActivityIngress, Sha256Digest, SurfaceSubagentId, SurfaceTaskId,
@@ -1255,12 +1255,12 @@ mod tests {
         fn commit_activity(
             &self,
             event: crate::child_agent_types::SubagentActivityEvent,
-        ) -> io::Result<()> {
+        ) -> io::Result<SubagentActivityReceipt> {
             self.events
                 .lock()
                 .expect("recording ingress lock")
                 .push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 

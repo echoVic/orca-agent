@@ -540,11 +540,17 @@ impl SubagentActivityEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SubagentActivityReceipt {
+    Committed,
+    Dropped,
+}
+
 /// Fallible typed activity delivery contract shared by synchronous actor
-/// ingress and detached relay writers. Implementations return success only
-/// after the event has reached their durable boundary.
+/// ingress and detached relay writers. Only a committed report advances
+/// the durable source sequence.
 pub(crate) trait ChildAgentActivitySink: Send + Sync {
-    fn publish(&self, event: SubagentActivityEvent) -> io::Result<()>;
+    fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt>;
 }
 
 /// Identity fixed at the source of one child-attempt activity stream.
@@ -623,13 +629,8 @@ impl ChildAgentActivityEmitter {
         }
     }
 
-    /// For a child kept in its host's process. Once that child's parent turn
-    /// is over, its parent takes its end and refuses anything else it
-    /// reports, so a report made in between is refused each time it is sent.
-    /// Sent first, as a refused report always is, it would keep the end from
-    /// ever being sent. With this, the end takes that report's place: the
-    /// report is dropped and the end goes out in its sequence, which the
-    /// refused report never used.
+    /// A kept child's end can still be sent if retrying a failed progress
+    /// report fails again. The end reuses the report's uncommitted sequence.
     pub(crate) fn end_takes_a_refused_reports_place(mut self) -> Self {
         self.end_takes_a_refused_reports_place = true;
         self
@@ -644,68 +645,50 @@ impl ChildAgentActivityEmitter {
             .pending
             .lock()
             .map_err(|_| io::Error::other("child activity emitter is unavailable after a panic"))?;
-        // A failed sink keeps the exact event pending. If the caller advances
-        // to a different payload before retrying, flush the old event first;
-        // silently replacing it would create a source-sequence gap and lose
-        // the activity that the parent surface is meant to observe.
+        // Flush older activity before sending a different payload. If this
+        // was a retry of the same payload, the receipt completes the call.
         if let Some(event) = pending.pending.clone() {
-            if event.payload != payload {
-                match self.sink.publish(event.clone()) {
-                    Ok(()) => {
-                        self.published_revision
-                            .store(event.source_sequence, Ordering::Release);
-                        pending.next_sequence =
-                            event.source_sequence.checked_add(1).ok_or_else(|| {
-                                io::Error::other("child activity source sequence overflow")
-                            })?;
-                        pending.pending = None;
-                    }
-                    // Refused again, and this is a kept child's end: the end
-                    // goes in the report's place (see
-                    // `end_takes_a_refused_reports_place`). The pending report
-                    // never advanced the sequence, so the end takes the
-                    // report's own and leaves no gap.
-                    Err(_)
-                        if self.end_takes_a_refused_reports_place
-                            && is_end(&payload)
-                            && !is_end(&event.payload) =>
-                    {
-                        pending.pending = None;
-                    }
-                    Err(error) => return Err(error),
+            match self.sink.publish(event.clone()) {
+                Ok(receipt) => self.acknowledge(&mut pending, receipt)?,
+                Err(_)
+                    if self.end_takes_a_refused_reports_place
+                        && is_end(&payload)
+                        && !is_end(&event.payload) =>
+                {
+                    pending.pending = None;
                 }
-            } else {
-                self.sink.publish(event)?;
-                self.published_revision
-                    .store(pending.next_sequence, Ordering::Release);
-                pending.next_sequence = pending
-                    .next_sequence
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("child activity source sequence overflow"))?;
-                pending.pending = None;
+                Err(error) => return Err(error),
+            }
+            if event.payload == payload {
                 return Ok(());
             }
         }
-        let next_sequence = pending.next_sequence;
         let event = SubagentActivityEvent::new(
             self.identity.task_id.clone(),
             self.identity.subagent_id.clone(),
             self.identity.attempt_id.clone(),
             self.identity.turn_id.clone(),
-            next_sequence,
+            pending.next_sequence,
             self.identity.owner.clone(),
             payload,
         );
-        if let Err(error) = self.sink.publish(event.clone()) {
-            pending.pending = Some(event);
-            return Err(error);
+        pending.pending = Some(event.clone());
+        let receipt = self.sink.publish(event)?;
+        self.acknowledge(&mut pending, receipt)
+    }
+
+    fn acknowledge(
+        &self,
+        pending: &mut PendingSubagentActivity,
+        receipt: SubagentActivityReceipt,
+    ) -> io::Result<()> {
+        if receipt == SubagentActivityReceipt::Committed {
+            let sequence = pending.next_sequence;
+            pending.next_sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("child activity source sequence overflow"))?;
+            self.published_revision.store(sequence, Ordering::Release);
         }
-        self.published_revision
-            .store(next_sequence, Ordering::Release);
-        pending.next_sequence = pending
-            .next_sequence
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("child activity source sequence overflow"))?;
         pending.pending = None;
         Ok(())
     }
@@ -849,12 +832,12 @@ mod tests {
     }
 
     impl ChildAgentActivitySink for RecordingSink {
-        fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
             self.events.lock().unwrap().push(event);
             if self.fail_once.swap(false, Ordering::SeqCst) {
                 return Err(io::Error::other("injected delivery failure"));
             }
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 
@@ -1037,7 +1020,7 @@ mod tests {
     }
 
     impl ChildAgentActivitySink for ParentTakingOnlyAnEnd {
-        fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
             self.sent.lock().unwrap().push(event.clone());
             let refused = if is_end(&event.payload) {
                 self.refuses_ends.load(Ordering::SeqCst)
@@ -1051,7 +1034,7 @@ mod tests {
                 ));
             }
             self.taken.lock().unwrap().push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 

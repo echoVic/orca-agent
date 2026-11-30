@@ -42,7 +42,8 @@ use crate::agent_continuation::{
 use crate::agent_loop::execute_child_agent_loop;
 use crate::child_agent_types::{
     ChildAgentActivityEmitter, ChildAgentActivitySink, SubagentActivityEvent,
-    SubagentActivityIdentity, SubagentActivityOwner, SubagentActivityPayload, child_event_output,
+    SubagentActivityIdentity, SubagentActivityOwner, SubagentActivityPayload,
+    SubagentActivityReceipt, child_event_output,
 };
 use crate::child_agent_types::{ChildAgentCompatibilityIdentity, ChildAgentContinuationStart};
 use crate::child_permission::{ChildPermissionIdentity, DetachedPermissionHandler};
@@ -158,7 +159,7 @@ struct SurfaceActivitySink {
 }
 
 impl ChildAgentActivitySink for SurfaceActivitySink {
-    fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         self.ingress.commit_activity(event)
     }
 }
@@ -180,7 +181,7 @@ struct DetachedRelayActivitySink {
 }
 
 impl ChildAgentActivitySink for DetachedRelayActivitySink {
-    fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         if !event.verify_digest() || event.attempt_id.as_str() != self.attempt_id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -208,7 +209,7 @@ impl ChildAgentActivitySink for DetachedRelayActivitySink {
                 &self.attempt_id,
                 record,
             )
-            .map(|_| ())
+            .map(|_| SubagentActivityReceipt::Committed)
             .map_err(io::Error::other)
     }
 }

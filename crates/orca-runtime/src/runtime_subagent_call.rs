@@ -33,7 +33,7 @@ use crate::child_agent_types::{
     ChildAgentActivityEmitter, ChildAgentActivityPublisher, ChildAgentActivitySink,
     ChildAgentCheckpointObserver, ChildAgentCompatibilityIdentity, ChildAgentContinuationStart,
     SubagentActivityEvent, SubagentActivityIdentity, SubagentActivityOwner,
-    SubagentActivityPayload, child_event_output,
+    SubagentActivityPayload, SubagentActivityReceipt, child_event_output,
 };
 use crate::child_permission::{ChildPermissionHandler, ChildPermissionIdentity};
 use crate::cost::CostTracker;
@@ -111,7 +111,7 @@ impl RuntimeSubagentActivityIngress for TestSubagentActivityCollector {
         }
     }
 
-    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         if !event.verify_digest() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -122,7 +122,7 @@ impl RuntimeSubagentActivityIngress for TestSubagentActivityCollector {
             .lock()
             .map_err(|_| io::Error::other("headless activity collector lock poisoned"))?
             .push(event);
-        Ok(())
+        Ok(SubagentActivityReceipt::Committed)
     }
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn test_activity_ingress() -> Arc<dyn RuntimeSubagentActivityIngress>
 }
 
 impl ChildAgentActivitySink for RuntimeSubagentActivitySink {
-    fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         if !event.verify_digest() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -147,9 +147,9 @@ impl ChildAgentActivitySink for RuntimeSubagentActivitySink {
 struct LegacySubagentActivitySink;
 
 impl ChildAgentActivitySink for LegacySubagentActivitySink {
-    fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         if event.verify_digest() {
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1666,9 +1666,8 @@ fn threaded_sync_surface_activity(
             ingress: activity_ingress,
         }),
     );
-    // A kept child's end is taken after its parent's turn is over, when
-    // anything else it reports is refused; see the emitter's
-    // `end_takes_a_refused_reports_place`.
+    // A kept child's end may arrive after the parent stops accepting its
+    // progress. Allow the end even if a pending progress report fails again.
     let emitter = Arc::new(if kept_in_process {
         emitter.end_takes_a_refused_reports_place()
     } else {
@@ -3871,12 +3870,15 @@ mod tests {
             }
         }
 
-        fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
             self.events
                 .lock()
                 .expect("recording ingress lock")
                 .push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 

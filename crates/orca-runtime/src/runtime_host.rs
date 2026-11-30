@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::background_turn::RuntimeTurnContinuation;
 use crate::child_agent_types::{
-    SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload,
+    SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload, SubagentActivityReceipt,
 };
 use crate::controller::{
     ControllerRunOptions, RuntimeBackgroundWorkflows, ThreadTurnPromptPlacement, ThreadTurnRequest,
@@ -2115,7 +2115,14 @@ impl surface::RuntimeWorkflowProgressIngress for RuntimeSurfaceWorkflowLifecycle
 struct RuntimeSurfaceSubagentActivityIngress {
     command_tx: tokio_mpsc::Sender<ThreadCommand>,
     fence: surface::SurfaceOperationFence,
-    seen: Arc<std::sync::Mutex<VecDeque<(surface::SurfaceCommitId, surface::Sha256Digest)>>>,
+    seen: Arc<Mutex<VecDeque<SeenSubagentActivity>>>,
+}
+
+#[derive(Debug)]
+struct SeenSubagentActivity {
+    commit_id: surface::SurfaceCommitId,
+    digest: surface::Sha256Digest,
+    receipt: SubagentActivityReceipt,
 }
 
 #[cfg(test)]
@@ -2153,7 +2160,7 @@ impl surface::RuntimeSubagentActivityIngress for RuntimeSurfaceSubagentActivityI
         Some(self.fence.clone())
     }
 
-    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         #[cfg(test)]
         if matches!(
             event.payload,
@@ -2179,12 +2186,12 @@ impl surface::RuntimeSubagentActivityIngress for RuntimeSurfaceSubagentActivityI
                 .seen
                 .lock()
                 .map_err(|_| io::Error::other("activity ingress dedupe state poisoned"))?;
-            if let Some((_, digest)) = seen
+            if let Some(previous) = seen
                 .iter()
-                .find(|(commit_id, _)| *commit_id == event.surface_commit_id)
+                .find(|previous| previous.commit_id == event.surface_commit_id)
             {
-                if *digest == event.digest {
-                    return Ok(());
+                if previous.digest == event.digest {
+                    return Ok(previous.receipt);
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2205,7 +2212,7 @@ impl surface::RuntimeSubagentActivityIngress for RuntimeSurfaceSubagentActivityI
         let result = reply_rx
             .recv()
             .map_err(|_| surface_semantic_ingress_ack_error())?;
-        if result.is_ok() {
+        if let Ok(receipt) = result {
             let mut seen = self
                 .seen
                 .lock()
@@ -2213,7 +2220,11 @@ impl surface::RuntimeSubagentActivityIngress for RuntimeSurfaceSubagentActivityI
             if seen.len() >= SUBAGENT_ACTIVITY_DEDUPE_CAPACITY {
                 seen.pop_front();
             }
-            seen.push_back((commit_id, digest));
+            seen.push_back(SeenSubagentActivity {
+                commit_id,
+                digest,
+                receipt,
+            });
         }
         result
     }
@@ -5610,7 +5621,7 @@ enum ThreadCommand {
     SurfaceCommitSubagentActivity {
         fence: surface::SurfaceOperationFence,
         event: SubagentActivityEvent,
-        reply: SyncSender<io::Result<()>>,
+        reply: SyncSender<io::Result<SubagentActivityReceipt>>,
     },
     SurfaceDrainSubagentRelay {
         fence: surface::SurfaceOperationFence,
@@ -20598,14 +20609,14 @@ impl ThreadActor {
                     registry.and_then(|registry| {
                         self.commit_detached_subagent_activity(&registry, event)
                     })
-                } else if self.is_late_kept_subagent_end(&event) {
+                } else if self.keeps_children_in_process() {
+                    // A kept child can finish after its owning turn ends.
+                    // The parent acknowledges its late progress without recording it.
                     registry.and_then(|registry| {
-                        self.commit_late_kept_subagent_end(&fence, &registry, event)
+                        self.receive_late_kept_subagent_activity(&fence, &registry, event)
                     })
                 } else {
-                    // Only the end of a kept child outlives its turn; its
-                    // progress, and any report of a child the host does not
-                    // keep, is refused once the turn is over.
+                    // Other generation-owned reports still need an active turn.
                     Err(io::Error::new(
                         io::ErrorKind::NotConnected,
                         "runtime generation is not active",
@@ -38016,6 +38027,34 @@ mod tests {
             Self::start_with_parent(&format!("subagent {mode}"), case)
         }
 
+        fn after_parent_failure() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let release = ReleaseMarker(dir.path().join("parent"));
+            let test = Self::start_with_parent(
+                &format!("mock_stage3_textless_parent {}", release.0.display()),
+                "hold",
+            );
+            release.release();
+            let terminal = test
+                .attachment
+                .client
+                .wait_operation_terminal(surface_request_id(), test.parent.clone())
+                .unwrap();
+            assert!(matches!(
+                terminal,
+                surface::WaitOperationTerminalResult::Terminal { value }
+                    if matches!(&value.terminal, surface::OperationTerminal::Failed {
+                        class: surface::FailureClass::RuntimeInvariant, message,
+                    } if message.as_str() == "assistant response did not contain content or tool calls")
+            ));
+            assert!(matches!(
+                test.main.state().unwrap(),
+                RuntimeThreadState::Idle
+            ));
+            test.assert_not_reported();
+            test
+        }
+
         fn start_with_parent(parent_prompt: &str, case: &str) -> Self {
             let home = tempfile::tempdir().unwrap();
             let host = RuntimeHost::start().unwrap();
@@ -38262,6 +38301,125 @@ mod tests {
                 .collect();
             assert_eq!(actual, cases);
         }
+
+        fn assert_child_succeeded(&self, operations: usize) {
+            let mut watch = self.child.subscribe_prompt_queue();
+            let closed = wait_for_kept_queue(&mut watch, |queue| queue.closed.is_some());
+            let snapshot = fresh_surface_attachment(&self.child.surface())
+                .baseline
+                .snapshot;
+            let terminals: Vec<_> = snapshot
+                .operation_history
+                .iter()
+                .map(|operation| operation.terminal.as_ref().map(|record| &record.terminal))
+                .collect();
+            assert_eq!(terminals.len(), operations, "{terminals:?}");
+            for terminal in terminals {
+                assert!(
+                    matches!(terminal, Some(surface::OperationTerminal::Succeeded { .. })),
+                    "{terminal:?}"
+                );
+            }
+            assert_closed_queue(
+                &closed,
+                crate::prompt_queue::QueueCloseReason::Finished,
+                &[],
+            );
+        }
+
+        fn assert_late_end(&self, output: &str, tokens: (u64, u64, u64)) {
+            let (record, task, agent) = kept_agent_end(
+                &self.main.task_registry(),
+                || {
+                    fresh_surface_attachment(&self.main.surface())
+                        .baseline
+                        .snapshot
+                },
+                &self.agent.task_id,
+                SURFACE_TEST_TIMEOUT,
+            );
+            assert_eq!(self.record().id, record.id);
+            assert_eq!(record.status, TaskStatus::Completed);
+            assert_eq!(record.result_revision, 1);
+            assert_eq!(record.result.as_deref(), Some(output));
+            let usage = record.usage.unwrap();
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens, usage.cache_tokens),
+                tokens
+            );
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Completed);
+            assert_eq!(agent.status, surface::SurfaceSubagentStatus::Completed);
+            assert_eq!(
+                agent.output.as_ref().map(|text| text.as_str()),
+                Some(output)
+            );
+            assert_eq!(agent.usage, Some(surface_usage_totals(usage)));
+        }
+
+        fn assert_parent_model_received_once(&self, output: &str) {
+            let client = &self.attachment.client;
+            let before = |snapshot: &surface::SurfaceSnapshot| {
+                surface_user_turn_intent(snapshot, "mock_echo_task_notifications")
+            };
+            for _ in 0..2 {
+                let snapshot = fresh_surface_attachment(&self.main.surface())
+                    .baseline
+                    .snapshot;
+                let reserved = committed_surface_value(
+                    client
+                        .reserve_operation(surface_request_id(), before(&snapshot))
+                        .unwrap(),
+                );
+                committed_surface_value(
+                    client
+                        .admit_reserved(
+                            surface_request_id(),
+                            reserved.operation_id.clone(),
+                            reserved.lease.lease_id,
+                        )
+                        .unwrap(),
+                );
+                let terminal = client
+                    .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+                    .unwrap();
+                assert!(
+                    matches!(terminal, surface::WaitOperationTerminalResult::Terminal { value }
+                    if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. }))
+                );
+            }
+            let saved = self.saved_main();
+            let (results, notifications) = self.reports(&saved.messages);
+            assert!(results.is_empty(), "{results:?}");
+            assert_eq!(notifications.len(), 1, "{notifications:?}");
+            assert!(notifications[0].contains(output), "{notifications:?}");
+            // The mock echoes each notification it receives. Compare each
+            // request independently since the next turn sees saved history too.
+            let echoes: Vec<_> = saved
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Assistant {
+                        content: Some(content),
+                        ..
+                    } if content.starts_with("<task-notification>") => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(echoes, vec![notifications[0].as_str(); 2]);
+            assert_eq!(
+                self.record().result_delivery,
+                crate::tasks::ResultDelivery::Delivered
+            );
+            let mut seen = (0, 0);
+            subagent_terminals_seen(
+                &mut self.events.lock().unwrap(),
+                &self.agent.task_id,
+                &self.agent.subagent_id,
+                surface::SurfaceTaskStatus::Completed,
+                &mut seen,
+            );
+            assert_eq!(seen, (1, 1));
+        }
     }
 
     fn assert_closed_queue(
@@ -38283,6 +38441,99 @@ mod tests {
                 .collect::<Vec<_>>(),
             texts
         );
+    }
+
+    #[test]
+    fn a_kept_agent_outlives_its_parents_failed_turn() {
+        let test = KeptQueueTest::after_parent_failure();
+        test.first.release();
+        test.assert_child_succeeded(1);
+        test.assert_late_end("stage3 reply hold", (11, 12, 1));
+        test.assert_parent_model_received_once("stage3 reply hold");
+        test.host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_kept_agent_takes_a_queued_message_while_main_is_idle() {
+        let test = KeptQueueTest::after_parent_failure();
+        let before = fresh_surface_attachment(&test.main.surface())
+            .baseline
+            .snapshot;
+        test.add("mock_stage3 last while-main-idle");
+        let after = fresh_surface_attachment(&test.main.surface())
+            .baseline
+            .snapshot;
+        assert_eq!(after.operation_history, before.operation_history);
+        assert!(after.foreground_operation.is_none());
+        test.assert_not_reported();
+        test.first.release();
+        test.assert_child_succeeded(2);
+        test.assert_child_inputs(&["hold", "last"]);
+        test.assert_late_end("stage3 reply last", (66, 68, 2));
+        test.assert_parent_model_received_once("stage3 reply last");
+        test.host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_kept_agents_late_progress_is_dropped_during_the_parents_next_turn() {
+        let test = KeptQueueTest::after_parent_failure();
+        let parent = ReleaseMarker(test.home.path().join("later-parent"));
+        let second = ReleaseMarker(test.home.path().join("second"));
+        test.add(format!("mock_stage3 second {}", second.0.display()));
+        let client = &test.attachment.client;
+        let snapshot = fresh_surface_attachment(&test.main.surface())
+            .baseline
+            .snapshot;
+        let reserved = committed_surface_value(
+            client
+                .reserve_operation(
+                    surface_request_id(),
+                    surface_user_turn_intent(
+                        &snapshot,
+                        &format!("mock_stage3 hold {}", parent.0.display()),
+                    ),
+                )
+                .unwrap(),
+        );
+        let admitted = committed_surface_value(
+            client
+                .admit_reserved(
+                    surface_request_id(),
+                    reserved.operation_id.clone(),
+                    reserved.lease.lease_id,
+                )
+                .unwrap(),
+        );
+        assert!(matches!(
+            admitted,
+            surface::AdmissionOutput::Admitted { .. }
+        ));
+        let before = wait_for_kept_surface_effect(&test.main, |snapshot| {
+            snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains("stage3 started hold"))
+                .then(|| snapshot.subagents[0].clone())
+        });
+        test.first.release();
+        test.wait_stream("second");
+        let after = fresh_surface_attachment(&test.main.surface())
+            .baseline
+            .snapshot;
+        assert_eq!(after.subagents, vec![before]);
+        second.release();
+        test.assert_child_succeeded(2);
+        test.assert_late_end("stage3 reply second", (33, 35, 2));
+        assert!(matches!(
+            test.main.state().unwrap(),
+            RuntimeThreadState::Running { .. }
+        ));
+        parent.release();
+        client
+            .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+            .unwrap();
+        test.assert_parent_model_received_once("stage3 reply second");
+        test.host.shutdown().unwrap();
     }
 
     #[test]

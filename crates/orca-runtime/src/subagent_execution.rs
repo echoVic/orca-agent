@@ -1060,6 +1060,7 @@ mod tests {
     use crate::agent_continuation::ContinuationStatus;
     use crate::child_agent_types::{
         SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload,
+        SubagentActivityReceipt,
     };
     use crate::protocol::{
         PermissionGrantScope, PermissionResponseDecision, RequestPermissionProfile,
@@ -1520,9 +1521,12 @@ mod tests {
             }
         }
 
-        fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
             self.events.lock().unwrap().push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 
@@ -1540,12 +1544,15 @@ mod tests {
             }
         }
 
-        fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
             if matches!(event.payload, SubagentActivityPayload::Completed { .. }) {
                 return Err(io::Error::other("simulated ambiguous terminal commit"));
             }
             self.events.lock().unwrap().push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 
@@ -1575,7 +1582,10 @@ mod tests {
             }
         }
 
-        fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
             if matches!(event.payload, SubagentActivityPayload::Completed { .. }) {
                 let status = self
                     .registry
@@ -1596,7 +1606,7 @@ mod tests {
                     .push(status);
             }
             self.events.lock().unwrap().push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 
@@ -4326,7 +4336,10 @@ done
             }
         }
 
-        fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
             if self.refuses_the_end
                 && matches!(event.payload, SubagentActivityPayload::Completed { .. })
             {
@@ -4336,7 +4349,7 @@ done
                 ));
             }
             self.events.lock().unwrap().push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 
@@ -4357,7 +4370,10 @@ done
             Some(self.fence.clone())
         }
 
-        fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
             assert!(matches!(
                 event.payload,
                 SubagentActivityPayload::Started { .. }

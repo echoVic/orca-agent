@@ -9692,7 +9692,7 @@ fn is_running_kept_subagent(
     running == Some(fence) && is_local_kept_subagent(subagent, keeps, record)
 }
 
-fn is_local_kept_subagent(
+pub(super) fn is_local_kept_subagent(
     subagent: &surface::SurfaceSubagent,
     keeps: bool,
     record: Option<&crate::tasks::TaskRecord>,
