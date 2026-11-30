@@ -29,6 +29,22 @@ pub use crate::thread_store::{
 
 pub(crate) const SESSION_SCHEMA_VERSION: u32 = 1;
 
+/// A saved unified diff keyed by its tool call identity in the transcript.
+pub struct SavedToolDiff {
+    pub tool_name: String,
+    pub text: String,
+}
+
+impl SessionTranscript {
+    /// Committed typed tool diffs for presentation. This optional enrichment
+    /// inspects at most 8 MiB and 10,000 JSONL records without loading assets.
+    /// A partial or invalid scan leaves the ordinary transcript usable.
+    pub fn saved_tool_diffs(&self) -> HashMap<String, SavedToolDiff> {
+        crate::runtime_surface::saved_tool_diffs(&self.path, &self.meta.session_id)
+            .unwrap_or_default()
+    }
+}
+
 /// Serializes tests that deliberately share process-wide state (the session
 /// index, the task registry index, recorded sessions under the process-wide
 /// isolated home). This is the v0.3.14 serialization behavior: the shared

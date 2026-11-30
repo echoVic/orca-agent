@@ -287,4 +287,5 @@ pub use store::{
 };
 pub(crate) use store::{
     RuntimeSurfaceCommitLedger, StoredShutdownBarrierRecordV1, StoredSurfaceCommitBatchV1,
+    saved_tool_diffs,
 };

@@ -1904,6 +1904,16 @@ fn mock_flaky_once_should_fail(key: &str) -> bool {
 fn parse_mock_prompt(prompt: &str) -> Option<ToolRequest> {
     let prompt = prompt.trim();
 
+    if let Some(arguments) = prompt.strip_prefix("mock_write_file ") {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WriteFile,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        });
+    }
+
     if let Some(rest) = prompt.strip_prefix("report_blocker ") {
         let (kind, summary) = rest.split_once(' ')?;
         let (summary, question) = summary

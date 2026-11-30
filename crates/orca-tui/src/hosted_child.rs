@@ -1237,7 +1237,8 @@ fn cold_conversation(
     if let Some(saved) = transcript.filter(|saved| {
         saved.meta.session_id == child_id && saved.meta.parent_id.as_deref() == Some(parent_id)
     }) {
-        let mut replay = crate::hosted_session::HistoryReplay::default();
+        let mut replay =
+            crate::hosted_session::HistoryReplay::with_saved_diffs(saved.saved_tool_diffs());
         let terminal = saved
             .semantic_events
             .iter()
@@ -6961,6 +6962,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn finished_child_write_keeps_its_saved_diff_after_resume() {
+        let parent = parent_with_kept_agents();
+        let (sender, _events) = crossbeam_channel::unbounded();
+        let file = "stage3-patch.txt";
+        let hunk = "stage3 distinct one-line patch 197";
+        let args = serde_json::json!({ "path": file, "content": format!("{hunk}\n") });
+        run_child_turn(
+            &parent.thread,
+            parent.config.clone(),
+            &format!("subagent sync mock_write_file {args}"),
+            &sender,
+        );
+        let row = agent_row(&parent);
+        let frame = |parent: &ChildThread| {
+            let mut visit = AgentVisit::new(parent);
+            visit.open(&row);
+            assert!(visit.state.finished_child);
+            crate::test_support::frame_string(&mut visit.state, 120, 40)
+        };
+        let live = frame(&parent);
+        std::fs::remove_file(parent.home.path().join(file)).unwrap();
+        let resumed = resume_parent(parent);
+        let cold = frame(&resumed);
+        let mut saved = crate::hosted_session::load_saved_history_fallback(
+            row.subagent_child_thread_id.as_deref().unwrap(),
+        )
+        .unwrap();
+        let log = std::fs::read_to_string(&saved.path).unwrap();
+        resumed.shutdown();
+        for (label, frame) in [("live", live), ("resumed", cold)] {
+            assert!(
+                frame.contains("✎ write  stage3-patch.txt  +1 −0"),
+                "{label}\n{frame}"
+            );
+            assert!(
+                frame
+                    .lines()
+                    .any(|line| line.contains(&format!("+ {hunk}"))),
+                "{label}\n{frame}"
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        saved.path = temp.path().join("session.jsonl");
+        std::fs::write(&saved.path, &log).unwrap();
+        assert_eq!(saved.saved_tool_diffs().len(), 1);
+        let mut uncommitted = String::new();
+        let mut completion = None;
+        for line in log.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if record["type"] == "runtime.surface_commit.prepared"
+                && line.contains("\"UnifiedDiff\"")
+            {
+                completion = record["commit_id"].as_str().map(str::to_owned);
+            }
+            if record["type"] == "runtime.surface_commit.committed"
+                && completion.as_deref() == record["commit_id"].as_str()
+            {
+                continue;
+            }
+            uncommitted.push_str(line);
+            uncommitted.push('\n');
+        }
+        assert!(completion.is_some());
+        std::fs::write(&saved.path, uncommitted).unwrap();
+        assert!(saved.saved_tool_diffs().is_empty());
+        for tail in ["\n".repeat(10_000), " ".repeat(8 * 1024 * 1024)] {
+            std::fs::write(&saved.path, format!("{log}{tail}")).unwrap();
+            assert!(saved.saved_tool_diffs().is_empty());
+        }
+    }
+
+    #[test]
     fn a_real_continuation_vetoes_the_original_tasks_live_and_saved_thread() {
         let (parent, original) = finished_nested();
         let child_id = original.subagent_child_thread_id.as_deref().unwrap();
@@ -7367,7 +7440,7 @@ pub(crate) mod tests {
             })
             .messages;
             assert!(
-                matches!(&messages[..], [ChatMessage::System{text,..},ChatMessage::User(task),ChatMessage::Assistant(reply),ChatMessage::ToolCall{id,name,status,output:Some(output),..}] if text==super::CHECKPOINT && task=="task" && reply=="reply" && id=="one" && name=="read" && status=="completed" && output=="bytes")
+                matches!(&messages[..], [ChatMessage::System{text,..},ChatMessage::User(task),ChatMessage::Assistant(reply),ChatMessage::ToolCall{id,name,status,output:Some(output),diff:None,..}] if text==super::CHECKPOINT && task=="task" && reply=="reply" && id=="one" && name=="read" && status=="completed" && output=="bytes")
             );
         }
         parent.shutdown();
