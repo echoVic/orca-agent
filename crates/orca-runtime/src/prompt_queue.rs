@@ -166,12 +166,26 @@ pub enum QueueDispatchFence {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum QueueCloseReason {
+    Finished,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PromptQueueClosed {
+    pub reason: QueueCloseReason,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PromptQueueSnapshot {
     pub revision: QueueRevision,
     pub paused: bool,
     pub items: Vec<QueuedSubmission>,
     pub dispatch: Option<QueueDispatchFence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<PromptQueueClosed>,
 }
 
 impl PromptQueueSnapshot {
@@ -215,6 +229,9 @@ pub enum PromptQueueAction {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PromptQueueMutationError {
+    AgentFinished {
+        current: PromptQueueSnapshot,
+    },
     RevisionConflict {
         current: PromptQueueSnapshot,
     },
@@ -240,6 +257,7 @@ pub enum PromptQueueMutationError {
 impl std::fmt::Display for PromptQueueMutationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AgentFinished { .. } => formatter.write_str("the agent has finished"),
             Self::RevisionConflict { current } => write!(
                 formatter,
                 "prompt queue revision conflict; current revision is {}",
@@ -280,6 +298,11 @@ impl PromptQueueState {
         action: PromptQueueAction,
         now_unix_ms: i64,
     ) -> Result<PromptQueueSnapshot, PromptQueueMutationError> {
+        if self.snapshot.closed.is_some() && action != PromptQueueAction::List {
+            return Err(PromptQueueMutationError::AgentFinished {
+                current: self.snapshot(),
+            });
+        }
         match action {
             PromptQueueAction::List => return Ok(self.snapshot()),
             PromptQueueAction::Add { input } => {
@@ -376,8 +399,18 @@ impl PromptQueueState {
         Ok(self.snapshot())
     }
 
+    pub(crate) fn close(&mut self, reason: QueueCloseReason) -> PromptQueueSnapshot {
+        self.snapshot.revision = self.snapshot.revision.next();
+        self.snapshot.paused = false;
+        self.snapshot.closed = Some(PromptQueueClosed { reason });
+        self.snapshot()
+    }
+
     pub(crate) fn prepare_dispatch(&mut self) -> Option<(PromptQueueSnapshot, QueuedSubmission)> {
-        if self.snapshot.paused || self.snapshot.dispatch.is_some() {
+        if self.snapshot.closed.is_some()
+            || self.snapshot.paused
+            || self.snapshot.dispatch.is_some()
+        {
             return None;
         }
         let item = self.snapshot.items.first()?.clone();

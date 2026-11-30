@@ -345,6 +345,11 @@ fn enqueue_accepted_subagent(
     if invocation.request.resume_from.is_some() {
         invocation.agent_controller = None;
     }
+    let kept_threaded = invocation
+        .agent_controller
+        .as_ref()
+        .is_some_and(|controller| controller.keeps_subagents_in_process())
+        && request_for_controller(&invocation).is_some();
     let worker_registry = registry.clone();
     let worker_id = id.clone();
     registry
@@ -362,14 +367,14 @@ fn enqueue_accepted_subagent(
             let mut lifecycle = RuntimeSessionLifecycle::new(format!("subagent-{worker_id}"));
             let started = lifecycle.start_task(RuntimeTaskKind::Subagent).clone();
             let output = run_subagent_worker(invocation, lifecycle, started, cancel);
-            // A child that was asked to stop and settled as stopped stays
-            // stopped: the reason it gives, or a parent turn that has ended
-            // before it could be told, does not make the stop a failure.
-            let stopped = worker_registry
-                .get(&worker_id)
-                .is_some_and(|task| task.status == orca_core::task_types::TaskStatus::Stopped);
+            // A kept worker that settled its own failure already recorded
+            // the usage. A stop stays a stop even if reporting it failed.
+            let settled = worker_registry.get(&worker_id).is_some_and(|task| {
+                task.status == orca_core::task_types::TaskStatus::Stopped
+                    || (kept_threaded && task.status == orca_core::task_types::TaskStatus::Failed)
+            });
             if let Some(error) = output.event_error
-                && !stopped
+                && !settled
             {
                 let _ = worker_registry.fail(&worker_id, error);
             }
@@ -1440,7 +1445,12 @@ fn run_threaded_agent_worker(
             // the turn is told it was stopped and goes on. A stop that came
             // with the parent's own cancel is the turn's, and still ends it.
             let stopped_alone = stopped_by_person && !cancel.is_cancelled();
-            let mut output = if launch.running {
+            let mut output = if kept_in_process && !launch.running && status != RunStatus::Success {
+                launch
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| status.as_str().to_string())
+            } else if launch.running {
                 let agent_id = registry_task_id
                     .as_deref()
                     .unwrap_or(tool_request.id.as_str());
@@ -3515,6 +3525,7 @@ mod tests {
             depth: 1,
             task_id: Some(task_id.clone()),
             continued_task: Default::default(),
+            task_gated: false,
         };
         let admitted = AgentTurnAdmission::acquire(
             &policy,

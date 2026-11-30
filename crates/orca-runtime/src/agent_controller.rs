@@ -1,6 +1,6 @@
 use std::io;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use orca_core::cancel::CancelToken;
@@ -15,8 +15,10 @@ use crate::child_agent_types::{
     ChildAgentActivityEmitter, ChildAgentActivityPublisher, SubagentActivityPayload,
 };
 use crate::lifecycle::RuntimePermissionRequestHandler;
+use crate::prompt_queue::QueueCloseReason;
 use crate::runtime_host::{
     HostedTurnRequest, OperationHandle, OperationOutcome, RuntimeHostHandle, RuntimeThreadHandle,
+    TaskQueueClosed,
 };
 use crate::runtime_surface::DisplayText;
 
@@ -37,6 +39,7 @@ pub(crate) struct AgentThreadPolicy {
     pub(crate) depth: u32,
     pub(crate) task_id: Option<String>,
     pub(crate) continued_task: Arc<Mutex<Option<String>>>,
+    pub(crate) task_gated: bool,
 }
 
 /// UI continuation is an execution attempt in the original shared scope.
@@ -77,6 +80,13 @@ impl AgentTurnAdmission {
             return Err(io::Error::other(
                 "agent continuation stopped before execution",
             ));
+        }
+        if policy.task_gated
+            && current
+                .as_ref()
+                .is_some_and(|record| !record.status.is_active())
+        {
+            return Err(io::Error::other("the agent has finished"));
         }
         let scope = registry.execution_scope(&limits);
         let (task_id, managed) =
@@ -433,6 +443,37 @@ impl AgentController {
                 }) as Arc<dyn RuntimePermissionRequestHandler + Send + Sync>
             })
         };
+        let queue_close = if kept_in_process {
+            let (close, receipt) = mpsc::sync_channel(1);
+            if let Err(error) = child.register_task_prompt_queue(
+                close,
+                request.cancel.clone(),
+                crate::runtime_host::DelegatedTurnStart {
+                    prompt: String::new(),
+                    headless_root: child_config.tools.headless_exec,
+                    observer: publisher.clone(),
+                    approval: request.approval_handler.clone(),
+                    permission: permission_handler.clone(),
+                },
+            ) {
+                let terminal = publisher.publish_surface_terminal(
+                    RunStatus::Failed,
+                    None,
+                    Some(error.to_string()),
+                    Default::default(),
+                );
+                let _ = child.shutdown();
+                return Err(match terminal {
+                    Ok(()) => io::Error::other(error.to_string()),
+                    Err(terminal_error) => io::Error::other(format!(
+                        "{error}; surface terminal commit failed: {terminal_error}; Inspect external state before retrying"
+                    )),
+                });
+            }
+            Some(receipt)
+        } else {
+            None
+        };
         // Only a host that keeps its children starts their turns on their
         // surfaces, where a view can follow them. Another host starts them
         // raw, as it did before: a turn on the surface has an activity
@@ -496,7 +537,11 @@ impl AgentController {
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("orca-agent-wait-{}", request.agent_id))
                 .spawn(move || {
-                    let result = settle_operation(&completion_child, operation, None);
+                    let result = if let Some(receipt) = queue_close {
+                        settle_task_queue(&completion_child, receipt, &request.cancel)
+                    } else {
+                        settle_operation(&completion_child, operation, None)
+                    };
                     if kept_in_process {
                         close_settled_childs_mcp_servers(&completion_child);
                     }
@@ -534,7 +579,11 @@ impl AgentController {
             });
         }
 
-        let result = settle_operation(&child, operation, Some(&request.cancel));
+        let result = if let Some(receipt) = queue_close {
+            settle_task_queue(&child, receipt, &request.cancel)
+        } else {
+            settle_operation(&child, operation, Some(&request.cancel))
+        };
         if kept_in_process {
             close_settled_childs_mcp_servers(&child);
         }
@@ -542,12 +591,7 @@ impl AgentController {
     }
 }
 
-/// Stops the MCP servers a kept child started for its task, once that task
-/// has settled. The child's thread stays for its conversation, which a view
-/// can read, but nothing runs on it again in stage 1, so its servers would
-/// only run on until the host ends. Other hosts leave them to the child's
-/// thread, as they always have. A later turn on this thread (stage 3) will
-/// need the servers again, and must start them before it runs.
+/// A kept child's thread remains available to read after its task closes.
 fn close_settled_childs_mcp_servers(child: &RuntimeThreadHandle) {
     child.mcp_registry().close();
 }
@@ -976,46 +1020,92 @@ fn settle_operation(
     });
 
     let cancellation_requested = cancel.is_some_and(CancelToken::is_cancelled);
-    let (status, error) = if cancellation_requested
-        || matches!(terminal.outcome(), OperationOutcome::Stopped(_))
-    {
-        (RunStatus::Cancelled, Some(AGENT_CANCELLED.to_string()))
-    } else {
-        match terminal.outcome() {
-            OperationOutcome::Completed(RunStatus::Success) => (RunStatus::Success, None),
-            OperationOutcome::Completed(RunStatus::Cancelled) => {
-                (RunStatus::Cancelled, Some(AGENT_CANCELLED.to_string()))
-            }
-            OperationOutcome::Completed(RunStatus::ApprovalRequired) => (
-                RunStatus::ApprovalRequired,
-                Some("agent requires permission".to_string()),
-            ),
-            OperationOutcome::Completed(status) => {
-                let reason = snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.completion_error())
-                    .unwrap_or_else(|| status.as_str())
-                    .to_string();
-                (status.clone(), Some(reason))
-            }
-            OperationOutcome::Stopped(terminal) => {
-                let reason = format!("agent stopped: {terminal:?}");
-                (RunStatus::Cancelled, Some(reason))
-            }
-            OperationOutcome::Backgrounded { task_id } => {
-                let _ = task_id;
-                (RunStatus::Success, None)
-            }
-            OperationOutcome::ExecutionFailed { message, .. }
-            | OperationOutcome::Panicked { message } => (RunStatus::Failed, Some(message.clone())),
-        }
-    };
+    let (status, error) = agent_operation_result(
+        terminal.outcome(),
+        cancellation_requested,
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.completion_error()),
+    );
     AgentLaunchResult {
         thread_id: child.thread_id().to_string(),
         status,
         final_message,
         error,
         usage,
+        running: false,
+    }
+}
+
+pub(crate) fn agent_operation_result(
+    outcome: &OperationOutcome,
+    cancellation_requested: bool,
+    completion_error: Option<&str>,
+) -> (RunStatus, Option<String>) {
+    if cancellation_requested {
+        return (RunStatus::Cancelled, Some(AGENT_CANCELLED.to_string()));
+    }
+    match outcome {
+        OperationOutcome::Completed(RunStatus::Success) | OperationOutcome::Backgrounded { .. } => {
+            (RunStatus::Success, None)
+        }
+        OperationOutcome::Completed(RunStatus::Cancelled) | OperationOutcome::Stopped(_) => {
+            (RunStatus::Cancelled, Some(AGENT_CANCELLED.to_string()))
+        }
+        OperationOutcome::Completed(RunStatus::ApprovalRequired) => (
+            RunStatus::ApprovalRequired,
+            Some("agent requires permission".to_string()),
+        ),
+        OperationOutcome::Completed(status) => (
+            status.clone(),
+            Some(
+                completion_error
+                    .unwrap_or_else(|| status.as_str())
+                    .to_string(),
+            ),
+        ),
+        OperationOutcome::ExecutionFailed { message, .. }
+        | OperationOutcome::Panicked { message } => (RunStatus::Failed, Some(message.clone())),
+    }
+}
+
+fn settle_task_queue(
+    child: &RuntimeThreadHandle,
+    receipt: mpsc::Receiver<TaskQueueClosed>,
+    cancel: &CancelToken,
+) -> AgentLaunchResult {
+    let closed = loop {
+        match receipt.recv_timeout(Duration::from_millis(50)) {
+            Ok(closed) => break closed,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    let _ = child.interrupt_active();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return AgentLaunchResult {
+                    thread_id: child.thread_id().to_string(),
+                    status: RunStatus::Failed,
+                    final_message: None,
+                    error: Some("the agent's prompt queue did not close".into()),
+                    usage: Default::default(),
+                    running: false,
+                };
+            }
+        }
+    };
+    debug_assert!(closed.reason != QueueCloseReason::Finished || closed.last_operation.is_some());
+    let (status, error) = match closed.reason {
+        QueueCloseReason::Finished => (RunStatus::Success, None),
+        QueueCloseReason::Stopped => (RunStatus::Cancelled, Some(AGENT_CANCELLED.into())),
+        QueueCloseReason::Failed => closed.failure.unwrap_or((RunStatus::Failed, None)),
+    };
+    AgentLaunchResult {
+        thread_id: child.thread_id().to_string(),
+        status,
+        final_message: closed.reply,
+        error,
+        usage: closed.usage,
         running: false,
     }
 }
@@ -1047,6 +1137,7 @@ mod tests {
             depth: 1,
             task_id: Some(task_id),
             continued_task: Default::default(),
+            task_gated: false,
         };
         let error = AgentTurnAdmission::acquire(
             &policy,
@@ -1088,6 +1179,7 @@ mod tests {
             depth: 1,
             task_id: Some(first.task_id.clone()),
             continued_task: Default::default(),
+            task_gated: false,
         };
         let worker_registry = registry.clone();
         let worker_policy = policy.clone();

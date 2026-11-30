@@ -37,6 +37,7 @@ fn default_clock() -> PricingClock {
 #[derive(Clone, Debug)]
 pub struct CostTracker {
     totals: UsageTotals,
+    generation_usage: Option<UsageTotals>,
     /// Canonical name of the model the next usage is billed to.
     model: Option<String>,
     /// Fixed prices from `[models."<name>".pricing]`, by canonical name.
@@ -48,6 +49,7 @@ impl CostTracker {
     pub fn new(model: Option<&str>) -> Self {
         Self {
             totals: UsageTotals::default(),
+            generation_usage: None,
             model: canonical(model),
             overrides: book::user_overrides(),
             clock: default_clock(),
@@ -81,10 +83,13 @@ impl CostTracker {
     }
 
     fn accumulate_usage(&mut self, usage: Usage, cost: f64) -> UsageTotals {
-        self.totals.input_tokens += usage.input_tokens;
-        self.totals.output_tokens += usage.output_tokens;
-        self.totals.cache_tokens += usage.cache_tokens;
-        self.totals.estimated_cost_usd += cost;
+        self.merge_totals(UsageTotals {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_tokens: usage.cache_tokens,
+            estimated_cost_usd: cost,
+            ..UsageTotals::default()
+        });
         self.totals
     }
 
@@ -93,8 +98,12 @@ impl CostTracker {
     /// and is also kept apart, with the calls and pages that were billed.
     pub fn add_service_usage(&mut self, usage: ToolServiceUsage) -> UsageTotals {
         let fee = rates::service_cost_usd(usage);
-        self.totals.estimated_cost_usd += fee;
-        self.totals.service.record(usage, fee);
+        let mut delta = UsageTotals {
+            estimated_cost_usd: fee,
+            ..UsageTotals::default()
+        };
+        delta.service.record(usage, fee);
+        self.merge_totals(delta);
         self.totals
     }
 
@@ -113,11 +122,24 @@ impl CostTracker {
     }
 
     pub fn merge(&mut self, other: &CostTracker) {
-        self.totals = self.totals.plus(other.totals);
+        self.merge_totals(other.totals);
     }
 
     pub fn merge_totals(&mut self, usage: UsageTotals) {
         self.totals = self.totals.plus(usage);
+        if let Some(generation_usage) = &mut self.generation_usage {
+            *generation_usage = generation_usage.plus(usage);
+        }
+    }
+
+    pub(crate) fn start_generation_usage(&mut self) {
+        self.generation_usage = Some(UsageTotals::default());
+    }
+
+    pub(crate) fn take_generation_usage(&mut self) -> UsageTotals {
+        self.generation_usage
+            .take()
+            .expect("generation usage is being tracked")
     }
 
     pub fn totals(&self) -> UsageTotals {

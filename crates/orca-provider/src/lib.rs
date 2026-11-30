@@ -424,6 +424,44 @@ async fn call_streaming_async_with_output_budget(
             {
                 return provider_worker_error(error);
             }
+            if let Some((case, marker)) = conversation
+                .last_user_message()
+                .and_then(|prompt| prompt.strip_prefix("mock_stage3 "))
+                .and_then(|prompt| prompt.split_once(' '))
+            {
+                if matches!(case, "hold" | "raw" | "second" | "steer") {
+                    on_step(&ProviderStep::MessageDelta(format!(
+                        "stage3 started {case}"
+                    )));
+                    while !std::path::Path::new(marker).exists() {
+                        if !sleep_with_cancel(Duration::from_millis(10), cancel).await {
+                            break;
+                        }
+                    }
+                }
+                let tokens = match case {
+                    "hold" | "raw" => 11,
+                    "second" => 22,
+                    "steer" => 33,
+                    "steered" => 44,
+                    _ => 55,
+                };
+                let reply = (case != "textless").then(|| format!("stage3 reply {case}"));
+                if let Some(reply) = &reply {
+                    on_step(&ProviderStep::MessageDelta(reply.clone()));
+                }
+                return ProviderResponse {
+                    steps: Vec::new(),
+                    assistant_content: reply,
+                    assistant_reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some(Usage {
+                        input_tokens: tokens,
+                        output_tokens: tokens + 1,
+                        cache_tokens: 1,
+                    }),
+                };
+            }
             let gated_tool = mock_stream_tool_release_marker(conversation);
             let results = current_turn_tool_results(conversation).count();
             let first_tool = gated_tool
