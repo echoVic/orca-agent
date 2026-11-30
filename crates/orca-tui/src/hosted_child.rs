@@ -4561,6 +4561,25 @@ pub(crate) mod tests {
         prompt: &str,
         event_tx: &crossbeam_channel::Sender<crate::protocol::TuiEvent>,
     ) {
+        let status = child_turn_status(thread, config, prompt, event_tx);
+        assert_eq!(
+            status,
+            "success",
+            "child turn: {prompt}; terminal: {:?}",
+            super::read_parent_snapshot(thread)
+                .unwrap()
+                .operation_history
+                .last()
+                .and_then(|op| op.terminal.as_ref())
+        );
+    }
+
+    fn child_turn_status(
+        thread: &orca_runtime::runtime_host::RuntimeThreadHandle,
+        config: orca_core::config::RunConfig,
+        prompt: &str,
+        event_tx: &crossbeam_channel::Sender<crate::protocol::TuiEvent>,
+    ) -> String {
         let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
         let outcome = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface())
             .run_turn(
@@ -4573,16 +4592,7 @@ pub(crate) mod tests {
         let crate::hosted_runtime::TuiHostedOperationOutcome::Turn { status } = outcome else {
             panic!("expected a turn")
         };
-        assert_eq!(
-            status,
-            "success",
-            "child turn: {prompt}; terminal: {:?}",
-            super::read_parent_snapshot(thread)
-                .unwrap()
-                .operation_history
-                .last()
-                .and_then(|op| op.terminal.as_ref())
-        );
+        status
     }
 
     pub(crate) fn with_streaming_main<T>(
@@ -4817,36 +4827,53 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_real_continuation_vetoes_the_original_tasks_live_and_saved_thread() {
+    fn a_finished_kept_agents_thread_refuses_another_turn() {
+        use orca_runtime::surface::OperationTerminal;
+
         let (parent, original) = finished_nested();
         let child_id = original.subagent_child_thread_id.as_deref().unwrap();
         let child = parent.host.handle().resolve_live_thread(child_id).unwrap();
         let prompt = "second task on the same kept thread";
         let (sender, _events) = crossbeam_channel::unbounded();
-        run_child_turn(&child, parent.config.clone(), prompt, &sender);
-        let later = parent
+        assert_eq!(
+            child_turn_status(&child, parent.config.clone(), prompt, &sender),
+            "failed"
+        );
+        let snapshot = super::read_parent_snapshot(&child).unwrap();
+        let terminal = &snapshot
+            .operation_history
+            .last()
+            .unwrap()
+            .terminal
+            .as_ref()
+            .unwrap()
+            .terminal;
+        assert!(
+            matches!(terminal, OperationTerminal::Failed { message, .. }
+                if message.as_str() == "the agent has finished"),
+            "{terminal:?}"
+        );
+        let bound_tasks = parent
             .thread
             .task_registry()
             .list()
             .into_iter()
-            .find(|task| {
-                task.id != original.id && task.subagent_child_thread_id.as_deref() == Some(child_id)
-            })
-            .expect("the real continuation admits another task on the same thread");
-        assert_eq!(later.status, TaskStatus::Completed);
-        let saved = crate::hosted_session::load_saved_history_fallback(child_id).unwrap();
-        assert!(
-            saved
-                .messages
-                .iter()
-                .any(|message| format!("{message:?}").contains(prompt))
-        );
-        let live = super::read_parent_snapshot(&parent.thread).unwrap();
-        let live_binding =
-            super::child_binding(&live, &later.id, 1).map(|binding| binding.child_thread_id);
-        let mut visit = AgentVisit::new(&parent);
-        visit.open(&original);
-        let original_shows_later = visit.state.transcript.messages.iter().any(|message| matches!(message, crate::transcript_state::ChatMessage::User(text) if text == prompt));
+            .filter(|task| task.subagent_child_thread_id.as_deref() == Some(child_id))
+            .map(|task| task.id)
+            .collect::<Vec<_>>();
+        assert_eq!(bound_tasks, [original.id.clone()]);
+
+        let mut live = AgentVisit::new(&parent);
+        live.open(&original);
+        let resumed_parent = resume_parent(parent);
+        let mut cold = AgentVisit::new(&resumed_parent);
+        cold.open(&original);
+        resumed_parent.shutdown();
+        // The refused prompt currently appears in both read-only transcripts.
+        assert!(live.state.finished_child && cold.state.finished_child);
+    }
+
+    fn resume_parent(parent: ChildThread) -> ChildThread {
         let ChildThread {
             thread,
             host,
@@ -4858,20 +4885,44 @@ pub(crate) mod tests {
         host.shutdown().unwrap();
         let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
         let thread = host.start_thread(config.clone(), "resumed main").unwrap();
-        let resumed = super::read_parent_snapshot(&thread).unwrap();
-        let cold_binding =
-            super::child_binding(&resumed, &later.id, 1).map(|binding| binding.child_thread_id);
-        let cold_registry = thread.task_registry().get(&later.id).unwrap();
-        assert_eq!(
-            cold_registry.subagent_child_thread_id.as_deref(),
-            Some(child_id)
-        );
-        let resumed_parent = ChildThread {
+        ChildThread {
             thread,
             host,
             config,
             home,
-        };
+        }
+    }
+
+    #[test]
+    fn a_real_continuation_vetoes_the_original_tasks_live_and_saved_thread() {
+        let (parent, original) = finished_nested();
+        let child_id = original.subagent_child_thread_id.as_deref().unwrap();
+        let prompt = "second task on the same kept thread";
+        let registry = parent.thread.task_registry();
+        let later = registry.create_subagent(prompt.into(), None);
+        registry
+            .bind_subagent_thread_for_test(&later.id, child_id)
+            .unwrap();
+
+        let live = super::read_parent_snapshot(&parent.thread).unwrap();
+        let live_binding =
+            super::child_binding(&live, &later.id, 1).map(|binding| binding.child_thread_id);
+        let mut visit = AgentVisit::new(&parent);
+        visit.open(&original);
+        let original_shows_later = visit.state.transcript.messages.iter().any(|message| matches!(message, crate::transcript_state::ChatMessage::User(text) if text == prompt));
+        let resumed_parent = resume_parent(parent);
+        let resumed = super::read_parent_snapshot(&resumed_parent.thread).unwrap();
+        let cold_binding =
+            super::child_binding(&resumed, &later.id, 1).map(|binding| binding.child_thread_id);
+        let cold_registry = resumed_parent
+            .thread
+            .task_registry()
+            .get(&later.id)
+            .unwrap();
+        assert_eq!(
+            cold_registry.subagent_child_thread_id.as_deref(),
+            Some(child_id)
+        );
         let mut cold_visit = AgentVisit::new(&resumed_parent);
         cold_visit.open(&original);
         let cold_shows_later = cold_visit.state.transcript.messages.iter().any(|message| matches!(message, crate::transcript_state::ChatMessage::User(text) if text == prompt));

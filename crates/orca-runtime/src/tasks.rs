@@ -5019,6 +5019,11 @@ impl TaskRegistry {
         })
     }
 
+    #[cfg(feature = "test-utils")]
+    pub fn bind_subagent_thread_for_test(&self, id: &str, thread_id: &str) -> Result<(), String> {
+        self.bind_subagent_thread(id, thread_id)
+    }
+
     pub fn update_subagent_activity(
         &self,
         id: &str,
