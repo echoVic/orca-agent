@@ -412,6 +412,8 @@ impl TuiClient {
 
     fn reject_submission(&self, submission: Submission, message: String) {
         let _ = self.events.send(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token: None,
             reset_turn: true,
             queued_id: submission.queued_id,
             prompt: submission.text,

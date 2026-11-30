@@ -336,7 +336,10 @@ fn send_user_message(
     let optimistic =
         !target.is_agent_view() && target.attachment == state.active_session_attachment;
     if optimistic {
+        let row = state.transcript.messages.len();
         state.push_user_message_with_images(visible_text, &images);
+        state.optimistic_submit =
+            token.map(|token| (token, state.transcript.message_revisions[row]));
         state.enter_running();
         state.scroll_to_bottom();
     }

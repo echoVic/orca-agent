@@ -938,6 +938,11 @@ fn tui_an_agents_queued_messages_are_listed_above_its_composer() {
 }
 
 #[test]
+fn tui_a_stopped_agents_unsent_messages_come_back_to_the_composer() {
+    return_from_marker_held_agent(ReturnScenario::StopAgentWithQueue);
+}
+
+#[test]
 fn tui_return_from_an_agent_restores_the_queued_turns_open_text() {
     return_from_marker_held_agent(ReturnScenario::Queued);
 }
@@ -982,6 +987,7 @@ enum ReturnScenario {
     QuitByKeyboard,
     Running,
     AgentQueue,
+    StopAgentWithQueue,
     Queued,
     Interrupt,
     Approval,
@@ -1006,6 +1012,7 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         scenario,
         ReturnScenario::Running
             | ReturnScenario::AgentQueue
+            | ReturnScenario::StopAgentWithQueue
             | ReturnScenario::Approval
             | ReturnScenario::QuitBySignal
             | ReturnScenario::QuitByKeyboard
@@ -1089,6 +1096,102 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             "Main is running · Esc return",
             "did not enter the live child",
         );
+    }
+    if matches!(scenario, ReturnScenario::StopAgentWithQueue) {
+        let first = "first unsent agent message";
+        let second = "second unsent agent message";
+        let draft = "newer unsent draft";
+        for (count, text) in [(1, first), (2, second)] {
+            process.write(format!("{text}\r").as_bytes()).unwrap();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                &format!("Queued {count}"),
+                "message did not queue",
+            );
+        }
+        process.write(draft.as_bytes()).unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            draft,
+            "newer draft was not displayed",
+        );
+        // Return to main, then open its Agents panel through the dock while
+        // leaving the shared composer alone.
+        process.write(b"\x1b").unwrap();
+        let main = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                let rows: Vec<_> = frame.lines().collect();
+                rows.windows(8).any(|rows| {
+                    rows[0].contains("Esc interrupt")
+                        && rows[1].contains("Agents 1 active")
+                        && rows[2].contains("Main [default]")
+                        && rows[3].contains("mock_stream_release_marker")
+                        && rows[5].starts_with('─')
+                        && rows[6].contains(draft)
+                        && rows[7].starts_with('─')
+                }) && !frame.contains("Esc return")
+                    && !frame.contains("Queued 2")
+            },
+            "Esc did not return to main with the draft",
+        );
+        let row = main
+            .lines()
+            .position(|line| line.contains("Agents 1 active"))
+            .unwrap()
+            + 1;
+        process
+            .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
+            .unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Tasks Workspace") && frame.contains("s stop"),
+            "agents panel did not open",
+        );
+        process.write(b"s").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Agent stopped: mock_stream_release_marker",
+            "agent did not stop",
+        );
+        let notice = format!(
+            "Messages queued for mock_stream_release_marker {} came back to the composer.",
+            marker.display()
+        );
+        let frame = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                let rows: Vec<_> = frame.lines().map(str::trim).collect();
+                rows.windows(5).any(|rows| {
+                    rows[0].contains(draft)
+                        && rows[1].is_empty()
+                        && rows[2].contains(first)
+                        && rows[3].is_empty()
+                        && rows[4].contains(second)
+                }) && frame.contains("Messages queued for")
+            },
+            "the draft and returned queue were not shown in order",
+        );
+        assert_eq!(frame.matches("Messages queued for").count(), 1, "{frame}");
+        assert!(
+            frame.contains(notice.split(" came back").next().unwrap())
+                && frame.contains("came back to the composer."),
+            "{frame}"
+        );
+        assert_eq!(user_lines_showing(&frame, first), 0, "{frame}");
+        assert_eq!(user_lines_showing(&frame, second), 0, "{frame}");
+        process.write(&[0x15]).unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        return;
     }
     if matches!(scenario, ReturnScenario::AgentQueue) {
         let queued_release = cwd.path().join("queued-release");
@@ -1753,6 +1856,11 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
             "finished message not handed back",
         );
         assert!(frame.contains("keep this draft"), "{frame}");
+        assert!(!frame.contains("Input was not accepted"), "{frame}");
+        assert!(
+            !frame.contains("Correct the input and submit it again."),
+            "{frame}"
+        );
         process.write(&[0x1b]).unwrap();
         wait_for_screen(
             &process,

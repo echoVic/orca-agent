@@ -1,7 +1,7 @@
 use crate::command_surface::{CommandSurface, ConfirmRequest};
 use crate::surface_view::SurfaceGeometry;
 use crossbeam_channel as mpsc;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -642,6 +642,9 @@ pub struct AppState {
     /// the whole turn, where nothing shows it, and one sent a moment later,
     /// once the turn was active, the runtime's queue ahead of it.
     pub(crate) awaited_turn: Option<SubmitToken>,
+    pub(crate) optimistic_submit: Option<(SubmitToken, u64)>,
+    pub(crate) returned_queue_entries: HashSet<orca_runtime::prompt_queue::QueuedSubmissionId>,
+    pub(crate) returned_queue_notices: Vec<String>,
     /// Since when the TUI has sat idle with `awaited_turn` still set, for
     /// [`crate::idle_submit_actions::release_stale_turn_hold`].
     pub(crate) turn_hold_idle_since: Option<std::time::Instant>,
@@ -1139,6 +1142,9 @@ impl AppState {
             runtime_turn_id: None,
             startup_history_pending: false,
             awaited_turn: None,
+            optimistic_submit: None,
+            returned_queue_entries: HashSet::new(),
+            returned_queue_notices: Vec::new(),
             turn_hold_idle_since: None,
             next_submit_token: 0,
             held_submissions: Vec::new(),
@@ -1567,15 +1573,11 @@ impl AppState {
         self.approval_allowlist.clear();
         self.slash_menu = None;
         self.mention = MentionPopupState::default();
-        self.mention_bindings.clear();
-        self.atomic_skill_tokens.clear();
         self.plan_approval_dialog = None;
         self.rewind = None;
         self.full_access_confirmation = None;
         self.user_input_dialog = None;
         self.pre_plan_approval_mode = None;
-        self.pending_pastes.clear();
-        self.composer_images.reset_for_new_session();
         self.reset_history_navigation();
         self.last_ctrl_c = None;
         self.panel_mode = PanelMode::Conversation;

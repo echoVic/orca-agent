@@ -1493,6 +1493,8 @@ mod tests {
 
         state.begin_next_queued_message().unwrap();
         state.update(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token: None,
             reset_turn: true,
             queued_id: state.queued_in_flight_id(),
             prompt: "first".to_string(),
@@ -1526,6 +1528,8 @@ mod tests {
         assert_eq!(state.queued_in_flight_id(), Some(live_id));
 
         state.update(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token: None,
             reset_turn: true,
             queued_id: Some(u64::MAX),
             prompt: "other prompt".to_string(),

@@ -630,7 +630,14 @@ pub enum TuiEvent {
         request_id: u64,
         result: Result<Vec<crate::clipboard_image::ClipboardImagePayload>, String>,
     },
+    QueuedMessagesReturned {
+        task_id: String,
+        label: String,
+        entries: Vec<orca_runtime::prompt_queue::QueuedSubmission>,
+    },
     SubmissionRejected {
+        routing_refusal: bool,
+        token: Option<SubmitToken>,
         /// Roll back the local turn presentation when the submit entered it.
         reset_turn: bool,
         queued_id: Option<u64>,

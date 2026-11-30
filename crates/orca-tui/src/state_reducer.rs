@@ -319,6 +319,12 @@ impl AppState {
             }
             TuiEvent::NewSessionStarted => {
                 self.clear_command_surface();
+                self.mention_bindings.clear();
+                self.atomic_skill_tokens.clear();
+                self.pending_pastes.clear();
+                self.composer_images.reset_for_new_session();
+                self.returned_queue_entries.clear();
+                self.returned_queue_notices.clear();
                 self.main_behind_child = None;
                 self.pending_tool_image_call_id = None;
                 self.invalidate_recap();
@@ -442,6 +448,12 @@ impl AppState {
                 self.announced_subagent_batches = agent_lines.batches;
                 self.announced_subagent_terminals = agent_lines.terminals;
                 self.replace_messages(messages);
+                for text in self.returned_queue_notices.clone() {
+                    self.push_message(ChatMessage::System {
+                        text,
+                        expanded: false,
+                    });
+                }
                 self.settle_restored_command_rows();
                 self.restore_plan(plan);
                 self.transcript.finalized_count = self.transcript.messages.len();
@@ -1036,23 +1048,48 @@ impl AppState {
             }
             TuiEvent::SubmissionRejected {
                 reset_turn,
+                routing_refusal,
+                token,
+                queued_id,
+                prompt,
+                images,
                 message,
                 ..
             } => {
-                if reset_turn {
-                    self.remove_after_last_user();
-                    self.mention_bindings.clear();
-                    self.atomic_skill_tokens.clear();
+                let rejected_row = reset_turn.then(|| {
+                    let last_user = self.transcript.messages.iter()
+                        .rposition(|row| matches!(row, ChatMessage::User(_)))?;
+                    let matches = if let Some(token) = token {
+                        self.waits_for_turn_of(Some(token))
+                            && self.transcript.message_revisions.get(last_user)
+                                .is_some_and(|&revision| self.optimistic_submit == Some((token, revision)))
+                    } else {
+                        self.awaited_turn.is_none() && queued_id.is_none()
+                            && matches!(&self.transcript.messages[last_user], ChatMessage::User(text)
+                                if text == &crate::composer_images::ComposerImageState::visible_text_with_attachments(&prompt, &images))
+                    };
+                    matches.then_some(last_user)
+                }).flatten();
+                if let Some(row) = rejected_row {
+                    self.optimistic_submit = None;
+                    self.truncate_messages(row);
                     self.clear_receiving_tool_progress();
-                }
-                self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
-                    DiagnosticContext::Input,
-                    message,
-                )));
-                if reset_turn {
                     self.set_status(AppStatus::Idle);
                 }
+                if routing_refusal {
+                    self.push_message(ChatMessage::System {
+                        text: message,
+                        expanded: false,
+                    });
+                } else {
+                    self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                        DiagnosticContext::Input,
+                        message,
+                    )));
+                }
             }
+            // The renderer owns the composer and consumes this delivery.
+            TuiEvent::QueuedMessagesReturned { .. } => {}
             TuiEvent::CommandRefused(text) => {
                 self.push_message(ChatMessage::System {
                     text,
@@ -1078,10 +1115,17 @@ impl AppState {
                 if prompt.is_none() {
                     self.cancel_latest_queued_edit();
                 }
-                self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
-                    DiagnosticContext::Input,
-                    message,
-                )));
+                if prompt.is_some() {
+                    self.push_message(ChatMessage::System {
+                        text: message,
+                        expanded: false,
+                    });
+                } else {
+                    self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                        DiagnosticContext::Input,
+                        message,
+                    )));
+                }
             }
             TuiEvent::Diagnostic(diagnostic) => {
                 self.finish_assistant_stream();
@@ -1653,6 +1697,7 @@ impl AppState {
         let selected = if self.conversation_target().task_id() == Some(&task_id) {
             self.agent_dock_selected_task_id.take()
         } else {
+            self.returned_queue_notices.clear();
             Some(task_id.clone())
         };
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
@@ -1679,6 +1724,13 @@ impl AppState {
             || !SurfaceOperationProjectionState::accepts_reset(&projection)
         {
             return;
+        }
+        if self.conversation_target().task_id().is_some()
+            || self.surface_session.thread_id().is_some_and(|id| {
+                id != uuid::Uuid::from_bytes(*projection.cursor.thread_id.as_bytes()).to_string()
+            })
+        {
+            self.returned_queue_notices.clear();
         }
         self.reset_session_projection();
         self.invalidate_recap();

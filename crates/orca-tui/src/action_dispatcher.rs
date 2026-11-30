@@ -255,6 +255,7 @@ fn route_action(
                 Err(crate::hosted_view::MessageRefused {
                     action: Box::new(action),
                     message: crate::hosted_view::FINISHED_AGENT.to_owned(),
+                    invalid_input: false,
                 })
             };
             return match result {
@@ -262,7 +263,11 @@ fn route_action(
                 Err(refused) => deliver_dispatcher_outcome(
                     event_tx,
                     pending,
-                    reject_stamped_action(*refused.action, refused.message),
+                    if refused.invalid_input {
+                        reject_action(*refused.action, false, refused.message)
+                    } else {
+                        reject_stamped_action(*refused.action, refused.message)
+                    },
                 ),
             };
         }
@@ -392,14 +397,20 @@ fn route_action(
                     }
                 },
                 Err(error) => {
-                    let _ = event_tx.try_send(TuiEvent::SubmissionRejected {
-                        reset_turn: true,
-                        queued_id: None,
-                        prompt,
-                        bindings,
-                        images,
-                        message: error.to_string(),
-                    });
+                    return deliver_dispatcher_outcome(
+                        event_tx,
+                        pending,
+                        TuiEvent::SubmissionRejected {
+                            routing_refusal: queue_routing_refusal(&error),
+                            token: None,
+                            reset_turn: false,
+                            queued_id: None,
+                            prompt,
+                            bindings,
+                            images,
+                            message: format!("runtime prompt queue failed: {error:?}"),
+                        },
+                    );
                 }
             }
         }
@@ -448,14 +459,20 @@ fn route_action(
                 }
             }
             Err(error) => {
-                let _ = event_tx.try_send(TuiEvent::SubmissionRejected {
-                    reset_turn: true,
-                    queued_id: None,
-                    prompt,
-                    bindings,
-                    images,
-                    message: error.to_string(),
-                });
+                return deliver_dispatcher_outcome(
+                    event_tx,
+                    pending,
+                    TuiEvent::SubmissionRejected {
+                        routing_refusal: queue_routing_refusal(&error),
+                        token: None,
+                        reset_turn: false,
+                        queued_id: None,
+                        prompt,
+                        bindings,
+                        images,
+                        message: format!("runtime prompt queue failed: {error:?}"),
+                    },
+                );
             }
         },
         UserAction::PromptQueueControl(action, target) => {
@@ -786,6 +803,7 @@ fn reject_overflowed_action(
         pending,
         reject_action(
             action,
+            false,
             "TUI command queue is full; command rejected".to_string(),
         ),
     )
@@ -810,6 +828,17 @@ pub(crate) fn refuse_controller_submission(event_tx: &Sender<TuiEvent>, action: 
     if let Some(ack) = outcome.acknowledgement {
         let _ = event_tx.send(ack);
     }
+}
+
+pub(crate) fn queue_routing_refusal(
+    error: &orca_runtime::prompt_queue::PromptQueueMutationError,
+) -> bool {
+    use orca_runtime::prompt_queue::PromptQueueMutationError;
+    matches!(
+        error,
+        PromptQueueMutationError::AgentFinished { .. }
+            | PromptQueueMutationError::RuntimeUnavailable
+    )
 }
 
 fn reject_stamped_action(action: UserAction, message: String) -> DispatcherOutcome {
@@ -842,22 +871,28 @@ fn reject_stamped_action(action: UserAction, message: String) -> DispatcherOutco
             },
         )
         .into(),
-        action => reject_action(action, message),
+        action => reject_action(action, true, message),
     }
 }
 
-fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
+fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> DispatcherOutcome {
     // A plain submit, with the token it carried: the controller never gets it.
     let plain_submit = match &action {
         UserAction::Submit(..) => Some(None),
         UserAction::SubmitWithMentions { token, .. } => Some(*token),
         _ => None,
     };
-    let reset_turn = !action
+    let token = plain_submit.flatten();
+    let reset_turn = !matches!(
+        action,
+        UserAction::QueuePrompt { .. } | UserAction::SubmitNow { .. }
+    ) && !action
         .submission_target()
         .is_some_and(|target| target.is_agent_view());
     let event = match action {
         UserAction::Submit(prompt, ..) => TuiEvent::SubmissionRejected {
+            routing_refusal,
+            token,
             reset_turn,
             queued_id: None,
             prompt,
@@ -883,6 +918,8 @@ fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
             images,
             ..
         } => TuiEvent::SubmissionRejected {
+            routing_refusal,
+            token,
             reset_turn,
             queued_id: None,
             prompt,
@@ -897,6 +934,8 @@ fn reject_action(action: UserAction, message: String) -> DispatcherOutcome {
             images,
             ..
         } => TuiEvent::SubmissionRejected {
+            routing_refusal,
+            token,
             reset_turn,
             queued_id: Some(id),
             prompt,
@@ -1179,7 +1218,7 @@ pub(crate) mod tests {
             matches!(events.as_slice(), [TuiEvent::RefusedElsewhere { prompt: Some(prompt), bindings: got_bindings, images: got_images, message }]
                 if prompt == text && got_bindings == &bindings && got_images == &images && message == crate::hosted_view::FINISHED_AGENT)
         });
-        let plain_restored = matches!(plain.as_slice(), [TuiEvent::SubmissionRejected { reset_turn: false, queued_id: None, prompt, bindings: got_bindings, images: got_images, message }, TuiEvent::TurnNotStarted { token: Some(got_token) }]
+        let plain_restored = matches!(plain.as_slice(), [TuiEvent::SubmissionRejected { reset_turn: false, queued_id: None, prompt, bindings: got_bindings, images: got_images, message, .. }, TuiEvent::TurnNotStarted { token: Some(got_token) }]
             if prompt == text && got_bindings == &bindings && got_images == &images && message == crate::hosted_view::FINISHED_AGENT && *got_token == token);
         assert!(
             follow_ups_restored && plain_restored,

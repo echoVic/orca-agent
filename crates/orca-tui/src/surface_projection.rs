@@ -1951,6 +1951,18 @@ impl TuiSurfaceProjection {
     }
 }
 
+pub(crate) fn task_name<'a>(
+    snapshot: &'a orca_runtime::surface::SurfaceSnapshot,
+    task: &orca_runtime::surface::SurfaceTask,
+) -> Option<&'a str> {
+    let run_id = task.workflow_run_id.as_ref()?;
+    snapshot
+        .workflows
+        .iter()
+        .find(|run| &run.workflow_run_id == run_id)
+        .map(|run| run.name.as_str())
+}
+
 pub(crate) fn workflow_task_summaries(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
 ) -> Vec<BackgroundTaskSummary> {

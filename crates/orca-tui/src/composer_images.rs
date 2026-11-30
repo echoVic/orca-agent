@@ -239,6 +239,41 @@ impl ComposerImageState {
         self.deferred_submit = None;
     }
 
+    pub(crate) fn append_returned_images(
+        &mut self,
+        draft: &str,
+        text: &mut String,
+        bindings: &mut MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+    ) {
+        self.next_number = image_labels_in_text(draft)
+            .into_iter()
+            .chain(image_labels_in_text(text))
+            .chain(images.iter().map(|image| image.label.clone()))
+            .filter_map(|label| image_number(&label))
+            .fold(self.next_number, usize::max);
+        for mut image in images {
+            if draft.contains(&image.label) {
+                self.next_number = self.next_number.saturating_add(1);
+                let label = format!("[Image #{}]", self.next_number);
+                if let Some(start) = text.find(&image.label) {
+                    text.replace_range(start..start + image.label.len(), &label);
+                    bindings.reconcile(text);
+                }
+                image.label.clone_from(&label);
+                image.preview.label = label;
+            }
+            if !text.contains(&image.label) {
+                if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                    text.push(' ');
+                }
+                text.push_str(&image.label);
+                text.push(' ');
+            }
+            self.attachments.push(image);
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.attachments.is_empty()
     }

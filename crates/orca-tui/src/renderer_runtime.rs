@@ -1040,6 +1040,8 @@ pub(crate) mod tests {
     fn refused(prompt: &str, token: Option<SubmitToken>) -> [TuiEvent; 2] {
         [
             TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token,
                 reset_turn: true,
                 queued_id: None,
                 prompt: prompt.to_string(),

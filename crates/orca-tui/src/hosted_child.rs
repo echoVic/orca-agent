@@ -1576,7 +1576,7 @@ pub(crate) fn validate_message_binding(
     parent: &RuntimeThreadHandle,
     task_id: &str,
     bound_thread: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let stale = || "the conversation is unavailable".to_owned();
     let snapshot = read_parent_snapshot(parent).map_err(|_| stale())?;
     let binding = child_binding(&snapshot, task_id, 0).map_err(|_| stale())?;
@@ -1584,7 +1584,16 @@ pub(crate) fn validate_message_binding(
         return Err(stale());
     }
     match resolve_child_open(&snapshot, task_id, 0) {
-        Ok((_, ChildOpen::Interactive)) => Ok(()),
+        Ok((_, ChildOpen::Interactive)) => {
+            let task = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id.as_str() == task_id)
+                .ok_or_else(stale)?;
+            Ok(crate::surface_projection::task_name(&snapshot, task)
+                .unwrap_or(task.description.as_str())
+                .to_owned())
+        }
         Ok((_, ChildOpen::Finished { .. })) => Err(crate::hosted_view::FINISHED_AGENT.to_owned()),
         Err(_) => Err(stale()),
     }
@@ -5064,6 +5073,272 @@ pub(crate) mod tests {
         thread
             .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::Add { input: text.into() })
             .unwrap();
+    }
+
+    #[test]
+    fn a_stopped_agents_unsent_messages_come_back_once() {
+        use crate::composer_images::ComposerImageState;
+        use crate::composer_textarea::{make_textarea_with_text, textarea_text};
+        use crate::protocol::{TuiEvent, UserAction};
+        use crate::terminal_presentation::{TerminalPresentation, TerminalPresentationProfile};
+        use crate::theme::Theme;
+        use crate::transcript_state::ChatMessage;
+        use crate::vim::VimState;
+        use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+        use orca_runtime::mentions::{
+            MentionBinding, MentionBindings, MentionFileKind, MentionTarget,
+        };
+        use orca_runtime::prompt_queue::QueueCloseReason;
+
+        for (off_screen, reason) in [
+            (false, QueueCloseReason::Stopped),
+            (true, QueueCloseReason::Stopped),
+            (true, QueueCloseReason::Failed),
+            (true, QueueCloseReason::Finished),
+        ] {
+            let mut test = HeldAgent::start("hold", false, false);
+            let row = test.agents(1).pop().unwrap();
+            let child = test.child(&row);
+            let mut visit = AgentVisit::new(&test.parent);
+            visit.open(&row);
+            let target = visit.state.submission_target(false);
+            let label = row.name.as_deref().unwrap_or(&row.description);
+            let notice = format!("Messages queued for {label} came back to the composer.");
+            let returned = if reason == QueueCloseReason::Finished {
+                Vec::new()
+            } else {
+                vec!["@missing.txt", "@second.txt"]
+            };
+            let mut expected_images = Vec::new();
+            for text in &returned {
+                let image = ImageInput {
+                    source: ImageSource::Url {
+                        url: format!("https://example.com/{text}.png"),
+                    },
+                    detail: ImageDetail::High,
+                };
+                let (_, images) = ComposerImageState::attach_inputs(text, vec![image.clone()]);
+                expected_images.push(image);
+                let bindings = MentionBindings::from_bindings(
+                    text,
+                    vec![MentionBinding {
+                        start: 0,
+                        end: text.len(),
+                        visible: (*text).into(),
+                        target: MentionTarget::File {
+                            root: test.parent.home.path().to_path_buf(),
+                            path: text[1..].into(),
+                            kind: MentionFileKind::File,
+                        },
+                    }],
+                );
+                visit
+                    .view
+                    .send_to_agent(
+                        &target,
+                        UserAction::QueuePrompt {
+                            target: target.clone(),
+                            prompt: (*text).into(),
+                            bindings,
+                            images,
+                        },
+                    )
+                    .unwrap_or_else(|refused| panic!("{}", refused.message));
+            }
+            if reason == QueueCloseReason::Finished {
+                visit
+                    .view
+                    .send_to_agent(
+                        &target,
+                        UserAction::QueuePrompt {
+                            target: target.clone(),
+                            prompt: "mock_stage3 final".into(),
+                            bindings: Default::default(),
+                            images: Vec::new(),
+                        },
+                    )
+                    .unwrap_or_else(|refused| panic!("{}", refused.message));
+            }
+            if off_screen {
+                visit
+                    .view
+                    .handle(super::HostedChildAction::Return, &visit.control);
+                visit.apply();
+                assert!(visit.state.conversation_target().task_id().is_none());
+            }
+            let (actions, sent) = crossbeam_channel::unbounded();
+            let theme = Theme::named(orca_core::config::ThemeName::Dark);
+            let mut vim = VimState::new(false);
+            let draft = if off_screen { "newer draft" } else { "" };
+            let mut textarea = make_textarea_with_text(draft, &vim, &theme);
+            let mut presentation = TerminalPresentation::new(
+                false,
+                TerminalPresentationProfile {
+                    osc9_supported: false,
+                    tmux_passthrough: false,
+                },
+            );
+            let pending = crate::bridge::PendingWorkflowNotifications::new();
+
+            if reason == QueueCloseReason::Stopped {
+                visit
+                    .control
+                    .stop_background_task(&row.id, &visit.view.main_sender())
+                    .unwrap()
+                    .unwrap();
+            } else {
+                std::fs::write(&*test.child_marker, b"").unwrap();
+            }
+            let snapshot = wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
+            assert_eq!(snapshot.closed.as_ref().unwrap().reason, reason);
+            assert_eq!(
+                snapshot
+                    .items
+                    .iter()
+                    .map(|item| item.input.text.as_str())
+                    .collect::<Vec<_>>(),
+                returned
+            );
+            test.finish_main();
+            let final_row = wait_for_surface(&test.parent.thread, |snapshot| {
+                crate::surface_projection::workflow_task_summaries(snapshot)
+                    .into_iter()
+                    .find(|task| task.id == row.id && !task.status.is_active())
+            });
+            let apply = |event,
+                         state: &mut AppState,
+                         textarea: &mut ratatui_textarea::TextArea,
+                         vim: &mut VimState,
+                         presentation: &mut TerminalPresentation| {
+                if let Ok(Some(event)) = accept_attached_tui_event(state, event) {
+                    crate::runtime_event_actions::handle_runtime_event(
+                        event,
+                        state,
+                        &actions,
+                        &pending,
+                        textarea,
+                        vim,
+                        &theme,
+                        presentation,
+                    );
+                }
+            };
+            if reason == QueueCloseReason::Finished {
+                for event in visit.events.try_iter() {
+                    apply(
+                        event,
+                        &mut visit.state,
+                        &mut textarea,
+                        &mut vim,
+                        &mut presentation,
+                    );
+                }
+                assert_eq!(textarea_text(&textarea), draft);
+                assert!(visit.state.transcript.messages.iter().all(
+                    |row| !matches!(row, ChatMessage::System { text, .. } if text == &notice)
+                ));
+            } else {
+                let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+                let is_notice = |row: &ChatMessage| matches!(row, ChatMessage::System { text, .. } if text == &notice);
+                let mut delivery = None;
+                while !visit.state.transcript.messages.iter().any(is_notice) {
+                    let event = visit.events.recv_deadline(deadline).unwrap_or_else(|_| panic!("closed {reason:?} queue did not return its entries (off screen: {off_screen})"));
+                    if matches!(event, TuiEvent::QueuedMessagesReturned { ref task_id, .. } if task_id == &row.id)
+                    {
+                        delivery = Some(event.clone());
+                    }
+                    apply(
+                        event,
+                        &mut visit.state,
+                        &mut textarea,
+                        &mut vim,
+                        &mut presentation,
+                    );
+                }
+                let delivery = delivery.expect("live close delivery for this task");
+                let rebuilt = TuiEvent::ConversationReprojected {
+                    agent_lines: Default::default(),
+                    messages: Vec::new(),
+                    plan: None,
+                };
+                for event in [rebuilt, delivery.clone()] {
+                    apply(
+                        event,
+                        &mut visit.state,
+                        &mut textarea,
+                        &mut vim,
+                        &mut presentation,
+                    );
+                }
+                let expected = if off_screen {
+                    "newer draft\n\n@missing.txt [Image #1] \n\n@second.txt [Image #2] "
+                } else {
+                    "@missing.txt [Image #1] \n\n@second.txt [Image #2] "
+                };
+                assert_eq!(textarea_text(&textarea), expected);
+                assert_eq!(
+                    ComposerImageState::image_inputs(
+                        &visit.state.composer_images.attachments_for_text(expected)
+                    ),
+                    expected_images
+                );
+                assert_eq!(
+                    visit
+                        .state
+                        .mention_bindings
+                        .bindings()
+                        .iter()
+                        .map(|binding| binding.start)
+                        .collect::<Vec<_>>(),
+                    vec![
+                        expected.find("@missing").unwrap(),
+                        expected.find("@second").unwrap()
+                    ]
+                );
+                assert_eq!(
+                    visit
+                        .state
+                        .transcript
+                        .messages
+                        .iter()
+                        .filter(|row| is_notice(row))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    visit.state.conversation_target().task_id().is_none(),
+                    off_screen
+                );
+                visit.open(&final_row);
+                apply(
+                    delivery,
+                    &mut visit.state,
+                    &mut textarea,
+                    &mut vim,
+                    &mut presentation,
+                );
+                assert_eq!(textarea_text(&textarea), expected);
+            }
+            let before_reopen = textarea_text(&textarea);
+            visit.open(&final_row);
+            assert!(visit.state.finished_child);
+            apply(
+                TuiEvent::FinishedChildProjection {
+                    task_id: final_row.id,
+                    main_status: super::SideParentStatus::Idle,
+                    projection: None,
+                    closed_queue: Some(snapshot),
+                },
+                &mut visit.state,
+                &mut textarea,
+                &mut vim,
+                &mut presentation,
+            );
+            assert_eq!(textarea_text(&textarea), before_reopen);
+            assert!(sent.is_empty());
+            drop(visit);
+            test.parent.shutdown();
+        }
     }
 
     #[test]

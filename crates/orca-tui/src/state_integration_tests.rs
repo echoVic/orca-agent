@@ -3118,6 +3118,8 @@ fn submission_rejection_removes_optimistic_user_and_returns_idle() {
     });
 
     state.update(TuiEvent::SubmissionRejected {
+        routing_refusal: false,
+        token: None,
         reset_turn: true,
         queued_id: None,
         prompt: "review @gone.txt".to_string(),
@@ -3163,8 +3165,8 @@ fn a_follow_up_refused_elsewhere_leaves_the_running_conversation_as_it_is() {
     assert_eq!(state.status, AppStatus::Running);
     assert!(matches!(
         state.transcript.messages.as_slice(),
-        [ChatMessage::User(a), ChatMessage::Assistant(b), ChatMessage::Diagnostic(_)]
-            if a == "hi" && b == "working"
+        [ChatMessage::User(a), ChatMessage::Assistant(b), ChatMessage::System { text, .. }]
+            if a == "hi" && b == "working" && text == "why"
     ));
 }
 

@@ -1,11 +1,15 @@
 use crossbeam_channel as mpsc;
 
+use orca_runtime::mentions::MentionBindings;
 use ratatui_textarea::TextArea;
 
 use crate::action_dispatcher::InteractionResponseAck;
 use crate::bridge;
+use crate::composer_images::ComposerImageAttachment;
 use crate::composer_input_actions::sync_vim_mode_label;
-use crate::composer_textarea::make_textarea_with_text;
+use crate::composer_textarea::{
+    make_textarea_with_returned_text, make_textarea_with_text, textarea_text,
+};
 use crate::protocol::{TuiEvent, UserAction};
 use crate::terminal_presentation::{TerminalNotification, TerminalPresentation};
 use crate::theme::Theme;
@@ -119,6 +123,44 @@ pub(crate) fn terminal_notification_for_event(
     Some(TerminalNotification::new(message))
 }
 
+impl AppState {
+    fn append_returned(
+        &mut self,
+        draft: &mut String,
+        mut text: String,
+        mut bindings: MentionBindings,
+        images: Vec<ComposerImageAttachment>,
+    ) {
+        self.composer_images
+            .append_returned_images(draft, &mut text, &mut bindings, images);
+        if text.is_empty() {
+            return;
+        }
+        self.mention_bindings.reconcile(draft);
+        bindings.reconcile(&text);
+        if !draft.is_empty() {
+            draft.push_str("\n\n");
+        }
+        let offset = draft.len();
+        draft.push_str(&text);
+        let shifted = bindings.bindings().iter().cloned().map(|mut binding| {
+            binding.start += offset;
+            binding.end += offset;
+            binding
+        });
+        self.mention_bindings = MentionBindings::from_bindings(
+            draft,
+            self.mention_bindings
+                .bindings()
+                .iter()
+                .cloned()
+                .chain(shifted)
+                .collect(),
+        );
+        self.reset_history_navigation();
+    }
+}
+
 pub(crate) fn handle_runtime_event(
     tui_event: TuiEvent,
     state: &mut AppState,
@@ -150,31 +192,57 @@ pub(crate) fn handle_runtime_event(
     let restored_composer = match &tui_event {
         TuiEvent::Backtracked { prompt } => Some(prompt.clone()),
         TuiEvent::RewindCompleted(outcome) => outcome.prompt.clone(),
-        TuiEvent::SubmissionRejected { prompt, .. } => Some(prompt.clone()),
-        TuiEvent::RefusedElsewhere {
-            prompt: Some(prompt),
-            ..
-        } => Some(prompt.clone()),
         _ => None,
     };
-    let restored_images = match &tui_event {
-        TuiEvent::SubmissionRejected { images, .. } => Some(images.clone()),
-        TuiEvent::RefusedElsewhere {
-            prompt: Some(_),
+    let returned = match &tui_event {
+        TuiEvent::SubmissionRejected {
+            prompt,
+            bindings,
             images,
             ..
-        } => Some(images.clone()),
-        _ => None,
-    };
-    let restored_bindings = match &tui_event {
-        TuiEvent::SubmissionRejected { bindings, .. } => Some(bindings.clone()),
-        TuiEvent::RefusedElsewhere {
-            prompt: Some(_),
+        }
+        | TuiEvent::RefusedElsewhere {
+            prompt: Some(prompt),
             bindings,
+            images,
             ..
-        } => Some(bindings.clone()),
+        } => Some((prompt.clone(), bindings.clone(), images.clone())),
         _ => None,
     };
+    if let TuiEvent::QueuedMessagesReturned {
+        label, mut entries, ..
+    } = tui_event
+    {
+        entries.retain(|entry| state.returned_queue_entries.insert(entry.id.clone()));
+        if entries.is_empty() {
+            return;
+        }
+        vim_state.flush_pending_insert_escape(textarea);
+        let mut draft = textarea_text(textarea);
+        for entry in entries {
+            let input = entry.input;
+            let (text, images) = crate::composer_images::ComposerImageState::attach_inputs(
+                &input.text,
+                input.images,
+            );
+            state.append_returned(&mut draft, text, input.mention_bindings, images);
+        }
+        *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
+        let text = format!("Messages queued for {label} came back to the composer.");
+        state.returned_queue_notices.push(text.clone());
+        state.push_message(crate::transcript_state::ChatMessage::System {
+            text,
+            expanded: false,
+        });
+        if state.viewport.auto_scroll {
+            state.scroll_to_bottom();
+        }
+        return;
+    }
+    let mut draft = returned.as_ref().map(|_| {
+        vim_state.flush_pending_insert_escape(textarea);
+        textarea_text(textarea)
+    });
     let workflow_notification_turn_boundary = is_workflow_notification_turn_boundary(&tui_event);
     let batch_queued_workflow_notification_id = queue_workflow_terminal_notification(
         &tui_event,
@@ -194,6 +262,9 @@ pub(crate) fn handle_runtime_event(
         state.pending_pastes = composer.pending_pastes;
         state.composer_images.restore(composer.images);
         state.reset_history_navigation();
+        if draft.is_some() {
+            draft = Some(composer.visible_text);
+        }
     }
     if state.status != previous_status {
         vim_state.flush_pending_insert_escape(textarea);
@@ -210,27 +281,20 @@ pub(crate) fn handle_runtime_event(
         vim_state.flush_pending_insert_escape(textarea);
         vim_state.reset_insert(textarea, theme);
         sync_vim_mode_label(state, vim_state);
-        let prompt = restored_images.as_ref().map_or(prompt.clone(), |images| {
-            crate::composer_images::ComposerImageState::visible_text_with_attachments(
-                &prompt, images,
-            )
-        });
         *textarea = make_textarea_with_text(&prompt, vim_state, theme);
-        if let Some(images) = restored_images {
-            state.composer_images.restore(images);
-        } else {
-            state.composer_images.clear_attachments();
-        }
-        if let Some(bindings) = restored_bindings {
-            state.mention_bindings = bindings;
-        }
+        state.composer_images.clear_attachments();
+    }
+    if let (Some((prompt, bindings, images)), Some(mut draft)) = (returned, draft) {
+        vim_state.reset_insert(textarea, theme);
+        sync_vim_mode_label(state, vim_state);
+        state.append_returned(&mut draft, prompt, bindings, images);
+        *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
     }
     if new_session_started {
         vim_state.flush_pending_insert_escape(textarea);
         vim_state.reset_insert(textarea, theme);
         sync_vim_mode_label(state, vim_state);
         *textarea = make_textarea_with_text("", vim_state, theme);
-        state.composer_images.clear_attachments();
     }
     if state.plan_approval_dialog.is_none() {
         if workflow_notification_turn_boundary {
@@ -851,6 +915,8 @@ mod tests {
 
         handle_runtime_event(
             TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token: None,
                 reset_turn: true,
                 queued_id: state.queued_in_flight_id(),
                 prompt,
@@ -908,6 +974,8 @@ mod tests {
 
         handle_runtime_event(
             TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token: None,
                 reset_turn: true,
                 queued_id: Some(u64::MAX),
                 prompt: "other prompt".to_string(),
@@ -926,6 +994,259 @@ mod tests {
 
         assert!(state.queued_submission_in_flight());
         assert_eq!(textarea_text(&textarea), "other prompt");
+    }
+
+    #[test]
+    fn a_shared_draft_keeps_its_metadata_until_a_new_session() {
+        use crate::composer_images::ComposerImageState;
+        use crate::surface_projection::{SurfaceProjectionState, test_surface_cursor};
+        use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+
+        let (actions, _sent) = mpsc::unbounded();
+        let root = std::env::temp_dir();
+        let mut state = AppState::new(
+            actions.clone(),
+            "test".into(),
+            "mock".into(),
+            root.display().to_string(),
+        );
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let mut presentation = test_presentation();
+        let mention = "@draft.txt";
+        let paste = "[Pasted Content 1001 chars]";
+        let image = ImageInput {
+            source: ImageSource::Url {
+                url: "https://example.com/draft.png".into(),
+            },
+            detail: ImageDetail::High,
+        };
+        let (draft, images) =
+            ComposerImageState::attach_inputs(&format!("{mention} {paste}"), vec![image.clone()]);
+        let bindings = MentionBindings::from_bindings(
+            &draft,
+            vec![MentionBinding {
+                start: 0,
+                end: mention.len(),
+                visible: mention.into(),
+                target: MentionTarget::File {
+                    root,
+                    path: "draft.txt".into(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        );
+        let pastes = vec![(paste.into(), "draft paste".into())];
+        state.mention_bindings = bindings.clone();
+        state.pending_pastes = pastes.clone();
+        state.composer_images.restore(images);
+        let mut textarea = make_textarea_with_text(&draft, &vim, &theme);
+        let projection = |seq, session: &str, title: &str| {
+            Box::new(SurfaceProjectionState {
+                cursor: test_surface_cursor(seq),
+                session_id: Some(session.into()),
+                title: title.into(),
+                usage_revision: 1,
+                usage: Default::default(),
+                context_revision: 1,
+                context_used_tokens: 0,
+                context_limit_tokens: 0,
+                workflow_tasks: Vec::new(),
+                current_goal: None,
+                foreground_operation_id: None,
+                recoverable_operation_id: None,
+                goal_presentation: None,
+                session_presentation: None,
+                mcp_catalog: Default::default(),
+            })
+        };
+        let mut handle = |event, state: &mut AppState, textarea: &mut TextArea| {
+            handle_runtime_event(
+                event,
+                state,
+                &actions,
+                &pending,
+                textarea,
+                &mut vim,
+                &theme,
+                &mut presentation,
+            );
+        };
+
+        for (event, task, title) in [
+            (
+                TuiEvent::ChildProjectionReset {
+                    task_id: "agent".into(),
+                    main_status: None,
+                    projection: projection(1, "agent-session", "Agent"),
+                    input_context: None,
+                },
+                Some("agent"),
+                "Agent",
+            ),
+            (
+                TuiEvent::ReturnedMainProjection(projection(2, "main-session", "Main"), None),
+                None,
+                "Main",
+            ),
+            (
+                TuiEvent::SessionProjectionReset(projection(3, "main-session", "Rebuilt main")),
+                None,
+                "Rebuilt main",
+            ),
+        ] {
+            handle(event, &mut state, &mut textarea);
+            assert_eq!(state.conversation_target().task_id(), task);
+            assert_eq!(state.surface_session.title(), Some(title));
+            assert_eq!(textarea_text(&textarea), draft, "{title}");
+            assert_eq!(state.mention_bindings, bindings, "{title}");
+            assert_eq!(state.pending_pastes, pastes, "{title}");
+            assert_eq!(
+                ComposerImageState::image_inputs(
+                    &state.composer_images.attachments_for_text(&draft)
+                ),
+                [image.clone()],
+                "{title}"
+            );
+        }
+
+        handle(TuiEvent::NewSessionStarted, &mut state, &mut textarea);
+        assert!(textarea_text(&textarea).is_empty());
+        assert!(state.mention_bindings.is_empty());
+        assert!(state.pending_pastes.is_empty());
+        assert!(
+            state
+                .composer_images
+                .attachments_for_text(&draft)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_late_refusal_is_added_after_a_newer_draft() {
+        use crate::composer_images::ComposerImageState;
+        use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+
+        let (actions, sent) = mpsc::unbounded();
+        let mut state = AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let newer = "@newer 猫 [Pasted Content 1001 chars]";
+        let older = "@older";
+        let binding = |text: &str, name: &str| {
+            MentionBindings::from_bindings(
+                text,
+                vec![MentionBinding {
+                    start: 0,
+                    end: name.len(),
+                    visible: name.into(),
+                    target: MentionTarget::File {
+                        root: std::env::temp_dir(),
+                        path: name[1..].into(),
+                        kind: MentionFileKind::File,
+                    },
+                }],
+            )
+        };
+        let image = |name: &str| ImageInput {
+            source: ImageSource::Url {
+                url: format!("https://example.com/{name}.png"),
+            },
+            detail: ImageDetail::High,
+        };
+        let (visible, images) = ComposerImageState::attach_inputs(newer, vec![image("newer")]);
+        let (_, returned) = ComposerImageState::attach_inputs(older, vec![image("older")]);
+        let mut textarea = make_textarea_with_text(&visible, &vim, &theme);
+        state.composer_images.restore(images);
+        state.mention_bindings = binding(&visible, "@newer");
+        state.atomic_skill_tokens = state.mention_bindings.clone();
+        let tokens = state.atomic_skill_tokens.clone();
+        let pastes = vec![("[Pasted Content 1001 chars]".into(), "long paste".into())];
+        state.pending_pastes = pastes.clone();
+        state.push_message(ChatMessage::User("a newer submitted turn".into()));
+        state.enter_running();
+        let older_token = state.new_submit_token();
+        let newer_token = state.new_submit_token();
+        state.awaited_turn = Some(newer_token);
+
+        handle_runtime_event(
+            TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token: Some(older_token),
+                reset_turn: true,
+                queued_id: None,
+                prompt: older.into(),
+                bindings: binding(older, older),
+                images: returned,
+                message: "late rejection".into(),
+            },
+            &mut state,
+            &actions,
+            &bridge::PendingWorkflowNotifications::new(),
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut test_presentation(),
+        );
+
+        let combined = textarea_text(&textarea);
+        assert_eq!(combined, format!("{visible}\n\n{older} [Image #2] "));
+        assert_eq!(
+            ComposerImageState::image_inputs(
+                &state.composer_images.attachments_for_text(&combined)
+            ),
+            vec![image("newer"), image("older")]
+        );
+        let bindings = state.mention_bindings.bindings();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].start, 0);
+        assert_eq!(bindings[1].start, visible.len() + 2);
+        assert_eq!(state.atomic_skill_tokens, tokens);
+        assert_eq!(state.pending_pastes, pastes);
+        assert_eq!(state.status, AppStatus::Running);
+        assert_eq!(state.awaited_turn, Some(newer_token));
+        assert!(
+            matches!(&state.transcript.messages[0], ChatMessage::User(text) if text == "a newer submitted turn")
+        );
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn a_hand_back_is_a_notice_not_an_invalid_input_card() {
+        let (actions, sent) = mpsc::unbounded();
+        let mut state = AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = TextArea::default();
+        let reason = crate::hosted_view::FINISHED_AGENT;
+        handle_runtime_event(
+            TuiEvent::RefusedElsewhere {
+                prompt: Some("send to an ended agent".into()),
+                bindings: MentionBindings::default(),
+                images: Vec::new(),
+                message: reason.into(),
+            },
+            &mut state,
+            &actions,
+            &bridge::PendingWorkflowNotifications::new(),
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut test_presentation(),
+        );
+        assert_eq!(textarea_text(&textarea), "send to an ended agent");
+        assert!(
+            matches!(state.transcript.messages.as_slice(), [ChatMessage::System {text, ..}] if text == reason)
+        );
+        let frame = crate::test_support::frame_string(&mut state, 120, 40);
+        assert!(frame.contains(reason), "{frame}");
+        assert!(
+            !frame.contains("Input was not accepted")
+                && !frame.contains("Correct the input and submit it again."),
+            "{frame}"
+        );
+        assert!(sent.is_empty());
     }
 
     #[test]
@@ -987,6 +1308,8 @@ mod tests {
 
         handle_runtime_event(
             TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token: None,
                 reset_turn: true,
                 queued_id: None,
                 prompt: rejected_prompt.to_string(),

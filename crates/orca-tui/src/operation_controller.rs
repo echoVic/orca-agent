@@ -297,7 +297,10 @@ impl TuiSurfaceTaskControl {
         prompt: String,
         bindings: orca_runtime::mentions::MentionBindings,
         images: Vec<orca_core::conversation::ImageInput>,
-    ) -> io::Result<Option<orca_runtime::prompt_queue::PromptQueueSnapshot>> {
+    ) -> Result<
+        Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
+        Box<orca_runtime::prompt_queue::PromptQueueMutationError>,
+    > {
         let surface = self.lock_hosted().surface_active.clone();
         let Some(surface) = surface else {
             return Ok(None);
@@ -312,7 +315,7 @@ impl TuiSurfaceTaskControl {
                 },
             })
             .map(Some)
-            .map_err(|error| io::Error::other(format!("runtime prompt queue failed: {error:?}")))
+            .map_err(Box::new)
     }
 
     /// `Ctrl+Enter` while a turn runs. Plain text joins the running turn
@@ -325,7 +328,7 @@ impl TuiSurfaceTaskControl {
         prompt: String,
         bindings: orca_runtime::mentions::MentionBindings,
         images: Vec<orca_core::conversation::ImageInput>,
-    ) -> io::Result<SubmitNowOutcome> {
+    ) -> Result<SubmitNowOutcome, Box<orca_runtime::prompt_queue::PromptQueueMutationError>> {
         let (surface, runtime) = {
             let hosted = self.lock_hosted();
             (hosted.surface_active.clone(), hosted.queue_runtime.clone())
@@ -351,7 +354,7 @@ impl TuiSurfaceTaskControl {
                     images,
                 },
             })
-            .map_err(|error| io::Error::other(format!("runtime prompt queue failed: {error:?}")))?;
+            .map_err(Box::new)?;
         let Some(ordered_ids) = newest_first_order(&queued) else {
             return Ok(SubmitNowOutcome::Queued(queued));
         };
