@@ -2279,7 +2279,9 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
     open(&mut state, &mut config);
     assert!(state.command_surface.is_some());
     shortcut(&mut state, 's');
-    assert!(matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "run"));
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "run")
+    );
     shortcut(&mut state, 'x');
     assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
     press(&mut state, KeyCode::Up, KeyModifiers::NONE);
@@ -2361,7 +2363,7 @@ fn workflow_search_selects_a_matching_child_of_a_collapsed_run() {
         );
     }
     assert!(
-        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "step")
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "step")
     );
 }
 
@@ -2384,7 +2386,7 @@ fn workflow_actions_keep_the_selected_run_across_a_task_update() {
         &tx,
     );
     assert!(
-        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "selected")
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "selected")
     );
 }
 
@@ -2724,9 +2726,7 @@ fn resumed_tui_projects_reconciled_terminal_legacy_task_as_non_actionable() {
         );
         let accepted_cursor = projection.cursor.clone();
 
-        harness.send(UserAction::StopTask {
-            task_id: task_id.clone(),
-        });
+        harness.send(UserAction::stop_task(task_id.clone()));
         harness.send(UserAction::ForegroundTask {
             task_id: task_id.clone(),
         });
@@ -4719,9 +4719,7 @@ fn hosted_tui_new_session_rejects_active_background_work() {
             });
         assert!(matches!(rejected, TuiEvent::OperationRejected(_)));
 
-        harness.send(UserAction::StopTask {
-            task_id: task.id.clone(),
-        });
+        harness.send(UserAction::stop_task(task.id.clone()));
         harness.recv_until(|event| {
             matching_task_update(event.clone(), |candidate| {
                 candidate.id == task.id
@@ -4887,9 +4885,7 @@ fn hosted_tui_backgrounded_canonical_provider_can_be_stopped_once() {
 
         // Exercise a stop after the old fixed-duration stream would have finished.
         std::thread::sleep(Duration::from_millis(1200));
-        harness.send(UserAction::StopTask {
-            task_id: task.id.clone(),
-        });
+        harness.send(UserAction::stop_task(task.id.clone()));
         let stopped = loop {
             let event = harness
                 .event_rx
@@ -4904,9 +4900,7 @@ fn hosted_tui_backgrounded_canonical_provider_can_be_stopped_once() {
         };
         assert!(stopped.is_backgrounded);
 
-        harness.send(UserAction::StopTask {
-            task_id: task.id.clone(),
-        });
+        harness.send(UserAction::stop_task(task.id.clone()));
         let duplicate_stop = harness.recv_until(
                 |event| matches!(event, TuiEvent::Error(message) if message.contains("already cancelled")),
             );

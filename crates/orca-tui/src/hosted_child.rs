@@ -73,6 +73,20 @@ pub(crate) struct HostedChildFocus {
     pub(crate) child_attachment: SessionAttachmentId,
 }
 
+impl HostedChildFocus {
+    pub(crate) fn accepts_stop(
+        &self,
+        target: &crate::protocol::SubmissionTarget,
+        id: &str,
+    ) -> bool {
+        use crate::protocol::MessageTarget;
+        target.attachment == Some(self.child_attachment)
+            && matches!(&target.destination, MessageTarget::Agent { owner, task_id, thread }
+                if owner == self.parent_thread.thread_id() && task_id == id
+                    && task_id == &self.task_id && thread == &self.bound_thread_id)
+    }
+}
+
 /// Passive typed-surface subscription for a focused child's conversation. The
 /// bridge owns no operation control; it only projects committed child batches
 /// into the currently attached TUI sender. It follows the child from one
@@ -1048,7 +1062,7 @@ fn focus_child(
     }
 }
 
-const READ_ONLY: &str = "This agent has finished. Its conversation is read-only.";
+pub(crate) const READ_ONLY: &str = "This agent has finished. Its conversation is read-only.";
 const CHECKPOINT: &str =
     "This agent's conversation could not be loaded. Showing its last checkpoint.";
 
@@ -4076,9 +4090,9 @@ pub(crate) mod live_child_for_test {
         )
         .unwrap();
         actions
-            .send(crate::protocol::UserAction::StopTask {
-                task_id: task.task_id.as_str().into(),
-            })
+            .send(crate::protocol::UserAction::stop_task(
+                task.task_id.as_str().into(),
+            ))
             .unwrap();
         let projection = loop {
             match fixture
@@ -4120,9 +4134,9 @@ pub(crate) mod live_child_for_test {
             })
         });
         actions
-            .send(crate::protocol::UserAction::StopTask {
-                task_id: task.task_id.as_str().into(),
-            })
+            .send(crate::protocol::UserAction::stop_task(
+                task.task_id.as_str().into(),
+            ))
             .unwrap();
         let notice = screen
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -5075,6 +5089,424 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    const CONVERSATION_STOP: &str = "the person using Orca stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.";
+
+    fn type_stop(
+        visit: &mut AgentVisit,
+        actions: &crossbeam_channel::Sender<crate::protocol::UserAction>,
+    ) {
+        use crate::{composer_textarea::make_textarea_with_text, theme::Theme, vim::VimState};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("/stop", &vim, &theme);
+        let mut config = crate::test_support::test_run_config();
+        let shared = super::Arc::new(super::Mutex::new(config.clone()));
+        if visit.state.status == crate::types::AppStatus::Running {
+            let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert!(crate::queued_input_actions::handle_running_key(
+                &Event::Key(key),
+                &key,
+                &mut visit.state,
+                &mut config,
+                &shared,
+                actions,
+                &mut textarea,
+                &mut vim,
+                &theme,
+            ));
+        } else {
+            assert!(crate::idle_submit_actions::handle_idle_submit(
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut visit.state,
+                &mut config,
+                &shared,
+                actions,
+                None,
+            ));
+        }
+    }
+
+    fn check_conversation_stop(main_idle: bool) {
+        use crate::protocol::{TuiEvent, UserAction};
+        use orca_core::conversation::Message;
+        use orca_runtime::prompt_queue::QueueCloseReason;
+
+        let mut test = HeldAgent::start("hold", !main_idle, main_idle);
+        let rows = test.agents(if main_idle { 1 } else { 2 });
+        let a = rows
+            .iter()
+            .find(|row| row.description.contains("release-child"))
+            .unwrap();
+        let sibling = rows.iter().find(|row| row.id != a.id);
+        let child = test.child(a);
+        wait_for_surface(&child, |snapshot| {
+            (!snapshot.assistant_streams.is_empty()).then_some(())
+        });
+        let second = ReleaseOnDrop(test.parent.home.path().join("release-second"));
+        if main_idle {
+            add_to_queue(&child, &format!("mock_stage3 second {}", second.display()));
+            test.finish_main();
+            assert!(!test.parent.thread.is_busy());
+            std::fs::write(&*test.child_marker, b"").unwrap();
+            wait_for_surface(&child, |snapshot| {
+                snapshot
+                    .assistant_streams
+                    .iter()
+                    .any(|stream| stream.text.as_str().contains("stage3 started second"))
+                    .then_some(())
+            });
+        }
+        let before = queue(&test.parent.thread);
+        let mut visit = AgentVisit::new(&test.parent);
+        visit.open(a);
+        let target = visit.state.submission_target(false);
+        visit
+            .view
+            .send_to_agent(
+                &target,
+                UserAction::QueuePrompt {
+                    target: target.clone(),
+                    prompt: "unsent child draft".into(),
+                    bindings: Default::default(),
+                    images: Vec::new(),
+                },
+            )
+            .unwrap_or_else(|refused| panic!("{}", refused.message));
+        visit.state.agent_dock_selected_task_id = sibling.map(|row| row.id.clone());
+        let (accepted, source) = crossbeam_channel::unbounded();
+        let (send, events) = crossbeam_channel::unbounded();
+        let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            send,
+            visit.control.clone(),
+            8,
+            8,
+        )
+        .unwrap();
+        let (key_tx, key_rx) = crossbeam_channel::unbounded();
+        type_stop(&mut visit, &key_tx);
+        let stop = key_rx
+            .try_recv()
+            .expect("Enter must emit the accepted stop intent");
+        assert!(matches!(&stop, UserAction::StopTask { .. }), "{stop:?}");
+        assert!(key_rx.try_recv().is_err());
+        accepted.send(stop).unwrap();
+        accepted
+            .send(UserAction::OpenToolImages {
+                call_id: "barrier".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            commands
+                .recv_timeout(super::Duration::from_secs(5))
+                .unwrap(),
+            UserAction::OpenToolImages { .. }
+        ));
+        assert!(
+            events.try_iter().any(
+                |event| matches!(event, TuiEvent::Notice(line) if line.starts_with("Stopping "))
+            )
+        );
+
+        let closed = wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
+        assert_eq!(
+            closed.closed.as_ref().unwrap().reason,
+            QueueCloseReason::Stopped
+        );
+        assert_eq!(
+            closed
+                .items
+                .iter()
+                .map(|item| item.input.text.as_str())
+                .collect::<Vec<_>>(),
+            ["unsent child draft"]
+        );
+        assert_eq!(queue(&test.parent.thread), before);
+        if let Some(sibling) = sibling {
+            assert!(test.parent.thread.is_busy());
+            let record = test.parent.thread.task_registry().get(&sibling.id).unwrap();
+            assert_eq!(record.status, TaskStatus::Running);
+            assert!(!record.stop_requested);
+        }
+        let finished = wait_for_surface(&test.parent.thread, |snapshot| {
+            SurfaceProjectionState::from_surface_snapshot(snapshot)
+                .workflow_tasks
+                .into_iter()
+                .find(|task| task.id == a.id && task.status == TaskStatus::Stopped)
+        });
+        assert_eq!(
+            test.parent
+                .thread
+                .task_registry()
+                .get(&a.id)
+                .unwrap()
+                .result
+                .as_deref(),
+            Some(CONVERSATION_STOP)
+        );
+        let saved_child =
+            orca_runtime::thread_store::load_session(child.session_id().unwrap()).unwrap();
+        assert!(
+            !saved_child.messages.iter().any(
+                |message| matches!(message, Message::User { content, .. } if content == "/stop")
+            )
+        );
+
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = crate::vim::VimState::new(false);
+        let mut textarea =
+            crate::composer_textarea::make_textarea_with_text("new draft", &vim, &theme);
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let mut presentation = crate::terminal_presentation::TerminalPresentation::new(
+            false,
+            crate::terminal_presentation::TerminalPresentationProfile {
+                osc9_supported: false,
+                tmux_passthrough: false,
+            },
+        );
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(5);
+        let delivery = loop {
+            let event = visit
+                .events
+                .recv_deadline(deadline)
+                .expect("unsent messages returned");
+            if matches!(&event, TuiEvent::QueuedMessagesReturned { task_id, .. } if task_id == &a.id)
+            {
+                break event;
+            }
+            if let Ok(Some(event)) = accept_attached_tui_event(&mut visit.state, event) {
+                visit.state.update(event);
+            }
+        };
+        for event in [delivery.clone(), delivery] {
+            crate::runtime_event_actions::handle_runtime_event(
+                event,
+                &mut visit.state,
+                &key_tx,
+                &pending,
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut presentation,
+            );
+        }
+        assert_eq!(
+            crate::composer_textarea::textarea_text(&textarea),
+            "new draft\n\nunsent child draft"
+        );
+        assert_eq!(visit.state.transcript.messages.iter().filter(|message| matches!(message,
+            crate::transcript_state::ChatMessage::System { text, .. } if text.ends_with("came back to the composer.")
+        )).count(), 1);
+        visit
+            .view
+            .handle(super::HostedChildAction::Return, &visit.control);
+        visit.apply();
+        visit.open(&finished);
+        let frame = crate::test_support::frame_string(&mut visit.state, 120, 40);
+        assert!(
+            frame.contains(super::READ_ONLY) && !frame.contains(" · /stop"),
+            "{frame}"
+        );
+        if sibling.is_some() {
+            std::fs::write(&*test.other_marker, b"").unwrap();
+        }
+        test.finish_main();
+        if main_idle {
+            test.start_main("show me the delegated result".into());
+            test.finish_main();
+        }
+        let saved_main =
+            orca_runtime::thread_store::load_session(test.parent.thread.session_id().unwrap())
+                .unwrap();
+        assert!(
+            !saved_main.messages.iter().any(
+                |message| matches!(message, Message::User { content, .. } if content == "/stop")
+            )
+        );
+        let notices: Vec<_> = saved_main
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::System { content, .. }
+                    if content.starts_with("<task-notification>") && content.contains(&a.id) =>
+                {
+                    Some(content)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains(CONVERSATION_STOP)
+                && !notices[0].contains("child agent's own report"),
+            "{notices:?}"
+        );
+        dispatcher.shutdown().unwrap();
+        drop(visit);
+        test.parent.shutdown();
+    }
+
+    #[test]
+    fn stop_in_a_running_agents_view_stops_that_agent() {
+        check_conversation_stop(false);
+    }
+
+    #[test]
+    fn stop_in_an_agents_view_stops_a_draining_child_while_main_is_idle() {
+        check_conversation_stop(true);
+    }
+
+    #[test]
+    fn a_conversation_stop_rereads_the_task_when_its_record_ends_before_the_surface() {
+        use crate::surface_client::{TaskStopError, stop_task};
+        use orca_runtime::surface::{StopOrigin, SurfaceTaskStatus};
+
+        let mut test = HeldAgent::start("hold", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let parent = &test.parent.thread;
+        wait_for_surface(parent, |snapshot| {
+            snapshot
+                .subagents
+                .iter()
+                .any(|agent| agent.task_id.as_str() == row.id && agent.revision.get() >= 4)
+                .then_some(())
+        });
+        // Settle the record while the held provider stream keeps the parent's row running.
+        parent
+            .task_registry()
+            .stop(&row.id, "record settled".into())
+            .unwrap();
+        let snapshot = super::read_parent_snapshot(parent).unwrap();
+        assert!(snapshot.tasks.iter().any(|task| {
+            task.task_id.as_str() == row.id && task.status == SurfaceTaskStatus::Running
+        }));
+        let label = crate::background_tasks::task_notice_label(
+            &SurfaceProjectionState::from_surface_snapshot(&snapshot).workflow_tasks,
+            &row.id,
+        );
+        let (send, _events) = crossbeam_channel::unbounded();
+        let result = stop_task(
+            &parent.typed_surface(),
+            &row.id,
+            StopOrigin::AgentConversation,
+            &super::TuiSurfaceTaskControl::isolated_for_test(),
+            &send,
+        );
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        test.finish_main();
+        test.parent.shutdown();
+
+        assert_eq!(
+            result.err(),
+            Some(TaskStopError::RowKeptChanging(format!(
+                "Could not stop {label}. Run /stop again."
+            )))
+        );
+    }
+
+    #[test]
+    fn a_stale_conversation_stop_stops_nothing() {
+        use crate::protocol::{TuiEvent, UserAction};
+        let mut test = HeldAgent::start("hold", true, false);
+        let rows = test.agents(2);
+        let mut visit = AgentVisit::new(&test.parent);
+        visit.open(&rows[0]);
+        let (held_tx, held_rx) = crossbeam_channel::unbounded();
+        type_stop(&mut visit, &held_tx);
+        let held = held_rx.try_recv().expect("the stamped stop");
+        visit.open(&rows[1]);
+        let (actions, source) = crossbeam_channel::unbounded();
+        let (send, events) = crossbeam_channel::unbounded();
+        let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            send,
+            visit.control.clone(),
+            8,
+            8,
+        )
+        .unwrap();
+        actions.send(held.clone()).unwrap();
+        actions
+            .send(UserAction::OpenToolImages {
+                call_id: "barrier".into(),
+            })
+            .unwrap();
+        commands
+            .recv_timeout(super::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            matches!(events.try_recv().unwrap(), TuiEvent::CommandRefused(reason) if reason == "the conversation is unavailable")
+        );
+        let registry = test.parent.thread.task_registry();
+        for row in &rows {
+            let record = registry.get(&row.id).unwrap();
+            assert_eq!(record.status, TaskStatus::Running);
+            assert!(!record.stop_requested);
+        }
+        for marker in [&test.child_marker, &test.other_marker] {
+            std::fs::write(&**marker, b"").unwrap();
+        }
+        test.finish_main();
+        actions.send(held).unwrap();
+        assert!(
+            matches!(events.recv_timeout(super::Duration::from_secs(5)).unwrap(), TuiEvent::CommandRefused(reason) if reason == "the conversation is unavailable")
+        );
+        assert!(
+            rows.iter()
+                .all(|row| registry.get(&row.id).unwrap().status == TaskStatus::Completed)
+        );
+        dispatcher.shutdown().unwrap();
+        drop(visit);
+        test.parent.shutdown();
+    }
+
+    #[test]
+    fn stop_is_offered_only_in_a_running_agents_view() {
+        let mut test = HeldAgent::start("hold", false, false);
+        let row = test.agents(1).pop().unwrap();
+        let mut visit = AgentVisit::new(&test.parent);
+        let (actions, accepted) = crossbeam_channel::unbounded();
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        let vim = crate::vim::VimState::new(false);
+        let textarea = crate::composer_textarea::make_textarea_with_text("/st", &vim, &theme);
+        let expect_offer = |state: &mut AppState, expected| {
+            crate::slash_menu_actions::update_slash_menu(&textarea, state, &test.parent.config);
+            let offered = state
+                .slash_menu
+                .as_ref()
+                .into_iter()
+                .flat_map(|menu| &menu.items)
+                .any(|item| item.command == "/stop" && item.description == "Stop this agent");
+            assert_eq!(offered, expected);
+        };
+        expect_offer(&mut visit.state, false);
+        type_stop(&mut visit, &actions);
+        assert!(
+            matches!(visit.state.transcript.messages.last(), Some(crate::transcript_state::ChatMessage::Diagnostic(line)) if line.detail() == "unknown slash command `/stop`. Type / to view available commands.")
+        );
+        assert!(accepted.try_recv().is_err());
+        visit.state.side_conversation_visible = true;
+        expect_offer(&mut visit.state, false);
+        visit.state.side_conversation_visible = false;
+        visit.open(&row);
+        expect_offer(&mut visit.state, true);
+        visit.state.finished_child = true;
+        expect_offer(&mut visit.state, false);
+        let before = visit.state.transcript.messages.len();
+        type_stop(&mut visit, &actions);
+        assert!(visit.state.transcript.messages[before..].iter().any(|message| matches!(message,
+            crate::transcript_state::ChatMessage::System { text, .. } if text == super::READ_ONLY
+        )));
+        assert!(accepted.try_recv().is_err());
+        std::fs::write(&*test.child_marker, b"").unwrap();
+        test.finish_main();
+        drop(visit);
+        test.parent.shutdown();
+    }
+
     #[test]
     fn a_stopped_agents_unsent_messages_come_back_once() {
         use crate::composer_images::ComposerImageState;
@@ -5183,7 +5615,12 @@ pub(crate) mod tests {
             if reason == QueueCloseReason::Stopped {
                 visit
                     .control
-                    .stop_background_task(&row.id, &visit.view.main_sender())
+                    .stop_background_task(
+                        &row.id,
+                        orca_runtime::surface::StopOrigin::AgentsPanel,
+                        None,
+                        &visit.view.main_sender(),
+                    )
                     .unwrap()
                     .unwrap();
             } else {

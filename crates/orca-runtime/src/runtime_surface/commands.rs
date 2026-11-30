@@ -2584,10 +2584,21 @@ pub struct SurfaceMcpPromptExpansion {
     pub images: Vec<ImageInput>,
 }
 
+/// Where a person requested a task stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopOrigin {
+    AgentsPanel,
+    AgentConversation,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub enum TaskControlAction {
     Stop {
         fence: SurfaceTaskFence,
+    },
+    StopWithOrigin {
+        fence: SurfaceTaskFence,
+        origin: StopOrigin,
     },
     Foreground {
         fence: SurfaceTaskFence,

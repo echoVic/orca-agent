@@ -2144,6 +2144,7 @@ impl ThreadActor {
         target: surface::MutationTarget,
         task: &surface::SurfaceTask,
         current_revision: Option<surface::SurfaceMutationRevision>,
+        origin: surface::StopOrigin,
     ) -> Result<
         surface::MutationReply<surface::TaskControlOutput>,
         surface::SurfaceClientCommandError,
@@ -2163,22 +2164,19 @@ impl ThreadActor {
         // The record's control carries the stop to the child's worker, which
         // tells the parent that the person stopped it.
         if remember {
-            self.subagents_stopped_by_person.insert(task_id.to_string());
-            record.control.mark_stopped_by_person();
+            record.control.mark_stopped_by_person(origin);
         }
         let reply = match self.commit_running_task_refresh(request_id.clone(), target.clone(), task)
         {
             Ok(reply) => reply,
             Err(error) => {
                 if remember {
-                    self.subagents_stopped_by_person.remove(task_id);
                     record.control.forget_stopped_by_person();
                 }
                 return Err(error);
             }
         };
         if remember && registry.request_stop(task_id).is_err() {
-            self.subagents_stopped_by_person.remove(task_id);
             record.control.forget_stopped_by_person();
             let ended = registry
                 .get(task_id)
@@ -2219,15 +2217,28 @@ impl ThreadActor {
         let has_active_task_ownership = self.background_controller.task_ownership().is_some();
         if self.resident_surface.coordinator.has_incomplete_batch()
             || (has_active_task_ownership
-                && !matches!(&action, surface::TaskControlAction::Stop { .. }))
+                && !matches!(
+                    &action,
+                    surface::TaskControlAction::Stop { .. }
+                        | surface::TaskControlAction::StopWithOrigin { .. }
+                ))
         {
             return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
         }
-        let (fence, control) = match action {
-            surface::TaskControlAction::Foreground { fence } => (fence, "foreground"),
-            surface::TaskControlAction::Stop { fence } => (fence, "stop"),
-            surface::TaskControlAction::Resume { fence } => (fence, "resume"),
-            surface::TaskControlAction::Retry { fence } => (fence, "retry"),
+        let (fence, control, origin) = match action {
+            surface::TaskControlAction::Foreground { fence } => {
+                (fence, "foreground", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::Stop { fence } => {
+                (fence, "stop", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::StopWithOrigin { fence, origin } => (fence, "stop", origin),
+            surface::TaskControlAction::Resume { fence } => {
+                (fence, "resume", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::Retry { fence } => {
+                (fence, "retry", surface::StopOrigin::AgentsPanel)
+            }
             surface::TaskControlAction::FollowUp { fence, prompt } => {
                 return self.continue_surface_subagent(
                     request_id,
@@ -2286,7 +2297,10 @@ impl ThreadActor {
                 },
             });
         }
-        if has_active_task_ownership && task.task_type != surface::SurfaceTaskType::Subagent {
+        let from_conversation = origin == surface::StopOrigin::AgentConversation;
+        if (has_active_task_ownership || from_conversation)
+            && task.task_type != surface::SurfaceTaskType::Subagent
+        {
             return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
         }
         if task.task_type == surface::SurfaceTaskType::Subagent {
@@ -2339,8 +2353,9 @@ impl ThreadActor {
                 .agent_controller
                 .as_ref()
                 .is_some_and(|controller| controller.keeps_subagents_in_process());
-            if is_running_kept_subagent(running, &subagent, kept, record.as_ref())
-                || has_kept_subagent_binding(&snapshot, &subagent, kept, record.as_ref())
+            if has_kept_subagent_binding(&snapshot, &subagent, kept, record.as_ref())
+                || (!from_conversation
+                    && is_running_kept_subagent(running, &subagent, kept, record.as_ref()))
             {
                 return self.stop_kept_subagent(
                     registry,
@@ -2348,19 +2363,29 @@ impl ThreadActor {
                     target,
                     &task,
                     current_revision,
+                    origin,
                 );
             }
-            if !matches!(
-                subagent.owner,
-                surface::SurfaceSubagentOwner::DetachedTask { .. }
-            ) || subagent.status != surface::SurfaceSubagentStatus::Running
+            if from_conversation
+                || !matches!(
+                    subagent.owner,
+                    surface::SurfaceSubagentOwner::DetachedTask { .. }
+                )
+                || subagent.status != surface::SurfaceSubagentStatus::Running
             {
+                // The conversation client rereads the task on IllegalState
+                // because its registry record can end ahead of the row.
+                let code = if from_conversation {
+                    surface::SurfaceMutationErrorCode::UnsupportedOperation
+                } else {
+                    surface::SurfaceMutationErrorCode::IllegalState
+                };
                 return Ok(surface::MutationReply::Uncommitted {
                     mutation: surface::UncommittedMutation::Invalid {
                         request_id,
                         target: Some(target),
                         error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
-                            code: surface::SurfaceMutationErrorCode::IllegalState,
+                            code,
                             message: surface::DisplayText::new(
                                 "this subagent cannot be stopped independently",
                             ),

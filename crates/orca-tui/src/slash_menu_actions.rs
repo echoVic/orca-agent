@@ -11,7 +11,7 @@ use crate::composer_textarea::{
     composer_input, make_textarea, make_textarea_with_text, textarea_text,
 };
 use crate::protocol::UserAction;
-use crate::slash_command_actions::{SlashOutcome, handle_slash_command};
+use crate::slash_command_actions::{SlashOutcome, handle_conversation_stop, handle_slash_command};
 use crate::theme::Theme;
 use crate::types::{AppState, SlashMenu, SlashMenuItem};
 use crate::vim::VimState;
@@ -25,9 +25,11 @@ pub(crate) fn update_slash_menu(textarea: &TextArea, state: &mut AppState, confi
             .as_deref()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let stop = commands::stop_available(state).then_some(commands::STOP_COMMAND);
         let mut items: Vec<SlashMenuItem> =
             commands::available_commands(&cwd, &state.composer_mcp_catalog().prompts)
                 .into_iter()
+                .chain(stop.map(|(cmd, desc)| (cmd.to_owned(), desc.to_owned())))
                 .filter(|(cmd, _)| cmd.starts_with(filter))
                 .map(|(cmd, desc)| SlashMenuItem {
                     command: cmd,
@@ -163,7 +165,10 @@ fn select_slash_menu_command(
 ) {
     *textarea = make_textarea_with_text(&selected_cmd, vim_state, theme);
     state.slash_menu = None;
-    match handle_slash_command(&selected_cmd, config, shared_config, state, action_tx) {
+    let target = state.submission_target(false);
+    match handle_conversation_stop(&selected_cmd, &target, state, action_tx)
+        .or_else(|| handle_slash_command(&selected_cmd, config, shared_config, state, action_tx))
+    {
         Some(SlashOutcome::Continue) => *textarea = make_textarea(vim_state, theme),
         Some(SlashOutcome::Prefill(value)) => {
             *textarea = make_textarea_with_text(&value, vim_state, theme)

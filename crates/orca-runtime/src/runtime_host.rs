@@ -13040,10 +13040,6 @@ struct ThreadActor {
     /// is kept here for a person's stop to ask whether this host keeps its
     /// children on threads of this process.
     agent_controller: Option<Arc<crate::agent_controller::AgentController>>,
-    /// Tasks of kept children a person has stopped whose end has not reached
-    /// the surface yet. That end comes as the child's own cancelled
-    /// completion, and is shown as the stop it was.
-    subagents_stopped_by_person: HashSet<String>,
 }
 
 pub(crate) struct TaskQueueClosed {
@@ -17903,7 +17899,6 @@ impl ThreadActor {
             recap_inflight_keys: HashMap::new(),
             shell_task_ends: ShellTaskEnds::new(shell_task_end_inbox),
             agent_controller,
-            subagents_stopped_by_person: HashSet::new(),
         }
     }
 
@@ -37132,7 +37127,7 @@ mod tests {
         assert_eq!(record.status, TaskStatus::Running);
         assert!(!record.stop_requested);
         assert!(!record.control.cancel.is_cancelled());
-        assert!(!record.control.stopped_by_person());
+        assert_eq!(record.control.stopped_by_person(), None);
 
         let _ = attachment
             .client
@@ -40695,6 +40690,34 @@ mod tests {
             error.error().message.as_str(),
             "this subagent cannot be stopped independently"
         );
+        assert_eq!(
+            error.error().code,
+            surface::SurfaceMutationErrorCode::IllegalState
+        );
+        let reply = attachment
+            .client
+            .task_control(
+                surface_request_id(),
+                surface::TaskControlAction::StopWithOrigin {
+                    fence: surface::SurfaceTaskFence {
+                        task_id: task.task_id.clone(),
+                        task_revision: task.revision,
+                        background_owner: task.background_fence.clone(),
+                    },
+                    origin: surface::StopOrigin::AgentConversation,
+                },
+            )
+            .expect("ask to stop from the conversation");
+        let surface::MutationReply::Uncommitted {
+            mutation:
+                surface::UncommittedMutation::Invalid {
+                    error: conversation_error,
+                    ..
+                },
+        } = reply
+        else {
+            panic!("the conversation stop was not refused");
+        };
         let record = thread
             .task_registry()
             .get(task.task_id.as_str())
@@ -40710,6 +40733,11 @@ mod tests {
             .wait_operation_terminal(surface_request_id(), reserved.operation_id);
         host.shutdown()
             .expect("shutdown refused subagent stop host");
+        assert_eq!(
+            conversation_error.error().code,
+            surface::SurfaceMutationErrorCode::UnsupportedOperation
+        );
+        assert_eq!(conversation_error.error().message, error.error().message);
     }
 
     #[test]

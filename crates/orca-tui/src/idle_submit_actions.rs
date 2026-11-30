@@ -20,7 +20,9 @@ use crate::protocol::{
 };
 use crate::queued_input::HeldSubmission;
 use crate::queued_input_actions::dispatch_follow_up;
-use crate::slash_command_actions::{SlashOutcome, handle_composer_slash_command};
+use crate::slash_command_actions::{
+    SlashOutcome, handle_composer_slash_command, handle_conversation_stop,
+};
 use crate::theme::Theme;
 use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, AppStatus};
@@ -80,16 +82,19 @@ pub(crate) fn handle_idle_submit(
         return true;
     }
     if state.status != AppStatus::WaitingUserInput
-        && let pending_pastes = state.pending_pastes.clone()
-        && let Some(outcome) = handle_composer_slash_command(
-            visible_text.trim(),
-            &text,
-            &pending_pastes,
-            config,
-            shared_config,
-            state,
-            action_tx,
-        )
+        && let Some(outcome) =
+            handle_conversation_stop(&text, &target, state, action_tx).or_else(|| {
+                let pending_pastes = state.pending_pastes.clone();
+                handle_composer_slash_command(
+                    visible_text.trim(),
+                    &text,
+                    &pending_pastes,
+                    config,
+                    shared_config,
+                    state,
+                    action_tx,
+                )
+            })
     {
         match outcome {
             SlashOutcome::Continue => {

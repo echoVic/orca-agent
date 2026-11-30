@@ -20,7 +20,9 @@ use crate::protocol::{SubmissionTarget, UserAction};
 use crate::queued_input::{HeldSubmission, QueuedUserMessage};
 use crate::running_actions::handle_running_shortcut;
 use crate::shortcuts::{RunningShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
-use crate::slash_command_actions::{SlashOutcome, handle_composer_slash_command};
+use crate::slash_command_actions::{
+    SlashOutcome, handle_composer_slash_command, handle_conversation_stop,
+};
 use crate::theme::Theme;
 use crate::types::{AppState, AppStatus, PanelMode};
 use crate::vim::VimState;
@@ -178,6 +180,11 @@ pub(crate) fn send_composer_follow_up(
     target: SubmissionTarget,
 ) -> bool {
     let visible_text = textarea_text(textarea);
+    let expanded = expand_pending_pastes(&visible_text, &state.pending_pastes);
+    if let Some(outcome) = handle_conversation_stop(&expanded, &target, state, action_tx) {
+        reset_after_running_slash(state, textarea, vim_state, theme, outcome);
+        return true;
+    }
     let images = state.composer_images.attachments_for_text(&visible_text);
     let Some(message) = QueuedUserMessage::from_composer_with_images(
         visible_text,
@@ -301,6 +308,37 @@ pub(crate) fn handle_running_key(
         return true;
     }
 
+    if state.panel_mode == PanelMode::Conversation
+        && matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter
+        )
+        && state.slash_menu.as_ref().is_some_and(|menu| {
+            if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                menu.items
+                    .iter()
+                    .any(|item| item.command == commands::STOP_COMMAND.0)
+            } else {
+                menu.items[menu.selected].command == commands::STOP_COMMAND.0
+                    && (key.code == KeyCode::Tab || key.modifiers.is_empty())
+            }
+        })
+        && crate::slash_menu_actions::handle_slash_menu_key(
+            ev,
+            key,
+            state,
+            config,
+            shared_config,
+            action_tx,
+            textarea,
+            vim_state,
+            theme,
+        )
+    {
+        vim_state.cancel_pending_command();
+        return true;
+    }
+
     if let Some(ShortcutAction::Running(shortcut)) =
         resolve_shortcut(ShortcutContext::Running, *key)
     {
@@ -326,15 +364,20 @@ pub(crate) fn handle_running_key(
                 if text.starts_with('/') {
                     let expanded = expand_pending_pastes(&text, &state.pending_pastes);
                     let pending_pastes = state.pending_pastes.clone();
-                    if let Some(outcome) = handle_composer_slash_command(
-                        &text,
-                        &expanded,
-                        &pending_pastes,
-                        config,
-                        shared_config,
-                        state,
-                        action_tx,
-                    ) {
+                    if let Some(outcome) = handle_conversation_stop(
+                        &expanded, &target, state, action_tx,
+                    )
+                    .or_else(|| {
+                        handle_composer_slash_command(
+                            &text,
+                            &expanded,
+                            &pending_pastes,
+                            config,
+                            shared_config,
+                            state,
+                            action_tx,
+                        )
+                    }) {
                         reset_after_running_slash(state, textarea, vim_state, theme, outcome);
                     } else {
                         state.push_message(crate::transcript_state::ChatMessage::Diagnostic(

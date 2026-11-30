@@ -387,7 +387,13 @@ impl TuiSurfaceActions {
         control: &TuiSurfaceTaskControl,
         event_tx: &mpsc::Sender<TuiEvent>,
     ) -> Result<crate::surface_client::TaskStopResult, crate::surface_client::TaskStopError> {
-        crate::surface_client::stop_task(&self.thread, task_id, control, event_tx)
+        crate::surface_client::stop_task(
+            &self.thread,
+            task_id,
+            orca_runtime::surface::StopOrigin::AgentsPanel,
+            control,
+            event_tx,
+        )
     }
 
     pub(crate) fn continue_subagent(

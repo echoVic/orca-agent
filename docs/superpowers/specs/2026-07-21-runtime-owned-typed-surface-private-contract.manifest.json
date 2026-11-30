@@ -13336,6 +13336,7 @@
       "StaleMutationError",
       "StartCommitDegradedState",
       "SteerOutput",
+      "StopOrigin",
       "StoreProviderCredential",
       "StoreProviderCredentialError",
       "StoreProviderCredentialResult",

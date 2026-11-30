@@ -1212,6 +1212,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   // (SetupFinished), and then sends the initial prompt.
   ["crates/orca-tui/src/setup_actions.rs:finish_setup:user_action.route", 1],
   ["crates/orca-tui/src/slash_command_actions.rs:dispatch_slash_command:user_action.route", 14],
+  ["crates/orca-tui/src/slash_command_actions.rs:handle_conversation_stop:user_action.route", 1],
   ["crates/orca-tui/src/slash_command_actions.rs:request_recap:user_action.route", 1],
   ["crates/orca-tui/src/mcp_dialog_actions.rs:start_action:user_action.route", 1],
   ["crates/orca-tui/src/slash_command_actions.rs:run_mcp_prompt:user_action.route", 1],
@@ -1318,7 +1319,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     1,
   ],
   ["crates/orca-tui/src/capability_backend.rs:clear:self.inner.clear", 1],
-  ["crates/orca-tui/src/commands/mod.rs:builtin_command_names:names.insert", 2],
+  ["crates/orca-tui/src/commands/mod.rs:builtin_command_names:names.insert", 3],
   ["crates/orca-tui/src/commands/mod.rs:collect_workflow_dir:seen.insert", 1],
   ["crates/orca-tui/src/diff_highlight.rs:accepts:self.hunk_ranges.insert", 1],
   ["crates/orca-tui/src/diff_highlight.rs:cluster_inline_segments:segments.insert", 4],
@@ -1503,7 +1504,7 @@ const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256 = new Map([
   ],
   [
     "crates/orca-tui/src/surface_client.rs:stop_task",
-    "636e61f32223e3ac2c6e5141eb0e05aeb04c35268ca22cae1c70a976aed301da",
+    "c82e1f378534ac1642b3b4b1b5d3a30ed12286fb50da6a045916929a59111ad2",
   ],
 ]);
 const BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256 = new Map([]);

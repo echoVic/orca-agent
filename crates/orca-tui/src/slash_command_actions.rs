@@ -5,7 +5,7 @@ use crate::commands::{self, GoalSlashCommand, QueueSlashCommand, SlashCommand, T
 use crate::display_text::path_for_display;
 use crate::full_access_confirmation_actions::{SettingsReceipt, request_settings_receipt};
 use crate::protocol::TuiMemoryScope;
-use crate::protocol::{GoalDraft, UserAction};
+use crate::protocol::{GoalDraft, MessageTarget, SubmissionTarget, UserAction};
 use crate::surface_actions::TuiHostActions;
 use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, AppStatus, RecapState};
@@ -129,6 +129,52 @@ fn mcp_prompt_server_connecting(
         expanded: false,
     });
     state.scroll_to_bottom();
+    Some(SlashOutcome::Continue)
+}
+
+pub(crate) fn handle_conversation_stop(
+    text: &str,
+    target: &SubmissionTarget,
+    state: &mut AppState,
+    action_tx: &mpsc::Sender<UserAction>,
+) -> Option<SlashOutcome> {
+    let mut words = text.split_whitespace();
+    if words.next() != Some(commands::STOP_COMMAND.0) {
+        return None;
+    }
+    let error = match &target.destination {
+        MessageTarget::Agent { .. } if words.next().is_some() => {
+            "/stop takes no arguments.".to_owned()
+        }
+        MessageTarget::Agent { task_id, .. } => {
+            if action_tx
+                .send(UserAction::StopTask {
+                    task_id: task_id.clone(),
+                    origin: orca_runtime::surface::StopOrigin::AgentConversation,
+                    target: Some(target.clone()),
+                })
+                .is_err()
+            {
+                state.push_message(ChatMessage::Error(
+                    "stop action channel is closed".to_owned(),
+                ));
+            }
+            return Some(SlashOutcome::Continue);
+        }
+        MessageTarget::ReadOnly => {
+            state.push_message(ChatMessage::System {
+                text: crate::hosted_child::READ_ONLY.to_owned(),
+                expanded: false,
+            });
+            return Some(SlashOutcome::Continue);
+        }
+        MessageTarget::Main | MessageTarget::Side { .. } => {
+            commands::invalid_slash_command_message(text)
+        }
+    };
+    state.push_message(ChatMessage::Diagnostic(
+        crate::diagnostics::TuiDiagnostic::invalid_input(error),
+    ));
     Some(SlashOutcome::Continue)
 }
 

@@ -227,7 +227,7 @@ mod tests {
         assert!(textarea.is_empty());
         assert!(matches!(
             action_rx.try_recv(),
-            Ok(UserAction::StopTask { task_id }) if task_id == "child"
+            Ok(UserAction::StopTask { task_id, .. }) if task_id == "child"
         ));
     }
 

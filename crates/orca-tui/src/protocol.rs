@@ -1047,6 +1047,8 @@ pub enum UserAction {
     },
     StopTask {
         task_id: String,
+        origin: orca_runtime::surface::StopOrigin,
+        target: Option<SubmissionTarget>,
     },
     ResumeTask {
         task_id: String,
@@ -1127,6 +1129,14 @@ pub enum UserAction {
 }
 
 impl UserAction {
+    pub(crate) fn stop_task(task_id: String) -> Self {
+        Self::StopTask {
+            task_id,
+            origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        }
+    }
+
     pub(crate) fn submission_target(&self) -> Option<&SubmissionTarget> {
         match self {
             Self::Submit(_, target)

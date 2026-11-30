@@ -153,7 +153,7 @@ pub(crate) fn handle_agent_workspace_key(
                 None => None,
             };
             if let Some(task_id) = task_id {
-                let _ = action_tx.send(UserAction::StopTask { task_id });
+                let _ = action_tx.send(UserAction::stop_task(task_id));
             }
             true
         }
@@ -332,7 +332,7 @@ mod tests {
         ));
         assert!(matches!(
             rx.try_recv(),
-            Ok(UserAction::StopTask { task_id }) if task_id == "child"
+            Ok(UserAction::StopTask { task_id, .. }) if task_id == "child"
         ));
 
         let mut completed = task("completed", 2_000);
@@ -364,7 +364,7 @@ mod tests {
         ));
         assert!(matches!(
             rx.try_recv(),
-            Ok(UserAction::StopTask { task_id }) if task_id == "kept"
+            Ok(UserAction::StopTask { task_id, .. }) if task_id == "kept"
         ));
     }
 

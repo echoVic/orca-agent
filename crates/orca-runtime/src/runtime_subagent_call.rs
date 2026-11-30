@@ -53,7 +53,7 @@ use crate::runtime_tool_call::RuntimeToolCallRuntime;
 use crate::schema_validation::validate_json_schema_subset;
 use crate::subagent::{SubagentIsolation, SubagentRequest};
 use crate::subagent_async_worker::SubagentLeaseHeartbeat;
-use crate::tasks::{SUBAGENT_STOPPED_BY_PERSON, TaskRegistry};
+use crate::tasks::{TaskRegistry, person_stop_result};
 use crate::workflow::ipc::WorkflowIpcContext;
 use crate::worktree::{WorktreeGuard, WorktreeOutcome};
 
@@ -1434,17 +1434,19 @@ fn run_threaded_agent_worker(
             // only in a host that keeps its children here. An interrupt, a
             // quit, a `deadline_ms` expiry and the `task_stop` tool do not:
             // their child ends cancelled, as it always has.
-            let stopped_by_person = kept_in_process
-                && !launch.running
-                && status == RunStatus::Cancelled
-                && registry_task_id
-                    .as_deref()
-                    .and_then(|task_id| task_registry.get(task_id))
-                    .is_some_and(|record| record.control.stopped_by_person());
+            let stop_origin =
+                (kept_in_process && !launch.running && status == RunStatus::Cancelled)
+                    .then(|| {
+                        registry_task_id
+                            .as_deref()
+                            .and_then(|task_id| task_registry.get(task_id))
+                            .and_then(|record| record.control.stopped_by_person())
+                    })
+                    .flatten();
             // A person's stop ends the child and not the turn waiting on it:
             // the turn is told it was stopped and goes on. A stop that came
             // with the parent's own cancel is the turn's, and still ends it.
-            let stopped_alone = stopped_by_person && !cancel.is_cancelled();
+            let stopped_alone = stop_origin.filter(|_| !cancel.is_cancelled());
             let mut output = if launch.running {
                 let agent_id = registry_task_id
                     .as_deref()
@@ -1519,8 +1521,8 @@ fn run_threaded_agent_worker(
                     }
                     (RunStatus::Cancelled, Some(task_id)) => task_registry.stop_with_usage(
                         task_id,
-                        if stopped_by_person {
-                            SUBAGENT_STOPPED_BY_PERSON.to_string()
+                        if let Some(origin) = stop_origin {
+                            person_stop_result(origin).to_string()
                         } else {
                             launch
                                 .error
@@ -1581,11 +1583,13 @@ fn run_threaded_agent_worker(
             let task = Some(started_task.with_status(task_status));
             // Its record and its row end as stopped above, and its task as
             // cancelled; only what the turn reads of it says it may go on.
-            if stopped_alone && status == RunStatus::Cancelled {
+            if let Some(origin) = stopped_alone
+                && status == RunStatus::Cancelled
+            {
                 status = RunStatus::Success;
                 result = ToolResult::completed(
                     &tool_request,
-                    SUBAGENT_STOPPED_BY_PERSON.to_string(),
+                    person_stop_result(origin).to_string(),
                     false,
                 );
             }

@@ -623,6 +623,12 @@ fn a_queued_message_leaves_the_strip_once_it_is_sent() {
 
 #[test]
 fn tui_tasks_workspace_stops_one_subagent_without_terminal_spam() {
+    for from_conversation in [false, true] {
+        stop_one_subagent_without_terminal_spam(from_conversation);
+    }
+}
+
+fn stop_one_subagent_without_terminal_spam(from_conversation: bool) {
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n")
@@ -646,26 +652,56 @@ fn tui_tasks_workspace_stops_one_subagent_without_terminal_spam() {
         "parent did not expose the running child",
     );
 
-    process.write(b"/agents\r").expect("open Tasks workspace");
-    assert_screen_shows(
-        &process,
-        &mut output,
-        "Tasks Workspace",
-        "TUI did not open the unified Tasks workspace",
-    );
-    assert_screen_shows(
-        &process,
-        &mut output,
-        "mock_stream_release_marker",
-        "Tasks workspace did not expose the child",
-    );
-    process.write(b"s").expect("stop selected subagent");
-    assert_screen_shows(
-        &process,
-        &mut output,
-        "stopped by user",
-        "Tasks workspace did not converge to the actor-owned stop activity",
-    );
+    if from_conversation {
+        let dock = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains(" · running") && frame.contains("thinking, turn 1"),
+            "the child needs a bound conversation in the dock",
+        );
+        let row = dock
+            .lines()
+            .position(|line| line.contains(" · running"))
+            .unwrap()
+            + 1;
+        process
+            .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
+            .unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Main is running · Esc return",
+            "child was not focused",
+        );
+        process.write(b"/stop\r").expect("stop the focused child");
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "This agent has finished. Its conversation is read-only.",
+            "the focused child did not stop",
+        );
+    } else {
+        process.write(b"/agents\r").expect("open Tasks workspace");
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "Tasks Workspace",
+            "TUI did not open the unified Tasks workspace",
+        );
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "mock_stream_release_marker",
+            "Tasks workspace did not expose the child",
+        );
+        process.write(b"s").expect("stop selected subagent");
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "stopped by user",
+            "Tasks workspace did not converge to the actor-owned stop activity",
+        );
+    }
 
     process.write(&[0x1b]).expect("close Tasks workspace");
     std::thread::sleep(Duration::from_millis(400));
@@ -686,6 +722,23 @@ fn tui_tasks_workspace_stops_one_subagent_without_terminal_spam() {
         "Mock completed after tool execution.",
         "stopping one subagent ended the parent's turn instead of letting it go on",
     );
+    if from_conversation {
+        let saved: Vec<_> = std::fs::read_dir(home.path().join("task-sessions"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("tasks.json")).ok())
+            .collect();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|file| file
+                    .matches("the person using Orca stopped this subagent from its conversation;")
+                    .count())
+                .sum::<usize>(),
+            1,
+            "{saved:?}"
+        );
+    }
     let rendered = String::from_utf8_lossy(&output);
     assert!(
         rendered.matches("Stopping ").count() <= 3,
@@ -744,6 +797,7 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
         "did not visit the sync child's own conversation",
     );
     assert!(!child.contains("Esc interrupt"), "{child}");
+    assert!(child.contains(" · /stop"), "{child}");
     process.write(b"/agents\r").unwrap();
     let sibling_selected = |frame: &str| {
         frame.lines().any(|line| {

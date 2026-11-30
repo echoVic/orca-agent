@@ -387,10 +387,25 @@ impl TuiSurfaceTaskControl {
     pub(crate) fn stop_background_task(
         &self,
         task_id: &str,
+        origin: orca_runtime::surface::StopOrigin,
+        target: Option<&crate::protocol::SubmissionTarget>,
         event_tx: &Sender<TuiEvent>,
     ) -> Result<Option<crate::surface_client::TaskStopResult>, crate::surface_client::TaskStopError>
     {
-        let runtime = self.main_runtime();
+        use crate::surface_client::TaskStopError;
+        use orca_runtime::surface::StopOrigin;
+        let runtime = match origin {
+            StopOrigin::AgentsPanel => self.main_runtime(),
+            StopOrigin::AgentConversation => {
+                let (view, target) = self.view().zip(target).ok_or_else(|| {
+                    TaskStopError::ConversationRefused("the conversation is unavailable".to_owned())
+                })?;
+                Some(
+                    view.conversation_stop_parent(target, task_id)
+                        .map_err(TaskStopError::ConversationRefused)?,
+                )
+            }
+        };
         let Some(runtime) = runtime else {
             return Ok(None);
         };
@@ -401,7 +416,7 @@ impl TuiSurfaceTaskControl {
         {
             return Ok(None);
         }
-        crate::surface_client::stop_task(&runtime.typed_surface(), task_id, self, event_tx)
+        crate::surface_client::stop_task(&runtime.typed_surface(), task_id, origin, self, event_tx)
             .map(Some)
     }
 

@@ -286,7 +286,10 @@ fn route_action(
         action,
         UserAction::SetModel(_)
             | UserAction::GoalPause
-            | UserAction::StopTask { .. }
+            | UserAction::StopTask {
+                origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+                ..
+            }
             | UserAction::ForegroundTask { .. }
     ) && let Some(reason) = controller
         .view()
@@ -534,10 +537,15 @@ fn route_action(
                 let _ = event_tx.try_send(TuiEvent::OperationRejected(error.to_string()));
             }
         },
-        UserAction::StopTask { task_id } => {
+        UserAction::StopTask {
+            task_id,
+            origin,
+            target,
+        } => {
             let main_sender = controller.view().map(|view| view.main_sender());
             let projection_tx = main_sender.as_ref().unwrap_or(event_tx);
-            match controller.stop_background_task(&task_id, projection_tx) {
+            match controller.stop_background_task(&task_id, origin, target.as_ref(), projection_tx)
+            {
                 Ok(Some((projection, disposition))) => {
                     let label = crate::background_tasks::task_notice_label(
                         &projection.workflow_tasks,
@@ -548,13 +556,24 @@ fn route_action(
                     if !deliver_dispatcher_outcome(
                         event_tx,
                         pending,
-                        TuiEvent::Notice(disposition.notice(&label)),
+                        if origin == orca_runtime::surface::StopOrigin::AgentConversation
+                            && disposition
+                                == crate::surface_client::TaskStopDisposition::AlreadyEnded
+                        {
+                            TuiEvent::CommandRefused(crate::hosted_view::FINISHED_AGENT.to_owned())
+                        } else {
+                            TuiEvent::Notice(disposition.notice(&label))
+                        },
                     ) {
                         return false;
                     }
                 }
                 Ok(None) => match enqueue_action(
-                    UserAction::StopTask { task_id },
+                    UserAction::StopTask {
+                        task_id,
+                        origin,
+                        target,
+                    },
                     command_tx,
                     &mut pending.commands,
                     backlog_capacity,

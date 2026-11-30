@@ -88,7 +88,18 @@ fn settled_subagent_batch(
     let person_stopped = kept
         && record.is_some_and(|record| {
             record.status == TaskStatus::Stopped
-                && record.result.as_deref() == Some(crate::tasks::SUBAGENT_STOPPED_BY_PERSON)
+                && match record.control.stopped_by_person() {
+                    Some(origin) => {
+                        crate::tasks::is_a_persons_stop(Some(origin), record.result.as_deref())
+                    }
+                    None => matches!(
+                        record.result.as_deref(),
+                        Some(
+                            crate::tasks::SUBAGENT_STOPPED_BY_PERSON
+                                | crate::tasks::SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION
+                        )
+                    ),
+                }
         });
     let (task_status, status, activity) =
         match record.map_or(TaskStatus::Failed, |record| record.status) {
@@ -1247,7 +1258,7 @@ impl ThreadActor {
                 "subagent activity generation fence is stale or terminalizing",
             ));
         }
-        self.commit_subagent_activity_inner(
+        self.commit_subagent_activity_checked(
             Some(active),
             Some(&fence),
             &active.task_registry,
@@ -1277,7 +1288,7 @@ impl ThreadActor {
         task_registry: &crate::tasks::TaskRegistry,
         event: SubagentActivityEvent,
     ) -> io::Result<SubagentActivityReceipt> {
-        self.commit_subagent_activity_inner(None, Some(fence), task_registry, event)
+        self.commit_subagent_activity_checked(None, Some(fence), task_registry, event)
     }
 
     /// Commits a detached child event after the parent generation has ended.
@@ -1288,25 +1299,7 @@ impl ThreadActor {
         task_registry: &crate::tasks::TaskRegistry,
         event: SubagentActivityEvent,
     ) -> io::Result<SubagentActivityReceipt> {
-        self.commit_subagent_activity_inner(None, None, task_registry, event)
-    }
-
-    fn commit_subagent_activity_inner(
-        &mut self,
-        active: Option<&ActiveOperation>,
-        fence: Option<&surface::SurfaceOperationFence>,
-        task_registry: &crate::tasks::TaskRegistry,
-        event: SubagentActivityEvent,
-    ) -> io::Result<SubagentActivityReceipt> {
-        let ending_task = matches!(&event.payload, SubagentActivityPayload::Completed { .. })
-            .then(|| event.task_id.clone());
-        let result = self.commit_subagent_activity_checked(active, fence, task_registry, event);
-        // A child ends once, whether its end is committed or refused, so a
-        // person's stop of it is no longer awaited either way.
-        if let Some(task_id) = ending_task {
-            self.subagents_stopped_by_person.remove(task_id.as_str());
-        }
-        result
+        self.commit_subagent_activity_checked(None, None, task_registry, event)
     }
 
     fn commit_subagent_activity_checked(
@@ -1571,9 +1564,15 @@ impl ThreadActor {
                 status: surface::SurfaceSubagentTerminalStatus::Cancelled,
                 ..
             }
-        ) && self
-            .subagents_stopped_by_person
-            .contains(event.task_id.as_str());
+        ) && task_registry.get(event.task_id.as_str()).is_some_and(
+            |record| {
+                record.status == TaskStatus::Stopped
+                    && crate::tasks::is_a_persons_stop(
+                        record.control.stopped_by_person(),
+                        record.result.as_deref(),
+                    )
+            },
+        );
         let activity = if stopped_by_person {
             surface::DisplayText::new("stopped by user")
         } else {
@@ -2149,10 +2148,7 @@ impl ThreadActor {
                 continue;
             };
             let batch = self.surface_event_batch_with_commit_id(events, None);
-            if self.commit_surface_actor_batch_with_retry(&batch).is_ok() {
-                self.subagents_stopped_by_person
-                    .remove(task.task_id.as_str());
-            }
+            let _ = self.commit_surface_actor_batch_with_retry(&batch);
         }
     }
 
@@ -6748,6 +6744,10 @@ mod task_transcript_query_tests {
             ..subagent.clone()
         };
         use surface::{SurfaceSubagentTerminalStatus as Agent, SurfaceTaskStatus as Task};
+        let home = tempfile::tempdir().unwrap();
+        let persisted =
+            crate::tasks::TaskRegistry::new_persistent("stop-rebuild".into(), home.path().into())
+                .unwrap();
         for (status, result, expected_task, expected_agent) in [
             (None, None, Task::Failed, Agent::Failed),
             (
@@ -6780,6 +6780,14 @@ mod task_transcript_query_tests {
                 Task::Stopped,
                 Agent::Cancelled,
             ),
+            (
+                Some(TaskStatus::Stopped),
+                Some(
+                    "the person using Orca stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+                ),
+                Task::Stopped,
+                Agent::Cancelled,
+            ),
         ] {
             let ended = status.map(|status| {
                 let mut ended = record.clone();
@@ -6790,6 +6798,22 @@ mod task_transcript_query_tests {
                 }
                 ended
             });
+            let ended = if expected_task == Task::Stopped {
+                let saved = persisted.create_subagent("kept child".into(), None);
+                persisted.mark_running(&saved.id).unwrap();
+                persisted.stop(&saved.id, result.unwrap().into()).unwrap();
+                let reopened = crate::tasks::TaskRegistry::new_persistent(
+                    "stop-rebuild".into(),
+                    home.path().into(),
+                )
+                .unwrap();
+                let mut record = reopened.get(&saved.id).unwrap();
+                assert_eq!(record.result.as_deref(), result);
+                record.error = Some(crate::agent_controller::AGENT_CANCELLED.into());
+                Some(record)
+            } else {
+                ended
+            };
             let events = settled_subagent_batch(
                 &task,
                 &kept,

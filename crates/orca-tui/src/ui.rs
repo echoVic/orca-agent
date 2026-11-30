@@ -4858,6 +4858,8 @@ fn foreground_activity_line(state: &AppState, theme: &Theme) -> Option<Line<'sta
             ];
             if state.conversation_target().task_id().is_none() {
                 spans.push(Span::styled(" · Esc interrupt", theme.dim_style()));
+            } else if !state.finished_child {
+                spans.push(Span::styled(" · /stop", theme.dim_style()));
             }
             Some(Line::from(spans))
         }
@@ -12322,6 +12324,7 @@ mod tests {
         );
         let row = activity_line(state, &theme).expect("running child activity row");
         assert!(row.contains("Running ") && !row.contains("Esc"), "{row}");
+        assert!(row.ends_with(" · /stop"), "{row}");
     }
 
     #[test]

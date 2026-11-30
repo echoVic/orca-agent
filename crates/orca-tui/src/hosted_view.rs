@@ -322,6 +322,32 @@ impl HostedView {
         Ok((child, label))
     }
 
+    pub(crate) fn conversation_stop_parent(
+        &self,
+        target: &SubmissionTarget,
+        task_id: &str,
+    ) -> Result<RuntimeThreadHandle, String> {
+        let parent = {
+            let inner = self.lock();
+            let focus = inner
+                .focus
+                .as_ref()
+                .filter(|focus| {
+                    !inner.closed && !inner.side_active && focus.accepts_stop(target, task_id)
+                })
+                .ok_or_else(|| STALE_MESSAGE.to_owned())?;
+            focus.parent_thread.clone()
+        };
+        let MessageTarget::Agent { thread, .. } = &target.destination else {
+            return Err(STALE_MESSAGE.to_owned());
+        };
+        crate::hosted_child::validate_message_binding(&parent, task_id, thread)?;
+        self.host
+            .resolve_live_thread(thread)
+            .map_err(|_| FINISHED_AGENT.to_owned())?;
+        Ok(parent)
+    }
+
     pub(crate) fn agent_mcp_servers(
         &self,
         target: &SubmissionTarget,

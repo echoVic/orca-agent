@@ -1094,7 +1094,15 @@ pub(crate) fn hosted_tui_controller_loop(
                     &control,
                 );
             }
-            Ok(UserAction::StopTask { task_id }) => {
+            Ok(UserAction::StopTask {
+                origin: orca_runtime::surface::StopOrigin::AgentConversation,
+                ..
+            }) => {
+                let _ = event_tx.send(TuiEvent::CommandRefused(
+                    "the conversation is unavailable".to_owned(),
+                ));
+            }
+            Ok(UserAction::StopTask { task_id, .. }) => {
                 let main = control.main_runtime();
                 handle_hosted_task_action(
                     HostedTaskAction::Stop { task_id },
@@ -1351,9 +1359,7 @@ mod tests {
             assert_eq!(super::restricted_command(&action, true, false), side);
             assert_eq!(super::restricted_command(&action, false, true), child);
         }
-        let stop = UserAction::StopTask {
-            task_id: "main-task".into(),
-        };
+        let stop = UserAction::stop_task("main-task".into());
         assert_eq!(super::restricted_command(&stop, true, false), side);
         assert_eq!(super::restricted_command(&stop, false, true), None);
         assert_eq!(
@@ -1500,9 +1506,7 @@ mod tests {
             .send(UserAction::RequestAutomaticRecap { focus_cycle: 1 })
             .expect("automatic recap action");
         action_tx
-            .send(UserAction::StopTask {
-                task_id: "missing".to_string(),
-            })
+            .send(UserAction::stop_task("missing".to_string()))
             .expect("stop action");
         let next = loop {
             match next_controller_event(&event_rx) {
@@ -1862,9 +1866,7 @@ mod tests {
         ));
 
         action_tx
-            .send(UserAction::StopTask {
-                task_id: "task-stop".to_string(),
-            })
+            .send(UserAction::stop_task("task-stop".to_string()))
             .expect("stop action");
         action_tx
             .send(UserAction::ForegroundTask {
@@ -2145,9 +2147,7 @@ mod tests {
         ));
 
         action_tx
-            .send(UserAction::StopTask {
-                task_id: "after-malformed-model".to_string(),
-            })
+            .send(UserAction::stop_task("after-malformed-model".to_string()))
             .expect("follow-up stop action");
         assert!(matches!(
             next_controller_event(&event_rx),
