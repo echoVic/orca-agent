@@ -25,11 +25,19 @@ pub struct Alarm {
 
 /// The saved form. `ignorable` is always written as `true` so 0.5.25 to 0.5.30
 /// skip the record.
+///
+/// To open read-only in this build, a later writer must keep the record type
+/// `runtime.alarms.snapshot` and use a `version` other than 1. If the shape of
+/// an alarm changes, write the new entries under another key and leave
+/// `alarms` empty or absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlarmsRecord {
+    #[serde(default)]
     pub ignorable: bool,
     pub version: u32,
+    #[serde(default)]
     pub next_id: u64,
+    #[serde(default)]
     pub alarms: Vec<Alarm>,
 }
 
@@ -603,6 +611,57 @@ mod tests {
                 "This conversation's alarms were saved by a newer version of Orca and cannot be changed here."
             );
         }
+        assert_eq!(fs::read(file.path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_newer_record_without_snapshot_fields_opens_read_only() {
+        assert_newer_record_opens_read_only(
+            r#"{"type":"runtime.alarms.snapshot","ignorable":true,"version":2}"#,
+        );
+    }
+
+    #[test]
+    fn a_newer_record_with_entries_under_a_new_key_opens_read_only() {
+        assert_newer_record_opens_read_only(
+            r#"{"type":"runtime.alarms.snapshot","ignorable":true,"version":2,"next_id":7,"tasks":[{"every":"day"}]}"#,
+        );
+    }
+
+    fn assert_newer_record_opens_read_only(record: &str) {
+        use crate::thread_store::{HydrateImages, SessionRecord, SessionRecords};
+        use std::io::Write;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (before, _) = store(Some(file.path()));
+        before.set(ONE_MINUTE_LATER, "old version").unwrap();
+        drop(before);
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(file.path())
+                .unwrap(),
+            "{record}"
+        )
+        .unwrap();
+
+        let bytes = fs::read(file.path()).unwrap();
+        let records = SessionRecords::open(file.path(), None, HydrateImages::NotToolMessages)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        assert!(matches!(
+            records.last(),
+            Some(SessionRecord::AlarmsSnapshot(snapshot)) if snapshot.version == 2
+        ));
+
+        let (restored, _) = store(Some(file.path()));
+        assert!(restored.view().read_only);
+        assert!(restored.list().is_empty());
+        assert_eq!(
+            restored.set(ONE_MINUTE_LATER, "blocked"),
+            Err(AlarmError::NewerVersion)
+        );
         assert_eq!(fs::read(file.path()).unwrap(), bytes);
     }
 
