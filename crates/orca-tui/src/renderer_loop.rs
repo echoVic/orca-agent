@@ -265,15 +265,13 @@ struct InputPlacement {
 }
 
 fn input_placement(state: &AppState) -> InputPlacement {
-    use crate::console::{ConsoleFocus, ConsoleLayout};
     let layout = state.console_layout();
     let console = state.console.as_ref();
     InputPlacement {
         layout,
         layer: state.blocking_layer(),
         painted_surface: state.surface_geometry.is_some(),
-        details_overlay: matches!(layout, ConsoleLayout::Two { .. })
-            && console.is_some_and(|console| console.focus == ConsoleFocus::Details),
+        details_overlay: state.details_overlay_visible(),
         preview: console.is_some_and(|console| console.preview.active.is_some()),
     }
 }

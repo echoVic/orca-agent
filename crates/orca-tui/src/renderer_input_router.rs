@@ -1229,6 +1229,25 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_t_after_shrinking_leaves_console_mode_with_an_open_help_panel() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        draw_surface_fixture(&mut fixture, 90, 30);
+        let messages = fixture.state.transcript.messages.len();
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(fixture.state.transcript.messages.len(), messages);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::Help
+        );
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!fixture.state.command_surface.as_ref().unwrap().painted_page);
+    }
+
+    #[test]
     fn ctrl_t_on_a_small_terminal_leaves_one_line() {
         let mut fixture = Fixture::new();
         draw_surface_fixture(&mut fixture, 90, 30);
@@ -2923,6 +2942,151 @@ mod tests {
         fixture.state.replace_workflow_tasks_for_test(vec![]);
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         crate::test_support::assert_golden("console-threads-160x40", &frame);
+    }
+
+    #[test]
+    fn two_columns_draw_details_over_the_center_when_focused() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("Review  Plan  Usage") && !frame.contains("Completing a finished todo"),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Add a regression case"));
+        fixture.state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
+            selected: 1,
+            model: None,
+            reasoning_effort: None,
+        });
+        let blocked = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            blocked.contains("Enable Full Access?") && !blocked.contains("Review  Plan  Usage"),
+            "{blocked}"
+        );
+        fixture.state.full_access_confirmation = None;
+        assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Review  Plan  Usage"));
+        crate::test_support::assert_golden("console-two-details-120x34", &frame);
+    }
+
+    #[test]
+    fn shrinking_below_the_threshold_shows_the_conversation_view_and_growing_restores_the_console()
+    {
+        use crate::console::ConsoleFocus;
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Saved transcript for saved"));
+        for (width, height) in [(99, 30), (160, 23)] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let fallback = draw_surface_fixture(&mut fixture, width, height);
+            assert!(
+                fallback.contains("Completing a finished todo") && !fallback.contains("Preview ·"),
+                "{fallback}"
+            );
+            route_surface_event(&mut fixture, Event::Resize(160, 40));
+            let restored = draw_surface_fixture(&mut fixture, 160, 40);
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Threads);
+            assert_eq!(console.threads.query, "saved parser");
+            assert!(
+                restored.contains("› Saved parser tests")
+                    && restored.contains("Saved transcript for saved"),
+                "{restored}"
+            );
+            assert!(results.is_empty());
+        }
+    }
+
+    #[test]
+    fn shrinking_with_a_console_page_open_keeps_its_query_and_selection() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'o');
+        surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
+        route_surface_event(&mut fixture, Event::Paste("summarize".into()));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let identity = |fixture: &Fixture| {
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            let view =
+                crate::surfaces::view(&fixture.state, surface, surface.input_width(&fixture.state));
+            (
+                surface.tab,
+                surface.query.clone(),
+                surface.selected,
+                view.items.get(surface.selected).map(|item| item.id.clone()),
+            )
+        };
+        let initial = identity(&fixture);
+        assert!(initial.3.is_some());
+        route_surface_event(&mut fixture, mouse_down(10, 5));
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+        for (width, height, page) in [(90, 30, false), (160, 40, true)] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            assert!(
+                frame.contains("summarize") && frame.contains("MCP"),
+                "{frame}"
+            );
+            assert_eq!(identity(&fixture), initial);
+            assert_eq!(
+                fixture.state.command_surface.as_ref().unwrap().painted_page,
+                page
+            );
+        }
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .query
+                .is_empty()
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none() && fixture.state.console.is_some());
+
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'o');
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("work notes".into()));
+        for (width, height, page) in [(90, 30, false), (160, 40, true)] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            assert!(frame.contains("work notes"), "{frame}");
+            assert_eq!(
+                fixture.state.command_surface.as_ref().unwrap().painted_page,
+                page
+            );
+        }
+    }
+
+    #[test]
+    fn golden_responsive_console_layouts() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        for (width, height, golden) in [
+            (140, 30, "console-three-140x30"),
+            (120, 34, "console-two-120x34"),
+            (100, 24, "console-two-100x24"),
+            (99, 30, "console-off-99x30"),
+            (160, 23, "console-off-160x23"),
+        ] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(golden, &frame);
+        }
     }
 
     #[test]

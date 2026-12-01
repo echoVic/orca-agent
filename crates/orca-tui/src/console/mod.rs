@@ -87,6 +87,15 @@ impl AppState {
         }
     }
 
+    pub(crate) fn details_overlay_visible(&self) -> bool {
+        matches!(self.console_layout(), ConsoleLayout::Two { .. })
+            && self
+                .console
+                .as_ref()
+                .is_some_and(|console| console.focus == ConsoleFocus::Details)
+            && self.blocking_layer().is_none()
+    }
+
     pub(crate) fn clear_painted_hit_targets(&mut self) {
         // Recomputed below when the widgets are actually shown; cleared here so
         // panel/status switches never leave stale mouse hit targets behind.

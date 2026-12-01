@@ -18,6 +18,18 @@ pub(crate) fn handle_command_surface_key(
 ) -> Option<String> {
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let mut surface = state.command_surface.take()?;
+    if key.code == KeyCode::Char('t')
+        && key.modifiers == KeyModifiers::CONTROL
+        && state.console.is_some()
+        && state.console_layout() == crate::console::ConsoleLayout::Off
+        && !surfaces::shortcuts(surface.kind)
+            .iter()
+            .any(|(key, _)| *key == 't')
+    {
+        let _ = state.toggle_console();
+        state.command_surface = Some(surface);
+        return None;
+    }
     let width = surface.input_width(state);
     let previous_query = surface.query.clone();
     let previous_id = scrolled_item_id(state, &surface, width);

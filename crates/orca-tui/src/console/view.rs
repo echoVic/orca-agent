@@ -42,6 +42,7 @@ pub(crate) fn render_console(
     super::threads::render(frame, threads, state, theme);
     super::preview::sync_preview(state);
     let page_visible = command_surface_visible(state);
+    let details_overlay = state.details_overlay_visible();
     let console = state.console.as_mut().unwrap();
     console.threads_area = Some(threads);
     let details = if details.width > 0 {
@@ -51,7 +52,7 @@ pub(crate) fn render_console(
             details.width - 1,
             details.height,
         ))
-    } else if focus == ConsoleFocus::Details && !page_visible {
+    } else if details_overlay {
         Some(center)
     } else {
         None
@@ -94,7 +95,7 @@ pub(crate) fn render_console(
             super::details::render_details(frame, body, state, theme, now, tab);
         }
     }
-    if details != Some(center) {
+    if !details_overlay {
         render_conversation_stack(
             frame,
             center,
