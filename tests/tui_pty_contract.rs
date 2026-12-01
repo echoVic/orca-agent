@@ -3922,6 +3922,48 @@ fn tui_console_preview_then_enter_resumes_that_session() {
 }
 
 #[test]
+fn tui_console_rejects_a_preview_that_exceeds_the_decoded_budget() {
+    use orca_core::conversation::Message;
+    use orca_runtime::history::{SessionWriter, compress_session, create_meta};
+
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    let previous_home = orca_core::home::current_test_orca_home();
+    orca_core::home::install_test_orca_home(Some(home.path().to_path_buf()));
+    let workspace = cwd.path().canonicalize().unwrap();
+    let meta = create_meta(&workspace, "mock", None, "Compressed history");
+    let session_id = meta.session_id.clone();
+    let mut writer = SessionWriter::start_from_meta(meta).unwrap();
+    writer.enter_turn(orca_core::thread_identity::TurnId::new());
+    let message = Message::User {
+        content: "x".repeat(2 * 1024 * 1024),
+        images: vec![],
+        pinned: false,
+    };
+    for _ in 0..33 {
+        writer.append_message(&message).unwrap();
+    }
+    drop(writer);
+    let compressed = compress_session(&session_id).unwrap();
+    orca_core::home::install_test_orca_home(previous_home);
+    assert!(compressed.metadata().unwrap().len() < 1024 * 1024);
+
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"/resume compressed\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "This conversation is too large to preview.",
+        "preview stops at its decoded history budget",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
 fn tui_resume_surface_searches_and_esc_restores_the_draft() {
     let (mut process, mut output, home, cwd) = surface_terminal(None);
     let catalog = home.path().join("sessions");

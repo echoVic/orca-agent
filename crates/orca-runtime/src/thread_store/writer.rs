@@ -28,7 +28,7 @@ use sha2::Digest;
 use crate::history::{self, CompactionRecord, ContextSummaryRecord};
 
 use super::assets::{self, HydrateImages};
-use super::reader::{INDEX_BUDGET, SessionRecords, iter_records};
+use super::reader::{INDEX_BUDGET, InspectionBudget, SessionRecords, iter_records};
 use super::redact_sensitive_text;
 #[cfg(not(test))]
 use super::session_index;
@@ -733,6 +733,22 @@ pub(crate) fn read_session_meta(path: &Path) -> io::Result<SessionMeta> {
 
 pub(crate) fn read_transcript(path: &Path) -> io::Result<SessionTranscript> {
     transcript_from_records(path, iter_records(path, HydrateImages::NotToolMessages)?)
+}
+
+pub(crate) fn read_transcript_preview(
+    path: &Path,
+    max_decoded_bytes: u64,
+) -> io::Result<Option<SessionTranscript>> {
+    let budget = InspectionBudget {
+        bytes: max_decoded_bytes,
+        records: usize::MAX,
+    };
+    let mut records = SessionRecords::open(path, Some(budget), HydrateImages::NotToolMessages)?;
+    let transcript = transcript_from_records(path, records.by_ref());
+    if records.health == StoredSessionHealth::InspectionLimited {
+        return Ok(None);
+    }
+    transcript.map(Some)
 }
 
 /// Read a transcript but restore only the message log up to the persisted

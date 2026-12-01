@@ -103,6 +103,15 @@ impl RuntimeSurfaceHostHandle {
         crate::history::load_session(selector)
     }
 
+    /// Reads a saved conversation for display. `None` means its decoded
+    /// history exceeds the byte budget.
+    pub fn load_saved_session_preview(
+        selector: &str,
+        max_decoded_bytes: u64,
+    ) -> std::io::Result<Option<crate::history::SessionTranscript>> {
+        crate::thread_store::load_session_preview(selector, max_decoded_bytes)
+    }
+
     pub fn rename_saved_session(selector: &str, title: &str) -> std::io::Result<PathBuf> {
         crate::history::rename_session(selector, title)
     }

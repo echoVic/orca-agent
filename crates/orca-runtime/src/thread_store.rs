@@ -22,13 +22,13 @@ pub(crate) use assets::HydrateImages;
 pub use live_thread::LiveThread;
 #[cfg(test)]
 pub(crate) use local::find_session_path;
-pub(crate) use local::orca_home;
 pub(crate) use local::sessions_dir;
 pub use local::{
     JsonlThreadStore, SearchHit, SessionStore, archive_session, compress_session, delete_session,
     list_session_page, list_session_page_in_cwd, list_sessions, list_sessions_with_archived,
     load_session, rename_session, search_sessions,
 };
+pub(crate) use local::{load_session_preview, orca_home};
 pub(crate) use pagination::{page_thread_items, page_thread_turns};
 pub(crate) use projection::{
     conversation_records_to_thread_items, conversation_records_to_thread_turns,
