@@ -3,6 +3,25 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+// Git's repository-local environment (git rev-parse --local-env-vars).
+const GIT_LOCAL_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
 #[derive(Debug)]
 pub(crate) struct GitCommandResult {
     pub success: bool,
@@ -27,6 +46,9 @@ pub(crate) fn run_git(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for name in GIT_LOCAL_ENV {
+        command.env_remove(name);
+    }
     orca_tools::process::prepare_non_interactive_command(&mut command);
     let (child, process_job, _receipt) =
         orca_tools::process::spawn_user_trusted(command, label, workspace)?;
@@ -46,4 +68,51 @@ pub(crate) fn run_git(
         stdout_omitted,
         stdout,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_reads_the_workspace_when_orca_inherits_a_different_git_directory() {
+        const CHILD: &str = "ORCA_TEST_GIT_WORKSPACE";
+        if let Some(workspace) = std::env::var_os(CHILD) {
+            assert_eq!(
+                crate::workspace_status::snapshot(Path::new(&workspace)).git,
+                Some(crate::workspace_status::GitIdentity::Branch(
+                    "workspace".into()
+                ))
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let other = root.path().join("other");
+        for (path, branch) in [(&workspace, "workspace"), (&other, "other")] {
+            std::fs::create_dir(path).unwrap();
+            let output = Command::new("git")
+                .current_dir(path)
+                .args(["init", "-q", "-b", branch])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "git_command::tests::git_reads_the_workspace_when_orca_inherits_a_different_git_directory"])
+            .env(CHILD, &workspace)
+            .env("GIT_DIR", other.join(".git"))
+            .env("GIT_WORK_TREE", &other)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }
