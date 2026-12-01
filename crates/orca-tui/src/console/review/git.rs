@@ -192,8 +192,8 @@ pub(super) fn read_snapshot(
     }
     let verified_root = root.as_ref().filter(|root| root.verify(workspace).is_ok());
     for file in &mut snapshot.files {
+        file.workspace_root = root.clone();
         if file.status == ReviewStatus::Untracked {
-            file.workspace_root = root.clone();
             if let Some(contents) =
                 verified_root.and_then(|root| read_untracked(&root.directory, file).ok())
             {
@@ -385,6 +385,12 @@ pub(super) fn read_diff(
         }
         return Ok(bounded_diff(diff.as_bytes(), contents.truncated));
     }
+    file.workspace_root
+        .as_ref()
+        .filter(|root| root.verify(workspace).is_ok())
+        .ok_or(
+            "The workspace directory changed or is unavailable. Refresh Review to open this diff.",
+        )?;
     let bases = diff_bases(workspace, &mut run)?;
     let mut diff = Vec::new();
     let mut omitted = false;
@@ -490,6 +496,44 @@ mod tests {
                 .unwrap()
                 .contains("+second")
         );
+    }
+
+    #[test]
+    fn review_requires_refresh_before_opening_a_tracked_diff_in_a_replaced_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let replacement = root.join("replacement");
+        for (path, edit) in [
+            (&workspace, "original workspace edit\n"),
+            (&replacement, "replacement workspace edit\n"),
+        ] {
+            std::fs::create_dir(path).unwrap();
+            if !git_available(path) {
+                return;
+            }
+            repo_git(path, &["init", "-q"]);
+            std::fs::write(path.join("notes.txt"), "original notes\n").unwrap();
+            repo_git(path, &["add", "notes.txt"]);
+            std::fs::write(path.join("notes.txt"), edit).unwrap();
+        }
+
+        let before = ready(&workspace);
+        let [tracked] = before.files.as_slice() else {
+            panic!("expected one tracked row, got {:?}", before.files);
+        };
+        assert_eq!(tracked.path, "notes.txt");
+        let diff = read_diff(&workspace, tracked, git).unwrap();
+        assert!(diff.contains("+original workspace edit"), "{diff}");
+
+        std::fs::rename(&workspace, root.join("moved")).unwrap();
+        std::fs::rename(&replacement, &workspace).unwrap();
+        let error = read_diff(&workspace, tracked, git).unwrap_err();
+        assert!(error.contains("Refresh Review"), "{error}");
+
+        let after = ready(&workspace);
+        let diff = read_diff(&workspace, &after.files[0], git).unwrap();
+        assert!(diff.contains("+replacement workspace edit"), "{diff}");
     }
 
     #[cfg(unix)]
