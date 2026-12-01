@@ -21,13 +21,12 @@ pub(crate) fn handle_command_surface_key(
     if key.code == KeyCode::Char('t')
         && key.modifiers == KeyModifiers::CONTROL
         && state.console.is_some()
-        && state.console_layout() == crate::console::ConsoleLayout::Off
         && !surfaces::shortcuts(surface.kind)
             .iter()
             .any(|(key, _)| *key == 't')
     {
-        let _ = state.toggle_console();
         state.command_surface = Some(surface);
+        let _ = state.toggle_console();
         return None;
     }
     let width = surface.input_width(state);
@@ -459,4 +458,61 @@ pub(crate) fn handle_confirm_key(
 
 fn dispatch_surface_action(action_tx: &Sender<UserAction>, action: UserAction) {
     let _ = action_tx.send(action);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_surface::SurfaceKind;
+    use crate::console::ConsoleLayout;
+    use crossterm::event::KeyEvent;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn ctrl_t_closes_the_console_and_keeps_help_open() {
+        let (tx, _) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.set_frame_area(Rect::new(0, 0, 160, 40));
+        state.toggle_console().unwrap();
+        crate::surfaces::help::open(&mut state);
+
+        handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &tx,
+        );
+
+        assert_eq!(state.console_layout(), ConsoleLayout::Off);
+        assert_eq!(state.command_surface.unwrap().kind, SurfaceKind::Help);
+    }
+
+    #[test]
+    fn ctrl_t_keeps_the_show_test_sessions_shortcut() {
+        let (tx, _) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.set_frame_area(Rect::new(0, 0, 160, 40));
+        state.toggle_console().unwrap();
+        crate::surfaces::sessions::show_session_page(
+            &mut state,
+            orca_runtime::history::SessionSummaryPage {
+                sessions: Vec::new(),
+                next_offset: None,
+                backfill_complete: true,
+            },
+        );
+
+        handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &tx,
+        );
+
+        assert!(state.console.is_some());
+        let view = surfaces::view(&state, state.command_surface.as_ref().unwrap(), 80);
+        assert!(
+            view.hints
+                .iter()
+                .any(|hint| hint == "Ctrl+T to hide test sessions")
+        );
+    }
 }
