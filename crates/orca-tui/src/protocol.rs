@@ -377,6 +377,12 @@ impl std::fmt::Debug for McpAttachmentConfigs {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum TuiEvent {
+    #[doc(hidden)]
+    ConversationPreviewLoaded {
+        session_id: String,
+        token: u64,
+        result: Result<Vec<crate::transcript_state::ChatMessage>, String>,
+    },
     ToolImagesLoaded {
         call_id: String,
         result: Result<Vec<orca_core::conversation::ImageInput>, String>,

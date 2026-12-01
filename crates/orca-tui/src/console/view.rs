@@ -37,6 +37,7 @@ pub(crate) fn render_console(
         ..threads
     };
     super::threads::render(frame, threads, state, theme);
+    super::preview::sync_preview(state);
     let console = state.console.as_mut().unwrap();
     console.threads_area = Some(threads);
     let details = if details.width > 0 {

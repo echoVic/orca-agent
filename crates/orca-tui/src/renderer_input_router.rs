@@ -87,6 +87,16 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
         }) {
             return;
         }
+        if position.is_some_and(|position| {
+            self.state
+                .console
+                .as_ref()
+                .and_then(|console| console.preview.area)
+                .is_some_and(|area| area.contains(position))
+        }) && crate::console::preview::scroll(self.state, lines as isize)
+        {
+            return;
+        }
         if self.state.console_layout() != crate::console::ConsoleLayout::Off
             && matches!(layer, None | Some(BlockingLayer::CommandSurface))
             && position.is_some_and(|position| {
@@ -1682,6 +1692,175 @@ mod tests {
                 fixture.action_rx.try_recv(),
                 Ok(UserAction::RespondToInteraction { .. })
             ));
+        }
+    }
+
+    fn preview_fixture() -> (Fixture, mpsc::Receiver<TuiEvent>) {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        (fixture, results)
+    }
+
+    fn select_saved_preview(fixture: &mut Fixture, query: &str) {
+        for character in query.chars() {
+            surface_key(fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        for _ in 0..2 {
+            surface_key(fixture, KeyCode::Down, KeyModifiers::NONE);
+        }
+    }
+
+    fn load_preview(fixture: &mut Fixture, results: &mpsc::Receiver<TuiEvent>, query: &str) {
+        crate::console::preview::with_loader(
+            |session| {
+                assert_eq!(
+                    std::thread::current().name(),
+                    Some("orca-tui-conversation-preview")
+                );
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    format!("Saved transcript for {session}"),
+                )])
+            },
+            || select_saved_preview(fixture, query),
+        );
+        fixture.state.update(
+            results
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn selecting_another_session_shows_its_preview_after_loading() {
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Preview · Enter to switch")
+                && frame.contains("Saved transcript for saved"),
+            "{frame}"
+        );
+        assert!(frame.contains("Add the regression case"), "{frame}");
+        assert!(!frame.contains("Completing a finished todo"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Completing a finished todo"));
+    }
+
+    #[test]
+    fn a_late_preview_result_for_an_old_selection_is_dropped() {
+        let (mut fixture, results) = preview_fixture();
+        crate::console::preview::with_loader(
+            |session| {
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    session.into(),
+                )])
+            },
+            || {
+                select_saved_preview(&mut fixture, "saved parser");
+                let previous = results
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                console_key(&mut fixture, 'u');
+                select_saved_preview(&mut fixture, "other project");
+                let current = results
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                fixture.state.update(current);
+                fixture.state.update(previous);
+            },
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Preview · Open Orca in /work/tools to work there"),
+            "{frame}"
+        );
+        assert!(
+            frame.lines().any(|line| line.contains("●  other")),
+            "{frame}"
+        );
+        assert!(
+            !frame.lines().any(|line| line.contains("●  saved")),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn previewing_while_a_turn_runs_keeps_streaming_into_the_current_conversation() {
+        let (mut fixture, results) = preview_fixture();
+        fixture.state.enter_running();
+        load_preview(&mut fixture, &results, "saved parser");
+        fixture.state.update(TuiEvent::MessageDelta(
+            "Live response still streaming\n\n".into(),
+        ));
+        assert!(
+            !draw_surface_fixture(&mut fixture, 160, 40).contains("Live response still streaming")
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Finish or stop the current turn first."),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40).contains("Live response still streaming")
+        );
+    }
+
+    #[test]
+    fn enter_on_a_preview_switches_like_resume() {
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+        assert_eq!(fixture.state.status, AppStatus::Running);
+    }
+
+    #[test]
+    fn another_projects_preview_refuses_to_switch_and_names_its_path() {
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "other project");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Preview · Open Orca in /work/tools to work there"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn a_missing_session_file_shows_an_inline_error() {
+        let (mut fixture, results) = preview_fixture();
+        let before = fixture.state.transcript.messages.len();
+        crate::console::preview::with_loader(
+            |_| Err("Saved conversation is missing.".into()),
+            || select_saved_preview(&mut fixture, "saved parser"),
+        );
+        fixture.state.update(
+            results
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Saved conversation is missing."), "{frame}");
+        assert_eq!(fixture.state.transcript.messages.len(), before);
+    }
+
+    #[test]
+    fn golden_console_preview() {
+        for (query, kind) in [
+            ("saved parser", "console-preview-160x40"),
+            ("other project", "console-preview-other-project-160x40"),
+        ] {
+            let (mut fixture, results) = preview_fixture();
+            load_preview(&mut fixture, &results, query);
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            crate::test_support::assert_golden(kind, &frame);
         }
     }
 

@@ -222,6 +222,13 @@ impl AppState {
     pub fn update(&mut self, event: TuiEvent) {
         self.reconcile_message_tracking();
         match event {
+            TuiEvent::ConversationPreviewLoaded {
+                session_id,
+                token,
+                result,
+            } => {
+                crate::console::preview::apply_loaded(self, &session_id, token, result);
+            }
             TuiEvent::ToolImagesLoaded { call_id, result } => {
                 if self.pending_tool_image_call_id.as_deref() != Some(call_id.as_str()) {
                     return;

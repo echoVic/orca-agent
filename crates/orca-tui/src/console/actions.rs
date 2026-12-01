@@ -6,6 +6,7 @@ use orca_core::config::RunConfig;
 use ratatui::layout::Position;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::preview;
 use super::threads::{ConsoleEntry, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use crate::agent_workspace::AgentWorkspaceRow;
@@ -34,6 +35,7 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
         }
         _ => console.focus = ConsoleFocus::Center,
     }
+    preview::sync_preview(state);
     true
 }
 
@@ -44,6 +46,7 @@ pub(crate) fn set_threads_query(state: &mut AppState, query: String) {
     threads.selected = 0;
     threads.scroll = 0;
     threads.load_catalog(&state.workspace_path);
+    preview::sync_preview(state);
 }
 
 pub(crate) fn handle_console_key(
@@ -55,6 +58,12 @@ pub(crate) fn handle_console_key(
 ) -> bool {
     if state.console_layout() == ConsoleLayout::Off {
         return false;
+    }
+    if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        && key.modifiers.is_empty()
+        && preview::scroll_page(state, key.code == KeyCode::PageUp)
+    {
+        return true;
     }
     let mut console = state.console.take().unwrap();
     if key.code == KeyCode::Tab && key.modifiers.is_empty() {
@@ -73,6 +82,7 @@ pub(crate) fn handle_console_key(
             ConsoleFocus::Details => ConsoleFocus::Threads,
         };
         state.console = Some(console);
+        preview::sync_preview(state);
         return true;
     }
     if console.focus != ConsoleFocus::Threads {
@@ -110,6 +120,7 @@ pub(crate) fn handle_console_key(
     let mut entry = None;
     let mut agent = None;
     let mut new_thread = false;
+    let mut resume = false;
     let mut fetch = false;
     if let Some(step) = step {
         let next = selected.saturating_add_signed(step).min(rows.len() - 1);
@@ -159,6 +170,11 @@ pub(crate) fn handle_console_key(
                     agent = Some(task.id.clone());
                     console.focus = ConsoleFocus::Center;
                 }
+                ThreadRow::Session { current: false, .. } | ThreadRow::SavedChild { .. }
+                    if key.code == KeyCode::Enter =>
+                {
+                    resume = true
+                }
                 ThreadRow::Entry(next) if key.code == KeyCode::Enter => entry = Some(*next),
                 _ if key.code == KeyCode::Left => {
                     threads.query_cursor = previous_boundary(&threads.query, threads.query_cursor);
@@ -201,6 +217,10 @@ pub(crate) fn handle_console_key(
     if let Some((text, cursor)) = query {
         set_threads_query(state, text);
         state.console.as_mut().unwrap().threads.query_cursor = cursor;
+    }
+    preview::sync_preview(state);
+    if resume {
+        preview::resume_selected(state, action_tx);
     }
     if new_thread {
         if state.status == AppStatus::Idle {
@@ -268,6 +288,7 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
         {
             console.threads.selected = *index;
         }
+        preview::sync_preview(state);
         return true;
     }
     if let Some(area) = console.details_area.filter(|area| area.contains(position)) {
@@ -283,6 +304,7 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
                 start = end + 2;
             }
         }
+        preview::sync_preview(state);
         return true;
     }
     if state
@@ -291,6 +313,7 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
         .is_some_and(|area| area.contains(position))
     {
         console.focus = ConsoleFocus::Center;
+        preview::sync_preview(state);
     }
     false
 }

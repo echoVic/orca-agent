@@ -173,6 +173,10 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     state
                         .console
                         .as_ref()
+                        .and_then(|console| console.preview.area),
+                    state
+                        .console
+                        .as_ref()
                         .and_then(|console| console.threads_area),
                     state
                         .console

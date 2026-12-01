@@ -129,7 +129,12 @@ pub(crate) fn render_conversation_stack(
     state.viewport.stack_area = Some(area);
     let footer_height = u16::from(options.status_line) + u16::from(options.option_row);
     let min_visible_height = 1 + footer_height;
-    let search_height = u16::from(search_visible(state));
+    let previewing = options.option_row
+        && state
+            .console
+            .as_ref()
+            .is_some_and(|console| console.preview.active.is_some());
+    let search_height = u16::from(!previewing && search_visible(state));
     let input_region = input_region(state);
     let show_composer_hardware_cursor =
         main_composer_hardware_cursor_visible(state) && search_height == 0;
@@ -164,8 +169,14 @@ pub(crate) fn render_conversation_stack(
     }
     .min(area.height.saturating_sub(min_visible_height + 1));
 
-    let goal_height: u16 = if state.current_goal().is_some() { 3 } else { 0 };
-    let plan_height = if input_region == InputRegion::Surface {
+    let goal_height: u16 = if !previewing && state.current_goal().is_some() {
+        3
+    } else {
+        0
+    };
+    let plan_height = if previewing {
+        0
+    } else if input_region == InputRegion::Surface {
         plan_panel_height(state).min(
             area.height
                 .saturating_sub(goal_height + input_height + min_visible_height),
@@ -175,9 +186,16 @@ pub(crate) fn render_conversation_stack(
     };
     // Live child work is visible from the conversation view. Keep the stack bounded so
     // a large fan-out cannot displace the transcript and composer entirely.
-    let (activity_lines, activity_targets): (Vec<_>, Vec<_>) =
-        activity_rows(state, theme, area.width).into_iter().unzip();
-    let queue_preview_lines = queued_preview_lines(state, area.width, theme);
+    let (activity_lines, activity_targets): (Vec<_>, Vec<_>) = if previewing {
+        (vec![], vec![])
+    } else {
+        activity_rows(state, theme, area.width).into_iter().unzip()
+    };
+    let queue_preview_lines = if previewing {
+        vec![]
+    } else {
+        queued_preview_lines(state, area.width, theme)
+    };
     let queue_preview_height = queue_preview_lines.len().min(3) as u16;
     if input_region == InputRegion::Surface {
         let surface = state.command_surface.as_ref().expect("surface is open");
@@ -242,9 +260,13 @@ pub(crate) fn render_conversation_stack(
     if goal_height > 0 {
         render_goal_banner(frame, chunks[0], state, theme);
     }
-    match state.panel_mode {
-        PanelMode::Conversation => render_live_messages(frame, chunks[1], state, theme),
-        PanelMode::Agents => render_agents_panel(frame, chunks[1], state, theme),
+    if previewing {
+        crate::console::preview::render(frame, chunks[1], state, theme);
+    } else {
+        match state.panel_mode {
+            PanelMode::Conversation => render_live_messages(frame, chunks[1], state, theme),
+            PanelMode::Agents => render_agents_panel(frame, chunks[1], state, theme),
+        }
     }
     if plan_height > 0 {
         render_plan_panel(frame, chunks[2], state, theme);
@@ -514,7 +536,9 @@ fn composer_visible(state: &AppState) -> bool {
 }
 
 fn main_composer_hardware_cursor_visible(state: &AppState) -> bool {
-    composer_visible(state) && state.blocking_layer().is_none()
+    composer_visible(state)
+        && !crate::console::actions::side_has_focus(state)
+        && state.blocking_layer().is_none()
 }
 
 fn search_visible(state: &AppState) -> bool {
@@ -3709,7 +3733,9 @@ pub(crate) fn composer_inner(area: Rect) -> Rect {
 /// The composer owns the keyboard (and so draws its accent rule) whenever no
 /// other surface is modal over it.
 fn composer_focused(state: &AppState) -> bool {
-    state.blocking_layer().is_none() && !state.transcript.search.open
+    state.blocking_layer().is_none()
+        && !state.transcript.search.open
+        && !crate::console::actions::side_has_focus(state)
 }
 
 /// Draws the composer as two horizontal rules around a `›` prompt and the
@@ -16544,6 +16570,7 @@ mod tests {
             ("chrome.rs", include_str!("chrome.rs")),
             ("console/view.rs", include_str!("console/view.rs")),
             ("console/threads.rs", include_str!("console/threads.rs")),
+            ("console/preview.rs", include_str!("console/preview.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),

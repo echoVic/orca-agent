@@ -576,6 +576,7 @@ pub struct AppState {
     pub(crate) workspace_git: Option<GitIdentity>,
     #[allow(dead_code)]
     pub event_tx: mpsc::Sender<UserAction>,
+    pub(crate) console_event_tx: Option<mpsc::Sender<crate::protocol::TuiEvent>>,
     pub approval_dialog: Option<ApprovalDialog>,
     pub plan_approval_dialog: Option<PlanApprovalDialog>,
     /// The `/rewind` picker, while it is open.
@@ -1111,6 +1112,7 @@ impl AppState {
             lifecycle_cursor: None,
             workspace_git: None,
             event_tx,
+            console_event_tx: None,
             approval_dialog: None,
             plan_approval_dialog: None,
             rewind: None,
@@ -1794,6 +1796,7 @@ impl AppState {
         ) && let Some(console) = self.console.as_mut()
         {
             console.focus = crate::console::ConsoleFocus::Center;
+            crate::console::preview::sync_preview(self);
         }
         if became_idle {
             crate::surfaces::rewind::request_list_when_idle(self);

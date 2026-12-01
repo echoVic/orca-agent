@@ -231,6 +231,7 @@ fn run_tui_inner(
         model_name,
         workspace_status.cwd,
     );
+    state.console_event_tx = Some(event_tx.clone());
     state.workspace_git = workspace_status.git;
     state.workspace_path = workspace_root.display().to_string();
     // `cli::run_attached` is the one caller that passes a daemon to attach to.

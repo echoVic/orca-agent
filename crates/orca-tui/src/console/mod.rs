@@ -1,4 +1,5 @@
 pub(crate) mod actions;
+pub(crate) mod preview;
 pub(crate) mod threads;
 pub(crate) mod view;
 
@@ -58,6 +59,7 @@ pub(crate) struct ConsoleState {
     pub details_tab: DetailsTab,
     pub details_search: String,
     pub threads: threads::ThreadsState,
+    pub preview: preview::PreviewState,
     pub threads_area: Option<Rect>,
     pub details_area: Option<Rect>,
     #[cfg(test)]
@@ -97,6 +99,7 @@ impl AppState {
             console.threads_area = None;
             console.details_area = None;
             console.threads.hits.clear();
+            console.preview.area = None;
         }
     }
 

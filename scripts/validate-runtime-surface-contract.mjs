@@ -563,7 +563,7 @@ const TUI_ENTRYPOINT_SOURCE_ANCHORS = new Map([
       ],
       [
         "crates/orca-tui/src/renderer_frame.rs",
-        /pub\(crate\)\s+fn\s+prepare_iteration\s*\([\s\S]*?state\.poll_edit_highlight_results\(\)[\s\S]*?let\s+animation_active\s*=[\s\S]*?state\.copy_notice_at\(now\)\.is_none\(\)[\s\S]*?state\.advance_tick\(\)[\s\S]*?presentation\.advance_tick\(\)[\s\S]*?state\.apply_drag_edge_scroll\(\)[\s\S]*?self\.scheduler\.did_animate\(now\)[\s\S]*?self\.scheduler\.poll_timeout\(now,\s*animation_active\)[\s\S]*?pub\(crate\)\s+fn\s+run_iteration[\s\S]*?run_event_loop_iteration\([\s\S]*?pub\(crate\)\s+fn\s+present_iteration[\s\S]*?state\.viewport\.pending_clipboard_copy\.take\(\)[\s\S]*?write_pending\(terminal,\s*presentation,\s*state\.status\)[\s\S]*?terminal\s*\.draw\([\s\S]*?self\.scheduler\.did_draw\(draw_at\)/,
+        /pub\(crate\)\s+fn\s+prepare_iteration\s*\([\s\S]*?state\.poll_edit_highlight_results\(\)[\s\S]*?let\s+animation_active\s*=[\s\S]*?state\.copy_notice_at\(now\)\.is_none\(\)[\s\S]*?state\.advance_tick\(\)[\s\S]*?presentation\.advance_tick\(\)[\s\S]*?state\.apply_drag_edge_scroll\(\)[\s\S]*?self\.scheduler\.did_animate\(now\)[\s\S]*?self\s*\.scheduler\s*\.poll_timeout\(now,\s*animation_active\)[\s\S]*?pub\(crate\)\s+fn\s+run_iteration[\s\S]*?run_event_loop_iteration\([\s\S]*?pub\(crate\)\s+fn\s+present_iteration[\s\S]*?state\.viewport\.pending_clipboard_copy\.take\(\)[\s\S]*?write_pending\(terminal,\s*presentation,\s*state\.status\)[\s\S]*?terminal\s*\.draw\([\s\S]*?self\.scheduler\.did_draw\(draw_at\)/,
       ],
     ]),
   ],
@@ -610,7 +610,7 @@ const TUI_ENTRYPOINT_SOURCE_ANCHORS = new Map([
       ],
       [
         "crates/orca-tui/src/renderer_loop.rs",
-        /let\s+input_events\s*=\s*input_wake\.receive\(poll_timeout,\s*\|\|\s*frame\.resume\(terminal,\s*presentation\)\)\?;/,
+        /let\s+mut\s+input_events\s*=\s*if\s+deferred_input\.is_empty\(\)\s*\{\s*input_wake\.receive\(poll_timeout,\s*\|\|\s*frame\.resume\(terminal,\s*presentation\)\)\?\s*\}\s*else\s*\{\s*std::mem::take\(&mut\s+deferred_input\)\s*\};/,
       ],
       [
         "crates/orca-tui/src/renderer_input_wake.rs",
@@ -657,7 +657,7 @@ const TUI_ENTRYPOINT_SOURCE_ANCHORS = new Map([
       ],
       [
         "crates/orca-tui/src/renderer_loop.rs",
-        /pub\(crate\)\s+struct\s+RendererLoopOwner[\s\S]*?frame:\s*RendererFrameOwner[\s\S]*?pub\(crate\)\s+fn\s+new\([\s\S]*?frame:\s*RendererFrameOwner::new\([\s\S]*?pub\(crate\)\s+fn\s+run<[\s\S]*?loop\s*\{\s*let\s+now\s*=\s*Instant::now\(\);\s*if\s+state\.command_surface\.is_none\(\)\s*&&\s*state\.confirm\.is_none\(\)\s*&&\s*flush_expired_insert_escape\([\s\S]*?frame\.mark_dirty\(\);\s*\}\s*let\s+poll_timeout\s*=\s*frame\.prepare_iteration\([\s\S]*?let\s+input_events\s*=\s*input_wake\.receive\([\s\S]*?if\s+interaction_acks\.drain\([\s\S]*?frame\.mark_dirty\(\);\s*\}[\s\S]*?let\s+iteration\s*=\s*frame\.run_iteration\(\s*coalesce_input_events\(input_events,\s*3\),\s*runtime_inbox\.pending\(\),\s*usize::MAX,\s*max_runtime_events,\s*Instant::now,[\s\S]*?RendererIterationEventRouter::new\([\s\S]*?\.route\(event,\s*Instant::now\(\),\s*\|\|\s*clear_terminal\(terminal\)\)[\s\S]*?runtime\.sync_composer\([\s\S]*?if\s+let\s+Some\(code\)\s*=\s*iteration\.exit_code\s*\{\s*return\s+Ok\(code\);\s*\}\s*frame\.present_iteration\([\s\S]*?#\[cfg\(test\)\]\s*mod\s+tests/,
+        /pub\(crate\)\s+struct\s+RendererLoopOwner[\s\S]*?frame:\s*RendererFrameOwner[\s\S]*?pub\(crate\)\s+fn\s+new\([\s\S]*?frame:\s*RendererFrameOwner::new\([\s\S]*?pub\(crate\)\s+fn\s+run<[\s\S]*?loop\s*\{\s*let\s+now\s*=\s*Instant::now\(\);\s*if\s+state\.command_surface\.is_none\(\)\s*&&\s*state\.confirm\.is_none\(\)\s*&&\s*flush_expired_insert_escape\([\s\S]*?frame\.mark_dirty\(\);\s*\}\s*let\s+poll_timeout\s*=\s*frame\.prepare_iteration\([\s\S]*?let\s+mut\s+input_events\s*=\s*if\s+deferred_input\.is_empty\(\)\s*\{\s*input_wake\.receive\([\s\S]*?if\s+interaction_acks\.drain\([\s\S]*?frame\.mark_dirty\(\);\s*\}[\s\S]*?let\s+input_events\s*=\s*coalesce_input_events\(input_events,\s*3,[\s\S]*?let\s+iteration\s*=\s*frame\.run_iteration\(\s*input_events,\s*runtime_inbox\.pending\(\),\s*usize::MAX,\s*max_runtime_events,\s*Instant::now,[\s\S]*?RendererIterationEventRouter::new\([\s\S]*?\.route\(event,\s*Instant::now\(\),\s*\|\|\s*clear_terminal\(terminal\)\)[\s\S]*?runtime\.sync_composer\([\s\S]*?if\s+let\s+Some\(code\)\s*=\s*iteration\.exit_code\s*\{\s*return\s+Ok\(code\);\s*\}\s*frame\.present_iteration\([\s\S]*?#\[cfg\(test\)\]\s*mod\s+tests/,
       ],
     ]),
   ],
@@ -1107,6 +1107,8 @@ function tuiRuntimeAssociatedMethods() {
 const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
+  ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 1],
+  ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 1],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
   ["crates/orca-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
@@ -1242,14 +1244,23 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
 const RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS = new Map([]);
 
 const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
+  ["crates/orca-tui/src/console/actions.rs:escape_column:console.details_search.clear", 1],
+  ["crates/orca-tui/src/console/actions.rs:handle_console_key:threads.collapsed.insert", 1],
+  ["crates/orca-tui/src/console/actions.rs:handle_console_key:threads.expanded.insert", 1],
+  ["crates/orca-tui/src/console/actions.rs:handle_console_key:text.insert", 1],
+  ["crates/orca-tui/src/console/mod.rs:clear_painted_hit_targets:self.agent_hit_areas.clear", 1],
+  ["crates/orca-tui/src/console/mod.rs:clear_painted_hit_targets:console.threads.hits.clear", 1],
+  ["crates/orca-tui/src/console/preview.rs:sync_preview:previews.clear", 2],
+  ["crates/orca-tui/src/session_catalog.rs:from_page:seen.insert", 1],
+  ["crates/orca-tui/src/session_catalog.rs:replace_page:self.seen.clear", 1],
+  ["crates/orca-tui/src/session_catalog.rs:replace_page:self.seen.insert", 1],
+  ["crates/orca-tui/src/session_catalog.rs:load_more:self.seen.insert", 1],
   // Local surface hints, settings receipts and rewind previews.
   ["crates/orca-tui/src/surfaces/goals_workflows.rs:goal_view:view.hints.insert", 1],
   ["crates/orca-tui/src/full_access_confirmation_actions.rs:request_settings_receipt:state.settings_receipts.insert", 1],
   ["crates/orca-tui/src/surfaces/model_mode.rs:on_command:state.settings_receipts.insert", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:entry.insert", 1],
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.settings_receipts.clear", 1],
-  ["crates/orca-tui/src/surfaces/sessions.rs:show_session_page:seen.insert", 1],
-  ["crates/orca-tui/src/surfaces/sessions.rs:ensure_matches:seen.insert", 1],
   ["crates/orca-tui/src/surfaces/skills.rs:open:entry.insert", 1],
   // The route tracks pending display request IDs locally; none of these settles a runtime request.
   ["crates/orca-tui/src/attachment_routing.rs:accept_parent_delivery:self.parent_waiting.insert", 1],
