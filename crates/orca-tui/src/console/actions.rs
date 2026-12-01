@@ -124,6 +124,11 @@ pub(crate) fn handle_console_key(
         KeyCode::End if plain => Some(isize::MAX),
         _ => None,
     };
+    if ctrl && key.code == KeyCode::Char(super::threads::SHORTCUTS[0].0) {
+        state.console = Some(console);
+        catalog_loading::refresh(state);
+        return true;
+    }
     let mut query = None;
     let mut entry = None;
     let mut agent = None;

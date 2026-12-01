@@ -8,6 +8,8 @@ use crate::protocol::TuiEvent;
 use crate::session_catalog::SessionCatalog;
 use crate::types::AppState;
 
+const LOAD_FAILED: &str = "Could not load saved conversations.";
+
 static NEXT_CATALOG_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -23,6 +25,11 @@ pub struct CatalogCompletion {
     query: String,
     final_read: bool,
     result: Result<SessionCatalog, String>,
+}
+
+fn failure_notice() -> String {
+    let (key, verb) = super::threads::SHORTCUTS[0];
+    format!("{LOAD_FAILED} Ctrl+{} to {verb}.", key.to_ascii_uppercase())
 }
 
 pub(crate) fn refresh(state: &mut AppState) {
@@ -110,7 +117,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
             }
         }) {
         Ok(_) => threads.loading.pending = Some(token),
-        Err(error) => threads.notice = Some(format!("Could not load saved conversations: {error}")),
+        Err(_) => threads.notice = Some(failure_notice()),
     }
 }
 
@@ -131,9 +138,7 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
                     threads.catalog = Some(catalog);
                     threads.notice = None;
                 }
-                Err(error) => {
-                    threads.notice = Some(format!("Could not load saved conversations: {error}"))
-                }
+                Err(_) => threads.notice = Some(failure_notice()),
             }
         }
     }

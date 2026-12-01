@@ -13,6 +13,8 @@ use crate::session_catalog::{ProjectKey, SessionCatalog};
 use crate::theme::Theme;
 use crate::types::AppState;
 
+pub(crate) const SHORTCUTS: &[(char, &str)] = &[('r', "retry")];
+
 #[derive(Default)]
 pub(crate) struct ThreadsState {
     pub catalog: Option<SessionCatalog>,
@@ -330,8 +332,10 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
     let mut y = area.y;
     let rows = thread_rows(state, threads);
     let selected = threads.selected_index(&rows);
-    let notice = threads.notice.clone();
-    let content_bottom = area.bottom().saturating_sub(u16::from(notice.is_some()));
+    let notice = threads.notice.as_deref().map_or_else(Vec::new, |notice| {
+        crate::display_text::wrap_to_display_width(notice, usize::from(area.width))
+    });
+    let content_bottom = area.bottom().saturating_sub(notice.len() as u16);
     let page_height = content_bottom.saturating_sub(area.y + 3);
     let mut scroll = threads.scroll.min(rows.len().saturating_sub(1));
     if let Some(selected) = selected
@@ -400,13 +404,10 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         hits.push((area, row.identity()));
         y += row.height();
     }
-    if let Some(notice) = notice {
+    for (offset, line) in notice.into_iter().enumerate() {
         frame.render_widget(
-            Line::styled(
-                chrome::truncate_renderer_width(&notice, usize::from(area.width)),
-                theme.muted_style(),
-            ),
-            Rect::new(area.x, content_bottom, area.width, 1),
+            Line::styled(line, theme.muted_style()),
+            Rect::new(area.x, content_bottom + offset as u16, area.width, 1),
         );
     }
     if let Some((selected, id)) = selected.map(|index| (index, rows[index].identity())) {

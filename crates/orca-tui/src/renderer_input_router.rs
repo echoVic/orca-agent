@@ -1629,6 +1629,45 @@ mod tests {
     }
 
     #[test]
+    fn threads_ctrl_r_retries_the_same_catalog_query_after_a_failure() {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let timeout = std::time::Duration::from_secs(2);
+        let first = std::sync::atomic::AtomicBool::new(true);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, offset, query| {
+                assert_eq!((offset, query), (0, Some("retry")));
+                if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    Err(io::Error::other("offline index"))
+                } else {
+                    Ok(paged_sessions(&[("retry result", workspace)], None, true))
+                }
+            },
+            || {
+                route_surface_event(&mut fixture, Event::Paste("retry".into()));
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(
+                    frame.contains("Could not load saved") && frame.contains("Ctrl+R to retry."),
+                    "{frame}"
+                );
+                console_key(&mut fixture, 'r');
+                fixture.state.update(
+                    results
+                        .recv_timeout(timeout)
+                        .expect("retry of the current query"),
+                );
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(
+                    frame.contains("retry result") && !frame.contains("Ctrl+R to retry."),
+                    "{frame}"
+                );
+            },
+        );
+    }
+
+    #[test]
     fn threads_navigation_near_the_catalog_end_reads_page_two_on_the_worker() {
         use crate::console::ConsoleFocus;
         use crate::console::threads::{ConsoleEntry, RowIdentity};
@@ -2900,12 +2939,16 @@ mod tests {
 
     #[test]
     fn surface_shortcuts_avoid_reserved_keys_and_each_other() {
-        for kind in SurfaceKind::ALL {
+        for (label, shortcuts) in SurfaceKind::ALL
+            .into_iter()
+            .map(|kind| (kind.title(), crate::surfaces::shortcuts(kind)))
+            .chain([("Threads", crate::console::threads::SHORTCUTS)])
+        {
             let mut seen = std::collections::HashSet::new();
-            for &(key, _) in crate::surfaces::shortcuts(kind) {
+            for &(key, _) in shortcuts {
                 let key = key.to_ascii_lowercase();
-                assert!(!"bcnopu".contains(key), "{kind:?} uses {key}");
-                assert!(seen.insert(key), "{kind:?} repeats {key}");
+                assert!(!"bcnopu".contains(key), "{label} uses {key}");
+                assert!(seen.insert(key), "{label} repeats {key}");
             }
         }
     }
