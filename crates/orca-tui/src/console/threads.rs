@@ -207,10 +207,9 @@ pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<Threa
             ..
         } = row
         {
-            positions.insert(
-                RowIdentity::Current(Some(summary.session_id.clone())),
-                index,
-            );
+            positions
+                .entry(RowIdentity::Current(Some(summary.session_id.clone())))
+                .or_insert(index);
         }
     }
     let rows = Arc::new(ThreadRows {
