@@ -14,6 +14,7 @@ use orca_core::config::RunConfig;
 use orca_runtime::history::SessionTranscript;
 
 use crate::bridge;
+use crate::console::{ConsoleLayout, DetailsTab};
 use crate::frame_scheduler::IterationEvent;
 use crate::input_event_actions::{BatchedInputEvent, coalesce_input_events_with_offsets};
 use crate::insert_escape::flush_expired_insert_escape;
@@ -271,10 +272,11 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
 
 #[derive(PartialEq, Eq)]
 struct InputPlacement {
-    layout: crate::console::ConsoleLayout,
+    layout: ConsoleLayout,
     layer: Option<crate::types::BlockingLayer>,
     painted_surface: bool,
     details_overlay: bool,
+    details_tab: Option<DetailsTab>,
     preview: Option<u64>,
 }
 
@@ -286,6 +288,11 @@ fn input_placement(state: &AppState) -> InputPlacement {
         layer: state.blocking_layer(),
         painted_surface: state.surface_geometry.is_some(),
         details_overlay: state.details_overlay_visible(),
+        details_tab: console
+            .filter(|console| {
+                console.details_area.is_some() && !crate::ui::command_surface_visible(state)
+            })
+            .map(|console| console.details_tab),
         preview: console.and_then(|console| console.preview.identity()),
     }
 }
@@ -663,6 +670,76 @@ mod tests {
             130
         );
         assert_eq!(fixture.state.console.as_ref().unwrap().threads.scroll, 2);
+    }
+
+    #[test]
+    fn switching_to_plan_paints_it_before_scrolling_it() {
+        use crate::console::{ConsoleFocus, ConsoleState, DetailsTab};
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        use orca_core::plan_types::{PlanItem, PlanStatus};
+
+        let mut fixture = Fixture::new();
+        fixture.state.console = Some(ConsoleState {
+            focus: ConsoleFocus::Details,
+            ..Default::default()
+        });
+        fixture.state.push_message(ChatMessage::PlanUpdate {
+            explanation: None,
+            plan: (0..80)
+                .map(|step| PlanItem {
+                    step: format!("Plan step {step:02}"),
+                    status: PlanStatus::Pending,
+                })
+                .collect(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.details_tab, DetailsTab::Review);
+        let details = console.details_area.unwrap();
+        fixture.queue_key(KeyCode::Right, KeyModifiers::NONE);
+        fixture
+            .input_tx
+            .send(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: details.x + 1,
+                row: details.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        let input = fixture.input_tx.clone();
+        let mut exit = Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(
+            fixture
+                .run(
+                    &mut terminal,
+                    |_| Ok(()),
+                    |_| {},
+                    |_, _, _| {
+                        if let Some(exit) = exit.take() {
+                            input.send(exit).unwrap();
+                        }
+                    }
+                )
+                .unwrap(),
+            130
+        );
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().details_tab,
+            DetailsTab::Plan
+        );
+        let first_step: String = (details.x..details.right())
+            .map(|x| terminal.backend().buffer()[(x, details.y + 1)].symbol())
+            .collect();
+        assert!(first_step.contains("Plan step 03"), "{first_step:?}");
     }
 
     #[test]
