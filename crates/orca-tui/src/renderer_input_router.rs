@@ -1803,6 +1803,56 @@ mod tests {
     }
 
     #[test]
+    fn threads_child_only_search_shows_muted_parent_context() {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let mut page = paged_sessions(
+            &[
+                ("saved", "/work/demo-app"),
+                ("helper", "/work/demo-app"),
+                ("sibling", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        page.sessions[0].title = "Saved parser tests".into();
+        page.sessions[1].title = "Saved helper".into();
+        page.sessions[1].parent_id = Some("saved".into());
+        page.sessions[2].title = "Unrelated child".into();
+        page.sessions[2].parent_id = Some("saved".into());
+        crate::console::catalog_loading::with_catalog_loader(
+            move |_, offset, query| {
+                assert_eq!((offset, query), (0, Some("Saved helper")));
+                Ok(page.clone())
+            },
+            || {
+                route_surface_event(&mut fixture, Event::Paste("Saved helper".into()));
+                fixture
+                    .state
+                    .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+                let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                let context = frame
+                    .find("Saved parser tests")
+                    .expect("matching child's parent");
+                let child = frame[context..]
+                    .find("Saved helper")
+                    .expect("matching child");
+                assert!(child > 0 && !frame.contains("Unrelated child"), "{frame}");
+                let row = frame[..context].lines().count().saturating_sub(1) as u16;
+                let column = frame
+                    .lines()
+                    .nth(row as usize)
+                    .unwrap()
+                    .find("Saved parser tests")
+                    .unwrap() as u16;
+                assert_eq!(buffer[(column, row)].fg, fixture.theme.muted);
+            },
+        );
+    }
+
+    #[test]
     fn enter_on_new_thread_starts_one_when_idle_and_refuses_while_running() {
         for status in [AppStatus::Idle, AppStatus::Running] {
             let mut fixture = console_threads_fixture();

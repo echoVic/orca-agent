@@ -84,6 +84,7 @@ pub(crate) enum ThreadRow<'a> {
     Session {
         summary: &'a SessionSummary,
         current: bool,
+        context: bool,
     },
     Agent {
         task: AgentWorkspaceRow<'a>,
@@ -172,7 +173,17 @@ pub(crate) fn thread_rows<'a>(
         let sessions: Vec<_> = project
             .sessions
             .into_iter()
-            .filter(|session| matches(&session.title))
+            .filter_map(|session| {
+                let context = !matches(&session.title);
+                let children = threads.catalog.as_ref().map_or_else(Vec::new, |catalog| {
+                    catalog
+                        .children_of(&session.session_id)
+                        .into_iter()
+                        .filter(|child| !context || matches(&child.title))
+                        .collect::<Vec<_>>()
+                });
+                (!context || !children.is_empty()).then_some((session, context, children))
+            })
             .collect();
         if sessions.is_empty() && !show_live {
             continue;
@@ -197,15 +208,18 @@ pub(crate) fn thread_rows<'a>(
             rows.push(ThreadRow::Current);
             push_agents(state, &mut rows);
         }
-        for summary in sessions {
+        for (summary, context, children) in sessions {
             let current = Some(summary.session_id.as_str()) == current_id;
-            rows.push(ThreadRow::Session { summary, current });
-            if current {
+            rows.push(ThreadRow::Session {
+                summary,
+                current,
+                context,
+            });
+            if current && !context {
                 push_agents(state, &mut rows);
-            } else if let Some(catalog) = threads.catalog.as_ref() {
+            } else {
                 rows.extend(
-                    catalog
-                        .children_of(&summary.session_id)
+                    children
                         .into_iter()
                         .map(|summary| ThreadRow::SavedChild { summary }),
                 );
@@ -283,7 +297,11 @@ fn row_lines(
             width,
         )
         .to_vec(),
-        ThreadRow::Session { summary, current } => {
+        ThreadRow::Session {
+            summary,
+            current,
+            context,
+        } => {
             let mut meta = vec![MetaField {
                 text: chrome::relative_time(summary.updated_at, now),
                 priority: 2,
@@ -294,7 +312,7 @@ fn row_lines(
                     priority: 1,
                 });
             }
-            chrome::item_lines(
+            let mut lines = chrome::item_lines(
                 theme,
                 selected,
                 current.then(current_marker),
@@ -302,7 +320,13 @@ fn row_lines(
                 &meta,
                 width,
             )
-            .to_vec()
+            .to_vec();
+            if *context {
+                for span in &mut lines[0].spans {
+                    span.style = span.style.patch(theme.muted_style());
+                }
+            }
+            lines
         }
         ThreadRow::Agent {
             task: AgentWorkspaceRow::Subagent { task, .. },

@@ -186,6 +186,7 @@ fn selected_summary(state: &AppState) -> Option<(&SessionSummary, bool)> {
         ThreadRow::Session {
             summary,
             current: false,
+            ..
         }
         | ThreadRow::SavedChild { summary } => *summary,
         _ => return None,

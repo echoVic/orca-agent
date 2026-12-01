@@ -67,6 +67,18 @@ impl RuntimeSurfaceHostHandle {
         crate::history::list_session_page(offset, limit, false, search_term)
     }
 
+    pub fn list_saved_session_page_with_parent_context(
+        offset: usize,
+        limit: usize,
+        search_term: Option<&str>,
+    ) -> std::io::Result<crate::history::SessionSummaryPage> {
+        crate::thread_store::session_index::list_page_with_parent_context(
+            offset,
+            limit,
+            search_term,
+        )
+    }
+
     pub fn list_saved_session_page_with_archived(
         offset: usize,
         limit: usize,

@@ -40,6 +40,39 @@ pub(crate) fn list_page(
     list_page_at(&home, offset, limit, include_archived, search_term)
 }
 
+pub(crate) fn list_page_with_parent_context(
+    offset: usize,
+    limit: usize,
+    search_term: Option<&str>,
+) -> io::Result<SessionSummaryPage> {
+    let mut page = list_page(offset, limit, false, search_term)?;
+    if search_term.is_none() {
+        return Ok(page);
+    }
+    let mut seen: HashSet<_> = page
+        .sessions
+        .iter()
+        .map(|session| session.session_id.clone())
+        .collect();
+    let parents: Vec<_> = page
+        .sessions
+        .iter()
+        .filter(|session| session.is_child_thread())
+        .filter_map(|session| session.parent_id.clone())
+        .collect();
+    for parent in parents {
+        if seen.insert(parent.clone())
+            && let Some(path) = find_path(&parent, false)?
+            && is_regular_history_file(&path)
+            && let Ok(summary) = summarize_session_with_archive_flag(&path, false)
+            && summary.session_id == parent
+        {
+            page.sessions.push(summary);
+        }
+    }
+    Ok(page)
+}
+
 /// Like [`list_page`] without archived sessions or a title search, counting
 /// only sessions whose working directory is exactly `cwd`.
 pub(crate) fn list_page_in_cwd(

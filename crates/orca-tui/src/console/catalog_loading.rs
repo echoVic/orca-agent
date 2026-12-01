@@ -72,7 +72,11 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     };
     #[cfg(not(test))]
     let loader = |_: &str, offset: usize, query: Option<&str>| {
-        crate::session_catalog::read_page(offset, query, false)
+        orca_runtime::surface::RuntimeSurfaceHostHandle::list_saved_session_page_with_parent_context(
+            offset,
+            crate::session_picker_actions::SESSION_PICKER_PAGE_SIZE,
+            query,
+        )
     };
     let workspace = state.workspace_path.clone();
     let query = threads.query.clone();
