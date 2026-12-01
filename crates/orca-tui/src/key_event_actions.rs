@@ -1912,6 +1912,22 @@ where
         }
     }
 
+    if layer.is_none()
+        && resolve_shortcut(ShortcutContext::Global, key)
+            == Some(ShortcutAction::Global(GlobalShortcut::ToggleConsole))
+    {
+        vim_state.cancel_pending_command();
+        return match handle_global_shortcut(
+            GlobalShortcut::ToggleConsole,
+            state,
+            action_tx,
+            clear_terminal,
+        )? {
+            GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
+            GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
+        };
+    }
+
     if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled {
         vim_state.cancel_pending_command();
         return Ok(KeyEventFlow::Continue);

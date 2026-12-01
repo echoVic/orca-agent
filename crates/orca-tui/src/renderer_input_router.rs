@@ -1164,6 +1164,20 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_t_toggles_while_preserving_the_transcript_search() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'f');
+        surface_key(&mut fixture, KeyCode::Char('x'), KeyModifiers::NONE);
+        for open in [true, false] {
+            console_key(&mut fixture, 't');
+            assert_eq!(fixture.state.console.is_some(), open);
+            assert!(fixture.state.transcript.search.open);
+            assert_eq!(fixture.state.transcript.search.query(), "x");
+        }
+    }
+
+    #[test]
     fn ctrl_t_on_a_small_terminal_leaves_one_line() {
         let mut fixture = Fixture::new();
         draw_surface_fixture(&mut fixture, 90, 30);
