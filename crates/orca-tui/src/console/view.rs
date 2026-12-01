@@ -106,8 +106,13 @@ fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> L
 }
 
 pub(crate) fn render_option_row(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let mode_key = if crate::key_event_actions::can_cycle_approval_mode(state) {
+        "⇧Tab "
+    } else {
+        ""
+    };
     let options = format!(
-        "{}{HINT_SEPARATOR}{}{HINT_SEPARATOR}⇧Tab {}{HINT_SEPARATOR}local",
+        "{}{HINT_SEPARATOR}{}{HINT_SEPARATOR}{mode_key}{}{HINT_SEPARATOR}local",
         displayed_model_name(&state.model_name),
         state.reasoning_effort.as_str(),
         state.approval_mode.as_str()

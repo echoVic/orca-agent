@@ -21,6 +21,15 @@ pub(crate) enum KeyEventFlow {
     Unhandled,
 }
 
+pub(crate) fn can_cycle_approval_mode(state: &AppState) -> bool {
+    matches!(state.blocking_layer(), None | Some(BlockingLayer::Recovery))
+        && !state.transcript.search.open
+        && matches!(
+            state.status,
+            AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
+        )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchKeyFlow {
     NotSearch,
@@ -1988,12 +1997,7 @@ where
         return Ok(KeyEventFlow::Unhandled);
     }
 
-    if key.code == KeyCode::BackTab
-        && matches!(
-            state.status,
-            AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
-        )
-    {
+    if key.code == KeyCode::BackTab && can_cycle_approval_mode(state) {
         vim_state.cancel_pending_command();
         cycle_approval_mode(state, action_tx);
         return Ok(KeyEventFlow::Continue);

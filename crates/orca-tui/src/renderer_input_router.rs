@@ -1409,6 +1409,24 @@ mod tests {
     }
 
     #[test]
+    fn option_row_shows_the_mode_key_only_when_it_can_cycle() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        fixture.state.status = AppStatus::Compacting;
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.lines().last().unwrap().contains("⇧Tab"), "{frame}");
+        fixture.state.status = AppStatus::Idle;
+        submit_slash(&mut fixture, "/model");
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::ModelMode
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.lines().last().unwrap().contains("⇧Tab"), "{frame}");
+    }
+
+    #[test]
     fn option_row_click_opens_model_and_mode() {
         let mut fixture = Fixture::new();
         draw_surface_fixture(&mut fixture, 160, 40);
