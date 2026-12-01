@@ -2280,6 +2280,27 @@ mod tests {
     }
 
     #[test]
+    fn external_details_do_not_arm_the_narrow_preview() {
+        for (mut fixture, key) in [
+            (saved_sessions_fixture(), KeyCode::Char(' ')),
+            (mcp_surface_fixture(), KeyCode::Enter),
+        ] {
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 'o');
+            let wide = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(!wide.contains("Space to preview"));
+            surface_key(&mut fixture, key, KeyModifiers::NONE);
+            assert!(!fixture.state.command_surface.as_ref().unwrap().detail_open);
+            let narrow = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(narrow.contains("Space to preview"), "{narrow}");
+            surface_key(&mut fixture, key, KeyModifiers::NONE);
+            assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Space to return"));
+            draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Space to preview"));
+        }
+    }
+
+    #[test]
     fn surface_width_decisions_follow_the_painted_width() {
         let mut fixture = saved_sessions_fixture();
         draw_surface_fixture(&mut fixture, 120, 34);

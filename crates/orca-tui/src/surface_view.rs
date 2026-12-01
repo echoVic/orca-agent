@@ -137,18 +137,40 @@ pub(crate) fn has_selected_detail(view: &SurfaceView, surface: &CommandSurface) 
     view.items.get(surface.selected).is_some() && !view.detail.is_empty()
 }
 
-pub(crate) fn preview_replaces_list(
+pub(crate) fn narrow_detail_placement(width: u16, external: bool) -> bool {
+    width < DETAIL_MIN_WIDTH && !external
+}
+
+pub(crate) fn can_toggle_preview(
     width: u16,
+    external: bool,
     view: &SurfaceView,
     surface: &CommandSurface,
 ) -> bool {
-    width < DETAIL_MIN_WIDTH && surface.detail_open && has_selected_detail(view, surface)
+    narrow_detail_placement(width, external)
+        && surface.form.is_none()
+        && surface.query.is_empty()
+        && has_selected_detail(view, surface)
 }
 
-fn minimum_body_rows(width: u16, view: &SurfaceView, surface: &CommandSurface) -> u16 {
+pub(crate) fn preview_replaces_list(
+    width: u16,
+    external: bool,
+    view: &SurfaceView,
+    surface: &CommandSurface,
+) -> bool {
+    surface.detail_open && can_toggle_preview(width, external, view, surface)
+}
+
+fn minimum_body_rows(
+    width: u16,
+    external: bool,
+    view: &SurfaceView,
+    surface: &CommandSurface,
+) -> u16 {
     if surface.form.is_some() {
         1 + u16::from(view.form_error.is_some())
-    } else if view.items.is_empty() || preview_replaces_list(width, view, surface) {
+    } else if view.items.is_empty() || preview_replaces_list(width, external, view, surface) {
         1
     } else {
         2
@@ -221,7 +243,7 @@ pub(crate) fn surface_height(
             } else {
                 0
             }
-    } else if preview_replaces_list(width, view, surface) {
+    } else if preview_replaces_list(width, false, view, surface) {
         detail_rows
     } else if width >= DETAIL_MIN_WIDTH {
         list_height.max(detail_rows)
@@ -230,7 +252,7 @@ pub(crate) fn surface_height(
     };
     let desired =
         usize::from(HEADER_ROWS) + body_height + notice_lines(surface, width).len() + hints;
-    let minimum = HEADER_ROWS + minimum_body_rows(width, view, surface);
+    let minimum = HEADER_ROWS + minimum_body_rows(width, false, view, surface);
     let maximum = ((u32::from(frame_height) * 3 / 5) as u16)
         .max(minimum)
         .min(frame_height.saturating_sub(2));
@@ -244,9 +266,9 @@ pub(crate) fn surface_geometry(
     surface: &CommandSurface,
 ) -> SurfaceGeometry {
     let header_rows = (HEADER_ROWS - u16::from(surface.painted_page)).min(area.height);
-    let footer_budget = area
-        .height
-        .saturating_sub(header_rows + minimum_body_rows(area.width, view, surface));
+    let footer_budget = area.height.saturating_sub(
+        header_rows + minimum_body_rows(area.width, detail_area.is_some(), view, surface),
+    );
     let notice_count = (notice_lines(surface, area.width).len() as u16).min(footer_budget);
     let hint_count = chrome::wrap_hint_sentences(area.width, &hint_texts(view))
         .len()
@@ -270,7 +292,7 @@ pub(crate) fn surface_geometry(
                 Rect::default()
             },
         )
-    } else if preview_replaces_list(area.width, view, surface) {
+    } else if preview_replaces_list(area.width, detail_area.is_some(), view, surface) {
         (Rect::default(), content)
     } else if area.width >= DETAIL_MIN_WIDTH && has_selected_detail(view, surface) {
         let split = (u32::from(content.width) * 55 / 100) as u16;

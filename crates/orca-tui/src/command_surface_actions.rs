@@ -7,9 +7,7 @@ use crate::command_surface::{
     single_line,
 };
 use crate::protocol::UserAction;
-use crate::surface_view::{
-    DETAIL_MIN_WIDTH, has_selected_detail, preview_replaces_list, surface_hit_index,
-};
+use crate::surface_view::{can_toggle_preview, preview_replaces_list, surface_hit_index};
 use crate::surfaces::{self, SurfaceCommand};
 use crate::types::AppState;
 
@@ -32,9 +30,12 @@ pub(crate) fn handle_command_surface_key(
         } else if !surface.query.is_empty() {
             surface.clear_query();
             None
-        } else if !surface.painted_external_detail
-            && preview_replaces_list(width, &surfaces::view(state, &surface, width), &surface)
-        {
+        } else if preview_replaces_list(
+            width,
+            state.external_surface_detail(),
+            &surfaces::view(state, &surface, width),
+            &surface,
+        ) {
             surface.detail_open = false;
             None
         } else {
@@ -66,7 +67,12 @@ pub(crate) fn handle_command_surface_key(
                 Some(_) => {}
             }
         } else {
+            let was_narrow = state.narrow_surface_detail();
             let _ = state.toggle_console();
+            if !was_narrow && state.narrow_surface_detail() {
+                surface.detail_open = false;
+                surface.detail_scroll = 0;
+            }
             surface.painted_width = 0;
             surface.painted_external_detail = false;
         }
@@ -162,9 +168,12 @@ fn handle_list_key(
         }
         (KeyCode::Char(' '), false)
             if printable(key)
-                && surface.query.is_empty()
-                && width < DETAIL_MIN_WIDTH
-                && has_selected_detail(&surfaces::view(state, surface, width), surface) =>
+                && can_toggle_preview(
+                    width,
+                    state.external_surface_detail(),
+                    &surfaces::view(state, surface, width),
+                    surface,
+                ) =>
         {
             surface.detail_open = !surface.detail_open;
         }
@@ -325,7 +334,7 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
         let width = surface.input_width(state);
         let view = surfaces::view(state, &surface, width);
         if surface.form.is_none()
-            && (surface.painted_external_detail || !preview_replaces_list(width, &view, &surface))
+            && !preview_replaces_list(width, state.external_surface_detail(), &view, &surface)
         {
             let previous_id = scrolled_item_id(state, &surface, width);
             navigate(state, &mut surface, width, step);

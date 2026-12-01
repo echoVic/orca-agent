@@ -87,15 +87,12 @@ pub(crate) fn view_with_theme(
                 .map(|(key, verb)| format!("Ctrl+{} to {verb}", key.to_ascii_uppercase())),
         );
     }
-    if surface.form.is_none()
-        && !matches!(
-            state.console_layout(),
-            crate::console::ConsoleLayout::Three { .. }
-        )
-        && width < crate::surface_view::DETAIL_MIN_WIDTH
-        && crate::surface_view::has_selected_detail(&view, surface)
-        && surface.query.is_empty()
-    {
+    if crate::surface_view::can_toggle_preview(
+        width,
+        state.external_surface_detail(),
+        &view,
+        surface,
+    ) {
         view.hints.push(
             if surface.detail_open {
                 "Space to return"

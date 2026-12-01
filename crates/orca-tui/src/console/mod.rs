@@ -117,9 +117,27 @@ impl AppState {
         })
     }
 
+    pub(crate) fn external_surface_detail(&self) -> bool {
+        matches!(self.console_layout(), ConsoleLayout::Three { .. })
+    }
+
+    pub(crate) fn narrow_surface_detail(&self) -> bool {
+        self.effective_transcript_width().is_some_and(|width| {
+            crate::surface_view::narrow_detail_placement(width, self.external_surface_detail())
+        })
+    }
+
     pub(crate) fn set_frame_area(&mut self, area: ratatui::layout::Rect) {
+        let was_narrow = self.narrow_surface_detail();
         let previous_width = self.effective_transcript_width();
         self.viewport.frame_area = Some(area);
+        if !was_narrow
+            && self.narrow_surface_detail()
+            && let Some(surface) = &mut self.command_surface
+        {
+            surface.detail_open = false;
+            surface.detail_scroll = 0;
+        }
         self.clear_selection_if_width_changed(previous_width);
     }
 
