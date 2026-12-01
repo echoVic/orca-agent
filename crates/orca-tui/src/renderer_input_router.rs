@@ -2178,6 +2178,7 @@ mod tests {
     #[test]
     fn threads_rows_fit_cjk_titles_at_minimum_width() {
         let mut fixture = console_threads_fixture();
+        let baseline = draw_fixture_buffer(&mut fixture, 100, 24);
         let mut page = paged_sessions(
             &[
                 ("cjk", "/work/demo-app"),
@@ -2202,6 +2203,12 @@ mod tests {
             .unwrap();
         assert!(left[title].trim_end().ends_with('…'));
         assert_eq!(left[title + 1].trim(), "5 min ago");
+        for y in [title as u16 + 1, title as u16 + 2] {
+            assert_eq!(buffer[(27, y)].symbol(), "│");
+            for x in 28..31 {
+                assert_eq!(buffer[(x, y)], baseline[(x, y)], "center cell {x},{y}");
+            }
+        }
         assert!(
             left.iter()
                 .any(|row| row.contains('项') && row.trim_end().ends_with("· 1"))
@@ -3068,7 +3075,7 @@ mod tests {
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         let top = frame.lines().next().unwrap();
         assert!(
-            top.contains("git:review-demo") && top.contains("+12 −3"),
+            top.contains("git:review-demo") && top.contains("+1 −1"),
             "{frame}"
         );
         crate::test_support::assert_golden("console-review-160x40", &frame);

@@ -527,6 +527,9 @@ pub(crate) fn init_test_repository(workspace: &Path) -> bool {
 
 #[cfg(test)]
 pub(crate) fn fixture_snapshot(state: &mut AppState) {
+    let hunk = "-old parser\n+new parser\n";
+    let insertions = hunk.lines().filter(|line| line.starts_with('+')).count();
+    let deletions = hunk.lines().filter(|line| line.starts_with('-')).count();
     let token = 1;
     state.review_work = Some(token);
     state.console.as_mut().unwrap().review.pending = Some(token);
@@ -537,8 +540,8 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
             files: vec![ReviewFile {
                 path: "src/parser.rs".into(),
                 status: ReviewStatus::Modified,
-                insertions: 12,
-                deletions: 3,
+                insertions,
+                deletions,
                 binary: false,
                 valid_path: true,
                 workspace_identity: None,
@@ -547,11 +550,13 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
             more_files: 0,
             partial_status: false,
             partial_stats: false,
-            insertions: 12,
-            deletions: 3,
+            insertions,
+            deletions,
         }))),
     });
-    state.console.as_mut().unwrap().review.fixture_diff = Some("diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1 +1 @@\n-old parser\n+new parser\n".into());
+    state.console.as_mut().unwrap().review.fixture_diff = Some(format!(
+        "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1 +1 @@\n{hunk}"
+    ));
 }
 
 #[cfg(test)]

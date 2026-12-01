@@ -464,6 +464,75 @@ mod tests {
     }
 
     #[test]
+    fn nested_workspace_review_only_lists_its_own_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().canonicalize().unwrap();
+        if !git_available(&repo) {
+            return;
+        }
+        let workspace = repo.join("nested");
+        let outside = repo.join("outside");
+        repo_git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        for path in [&workspace, &outside] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("tracked.txt"), "first line\n").unwrap();
+            std::fs::write(path.join("old.txt"), "rename this file content\n").unwrap();
+        }
+        repo_git(&repo, &["add", "."]);
+        repo_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Orca Test",
+                "-c",
+                "user.email=orca@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+        for (prefix, path) in [("nested", &workspace), ("outside", &outside)] {
+            std::fs::write(path.join("tracked.txt"), format!("{prefix} edited\n")).unwrap();
+            std::fs::write(path.join("new.txt"), format!("{prefix} untracked\n")).unwrap();
+            std::fs::write(path.join("ignored.txt"), format!("{prefix} ignored\n")).unwrap();
+            repo_git(
+                &repo,
+                &[
+                    "mv",
+                    &format!("{prefix}/old.txt"),
+                    &format!("{prefix}/renamed.txt"),
+                ],
+            );
+        }
+        let snapshot = ready(&workspace);
+        let rows: Vec<_> = snapshot
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.status))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("renamed.txt", ReviewStatus::Renamed),
+                ("tracked.txt", ReviewStatus::Modified),
+                ("new.txt", ReviewStatus::Untracked)
+            ]
+        );
+        assert_eq!((snapshot.insertions, snapshot.deletions), (2, 1));
+        for (file, marker) in snapshot.files.iter().zip([
+            "rename from old.txt",
+            "+nested edited",
+            "+nested untracked",
+        ]) {
+            let diff = read_diff(&workspace, file, git).unwrap();
+            assert!(diff.contains(marker) && !diff.contains("outside"), "{diff}");
+        }
+    }
+
+    #[test]
     fn unborn_review_shows_changes_staged_for_the_first_commit() {
         let directory = tempfile::tempdir().unwrap();
         let canonical = directory.path().canonicalize().unwrap();
