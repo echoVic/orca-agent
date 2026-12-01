@@ -397,7 +397,7 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     let Some((summary, current_project)) = selected_summary(state) else {
         return;
     };
-    if summary.parent_id.is_some() {
+    if summary.is_child_thread() {
         return;
     }
     let notice = if !current_project {

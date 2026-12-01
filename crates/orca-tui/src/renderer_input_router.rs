@@ -2669,6 +2669,22 @@ mod tests {
     }
 
     #[test]
+    fn a_forked_conversation_can_switch_from_its_preview() {
+        let (mut fixture, results) = preview_fixture();
+        let mut page = paged_sessions(&[("forked parser", "/work/demo-app")], None, true);
+        page.sessions[0].parent_id = Some("source".into());
+        page.sessions[0].forked = true;
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        load_preview(&mut fixture, &results, "forked parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "forked parser")
+        );
+    }
+
+    #[test]
     fn another_projects_preview_refuses_to_switch_and_names_its_path() {
         let (mut fixture, results) = preview_fixture();
         load_preview(&mut fixture, &results, "other project");
