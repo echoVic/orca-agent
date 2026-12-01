@@ -101,6 +101,7 @@ pub enum ToolName {
     Grep,
     Bash,
     Computer,
+    Alarm,
     TaskReadOutput,
     SubagentMessage,
     TaskSendInput,
@@ -226,6 +227,7 @@ impl ToolName {
             Self::Grep => "grep",
             Self::Bash => "bash",
             Self::Computer => "computer",
+            Self::Alarm => "alarm",
             Self::TaskReadOutput => "task_read_output",
             Self::SubagentMessage => "subagent_message",
             Self::TaskSendInput => "task_send_input",
@@ -281,6 +283,7 @@ impl ToolName {
             Self::Grep => "grep",
             Self::Bash => "bash",
             Self::Computer => "computer",
+            Self::Alarm => "alarm",
             Self::TaskReadOutput => "task_read_output",
             Self::SubagentMessage => "subagent_message",
             Self::TaskSendInput => "task_send_input",
@@ -407,6 +410,7 @@ impl ToolName {
                 | Self::ReadMcpResource
                 | Self::ListSkills
                 | Self::ReadSkill
+                | Self::Alarm
         )
     }
 }
@@ -455,6 +459,7 @@ pub enum ToolCapability {
     TaskRead,
     TaskControl,
     PlanUpdate,
+    Alarm,
     GoalUpdate,
     UserInputRequest,
     PermissionRequest,
@@ -516,6 +521,7 @@ impl CapabilitySet {
                             | ToolCapability::GitInspect
                             | ToolCapability::TaskRead
                             | ToolCapability::PlanUpdate
+                            | ToolCapability::Alarm
                             | ToolCapability::GoalUpdate
                             | ToolCapability::UserInputRequest
                             | ToolCapability::McpResourceRead

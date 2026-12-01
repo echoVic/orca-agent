@@ -355,6 +355,7 @@ fn execute_subagent_batch(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     for (idx, tool_request) in tool_requests.iter().enumerate() {
         if event_error.is_some() {
@@ -1131,6 +1132,7 @@ mod tests {
             hooks: Vec::new(),
             subagents,
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: Default::default(),
             workflows: Default::default(),
             theme: orca_core::config::ThemeName::Dark,

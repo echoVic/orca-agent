@@ -2736,6 +2736,7 @@ mod tests {
             external_tools: Vec::new(),
             subagents,
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: orca_core::config::ToolConfig {
                 shell_enforcement_decision: Some(
                     orca_core::capability::SandboxEnforcementDecision::new(
@@ -4610,6 +4611,74 @@ while IFS= read -r line; do
 
     fn scripted_reply() -> serde_json::Value {
         serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})
+    }
+
+    #[test]
+    fn an_in_band_child_cannot_call_alarm_from_the_parent_config() {
+        use crate::agent_child::{ChildAgentRequest, ChildAgentRuntime, ChildAgentRuntimeContext};
+        use orca_core::subagent_types::SubagentType;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(SubagentConfig::default());
+        config.alarms.interactive = true;
+        let provider = serve_scripted_provider(
+            &mut config,
+            [
+                scripted_tool_call("alarm", serde_json::json!({"action": "list"})),
+                scripted_reply(),
+            ],
+        );
+        let request =
+            ChildAgentRequest::new("inspect".into(), SubagentType::General, None, 1, false);
+        let mut events = EventFactory::new("in-band-alarm".into());
+        let mut sink = EventSink::new(io::sink(), OutputFormat::Jsonl);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
+            cwd: cwd.path(),
+            events: &mut events,
+            sink: &mut sink,
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &mcp_registry,
+            hooks: &hooks,
+            cancel: &cancel,
+            lifecycle: None,
+            task_registry: None,
+            root_task_id: None,
+            child_task_id: Some("in-band-child"),
+            checkpoint_observer: None,
+            permission_handler: None,
+            turn_id: None,
+            executor: execute_child_agent_loop,
+        });
+        let child =
+            execute_child_agent_loop(&config, &request, &mut runtime, &mut CostTracker::new(None))
+                .expect("child loop");
+        assert_eq!(child.status, RunStatus::Success);
+        let requests = provider.join().unwrap();
+        assert!(
+            requests[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["function"]["name"] != "alarm")
+        );
+        let reply = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("alarm tool result");
+        assert!(
+            reply["content"]
+                .as_str()
+                .unwrap()
+                .contains("Alarms are available only in the main conversation of the terminal UI.")
+        );
     }
 
     #[test]
@@ -7429,6 +7498,7 @@ while IFS= read -r line; do
                 tool_output_ingress: None,
                 wait_for_background_workflows: true,
                 root_task_id: None,
+                task_id: None,
                 child_budget: None,
             })
             .unwrap();
@@ -7507,6 +7577,7 @@ while IFS= read -r line; do
                     tool_output_ingress: None,
                     wait_for_background_workflows: true,
                     root_task_id: None,
+                    task_id: None,
                     child_budget: None,
                 })
                 .expect("dispatch normal call");

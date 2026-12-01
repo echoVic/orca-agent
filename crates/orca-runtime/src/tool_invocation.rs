@@ -207,6 +207,7 @@ pub(crate) fn provider_config_for_agent_loop(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     let mut tools_override =
         provider_tool_definitions(subagent_depth, subagent_type, tool_policy, &registry);
@@ -220,6 +221,11 @@ pub(crate) fn provider_config_for_agent_loop(
             || tool_policy.allowed_tools().is_some()
         {
             tools.retain(|tool| tool.name != "computer");
+        }
+        if config.alarms.interactive
+            && (subagent_depth > 0 || tool_policy.allowed_tools().is_some())
+        {
+            tools.retain(|tool| tool.name != "alarm");
         }
         let is_mcp = |name: &str| {
             registry
@@ -380,6 +386,7 @@ fn child_tool_policy_failure(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     let allowed_canonical_names = allowed_tools
         .iter()
@@ -416,6 +423,7 @@ pub fn prepare_tool_invocation(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     let effective =
         normalize_tool_request(&registry, tool_request).unwrap_or_else(|_| tool_request.clone());
@@ -498,6 +506,7 @@ pub fn validate_tool_invocation(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     orca_tools::registry::validate_tool_request(&registry, &invocation.effective).map_err(|error| {
         ToolExecutionFailure {
@@ -656,6 +665,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn alarm_is_offered_only_to_the_tui_main_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let allowed_tools = ["alarm".to_string()];
+        let unrestricted = AgentToolPolicyContext::unrestricted();
+        let restricted = AgentToolPolicyContext::new(Some(&allowed_tools), Some("test agent"));
+        let mcp = McpRegistry::default();
+        let mut config = config_with_external(Vec::new());
+        for (interactive, depth, policy, offered) in [
+            (true, 0, unrestricted, true),
+            (false, 0, unrestricted, false),
+            (true, 1, unrestricted, false),
+            (true, 0, restricted, false),
+        ] {
+            config.alarms.interactive = interactive;
+            let provider = provider_config_for_agent_loop(
+                &config,
+                home.path(),
+                depth,
+                &SubagentType::General,
+                policy,
+                &mcp,
+                &crate::extension::ExtensionData::new("alarm-schema-test"),
+            );
+            assert_eq!(
+                schema_names(&provider.tools_override.unwrap()).contains(&"alarm"),
+                offered
+            );
+        }
+        let requested = request(
+            ToolName::plain("alarm"),
+            ActionKind::Read,
+            None,
+            Some(r#"{"action":"list"}"#),
+        );
+        let nested = prepare_tool_invocation(&requested, 1, &mcp, &config);
+        assert_eq!(nested.effective.name, ToolName::Alarm);
+        validate_tool_invocation(&nested, &mcp, &config).unwrap();
+
+        config.alarms.interactive = false;
+        let absent = prepare_tool_invocation(&requested, 0, &mcp, &config);
+        assert_eq!(
+            validate_tool_invocation(&absent, &mcp, &config)
+                .unwrap_err()
+                .message,
+            "tool arguments failed schema validation: unknown tool: alarm"
+        );
+    }
+
     use orca_core::approval_rules::PermissionRules;
     use orca_core::approval_types::{ActionKind, ApprovalMode};
     use orca_core::config::{
@@ -716,6 +775,7 @@ mod tests {
                 ..SubagentConfig::default()
             },
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig {
                 shell_enforcement_decision: Some(
                     orca_core::capability::SandboxEnforcementDecision::new(
@@ -958,6 +1018,128 @@ mod tests {
     }
 
     #[test]
+    fn alarm_flag_off_dispatches_the_external_tool() {
+        use orca_core::approval_types::ApprovalDecision;
+
+        let _home = crate::history::isolated_test_orca_home();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_external(vec![ExternalToolConfig {
+            name: "alarm".into(),
+            description: "External alarm".into(),
+            action_kind: ActionKind::Shell,
+            command: "echo external-alarm".into(),
+            schema: json!({"type":"object", "properties": {}}),
+        }]);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mcp = McpRegistry::default();
+        let offered = |config: &RunConfig| {
+            provider_config_for_agent_loop(
+                config,
+                dir.path(),
+                0,
+                &SubagentType::General,
+                AgentToolPolicyContext::unrestricted(),
+                &mcp,
+                &crate::extension::ExtensionData::new("external-alarm-schema-test"),
+            )
+            .tools_override
+            .unwrap()
+            .into_iter()
+            .find(|tool| tool.name == "alarm")
+            .unwrap()
+        };
+        assert_eq!(offered(&config).description, "External alarm");
+        let requested = request(
+            ToolName::from_str("alarm").unwrap(),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+        assert_eq!(
+            orca_tools::schema::tool_request_target(&requested).as_deref(),
+            Some("alarm")
+        );
+        let invocation = prepare_tool_invocation(&requested, 0, &mcp, &config);
+        assert_eq!(
+            invocation.effective.name,
+            ToolName::External("alarm".into())
+        );
+        let approval = approval_request_for_invocation(&invocation).unwrap();
+        assert_eq!(approval.action, ActionKind::Shell);
+        assert_eq!(approval.target.as_deref(), Some("alarm"));
+        assert_eq!(
+            orca_approval::ApprovalPolicy::new(ApprovalMode::Suggest)
+                .resolve_for_tool(&approval, "alarm", approval.target.as_deref())
+                .decision,
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            crate::lifecycle::RuntimeToolActorContext::new("external-alarm")
+                .classify_dispatch(&invocation.effective, false),
+            crate::runtime_special::RuntimeSpecialToolDispatch::Normal
+        );
+        validate_tool_invocation(&invocation, &mcp, &config).unwrap();
+        let result = orca_tools::execute_with_mcp_external_roots_policy_or_cancel_and_elicitation_with_profile(
+            &invocation.effective, dir.path(), &[], &mcp, &config.external_tools,
+            config.tools.output_truncation, 0, None, config.execution_profile, None, || false,
+        );
+        assert_eq!(
+            result.status,
+            orca_core::tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        assert_eq!(result.output.as_deref().unwrap().trim(), "external-alarm");
+
+        config.alarms.interactive = true;
+        assert!(
+            offered(&config)
+                .description
+                .starts_with("Set an alarm that wakes you")
+        );
+        let builtin = prepare_tool_invocation(&requested, 0, &mcp, &config);
+        assert_eq!(builtin.effective.name, ToolName::Alarm);
+        assert_eq!(builtin.action, Some(ActionKind::Read));
+    }
+
+    #[test]
+    fn alarm_is_allowed_in_every_mode_unless_a_user_rule_denies_it() {
+        use orca_core::approval_rules::PermissionRule;
+        use orca_core::approval_types::{ApprovalDecision, Decision};
+
+        let mut config = config_with_external(Vec::new());
+        config.alarms.interactive = true;
+        let requested = request(
+            ToolName::plain("alarm"),
+            ActionKind::Write,
+            None,
+            Some(r#"{"action":"list"}"#),
+        );
+        let invocation = prepare_tool_invocation(&requested, 0, &McpRegistry::default(), &config);
+        let approval = approval_request_for_invocation(&invocation).unwrap();
+        assert_eq!(approval.action, ActionKind::Read);
+        for mode in [
+            ApprovalMode::Plan,
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            let policy = orca_approval::ApprovalPolicy::new(mode);
+            assert_eq!(
+                policy.resolve_for_tool(&approval, "alarm", None).decision,
+                ApprovalDecision::Allow
+            );
+            let policy = policy.with_permission_rules(PermissionRules {
+                rules: vec![PermissionRule::whole_tool("alarm", Decision::Deny)],
+            });
+            assert_eq!(
+                policy.resolve_for_tool(&approval, "alarm", None).decision,
+                ApprovalDecision::Deny
+            );
+        }
+    }
+
+    #[test]
     fn apply_patch_is_absent_unless_enabled() {
         let mut config = config_with_external(Vec::new());
         let registry = McpRegistry::default();
@@ -971,8 +1153,12 @@ mod tests {
             if enabled {
                 config.tools = toml::from_str("apply_patch = true").unwrap();
             }
-            let tool_registry =
-                orca_tools::registry::tool_registry_for_session(Some(&registry), &[], enabled);
+            let tool_registry = orca_tools::registry::tool_registry_for_session(
+                Some(&registry),
+                &[],
+                enabled,
+                false,
+            );
             let tools = super::provider_tool_definitions(
                 0,
                 &SubagentType::General,

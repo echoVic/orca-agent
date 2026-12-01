@@ -11,6 +11,7 @@ use orca_mcp::{McpElicitationHandler, McpRegistry};
 use orca_tools::report_blocker::parse_report_blocker_args;
 
 use crate::agent_child::ChildAgentExecutor;
+use crate::alarms::{AlarmError, AlarmStore, resolve_due};
 use crate::cost::CostTracker;
 use crate::extension::RuntimeExtensionStores;
 use crate::goal_actor::{GoalRuntimeHandle, GoalTurnContext};
@@ -79,6 +80,7 @@ pub(crate) struct RuntimeToolInvocationContext<'a, W: io::Write> {
         Option<&'a dyn crate::runtime_surface::RuntimeProviderResponseIngress>,
     pub(crate) wait_for_background_workflows: bool,
     pub(crate) root_task_id: Option<&'a str>,
+    pub(crate) task_id: Option<&'a str>,
     /// Lease-derived budget bound for subagent children of this tool call
     /// (parent remaining minus outstanding reservations).
     pub(crate) child_budget: Option<orca_core::budget::BudgetSpec>,
@@ -124,6 +126,8 @@ impl RuntimeToolDispatchOutput {
 pub(crate) struct RuntimeToolRouter<'a> {
     runtime: &'a mut RuntimeToolActorContext,
     tool_calls: RuntimeToolCallRuntime,
+    #[cfg(test)]
+    alarm_zone: Option<chrono::FixedOffset>,
 }
 
 impl<'a> RuntimeToolRouter<'a> {
@@ -131,6 +135,8 @@ impl<'a> RuntimeToolRouter<'a> {
         Self {
             runtime,
             tool_calls: RuntimeToolCallRuntime::for_normal_execution(),
+            #[cfg(test)]
+            alarm_zone: None,
         }
     }
 
@@ -142,7 +148,14 @@ impl<'a> RuntimeToolRouter<'a> {
         Self {
             runtime,
             tool_calls,
+            alarm_zone: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_alarm_zone(mut self, zone: chrono::FixedOffset) -> Self {
+        self.alarm_zone = Some(zone);
+        self
     }
 
     pub(crate) fn dispatch<W: io::Write>(
@@ -186,6 +199,7 @@ impl<'a> RuntimeToolRouter<'a> {
             tool_output_ingress,
             wait_for_background_workflows,
             root_task_id,
+            task_id,
             child_budget,
         } = context;
 
@@ -205,6 +219,39 @@ impl<'a> RuntimeToolRouter<'a> {
                     stores,
                     cwd,
                     cancel,
+                ))
+            }
+            RuntimeSpecialToolDispatch::Alarm => {
+                let thread_store = extension_stores
+                    .map(|stores| stores.thread_store())
+                    .unwrap_or(&self.runtime.thread_extensions);
+                let main_conversation = config.alarms.interactive
+                    && subagent_depth == 0
+                    && task_id.is_none()
+                    && config.subagents.inherited_tools.is_none()
+                    && config.subagents.effective_definition.is_none();
+                let store = main_conversation
+                    .then(|| thread_store.get::<Arc<crate::alarms::AlarmStore>>())
+                    .flatten();
+                let Some(store) = store else {
+                    return Ok(RuntimeToolDispatchOutput::continue_model(
+                        tool_types::ToolResult::failed(
+                            execution_request,
+                            "Alarms are available only in the main conversation of the terminal UI.",
+                            None,
+                        ),
+                    ));
+                };
+                #[cfg(test)]
+                if let Some(zone) = self.alarm_zone {
+                    return Ok(RuntimeToolDispatchOutput::continue_model(
+                        execute_alarm_tool(execution_request, &store, &zone),
+                    ));
+                }
+                Ok(execute_alarm_tool(
+                    execution_request,
+                    &store,
+                    &chrono::Local,
                 ))
             }
             RuntimeSpecialToolDispatch::ReportBlocker => {
@@ -532,6 +579,85 @@ impl<'a> RuntimeToolRouter<'a> {
     }
 }
 
+fn execute_alarm_tool<Tz: chrono::TimeZone>(
+    request: &tool_types::ToolRequest,
+    store: &AlarmStore,
+    zone: &Tz,
+) -> tool_types::ToolResult
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let run = || {
+        let args: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
+                .map_err(|error| error.to_string())?;
+        let view = store.view();
+        if view.read_only {
+            return Err(AlarmError::NewerVersion.to_string());
+        }
+        let now_ms = store.now_ms();
+        let due_text = |due_at_ms: i64| {
+            let local = chrono::DateTime::from_timestamp_millis(due_at_ms).map_or_else(
+                || due_at_ms.to_string(),
+                |time| {
+                    time.with_timezone(zone)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                },
+            );
+            let remaining_ms = due_at_ms.saturating_sub(now_ms).max(0);
+            let minutes = remaining_ms.saturating_add(59_999) / 60_000;
+            format!("{local} (in {minutes} min)")
+        };
+        match args["action"].as_str() {
+            Some("set") => {
+                let in_minutes = args["in_minutes"]
+                    .as_i64()
+                    .or_else(|| args["in_minutes"].as_u64().map(|_| i64::MAX));
+                let due_at_ms = resolve_due(in_minutes, args["at"].as_str(), now_ms, zone)?;
+                // Use the same instant to resolve the due time and validate its delay.
+                let alarm = store
+                    .set_at(due_at_ms, args["note"].as_str().unwrap_or_default(), now_ms)
+                    .map_err(|error| error.to_string())?;
+                Ok(format!(
+                    "Alarm {} set for {}. {} pending.",
+                    alarm.id,
+                    due_text(alarm.due_at_ms),
+                    store.list().len()
+                ))
+            }
+            Some("cancel") => {
+                let id = args["id"].as_str().unwrap_or_default();
+                let alarm = store.cancel(id).map_err(|error| error.to_string())?;
+                Ok(format!(
+                    "Alarm {} cancelled. {} pending.",
+                    alarm.id,
+                    store.list().len()
+                ))
+            }
+            Some("list") if view.alarms.is_empty() => Ok("No alarms are pending.".to_string()),
+            Some("list") => Ok(view
+                .alarms
+                .iter()
+                .map(|alarm| {
+                    format!(
+                        "{} · due {} · {}",
+                        alarm.id,
+                        due_text(alarm.due_at_ms),
+                        alarm.note
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")),
+            _ => Err("An alarm needs an action of set, cancel, or list.".to_string()),
+        }
+    };
+    match run() {
+        Ok(output) => tool_types::ToolResult::completed(request, output, false),
+        Err(error) => tool_types::ToolResult::failed(request, error, None),
+    }
+}
+
 /// How often what a running tool wrote is recorded. Each record is a durable
 /// write of the session, so output is gathered between them.
 const RECORDED_OUTPUT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
@@ -770,6 +896,7 @@ mod tests {
                     tool_output_ingress: None,
                     wait_for_background_workflows: false,
                     root_task_id: None,
+                    task_id: None,
                     child_budget: None,
                 })
                 .unwrap()
@@ -784,6 +911,194 @@ mod tests {
             }
         }
     }
+    fn dispatch_alarm(
+        cwd: &Path,
+        config: &RunConfig,
+        thread_store: &ExtensionData,
+        request: &tool_types::ToolRequest,
+        depth: u32,
+        task_id: Option<&str>,
+    ) -> tool_types::ToolResult {
+        let turn_store = ExtensionData::new("alarm-turn");
+        let mut runtime = RuntimeToolActorContext::new("router-depth");
+        let mut events = EventFactory::new("router-depth".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let tasks = TaskRegistry::new("router-depth".into());
+        let mut workflows = Vec::new();
+        let mut overlay = TurnPermissionOverlay::default();
+        let mut event_error = None;
+        RuntimeToolRouter::new(&mut runtime)
+            .with_alarm_zone(chrono::FixedOffset::east_opt(0).unwrap())
+            .dispatch(RuntimeToolInvocationContext {
+                parent_conversation: None,
+                config,
+                cwd,
+                events: &mut events,
+                sink: &mut sink,
+                execution_request: request,
+                prepared_patch: None,
+                goal_mode: false,
+                headless: false,
+                subagent_depth: depth,
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &registry,
+                hooks: &hooks,
+                emit_deltas: false,
+                cost_tracker: &mut cost,
+                cancel: &cancel,
+                steer_handle: None,
+                task_registry: &tasks,
+                background_workflows: &mut workflows,
+                workflow_ipc: None,
+                permission_overlay: &mut overlay,
+                permission_handler: None,
+                permission_handler_owned: None,
+                user_input_handler: None,
+                mcp_elicitation_handler: None,
+                extension_stores: Some(RuntimeExtensionStores::new(thread_store, &turn_store)),
+                goal_runtime: None,
+                goal_turn: None,
+                event_error: &mut event_error,
+                subagent_child_executor: unused_child_executor,
+                workflow_child_executor: unused_child_executor,
+                workflow_lifecycle_ingress: None,
+                tool_output_ingress: None,
+                wait_for_background_workflows: false,
+                root_task_id: task_id,
+                task_id,
+                child_budget: None,
+            })
+            .unwrap()
+            .result
+    }
+
+    #[test]
+    fn alarm_router_sets_lists_and_cancels_alarms() {
+        use serde_json::json;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let thread_store = ExtensionData::new("alarm-thread");
+        let store = crate::alarms::AlarmStore::restore(None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T14:22:00+00:00")
+            .unwrap()
+            .timestamp_millis();
+        let tick = std::sync::atomic::AtomicI64::new(now);
+        store.set_clock(Arc::new(move || {
+            tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }));
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        let run = |args: serde_json::Value, depth, task_id| {
+            let request = tool_types::ToolRequest {
+                id: "router-alarm".into(),
+                name: ToolName::Alarm,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(args.to_string()),
+            };
+            dispatch_alarm(cwd.path(), &config, &thread_store, &request, depth, task_id)
+        };
+        let failed = |result: tool_types::ToolResult, expected: &str| {
+            assert_eq!(result.status, ToolStatus::Failed);
+            assert_eq!(result.error.as_deref(), Some(expected));
+        };
+        let completed = |result: tool_types::ToolResult, expected: &str| {
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            assert_eq!(result.output.as_deref(), Some(expected));
+        };
+        let refusal = "Alarms are available only in the main conversation of the terminal UI.";
+        let set = json!({"action":"set", "in_minutes":10, "note":"look at CI run 123"});
+        failed(run(set.clone(), 0, None), refusal);
+        thread_store.insert(Arc::clone(&store));
+        failed(run(set.clone(), 1, None), refusal);
+        failed(run(set.clone(), 0, Some("task-child")), refusal);
+        let mut restricted_config = config.clone();
+        restricted_config.subagents.inherited_tools = Some(vec!["alarm".into()]);
+        failed(
+            dispatch_alarm(
+                cwd.path(),
+                &restricted_config,
+                &thread_store,
+                &tool_types::ToolRequest {
+                    id: "router-alarm-restricted".into(),
+                    name: ToolName::Alarm,
+                    action: ActionKind::Read,
+                    target: None,
+                    raw_arguments: Some(set.to_string()),
+                },
+                0,
+                None,
+            ),
+            refusal,
+        );
+        let timing_error =
+            "Specify exactly one of in_minutes or at (HH:MM or YYYY-MM-DD HH:MM in local time).";
+        failed(
+            run(
+                json!({"action":"set", "in_minutes":10, "at":"14:32", "note":"CI"}),
+                0,
+                None,
+            ),
+            timing_error,
+        );
+        failed(
+            run(json!({"action":"set", "note":"CI"}), 0, None),
+            timing_error,
+        );
+        failed(
+            run(
+                json!({"action":"set", "in_minutes":10, "note":"字".repeat(501)}),
+                0,
+                None,
+            ),
+            "An alarm's note can be at most 500 characters.",
+        );
+        assert!(store.list().is_empty());
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "No alarms are pending.",
+        );
+        completed(
+            run(set, 0, None),
+            "Alarm a1 set for 2026-12-01 14:32 (in 10 min). 1 pending.",
+        );
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "a1 · due 2026-12-01 14:32 (in 10 min) · look at CI run 123",
+        );
+        completed(
+            run(
+                json!({"action":"set", "in_minutes":1, "note":"check deploy"}),
+                0,
+                None,
+            ),
+            "Alarm a2 set for 2026-12-01 14:23 (in 1 min). 2 pending.",
+        );
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "a2 · due 2026-12-01 14:23 (in 1 min) · check deploy\na1 · due 2026-12-01 14:32 (in 10 min) · look at CI run 123",
+        );
+        completed(
+            run(json!({"action":"cancel", "id":"a2"}), 0, None),
+            "Alarm a2 cancelled. 1 pending.",
+        );
+        completed(
+            run(json!({"action":"cancel", "id":"a1"}), 0, None),
+            "Alarm a1 cancelled. 0 pending.",
+        );
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "No alarms are pending.",
+        );
+    }
+
     fn catalog_child_executor<W: io::Write>(
         config: &RunConfig,
         _request: &crate::agent_child::ChildAgentRequest,
@@ -903,6 +1218,7 @@ mod tests {
                     tool_output_ingress: None,
                     wait_for_background_workflows: false,
                     root_task_id: None,
+                    task_id: None,
                     child_budget: None,
                 })
                 .unwrap()
@@ -1035,6 +1351,7 @@ mod tests {
                 tool_output_ingress: None,
                 wait_for_background_workflows: false,
                 root_task_id: None,
+                task_id: None,
                 child_budget: None,
             })
             .unwrap()

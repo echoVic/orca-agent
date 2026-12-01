@@ -2578,6 +2578,7 @@ impl RuntimeThreadStartRequest {
         self.agent_root_thread_id = Some(scope.root_thread_id.clone());
         self.agent_depth = scope.depth;
         self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
         self.agent_type = Some(scope.subagent_type.clone());
         self.agent_task_id = Some(scope.task_id.clone());
         self.agent_task_registry = Some(registry);
@@ -2627,6 +2628,7 @@ impl RuntimeThreadStartRequest {
         agent_task_registry: TaskRegistry,
     ) -> Self {
         self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
         self.config.startup_approval_mode = None;
         self.parent_thread_id = Some(parent_thread_id.into());
         self.agent_root_thread_id = Some(root_thread_id.into());
@@ -2647,6 +2649,7 @@ impl RuntimeThreadStartRequest {
         self.config.approval_mode = ApprovalMode::Plan;
         self.config.startup_approval_mode = None;
         self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
         self.inherited_conversation = Some(conversation);
         self.parent_thread_id = Some(parent_thread_id.into());
         self
@@ -8654,6 +8657,7 @@ fn reconcile_durable_provider_outcomes_on_start(
             Some(&mcp_registry),
             &config.external_tools,
             apply_patch,
+            config.alarms.interactive,
         );
         // Recorded before the completion named its tool calls: name them the
         // way the completion commits (or committed) them.
@@ -15774,6 +15778,7 @@ struct TypedProviderBackground {
     external_tools: Vec<orca_core::external_config::ExternalToolConfig>,
     reply_journal: Option<(Arc<EventFactory>, crate::history::SessionWriter)>,
     apply_patch: bool,
+    alarms_interactive: bool,
     outcome: Arc<Mutex<Option<TypedProviderBackgroundOutcome>>>,
 }
 
@@ -23263,6 +23268,7 @@ impl ThreadActor {
                 external_tools: pending.active.config.external_tools.clone(),
                 reply_journal,
                 apply_patch: pending.active.config.tools.apply_patch,
+                alarms_interactive: pending.active.config.alarms.interactive,
                 outcome: Arc::new(Mutex::new(None)),
             }),
         )
@@ -26013,6 +26019,7 @@ mod tests {
     fn attached_side_context_drops_interactive_computer_capability() {
         let mut config = RunConfig::default();
         config.computer_use.interactive = true;
+        config.alarms.interactive = true;
         let main = RuntimeThreadStartRequest::new(config.clone(), "main");
         assert!(crate::computer_use::visibility::tool_visible(
             &main.config,
@@ -26023,6 +26030,7 @@ mod tests {
         let side = RuntimeThreadStartRequest::new(config, "side")
             .with_attached_side_context("parent", Conversation::new());
         assert!(!side.config.computer_use.interactive);
+        assert!(!side.config.alarms.interactive);
         let provider = crate::tool_invocation::provider_config_for_agent_loop(
             &side.config,
             &std::env::current_dir().expect("cwd"),
@@ -26035,6 +26043,7 @@ mod tests {
         let tools = provider.tools_override.expect("side schemas");
         assert!(tools.iter().any(|tool| tool.name == "read_file"));
         assert!(!tools.iter().any(|tool| tool.name == "computer"));
+        assert!(!tools.iter().any(|tool| tool.name == "alarm"));
     }
 
     #[test]
@@ -26189,6 +26198,7 @@ mod tests {
         let mut config = RunConfig::default();
         config.computer_use.interactive = true;
         config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+        config.alarms.interactive = true;
         let child = RuntimeThreadStartRequest::new(config, "child").with_agent_parent(
             "parent",
             "root",
@@ -26198,6 +26208,14 @@ mod tests {
             TaskRegistry::new("root".to_string()),
         );
         assert!(!child.config.computer_use.interactive);
+        assert!(!child.config.alarms.interactive);
+        let registry = orca_tools::registry::tool_registry_for_session(
+            None,
+            &child.config.external_tools,
+            child.config.tools.apply_patch,
+            child.config.alarms.interactive,
+        );
+        assert!(registry.resolve("alarm").is_none());
         assert_eq!(child.config.startup_approval_mode, None);
     }
 
@@ -26265,12 +26283,14 @@ mod tests {
         let mut config = RunConfig::default();
         config.cwd = Some(home.path().to_path_buf());
         config.computer_use.interactive = true;
+        config.alarms.interactive = true;
         let mut request = RuntimeThreadStartRequest::new(config, "restore child");
         request
             .restore_agent_scope_from_meta(&meta)
             .expect("restored child scope");
         assert_eq!(request.agent_depth, 2);
         assert!(!request.config.computer_use.interactive);
+        assert!(!request.config.alarms.interactive);
     }
 
     #[test]
@@ -29089,6 +29109,7 @@ mod tests {
             budget: Default::default(),
             subagents: SubagentConfig::default(),
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig {
                 shell_enforcement_decision: Some(
                     orca_core::capability::SandboxEnforcementDecision::new(

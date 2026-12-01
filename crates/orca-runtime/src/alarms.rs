@@ -162,7 +162,15 @@ impl AlarmStore {
     }
 
     pub fn set(&self, due_at_ms: i64, note: &str) -> Result<Alarm, AlarmError> {
-        let set_at_ms = self.now_ms();
+        self.set_at(due_at_ms, note, self.now_ms())
+    }
+
+    pub(crate) fn set_at(
+        &self,
+        due_at_ms: i64,
+        note: &str,
+        set_at_ms: i64,
+    ) -> Result<Alarm, AlarmError> {
         self.change(|state| {
             let delay = due_at_ms.saturating_sub(set_at_ms);
             if delay < MIN_ALARM_DELAY_MS {

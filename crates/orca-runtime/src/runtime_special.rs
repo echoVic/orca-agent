@@ -47,6 +47,7 @@ pub enum RuntimeInteractionToolDispatch {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeSpecialToolDispatch {
     Computer,
+    Alarm,
     ReportBlocker,
     GetGoal,
     CreateGoal,
@@ -106,6 +107,7 @@ impl RuntimeToolActorContext {
         }
         match request.name {
             ToolName::Computer => RuntimeSpecialToolDispatch::Computer,
+            ToolName::Alarm => RuntimeSpecialToolDispatch::Alarm,
             ToolName::ReportBlocker => RuntimeSpecialToolDispatch::ReportBlocker,
             ToolName::GetGoal if goal_mode => RuntimeSpecialToolDispatch::GetGoal,
             ToolName::CreateGoal if goal_mode => RuntimeSpecialToolDispatch::CreateGoal,

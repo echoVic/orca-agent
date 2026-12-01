@@ -4139,6 +4139,46 @@ mod tests {
         rebuilt_tool_row_that_wrote(name, target, raw_arguments, kind, content, "")
     }
 
+    #[test]
+    fn alarm_keeps_its_name_and_refusal_in_live_and_rebuilt_rows() {
+        use crate::transcript_state::ChatMessage;
+        use crate::types::AppState;
+
+        let args = r#"{"action":"list"}"#;
+        let refusal = "Alarms are available only in the main conversation of the terminal UI.";
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+        let mut result = completed_tool_view("call-1", "alarm", "", None)
+            .result
+            .unwrap();
+        result.terminal.kind = SurfaceToolResultKind::Failed;
+        result.output = None;
+        result.error = Some(DisplayText::new(refusal));
+        for event in tool_request_events("alarm", args)
+            .into_iter()
+            .chain(tool_patch_events(ToolPatch::Completed { result }))
+        {
+            state.update(event);
+        }
+        let live = state.transcript.messages.last().expect("live tool row");
+        let rebuilt = rebuilt_tool_row("alarm", None, args, SurfaceToolResultKind::Failed, refusal);
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        for row in [live, &rebuilt] {
+            assert!(
+                matches!(row, ChatMessage::ToolCall { name, status, output, .. }
+                if name == "alarm" && status == "failed" && output.as_deref() == Some(refusal))
+            );
+            let lines = crate::ui::build_lines_for_message(row, &theme, 100, 0, true, None);
+            let text = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("alarm"), "{text}");
+            assert!(text.contains(refusal), "{text}");
+        }
+    }
+
     /// A row rebuilt for a tool whose record holds `streamed`, what it wrote
     /// while it ran.
     fn rebuilt_tool_row_that_wrote(

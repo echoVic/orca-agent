@@ -750,6 +750,7 @@ fn test_config(cwd: PathBuf) -> RunConfig {
         budget: Default::default(),
         subagents: SubagentConfig::default(),
         computer_use: orca_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
         tools: ToolConfig {
             shell_enforcement_decision: Some(
                 orca_core::capability::SandboxEnforcementDecision::new(
