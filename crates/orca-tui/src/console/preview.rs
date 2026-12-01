@@ -11,7 +11,7 @@ use super::{ConsoleFocus, ConsoleLayout};
 use crate::protocol::{TuiEvent, UserAction};
 use crate::session_picker_actions::{
     SessionPickerAction, available_session_actions_with_health, blocked_storage_message,
-    recoverable_storage_message, session_selector,
+    recoverable_storage_message, session_catalog_identity,
 };
 use crate::theme::Theme;
 use crate::transcript_state::ChatMessage;
@@ -234,7 +234,7 @@ pub(crate) fn sync_preview(state: &mut AppState) {
     let selected = selected_summary(state).map(|(summary, current)| {
         (
             PreviewKey {
-                session_id: session_selector(&summary),
+                session_id: session_catalog_identity(&summary).to_owned(),
                 updated_at: summary.updated_at,
             },
             (!current).then(|| summary.cwd.clone()),
@@ -402,7 +402,7 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     {
         Some(blocked_storage_message(&summary))
     } else {
-        let session_id = session_selector(&summary);
+        let session_id = session_catalog_identity(&summary).to_owned();
         if summary.health == orca_runtime::history::StoredSessionHealth::RecoverableTail {
             state.push_action_receipt(&recoverable_storage_message(&summary, "Resume"));
         }

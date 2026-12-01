@@ -73,7 +73,7 @@ pub(crate) enum RowIdentity {
     NewThread,
     Project(ProjectKey),
     CurrentProject,
-    Current,
+    Current(Option<String>),
     Saved(String),
     Agent(String),
     Entry(ConsoleEntry),
@@ -113,13 +113,10 @@ impl ThreadRow {
             Self::NewThread => RowIdentity::NewThread,
             Self::Project { current: true, .. } => RowIdentity::CurrentProject,
             Self::Project { key, .. } => RowIdentity::Project(key.clone()),
-            Self::Current {
-                session_id: Some(id),
-            } => RowIdentity::Saved(id.clone()),
-            Self::Current { session_id: None } => RowIdentity::Current,
-            Self::Session { summary, .. } | Self::SavedChild { summary } => {
-                RowIdentity::Saved(crate::session_picker_actions::session_selector(summary))
-            }
+            Self::Current { session_id } => RowIdentity::Current(session_id.clone()),
+            Self::Session { summary, .. } | Self::SavedChild { summary } => RowIdentity::Saved(
+                crate::session_picker_actions::session_catalog_identity(summary).to_owned(),
+            ),
             Self::Agent { id, .. } => RowIdentity::Agent(id.clone()),
             Self::Entry(entry) => RowIdentity::Entry(*entry),
         }
@@ -202,8 +199,19 @@ pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<Threa
     let rows = build_rows(state, threads);
     let identities: Vec<_> = rows.iter().map(ThreadRow::identity).collect();
     let mut positions = HashMap::with_capacity(identities.len());
-    for (index, id) in identities.iter().enumerate() {
+    for (index, (row, id)) in rows.iter().zip(&identities).enumerate() {
         positions.entry(id.clone()).or_insert(index);
+        if let ThreadRow::Session {
+            summary,
+            current: true,
+            ..
+        } = row
+        {
+            positions.insert(
+                RowIdentity::Current(Some(summary.session_id.clone())),
+                index,
+            );
+        }
     }
     let rows = Arc::new(ThreadRows {
         rows,
@@ -249,6 +257,15 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
         .catalog
         .as_ref()
         .map_or_else(Vec::new, SessionCatalog::projects);
+    let unique_current_id = current_id.filter(|&id| {
+        projects
+            .iter()
+            .flat_map(|project| &project.sessions)
+            .filter(|session| session.session_id == id)
+            .take(2)
+            .count()
+            == 1
+    });
     let has_current = projects.iter().any(|project| project.current);
     if !has_current && matches(current_title) {
         let key = ProjectKey::Saved(state.workspace_path.clone());
@@ -273,7 +290,7 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             && !project
                 .sessions
                 .iter()
-                .any(|session| Some(session.session_id.as_str()) == current_id);
+                .any(|session| Some(session.session_id.as_str()) == unique_current_id);
         let sessions: Vec<_> = project
             .sessions
             .into_iter()
@@ -314,7 +331,7 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             push_agents(state, &mut rows, current_children());
         }
         for (summary, context, children) in sessions {
-            let current = Some(summary.session_id.as_str()) == current_id;
+            let current = Some(summary.session_id.as_str()) == unique_current_id;
             rows.push(ThreadRow::Session {
                 summary: Arc::new(summary.clone()),
                 current,

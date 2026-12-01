@@ -2318,6 +2318,51 @@ mod tests {
     }
 
     #[test]
+    fn threads_previews_each_history_when_two_share_a_session_id() {
+        let (mut fixture, results) = preview_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let mut page = paged_sessions(
+            &[("first saved", &workspace), ("second saved", &workspace)],
+            None,
+            true,
+        );
+        for session in &mut page.sessions {
+            session.session_id = "current".into();
+        }
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.catalog = Some(crate::session_catalog::SessionCatalog::from_page(
+            &workspace, page,
+        ));
+        crate::console::preview::with_loader(
+            |selector| {
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    format!("Transcript for {selector}"),
+                )])
+            },
+            || {
+                select_saved_preview(&mut fixture, "saved");
+                for (index, selector) in ["first saved", "second saved"].into_iter().enumerate() {
+                    if index > 0 {
+                        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                    }
+                    fixture
+                        .state
+                        .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+                    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                    assert!(
+                        frame.contains(&format!("Transcript for {selector}")),
+                        "{frame}"
+                    );
+                }
+            },
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "second saved")
+        );
+    }
+
+    #[test]
     fn selecting_another_session_shows_its_preview_after_loading() {
         let (mut fixture, results) = preview_fixture();
         load_preview(&mut fixture, &results, "saved parser");
@@ -4850,7 +4895,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_wheel_loads_row_21_and_deduplicates_by_session_id() {
+    fn sessions_wheel_loads_row_21_and_deduplicates_repeated_records() {
         let mut fixture = Fixture::new();
         fixture.state.workspace_path = "/project".into();
         let ids: Vec<_> = (1..=20).map(|i| format!("{i:02}")).collect();
@@ -4865,7 +4910,6 @@ mod tests {
             None,
             true,
         );
-        next.sessions[0].storage_identity = "same-session-moved".into();
         next.sessions[2].archived = true;
         crate::surfaces::sessions::with_pages([(20, next)], || {
             crate::command_surface_actions::scroll_command_surface(&mut fixture.state, 1);

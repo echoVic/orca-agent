@@ -59,8 +59,9 @@ impl SessionCatalog {
     pub(crate) fn from_page(workspace_path: &str, mut page: SessionSummaryPage) -> Self {
         let mut catalog = Self::empty(workspace_path, false);
         let mut seen = HashSet::new();
-        page.sessions
-            .retain(|session| !session.archived && seen.insert(session_key(session).to_owned()));
+        page.sessions.retain(|session| {
+            !session.archived && seen.insert(session_catalog_identity(session).to_owned())
+        });
         catalog.replace_page(page);
         catalog
     }
@@ -85,7 +86,8 @@ impl SessionCatalog {
     pub(crate) fn replace_page(&mut self, page: SessionSummaryPage) {
         self.seen.clear();
         for session in &page.sessions {
-            self.seen.insert(session_key(session).to_owned());
+            self.seen
+                .insert(session_catalog_identity(session).to_owned());
             cache_project_key(&mut self.project_keys, &session.cwd);
         }
         self.page = page;
@@ -111,7 +113,9 @@ impl SessionCatalog {
         let page = read(offset, self.query.as_deref(), self.archived)?;
         for session in page.sessions {
             if session.archived == self.archived
-                && self.seen.insert(session_key(&session).to_owned())
+                && self
+                    .seen
+                    .insert(session_catalog_identity(&session).to_owned())
             {
                 cache_project_key(&mut self.project_keys, &session.cwd);
                 self.page.sessions.push(session);
@@ -243,14 +247,6 @@ fn cache_project_key(keys: &mut HashMap<String, ProjectKey>, cwd: &str) {
             Ok(path) => ProjectKey::Canonical(path),
             Err(_) => ProjectKey::Saved(cwd.to_owned()),
         });
-}
-
-fn session_key(session: &SessionSummary) -> &str {
-    if session.session_id.is_empty() {
-        session_catalog_identity(session)
-    } else {
-        &session.session_id
-    }
 }
 
 pub(crate) fn read_page(
@@ -387,15 +383,63 @@ mod tests {
     }
 
     #[test]
+    fn catalog_keeps_distinct_histories_with_the_same_session_id() {
+        let mut original = summary("original-record", "/work/current");
+        original.session_id = "shared-parent".into();
+        let mut copied = summary("copied-record", "/work/current");
+        copied.session_id = original.session_id.clone();
+        let mut later = summary("later-record", "/work/current");
+        later.session_id = original.session_id.clone();
+        let mut child = summary("child", "/work/current");
+        child.parent_id = Some(original.session_id.clone());
+
+        let mut catalog = SessionCatalog::from_page(
+            "/work/current",
+            SessionSummaryPage {
+                sessions: vec![original.clone(), original, copied.clone(), child],
+                next_offset: Some(3),
+                backfill_complete: true,
+            },
+        );
+        assert!(
+            catalog
+                .load_more_with(|_, _, _| {
+                    Ok(SessionSummaryPage {
+                        sessions: vec![copied, later],
+                        next_offset: None,
+                        backfill_complete: true,
+                    })
+                })
+                .unwrap()
+        );
+
+        assert_eq!(
+            catalog.projects()[0]
+                .sessions
+                .iter()
+                .map(|session| session.storage_identity.as_str())
+                .collect::<Vec<_>>(),
+            ["original-record", "copied-record", "later-record"]
+        );
+        assert_eq!(
+            catalog
+                .children_of("shared-parent")
+                .map(|session| session.storage_identity.as_str())
+                .collect::<Vec<_>>(),
+            ["child"]
+        );
+    }
+
+    #[test]
     fn catalog_groups_children_under_their_parent() {
         let parent = summary("parent", "/work/current");
         let mut child = summary("child", "/work/current");
         child.parent_id = Some("parent".into());
-        let mut newest = child.clone();
-        newest.session_id = "newest".into();
+        let mut newest = summary("newest", "/work/current");
+        newest.parent_id = Some("parent".into());
         newest.updated_at += chrono::TimeDelta::hours(1);
-        let mut fork = child.clone();
-        fork.session_id = "fork".into();
+        let mut fork = summary("fork", "/work/current");
+        fork.parent_id = Some("parent".into());
         fork.forked = true;
         let catalog = catalog(vec![parent, child, fork, newest]);
         assert_eq!(catalog.projects()[0].sessions.len(), 2);
