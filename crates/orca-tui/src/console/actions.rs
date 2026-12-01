@@ -134,7 +134,7 @@ pub(crate) fn handle_console_key(
         let next = selected.map_or(0, |index| {
             index.saturating_add_signed(step).min(rows.len() - 1)
         });
-        fetch = step > 0 && near_catalog_end(&rows, next);
+        fetch = near_catalog_end(&rows, selected.unwrap_or(next), next);
         let id = rows[next].identity();
         threads.selected = next;
         threads.selected_id = Some(id);
@@ -264,10 +264,15 @@ pub(crate) fn handle_console_key(
     true
 }
 
-fn near_catalog_end(rows: &[ThreadRow<'_>], selected: usize) -> bool {
+fn near_catalog_end(rows: &[ThreadRow<'_>], from: usize, to: usize) -> bool {
+    let low = from.min(to);
+    let high = from.max(to);
     rows.iter()
-        .rposition(|row| !matches!(row, ThreadRow::Entry(_)))
-        .is_some_and(|end| selected <= end && selected.saturating_add(3) >= end)
+        .enumerate()
+        .rev()
+        .filter(|(_, row)| !matches!(row, ThreadRow::Entry(_) | ThreadRow::NewThread))
+        .take(3)
+        .any(|(index, _)| (low..=high).contains(&index))
 }
 
 fn previous_boundary(text: &str, cursor: usize) -> usize {
@@ -318,7 +323,7 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
             let threads = &state.console.as_ref().unwrap().threads;
             let rows = thread_rows(state, threads);
             if let Some(selected) = threads.selected_index(&rows)
-                && near_catalog_end(&rows, selected)
+                && near_catalog_end(&rows, selected, selected)
             {
                 catalog_loading::request(state, true);
             }

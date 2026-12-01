@@ -1529,7 +1529,8 @@ mod tests {
         fixture.state.console_event_tx = Some(events);
         let (release, proceed) = mpsc::bounded(1);
         crate::console::catalog_loading::with_catalog_loader(
-            move |workspace, _| {
+            move |workspace, offset, _| {
+                assert_eq!(offset, 0);
                 assert_eq!(
                     std::thread::current().name(),
                     Some("orca-tui-threads-catalog")
@@ -1537,9 +1538,10 @@ mod tests {
                 proceed
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .unwrap();
-                Ok(crate::session_catalog::SessionCatalog::from_page(
-                    workspace,
-                    paged_sessions(&[("Loaded saved thread", workspace)], None, true),
+                Ok(paged_sessions(
+                    &[("Loaded saved thread", workspace)],
+                    None,
+                    true,
                 ))
             },
             || {
@@ -1568,7 +1570,8 @@ mod tests {
         let (reads, queries) = mpsc::unbounded();
         let first_read = std::sync::atomic::AtomicBool::new(true);
         crate::console::catalog_loading::with_catalog_loader(
-            move |workspace, query| {
+            move |workspace, offset, query| {
+                assert_eq!(offset, 0);
                 reads.send(query.map(str::to_owned)).unwrap();
                 let page = if first_read.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     paged_sessions(&[], Some(0), false)
@@ -1578,9 +1581,7 @@ mod tests {
                         .unwrap();
                     paged_sessions(&[("needle in history", workspace)], None, true)
                 };
-                Ok(crate::session_catalog::SessionCatalog::from_page(
-                    workspace, page,
-                ))
+                Ok(page)
             },
             || {
                 fixture.state.console = Some(Default::default());
@@ -1625,6 +1626,69 @@ mod tests {
                 assert_eq!(catalog.sessions()[0].title, "needle in history");
             },
         );
+    }
+
+    #[test]
+    fn threads_navigation_near_the_catalog_end_reads_page_two_on_the_worker() {
+        use crate::console::ConsoleFocus;
+        use crate::console::threads::{ConsoleEntry, RowIdentity};
+        let timeout = std::time::Duration::from_secs(2);
+        for key in [KeyCode::End, KeyCode::PageDown, KeyCode::Up] {
+            let mut fixture = Fixture::new();
+            let (events, results) = mpsc::unbounded();
+            fixture.state.console_event_tx = Some(events);
+            let (reads, offsets) = mpsc::unbounded();
+            let mut console = crate::console::ConsoleState {
+                focus: ConsoleFocus::Threads,
+                ..Default::default()
+            };
+            // Up crosses into the final catalog row from the first entry.
+            if key == KeyCode::Up {
+                console.threads.selected_id =
+                    Some(RowIdentity::Entry(ConsoleEntry::GoalsWorkflows));
+            }
+            fixture.state.console = Some(console);
+            crate::console::catalog_loading::with_catalog_loader(
+                move |workspace, offset, _| {
+                    assert_eq!(
+                        std::thread::current().name(),
+                        Some("orca-tui-threads-catalog")
+                    );
+                    reads.send(offset).unwrap();
+                    let page = if offset == 0 {
+                        paged_sessions(&[("Page one thread", workspace)], Some(1), true)
+                    } else {
+                        paged_sessions(&[("Page two thread", workspace)], None, true)
+                    };
+                    Ok(page)
+                },
+                || {
+                    draw_surface_fixture(&mut fixture, 160, 40);
+                    fixture
+                        .state
+                        .update(results.recv_timeout(timeout).expect("first page"));
+                    draw_surface_fixture(&mut fixture, 160, 40);
+                    assert_eq!(offsets.recv_timeout(timeout).unwrap(), 0);
+                    surface_key(&mut fixture, key, KeyModifiers::NONE);
+                    fixture.state.update(
+                        results
+                            .recv_timeout(timeout)
+                            .unwrap_or_else(|_| panic!("{key:?} requests page two")),
+                    );
+                    assert_eq!(offsets.recv_timeout(timeout).unwrap(), 1);
+                    let threads = &fixture.state.console.as_ref().unwrap().threads;
+                    let catalog = threads.catalog.as_ref().unwrap();
+                    assert_eq!(
+                        catalog
+                            .sessions()
+                            .iter()
+                            .map(|session| session.title.as_str())
+                            .collect::<Vec<_>>(),
+                        ["Page one thread", "Page two thread"]
+                    );
+                },
+            );
+        }
     }
 
     #[test]
@@ -1925,12 +1989,10 @@ mod tests {
         revised.sessions[0].title = "Saved parser revised".into();
         revised.sessions[0].updated_at = chrono::Utc::now() + chrono::TimeDelta::seconds(1);
         crate::console::catalog_loading::with_catalog_loader(
-            move |workspace, query| {
+            move |_, offset, query| {
+                assert_eq!(offset, 0);
                 assert_eq!(query, Some("saved parser"));
-                Ok(crate::session_catalog::SessionCatalog::from_page(
-                    workspace,
-                    revised.clone(),
-                ))
+                Ok(revised.clone())
             },
             || {
                 fixture.state.update(TuiEvent::NewSessionStarted);

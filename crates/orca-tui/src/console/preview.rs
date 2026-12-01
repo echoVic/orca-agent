@@ -268,7 +268,10 @@ pub(crate) fn scroll_page(state: &mut AppState, upward: bool) -> bool {
         .console
         .as_ref()
         .and_then(|console| console.preview.area)
-        .map_or(1, |area| area.height.saturating_sub(1).max(1));
+        .map(|area| area.height.saturating_sub(1).max(1));
+    let Some(height) = height else {
+        return false;
+    };
     scroll(
         state,
         if upward {

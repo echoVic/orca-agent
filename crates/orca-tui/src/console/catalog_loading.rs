@@ -1,6 +1,9 @@
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+use orca_runtime::history::SessionSummaryPage;
+
 use crate::protocol::TuiEvent;
 use crate::session_catalog::SessionCatalog;
 use crate::types::AppState;
@@ -61,8 +64,9 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
         return;
     };
     #[cfg(not(test))]
-    let loader =
-        |workspace: &str, query: Option<&str>| SessionCatalog::open(workspace, query, false);
+    let loader = |_: &str, offset: usize, query: Option<&str>| {
+        crate::session_catalog::read_page(offset, query, false)
+    };
     let workspace = state.workspace_path.clone();
     let query = threads.query.clone();
     let token = NEXT_CATALOG_ID.fetch_add(1, Ordering::Relaxed);
@@ -81,10 +85,16 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
                     },
                 )))
             };
+            let read_first = || {
+                loader(&workspace, 0, filter)
+                    .map(|page| SessionCatalog::from_page(&workspace, page))
+            };
             let result = if let Some(mut catalog) = page {
-                catalog.load_more().map(|_| catalog)
+                catalog
+                    .load_more_with(|offset, _, _| loader(&workspace, offset, filter))
+                    .map(|_| catalog)
             } else {
-                loader(&workspace, filter)
+                read_first()
             };
             let provisional = result
                 .as_ref()
@@ -93,9 +103,9 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
                 #[cfg(not(test))]
                 let result =
                     orca_runtime::surface::RuntimeSurfaceHostHandle::wait_for_saved_session_index()
-                        .and_then(|()| loader(&workspace, filter));
+                        .and_then(|()| read_first());
                 #[cfg(test)]
-                let result = loader(&workspace, filter);
+                let result = read_first();
                 let _ = send(result, true);
             }
         }) {
@@ -131,8 +141,9 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
 }
 
 #[cfg(test)]
-type TestLoader =
-    std::sync::Arc<dyn Fn(&str, Option<&str>) -> io::Result<SessionCatalog> + Send + Sync>;
+type TestLoader = std::sync::Arc<
+    dyn Fn(&str, usize, Option<&str>) -> io::Result<SessionSummaryPage> + Send + Sync,
+>;
 
 #[cfg(test)]
 thread_local! {
@@ -141,7 +152,7 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) fn with_catalog_loader(
-    loader: impl Fn(&str, Option<&str>) -> io::Result<SessionCatalog> + Send + Sync + 'static,
+    loader: impl Fn(&str, usize, Option<&str>) -> io::Result<SessionSummaryPage> + Send + Sync + 'static,
     run: impl FnOnce(),
 ) {
     struct ClearLoader;

@@ -33,17 +33,6 @@ pub(crate) struct SessionCatalog {
 }
 
 impl SessionCatalog {
-    #[cfg(not(test))]
-    pub(crate) fn open(
-        workspace_path: &str,
-        query: Option<&str>,
-        archived: bool,
-    ) -> io::Result<Self> {
-        let mut catalog = Self::empty(workspace_path, archived);
-        catalog.reload(query, archived)?;
-        Ok(catalog)
-    }
-
     fn empty(workspace_path: &str, archived: bool) -> Self {
         let mut catalog = Self {
             workspace_path: workspace_path.into(),
@@ -100,10 +89,17 @@ impl SessionCatalog {
     }
 
     pub(crate) fn load_more(&mut self) -> io::Result<bool> {
+        self.load_more_with(read_page)
+    }
+
+    pub(crate) fn load_more_with(
+        &mut self,
+        read: impl FnOnce(usize, Option<&str>, bool) -> io::Result<SessionSummaryPage>,
+    ) -> io::Result<bool> {
         let Some(offset) = self.page.next_offset else {
             return Ok(false);
         };
-        let page = read_page(offset, self.query.as_deref(), self.archived)?;
+        let page = read(offset, self.query.as_deref(), self.archived)?;
         for session in page.sessions {
             if session.archived == self.archived
                 && self.seen.insert(session_key(&session).to_owned())
