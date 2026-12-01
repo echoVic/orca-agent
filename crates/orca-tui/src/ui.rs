@@ -50,7 +50,11 @@ pub(crate) fn displayed_model_name(model_name: &str) -> &str {
 }
 
 pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, theme: &Theme) {
-    state.set_frame_area(frame.area());
+    if state.viewport.frame_area.is_some() {
+        state.set_frame_area(frame.area());
+    } else {
+        state.viewport.frame_area = Some(frame.area());
+    }
     state.clear_painted_hit_targets();
     state.begin_image_render_frame();
     if state.status == AppStatus::Setup {
