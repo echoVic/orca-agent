@@ -1741,6 +1741,10 @@ mod tests {
                     .unwrap();
                 assert!(catalog.backfill_complete());
                 assert_eq!(catalog.sessions()[0].title, "needle in history");
+                let selection = &fixture.state.console.as_ref().unwrap().threads.selected_id;
+                assert!(
+                    matches!(selection, Some(crate::console::threads::RowIdentity::Saved(id)) if id == "needle in history")
+                );
             },
         );
     }
@@ -2052,6 +2056,9 @@ mod tests {
         for status in [AppStatus::Idle, AppStatus::Running] {
             let mut fixture = console_threads_fixture();
             fixture.state.status = status;
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(fixture.action_rx.is_empty());
+            surface_key(&mut fixture, KeyCode::Home, KeyModifiers::NONE);
             surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
             if status == AppStatus::Idle {
                 assert!(matches!(

@@ -177,10 +177,11 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
             match completion.result {
                 Ok(catalog) => {
                     threads.catalog = Some(catalog);
-                    let new_query =
-                        threads.loading.loaded_query.as_ref() != Some(&completion.query);
                     threads.loading.loaded_query = Some(completion.query);
-                    if new_query && !threads.query.is_empty() && !threads.selection_moved {
+                    if completion.final_read
+                        && !threads.query.is_empty()
+                        && !threads.selection_moved
+                    {
                         use super::threads::{ThreadRow, thread_rows};
                         if let Some((index, id)) = thread_rows(state, threads)
                             .iter()
