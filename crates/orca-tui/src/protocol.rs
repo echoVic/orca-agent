@@ -385,6 +385,17 @@ pub enum TuiEvent {
         token: u64,
         result: Result<crate::console::preview::PreviewHistory, String>,
     },
+    #[doc(hidden)]
+    ReviewLoaded {
+        token: u64,
+        result: Result<Option<Box<crate::console::review::ReviewSnapshot>>, String>,
+    },
+    #[doc(hidden)]
+    ReviewDiffLoaded {
+        token: u64,
+        path: String,
+        result: Result<String, String>,
+    },
     ToolImagesLoaded {
         call_id: String,
         result: Result<Vec<orca_core::conversation::ImageInput>, String>,

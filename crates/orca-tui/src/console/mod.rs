@@ -1,6 +1,7 @@
 pub(crate) mod actions;
 pub(crate) mod catalog_loading;
 pub(crate) mod preview;
+pub(crate) mod review;
 pub(crate) mod threads;
 pub(crate) mod view;
 
@@ -58,6 +59,7 @@ impl DetailsTab {
 pub(crate) struct ConsoleState {
     pub focus: ConsoleFocus,
     pub details_tab: DetailsTab,
+    pub review: review::Review,
     pub details_search: String,
     pub threads: threads::ThreadsState,
     pub preview: preview::PreviewState,
@@ -153,6 +155,7 @@ impl AppState {
         let previous_width = self.effective_transcript_width();
         if self.console.take().is_none() {
             self.console = Some(ConsoleState::default());
+            review::refresh(self);
         }
         self.clear_selection_if_width_changed(previous_width);
         self.clear_painted_hit_targets();

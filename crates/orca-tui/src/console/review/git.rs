@@ -1,0 +1,534 @@
+use std::collections::HashMap;
+use std::io::{self, Read};
+use std::path::{Component, Path};
+use std::time::Duration;
+
+use super::{ReviewFile, ReviewSnapshot, ReviewStatus};
+use crate::git_command::{GitCommandResult, run_git};
+use crate::workspace_status::discover_git_identity;
+
+const MAX_FILES: usize = 500;
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+const GIT_LIMIT: usize = 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const TRUNCATED: &str = "\n… diff truncated";
+
+pub(super) fn git(workspace: &Path, args: &[&str]) -> io::Result<GitCommandResult> {
+    run_git(workspace, args, "tui:review", GIT_TIMEOUT, GIT_LIMIT)
+}
+
+fn checked(
+    output: io::Result<GitCommandResult>,
+    operation: &str,
+) -> Result<GitCommandResult, String> {
+    let output = output.map_err(|error| format!("Could not {operation}: {error}"))?;
+    if output.timed_out {
+        return Err(format!("Git timed out while trying to {operation}."));
+    }
+    Ok(output)
+}
+
+fn require_success(output: GitCommandResult, operation: &str) -> Result<GitCommandResult, String> {
+    if output.success {
+        Ok(output)
+    } else {
+        Err(format!("Git could not {operation}."))
+    }
+}
+
+fn base(
+    workspace: &Path,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<&'static str, String> {
+    let output = checked(
+        run(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]),
+        "find the base revision",
+    )?;
+    Ok(if output.success { "HEAD" } else { EMPTY_TREE })
+}
+
+fn repository_prefix(
+    workspace: &Path,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<String, String> {
+    let operation = "find the workspace in the repository";
+    let output = require_success(
+        checked(run(workspace, &["rev-parse", "--show-prefix"]), operation)?,
+        operation,
+    )?;
+    let text =
+        std::str::from_utf8(&output.stdout).map_err(|_| format!("Git could not {operation}."))?;
+    Ok(text.strip_suffix('\n').unwrap_or(text).to_owned())
+}
+
+pub(super) fn read_snapshot(
+    workspace: &Path,
+    mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<Option<ReviewSnapshot>, String> {
+    let inside = checked(
+        run(workspace, &["rev-parse", "--is-inside-work-tree"]),
+        "find the working tree",
+    )?;
+    if !inside.success || inside.stdout.trim_ascii() != b"true" {
+        return Ok(None);
+    }
+    let prefix = repository_prefix(workspace, &mut run)?;
+    let base = base(workspace, &mut run)?;
+    let operation = "list working-tree changes";
+    let status = require_success(
+        checked(
+            run(
+                workspace,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--",
+                    ".",
+                ],
+            ),
+            operation,
+        )?,
+        operation,
+    )?;
+    let operation = "count changed lines";
+    let numbers = require_success(
+        checked(
+            run(
+                workspace,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--relative",
+                    "--numstat",
+                    "-z",
+                    base,
+                    "--",
+                    ".",
+                ],
+            ),
+            operation,
+        )?,
+        operation,
+    )?;
+    let stats = numstat(&numbers.stdout);
+    let mut snapshot = ReviewSnapshot {
+        branch: discover_git_identity(workspace, |path, args| {
+            let output = run(path, args)?;
+            if output.timed_out {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Git timed out while reading the branch.",
+                ));
+            }
+            Ok(output)
+        }),
+        files: Vec::new(),
+        more_files: 0,
+        insertions: 0,
+        deletions: 0,
+    };
+    if status.output_omitted || numbers.output_omitted {
+        return Err("Git output exceeded the working-tree review limit.".into());
+    }
+    for file in status_files(&status.stdout, prefix.as_bytes()) {
+        if snapshot.files.len() < MAX_FILES {
+            snapshot.files.push(file);
+        } else {
+            snapshot.more_files += 1;
+        }
+    }
+    for &(insertions, deletions, _) in stats.values() {
+        snapshot.insertions = snapshot.insertions.saturating_add(insertions);
+        snapshot.deletions = snapshot.deletions.saturating_add(deletions);
+    }
+    let root = workspace.canonicalize().ok();
+    for file in &mut snapshot.files {
+        if file.status == ReviewStatus::Untracked {
+            if let Some(contents) = root
+                .as_deref()
+                .and_then(|root| read_untracked(root, file).ok())
+            {
+                file.binary = contents.binary();
+                if !file.binary {
+                    file.insertions = contents.lines();
+                    snapshot.insertions = snapshot.insertions.saturating_add(file.insertions);
+                }
+            }
+        } else if let Some(&(insertions, deletions, binary)) = stats.get(file.path.as_bytes()) {
+            file.insertions = insertions;
+            file.deletions = deletions;
+            file.binary = binary;
+        }
+    }
+    Ok(Some(snapshot))
+}
+
+fn status_files<'a>(bytes: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = ReviewFile> + 'a {
+    let mut records = bytes.split(|byte| *byte == 0);
+    std::iter::from_fn(move || {
+        loop {
+            let record = records.next()?;
+            let Some(code) = record.get(..2) else {
+                continue;
+            };
+            let status = ReviewStatus::from_status(code);
+            let previous_path = if status == ReviewStatus::Renamed {
+                records
+                    .next()
+                    .and_then(|path| path.strip_prefix(prefix))
+                    .and_then(|path| std::str::from_utf8(path).ok())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let Some(path) = record.get(3..).and_then(|path| path.strip_prefix(prefix)) else {
+                continue;
+            };
+            return Some(ReviewFile {
+                path: String::from_utf8_lossy(path).into_owned(),
+                status,
+                previous_path,
+                valid_path: std::str::from_utf8(path).is_ok(),
+                insertions: 0,
+                deletions: 0,
+                binary: false,
+            });
+        }
+    })
+}
+
+fn numstat(bytes: &[u8]) -> HashMap<&[u8], (usize, usize, bool)> {
+    let mut stats = HashMap::new();
+    let mut records = bytes.split(|byte| *byte == 0);
+    while let Some(record) = records.next() {
+        let mut parts = record.splitn(3, |byte| *byte == b'\t');
+        let (Some(added), Some(removed), Some(mut path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            let _old = records.next();
+            let Some(new) = records.next() else {
+                break;
+            };
+            path = new;
+        }
+        let parse = |value: &[u8]| {
+            std::str::from_utf8(value)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0)
+        };
+        stats.insert(
+            path,
+            (
+                parse(added),
+                parse(removed),
+                added == b"-" || removed == b"-",
+            ),
+        );
+    }
+    stats
+}
+
+struct Untracked {
+    bytes: Vec<u8>,
+    symlink: bool,
+    truncated: bool,
+}
+
+impl Untracked {
+    fn binary(&self) -> bool {
+        self.bytes[..self.bytes.len().min(8192)].contains(&0)
+    }
+
+    fn lines(&self) -> usize {
+        self.bytes.iter().filter(|byte| **byte == b'\n').count()
+            + usize::from(self.bytes.last().is_some_and(|byte| *byte != b'\n'))
+    }
+}
+
+fn read_untracked(root: &Path, file: &ReviewFile) -> io::Result<Untracked> {
+    let relative = Path::new(&file.path);
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a file inside the workspace.",
+        )
+    };
+    if !file.valid_path
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let path = root.join(relative);
+    let parent = path.parent().ok_or_else(invalid)?;
+    orca_tools::open_workspace_root(parent)?;
+    let metadata = path.symlink_metadata()?;
+    let symlink = metadata.file_type().is_symlink();
+    let mut contents = Untracked {
+        bytes: Vec::new(),
+        symlink,
+        truncated: false,
+    };
+    if symlink {
+        let target = std::fs::read_link(&path)?;
+        contents.bytes = target.to_string_lossy().as_bytes().to_vec();
+    } else if metadata.is_file() {
+        let file = orca_tools::open_workspace_file(root, &path)?;
+        contents.truncated = file.metadata()?.len() > MAX_DIFF_BYTES as u64;
+        file.take(MAX_DIFF_BYTES as u64)
+            .read_to_end(&mut contents.bytes)?;
+    } else {
+        return Err(invalid());
+    }
+    Ok(contents)
+}
+
+pub(super) fn read_diff(
+    workspace: &Path,
+    file: &ReviewFile,
+    mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<String, String> {
+    if !file.valid_path {
+        return Err("The filename cannot be displayed as text.".into());
+    }
+    if file.status == ReviewStatus::Untracked {
+        let root = workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let contents = read_untracked(&root, file)
+            .map_err(|error| format!("Could not read the file: {error}"))?;
+        if contents.binary() {
+            return Ok("Binary file".into());
+        }
+        let path = crate::command_surface::single_line(&file.path);
+        let mode = if contents.symlink { "120000" } else { "100644" };
+        let mut diff = format!(
+            "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            contents.lines()
+        );
+        for line in String::from_utf8_lossy(&contents.bytes).split_inclusive('\n') {
+            diff.push('+');
+            diff.push_str(line);
+        }
+        if contents.bytes.last().is_some_and(|byte| *byte != b'\n') && !contents.truncated {
+            diff.push_str("\n\\ No newline at end of file\n");
+        }
+        return Ok(bounded_diff(diff.as_bytes(), contents.truncated));
+    }
+    let base = base(workspace, &mut run)?;
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        base,
+        "--",
+        &file.path,
+    ];
+    if let Some(previous) = file.previous_path.as_deref() {
+        args.push(previous);
+    }
+    let operation = "read the file diff";
+    let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
+    Ok(bounded_diff(&output.stdout, output.output_omitted))
+}
+
+fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
+    let mut diff = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_DIFF_BYTES)]).into_owned();
+    if omitted || bytes.len() > MAX_DIFF_BYTES || diff.len() > MAX_DIFF_BYTES {
+        let mut end = diff.len().min(MAX_DIFF_BYTES);
+        while !diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff.truncate(end);
+        diff.push_str(TRUNCATED);
+    }
+    diff
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_available(workspace: &std::path::Path) -> bool {
+        git(workspace, &["--version"]).is_ok_and(|output| output.success)
+    }
+
+    fn repo_git(workspace: &std::path::Path, args: &[&str]) {
+        assert!(git(workspace, args).unwrap().success, "{args:?}");
+    }
+
+    fn ready(workspace: &std::path::Path) -> ReviewSnapshot {
+        read_snapshot(workspace, git).unwrap().expect("repository")
+    }
+
+    #[test]
+    fn review_lists_changed_and_untracked_files_with_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        if !git_available(workspace) {
+            return;
+        }
+        repo_git(workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("tracked.txt"), "before\n").unwrap();
+        repo_git(workspace, &["add", "tracked.txt"]);
+        repo_git(
+            workspace,
+            &[
+                "-c",
+                "user.name=Orca Test",
+                "-c",
+                "user.email=orca@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+        std::fs::write(workspace.join("tracked.txt"), "after\nsecond\n").unwrap();
+        std::fs::write(workspace.join("new.txt"), "new\n").unwrap();
+        std::fs::write(workspace.join("binary"), [0, 1]).unwrap();
+        let snapshot = ready(workspace);
+        assert_eq!((snapshot.insertions, snapshot.deletions), (3, 1));
+        assert!(snapshot.files.iter().any(|file| file.path == "tracked.txt"
+            && file.status == ReviewStatus::Modified
+            && file.insertions == 2
+            && file.deletions == 1));
+        assert!(snapshot.files.iter().any(|file| file.path == "new.txt"
+            && file.status == ReviewStatus::Untracked
+            && file.insertions == 1));
+        assert!(
+            snapshot
+                .files
+                .iter()
+                .any(|file| file.path == "binary" && file.binary)
+        );
+        let tracked = snapshot
+            .files
+            .iter()
+            .find(|file| file.path == "tracked.txt")
+            .unwrap();
+        assert!(
+            read_diff(workspace, tracked, git)
+                .unwrap()
+                .contains("+second")
+        );
+    }
+
+    #[test]
+    fn review_of_a_repository_without_commits_compares_with_the_empty_tree() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        if !git_available(workspace) {
+            return;
+        }
+        repo_git(workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("staged.txt"), "staged\n").unwrap();
+        repo_git(workspace, &["add", "staged.txt"]);
+        let snapshot = ready(workspace);
+        assert_eq!(snapshot.files[0].status, ReviewStatus::Added);
+        assert_eq!(snapshot.insertions, 1);
+        assert!(
+            read_diff(workspace, &snapshot.files[0], git)
+                .unwrap()
+                .contains("+staged")
+        );
+    }
+
+    #[test]
+    fn review_outside_a_repository_says_so() {
+        let directory = tempfile::tempdir().unwrap();
+        if !git_available(directory.path()) {
+            return;
+        }
+        assert!(read_snapshot(directory.path(), git).unwrap().is_none());
+    }
+
+    #[test]
+    fn review_caps_files_and_diff_and_reports_timeouts() {
+        let status: String = (0..10_000)
+            .map(|index| format!(" M file-{index:05}\0"))
+            .collect();
+        let output = |stdout: Vec<u8>| crate::git_command::GitCommandResult {
+            success: true,
+            exit_code: Some(0),
+            timed_out: false,
+            output_omitted: false,
+            stdout,
+        };
+        let workspace = std::path::Path::new(".");
+        let snapshot = read_snapshot(workspace, |_, args| {
+            Ok(output(match args {
+                ["rev-parse", "--is-inside-work-tree"] => b"true\n".to_vec(),
+                ["status", ..] => status.as_bytes().to_vec(),
+                _ => Vec::new(),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((snapshot.files.len(), snapshot.more_files), (500, 9500));
+        let diff = read_diff(workspace, &snapshot.files[0], |_, args| {
+            Ok(output(if args[0] == "rev-parse" {
+                vec![]
+            } else {
+                vec![b'x'; MAX_DIFF_BYTES + 1]
+            }))
+        })
+        .unwrap();
+        assert!(diff.ends_with("… diff truncated"));
+        assert!(diff.len() <= MAX_DIFF_BYTES + "\n… diff truncated".len());
+        let failure = read_snapshot(workspace, |_, _| {
+            Ok(crate::git_command::GitCommandResult {
+                timed_out: true,
+                ..output(Vec::new())
+            })
+        })
+        .unwrap_err();
+        assert!(failure.contains("timed out"), "{failure}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_displays_untracked_link_targets_without_opening_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("repo");
+        std::fs::create_dir(&workspace).unwrap();
+        if !git_available(&workspace) {
+            return;
+        }
+        repo_git(&workspace, &["init", "-q"]);
+        std::fs::write(
+            directory.path().join("outside.txt"),
+            "Outside file contents",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../outside.txt", workspace.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", workspace.join("dangling")).unwrap();
+        let snapshot = ready(&workspace);
+        for (name, target) in [("link", "../outside.txt"), ("dangling", "missing")] {
+            let file = snapshot
+                .files
+                .iter()
+                .find(|file| file.path == name)
+                .unwrap();
+            let diff = read_diff(&workspace, file, git).unwrap();
+            assert!(
+                diff.contains(&format!("+{target}")) && diff.contains("120000"),
+                "{diff}"
+            );
+            assert!(!diff.contains("Outside file contents"));
+        }
+    }
+}

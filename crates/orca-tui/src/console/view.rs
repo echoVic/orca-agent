@@ -78,6 +78,19 @@ pub(crate) fn render_console(
             ),
             tabs,
         );
+        if tab == super::DetailsTab::Review {
+            let body = Rect {
+                y: details.y + 1,
+                height: details.height.saturating_sub(1),
+                ..details
+            };
+            super::review::render_review(
+                frame,
+                body,
+                &mut state.console.as_mut().unwrap().review,
+                theme,
+            );
+        }
     }
     if details != Some(center) {
         render_conversation_stack(
@@ -109,6 +122,16 @@ fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> L
     )];
     if let Some(git) = state.workspace_git.as_ref().map(GitIdentity::label) {
         left.push(Span::styled(label(&git), theme.muted_style()));
+    }
+    if let Some((insertions, deletions)) = state
+        .console
+        .as_ref()
+        .and_then(|console| console.review.last_stats)
+    {
+        left.push(Span::styled(
+            format!("+{insertions} −{deletions}"),
+            theme.muted_style(),
+        ));
     }
 
     let (status, style) = match state.status {

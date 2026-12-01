@@ -2723,6 +2723,57 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_shows_review_diff_stats() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let top = frame.lines().next().unwrap();
+        assert!(
+            top.contains("git:review-demo") && top.contains("+12 −3"),
+            "{frame}"
+        );
+        crate::test_support::assert_golden("console-review-160x40", &frame);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("new parser") && frame.contains("Esc to return"),
+            "{frame}"
+        );
+        crate::test_support::assert_golden("console-review-diff-160x40", &frame);
+    }
+
+    #[test]
+    fn review_refreshes_after_a_turn_completes() {
+        let directory = tempfile::tempdir().unwrap();
+        if !crate::console::review::init_test_repository(directory.path()) {
+            return;
+        }
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        fixture.state.workspace_path = directory.path().display().to_string();
+        let timeout = Duration::from_secs(4);
+        crate::console::review::with_worker(|| {
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(
+                draw_surface_fixture(&mut fixture, 160, 40)
+                    .contains("No changes in the working tree.")
+            );
+            std::fs::write(directory.path().join("new-file.txt"), "new file").unwrap();
+            fixture.state.update(TuiEvent::SessionCompleted {
+                status: "success".into(),
+            });
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new-file.txt"));
+        });
+    }
+
+    #[test]
     fn golden_console_threads() {
         let mut fixture = console_threads_fixture();
         let frame = draw_surface_fixture(&mut fixture, 160, 40);

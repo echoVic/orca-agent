@@ -1,11 +1,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::display_text::{path_for_display, truncate_to_display_width};
+use crate::git_command::{GitCommandResult, run_git};
 
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
 const GIT_RETAINED_BYTES_PER_STREAM: usize = 2 * 1024;
@@ -101,16 +101,7 @@ fn display_cwd_with(workspace: &Path, home: Option<&Path>, separator: char) -> S
         .collect()
 }
 
-#[derive(Debug)]
-struct GitCommandResult {
-    success: bool,
-    exit_code: Option<i32>,
-    timed_out: bool,
-    output_omitted: bool,
-    stdout: String,
-}
-
-fn discover_git_identity(
+pub(crate) fn discover_git_identity(
     workspace: &Path,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Option<GitIdentity> {
@@ -135,49 +126,32 @@ fn valid_single_line(output: &GitCommandResult) -> Option<String> {
     if !output.success || output.timed_out || output.output_omitted {
         return None;
     }
-    let value = output.stdout.trim();
+    let value = std::str::from_utf8(&output.stdout).ok()?.trim();
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
     Some(value.to_string())
 }
 
-fn run_git(workspace: &Path, args: &[&str]) -> io::Result<GitCommandResult> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(workspace)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    orca_tools::process::prepare_non_interactive_command(&mut command);
-    let (child, process_job, _receipt) =
-        orca_tools::process::spawn_user_trusted(command, "tui:workspace-status", workspace)?;
-    let output = orca_tools::process::wait_for_child_output_with_timeout_or_cancel_and_limit(
-        child,
-        process_job,
-        GIT_TIMEOUT,
-        || false,
-        GIT_RETAINED_BYTES_PER_STREAM,
-    )?;
-    Ok(GitCommandResult {
-        success: output.status.success(),
-        exit_code: output.status.code(),
-        timed_out: output.timed_out,
-        output_omitted: output.output_was_omitted(),
-        stdout: output.stdout_text(),
-    })
-}
-
 pub(crate) fn snapshot(workspace: &Path) -> WorkspaceStatus {
     WorkspaceStatus {
         cwd: display_cwd(workspace, dirs::home_dir().as_deref()),
-        git: discover_git_identity(workspace, run_git),
+        git: discover_git_identity(workspace, |cwd, args| {
+            run_git(
+                cwd,
+                args,
+                "tui:workspace-status",
+                GIT_TIMEOUT,
+                GIT_RETAINED_BYTES_PER_STREAM,
+            )
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
 
     use unicode_width::UnicodeWidthStr;
 
@@ -289,7 +263,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 output_omitted: false,
-                stdout: "feature/footer\n".to_string(),
+                stdout: "feature/footer\n".as_bytes().to_vec(),
             })
         });
 
@@ -317,7 +291,7 @@ mod tests {
                     exit_code: Some(1),
                     timed_out: false,
                     output_omitted: false,
-                    stdout: String::new(),
+                    stdout: Vec::new(),
                 })
             } else {
                 Ok(GitCommandResult {
@@ -325,7 +299,7 @@ mod tests {
                     exit_code: Some(0),
                     timed_out: false,
                     output_omitted: false,
-                    stdout: "5bbb60aa\n".to_string(),
+                    stdout: "5bbb60aa\n".as_bytes().to_vec(),
                 })
             }
         });
@@ -353,7 +327,7 @@ mod tests {
                 exit_code: Some(128),
                 timed_out: false,
                 output_omitted: false,
-                stdout: String::new(),
+                stdout: Vec::new(),
             })
         });
 
@@ -370,21 +344,21 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: true,
                 output_omitted: false,
-                stdout: "main".to_string(),
+                stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
                 output_omitted: true,
-                stdout: "main".to_string(),
+                stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
                 output_omitted: false,
-                stdout: "main\ninjected".to_string(),
+                stdout: "main\ninjected".as_bytes().to_vec(),
             }),
         ];
 
@@ -411,9 +385,9 @@ mod tests {
                     timed_out: false,
                     output_omitted: false,
                     stdout: if call == 2 {
-                        invalid.to_string()
+                        invalid.as_bytes().to_vec()
                     } else {
-                        String::new()
+                        Vec::new()
                     },
                 })
             });

@@ -8,7 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::threads::{ConsoleEntry, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
-use super::{catalog_loading, preview};
+use super::{catalog_loading, preview, review};
 use crate::agent_workspace::AgentWorkspaceRow;
 use crate::protocol::UserAction;
 use crate::types::{AppState, AppStatus, PanelMode};
@@ -22,6 +22,9 @@ pub(crate) fn side_has_focus(state: &AppState) -> bool {
 }
 
 pub(crate) fn escape_column(state: &mut AppState) -> bool {
+    if review::escape(state) {
+        return true;
+    }
     if !side_has_focus(state) {
         return false;
     }
@@ -95,6 +98,7 @@ pub(crate) fn handle_console_key(
     }
     if console.focus != ConsoleFocus::Threads {
         let consumed = console.focus == ConsoleFocus::Details;
+        let previous = console.details_tab;
         if consumed && key.modifiers.is_empty() {
             let index = console.details_tab as usize;
             console.details_tab = match key.code {
@@ -103,7 +107,14 @@ pub(crate) fn handle_console_key(
                 _ => console.details_tab,
             };
         }
+        let review = consumed && console.details_tab == DetailsTab::Review;
+        let changed = console.details_tab != previous;
         state.console = Some(console);
+        if review && changed {
+            review::refresh(state);
+        } else if review {
+            review::handle_key(state, key);
+        }
         return consumed;
     }
 
@@ -335,6 +346,7 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
     }
     if let Some(area) = console.details_area.filter(|area| area.contains(position)) {
         console.focus = ConsoleFocus::Details;
+        let previous = console.details_tab;
         if position.y == area.y {
             let mut start = area.x;
             for (tab, label) in DetailsTab::ALL.into_iter().zip(DetailsTab::LABELS) {
@@ -345,6 +357,9 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
                 }
                 start = end + 2;
             }
+        }
+        if previous != console.details_tab && console.details_tab == DetailsTab::Review {
+            review::refresh(state);
         }
         preview::sync_preview(state);
         return true;
@@ -363,6 +378,9 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
 pub(crate) fn scroll_column(state: &mut AppState, position: Position, lines: i32) -> bool {
     if state.console_layout() == ConsoleLayout::Off || state.blocking_layer().is_some() {
         return false;
+    }
+    if review::scroll(state, position, lines) {
+        return true;
     }
     let console = state.console.as_ref().unwrap();
     if !console

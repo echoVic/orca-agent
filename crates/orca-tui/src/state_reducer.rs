@@ -232,6 +232,16 @@ impl AppState {
             } => {
                 crate::console::preview::apply_loaded(self, &session_id, token, result);
             }
+            TuiEvent::ReviewLoaded { token, result } => {
+                crate::console::review::apply_snapshot(self, token, result);
+            }
+            TuiEvent::ReviewDiffLoaded {
+                token,
+                path,
+                result,
+            } => {
+                crate::console::review::apply_diff(self, token, &path, result);
+            }
             TuiEvent::ToolImagesLoaded { call_id, result } => {
                 if self.pending_tool_image_call_id.as_deref() != Some(call_id.as_str()) {
                     return;
@@ -1320,6 +1330,7 @@ impl AppState {
                 self.scroll_to_bottom();
             }
             TuiEvent::SessionCompleted { status } => {
+                crate::console::review::refresh(self);
                 self.provider_retry = None;
                 self.denied_approval_stops_turn = false;
                 self.invalidate_recap();

@@ -83,7 +83,7 @@ fn item(group: &str, label: &str, value: impl Into<String>) -> SurfaceItem {
     }
 }
 
-fn count(value: u64) -> String {
+pub(crate) fn count(value: u64) -> String {
     let digits = value.to_string();
     let mut formatted = String::new();
     for (index, digit) in digits.chars().enumerate() {
