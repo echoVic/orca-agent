@@ -303,6 +303,7 @@ pub struct CommandOutput {
     pub stdout_observed_bytes: usize,
     pub stderr_observed_bytes: usize,
     pub stdout_omitted_bytes: usize,
+    pub stdout_head_bytes: usize,
     pub stderr_omitted_bytes: usize,
     pub status: ExitStatus,
     pub timed_out: bool,
@@ -421,6 +422,7 @@ pub fn wait_for_child_output_or_cancel(
         should_cancel,
         DEFAULT_PROCESS_OUTPUT_RETAINED_BYTES_PER_STREAM,
         PROCESS_IO_DRAIN_TIMEOUT,
+        true,
     )
 }
 
@@ -440,6 +442,7 @@ pub fn wait_for_child_output_or_cancel_with_drain_timeout(
         should_cancel,
         DEFAULT_PROCESS_OUTPUT_RETAINED_BYTES_PER_STREAM,
         drain_timeout,
+        true,
     )
 }
 
@@ -457,6 +460,26 @@ pub fn wait_for_child_output_with_timeout_or_cancel_and_limit(
         should_cancel,
         max_retained_bytes_per_stream,
         PROCESS_IO_DRAIN_TIMEOUT,
+        true,
+    )
+}
+
+/// Collects output from a background helper without taking the foreground
+/// command's interrupt target. Its own deadline still stops the process tree.
+pub fn wait_for_background_child_output(
+    child: Child,
+    process_job: ProcessJob,
+    timeout: Duration,
+    max_retained_bytes_per_stream: usize,
+) -> io::Result<CommandOutput> {
+    wait_for_child_output_with_limit(
+        child,
+        process_job,
+        Some(timeout),
+        || false,
+        max_retained_bytes_per_stream,
+        PROCESS_IO_DRAIN_TIMEOUT,
+        false,
     )
 }
 
@@ -467,6 +490,7 @@ fn wait_for_child_output_with_limit(
     should_cancel: impl Fn() -> bool,
     max_retained_bytes_per_stream: usize,
     drain_timeout: Duration,
+    foreground: bool,
 ) -> io::Result<CommandOutput> {
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
@@ -488,7 +512,7 @@ fn wait_for_child_output_with_limit(
         return Err(error);
     }
 
-    let registration = ProcessInterruptRegistration::new(child.id());
+    let registration = foreground.then(|| ProcessInterruptRegistration::new(child.id()));
     let reader_stop = Arc::new(AtomicBool::new(false));
     let drain_deadline = Arc::new(Mutex::new(None::<Instant>));
     let stdout_handle = spawn_stoppable_reader(
@@ -534,6 +558,7 @@ fn wait_for_child_output_with_limit(
     let stderr = stderr?;
 
     Ok(CommandOutput {
+        stdout_head_bytes: stdout.retained_head_bytes(),
         stdout: stdout.bytes,
         stderr: stderr.bytes,
         stdout_observed_bytes: stdout.observed_bytes,

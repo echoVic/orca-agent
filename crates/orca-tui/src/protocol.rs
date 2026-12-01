@@ -326,7 +326,10 @@ impl TuiEvent {
     ) -> Self {
         if routed
             && (self.owns_operation_status()
-                || matches!(self, Self::Diagnostic(_) | Self::Compacted { .. }))
+                || matches!(
+                    self,
+                    Self::Diagnostic(_) | Self::Compacted { .. } | Self::OperationUsageFinalized(_)
+                ))
         {
             Self::SurfaceDelivery(Box::new((cursor.clone(), self, Some(operation.clone()))))
         } else {
@@ -377,6 +380,25 @@ impl std::fmt::Debug for McpAttachmentConfigs {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum TuiEvent {
+    #[doc(hidden)]
+    ThreadsCatalogLoaded(Box<crate::console::catalog_loading::CatalogCompletion>),
+    #[doc(hidden)]
+    ConversationPreviewLoaded {
+        session_id: String,
+        token: u64,
+        result: Result<crate::console::preview::PreviewHistory, String>,
+    },
+    #[doc(hidden)]
+    ReviewLoaded {
+        token: u64,
+        result: Result<Option<Box<crate::console::review::ReviewSnapshot>>, String>,
+    },
+    #[doc(hidden)]
+    ReviewDiffLoaded {
+        token: u64,
+        path: String,
+        result: Result<String, String>,
+    },
     ToolImagesLoaded {
         call_id: String,
         result: Result<Vec<orca_core::conversation::ImageInput>, String>,
@@ -672,6 +694,7 @@ pub enum TuiEvent {
         signal: orca_runtime::termination_signals::TerminationSignal,
     },
     CompactionStarted,
+    OperationUsageFinalized(orca_core::cost_types::UsageTotals),
     SessionCompleted {
         status: String,
     },

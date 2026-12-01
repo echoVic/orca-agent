@@ -21,6 +21,15 @@ pub(crate) enum KeyEventFlow {
     Unhandled,
 }
 
+pub(crate) fn can_cycle_approval_mode(state: &AppState) -> bool {
+    matches!(state.blocking_layer(), None | Some(BlockingLayer::Recovery))
+        && !state.transcript.search.open
+        && matches!(
+            state.status,
+            AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
+        )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchKeyFlow {
     NotSearch,
@@ -1880,20 +1889,21 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
 ///    WaitingUserInput.
 /// 7. Return from a focused child unless the status layer owns Escape.
+/// 8. In the console, with focus on Threads or Details, clear that column's search, else move focus to the center.
 ///
 /// Status, when preflight yields the key:
 ///
-/// 8. Advance or exit the current setup step.
-/// 9. Dismiss Full Access, deny a pending approval, dismiss idle plan approval,
+/// 9. Advance or exit the current setup step.
+/// 10. Dismiss Full Access, deny a pending approval, dismiss idle plan approval,
 ///    or hide the idle recovery prompt, in that order.
-/// 10. Step back in the questionnaire or cancel it.
-/// 11. Dismiss a confirmation, including a file restore, or leave the command
+/// 11. Step back in the questionnaire or cancel it.
+/// 12. Dismiss a confirmation, including a file restore, or leave the command
 ///     surface in order of form, search, narrow preview, and surface.
-/// 12. Dismiss the slash menu in Idle, WaitingUserInput or Running. In
+/// 13. Dismiss the slash menu in Idle, WaitingUserInput or Running. In
 ///     Conversation, the mention popup handles Escape before the editor.
-/// 13. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
+/// 14. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
 ///     clear a draft, or backtrack.
-/// 14. Interrupt a running or compacting turn.
+/// 15. Interrupt a running or compacting turn.
 pub(crate) fn handle_key_event_preflight<F>(
     key: KeyEvent,
     state: &mut AppState,
@@ -1945,6 +1955,10 @@ where
             let _ = action_tx.send(UserAction::ReturnToParentThread);
             return Ok(KeyEventFlow::Continue);
         }
+        if layer.is_none() && crate::console::actions::escape_column(state) {
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
         return Ok(KeyEventFlow::Unhandled);
     }
 
@@ -1982,6 +1996,37 @@ where
         if layer != BlockingLayer::Approval {
             return Ok(KeyEventFlow::Unhandled);
         }
+    }
+
+    if layer.is_none()
+        && resolve_shortcut(ShortcutContext::Global, key)
+            == Some(ShortcutAction::Global(GlobalShortcut::ToggleConsole))
+    {
+        vim_state.cancel_pending_command();
+        return match handle_global_shortcut(
+            GlobalShortcut::ToggleConsole,
+            state,
+            action_tx,
+            clear_terminal,
+        )? {
+            GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
+            GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
+        };
+    }
+
+    if layer.is_none()
+        && crate::console::actions::side_has_focus(state)
+        && key.code != KeyCode::BackTab
+    {
+        if key.code != KeyCode::Char('?')
+            && resolve_shortcut(ShortcutContext::Global, key)
+                == Some(ShortcutAction::Global(GlobalShortcut::ToggleShortcuts))
+        {
+            vim_state.cancel_pending_command();
+            crate::surfaces::help::open(state);
+            return Ok(KeyEventFlow::Continue);
+        }
+        return Ok(KeyEventFlow::Unhandled);
     }
 
     if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled {
@@ -2044,12 +2089,7 @@ where
         return Ok(KeyEventFlow::Unhandled);
     }
 
-    if key.code == KeyCode::BackTab
-        && matches!(
-            state.status,
-            AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
-        )
-    {
+    if key.code == KeyCode::BackTab && can_cycle_approval_mode(state) {
         vim_state.cancel_pending_command();
         cycle_approval_mode(state, action_tx);
         return Ok(KeyEventFlow::Continue);

@@ -68,6 +68,7 @@ impl KeyBinding {
 pub enum GlobalShortcut {
     Cancel,
     ToggleSideConversation,
+    ToggleConsole,
     OpenTranscriptSearch,
     ToggleShortcuts,
     ScrollBottom,
@@ -153,6 +154,10 @@ const GLOBAL_BINDINGS: &[(GlobalShortcut, KeyBinding)] = &[
     (
         GlobalShortcut::ToggleSideConversation,
         KeyBinding::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
+    ),
+    (
+        GlobalShortcut::ToggleConsole,
+        KeyBinding::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
     ),
     (
         GlobalShortcut::ToggleShortcuts,
@@ -553,6 +558,11 @@ pub const SHORTCUT_HINTS: &[ShortcutHint] = &[
         scope: ShortcutScope::Global,
         keys: "ctrl+/",
         action: "open or return from side conversation",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Global,
+        keys: "ctrl+t",
+        action: "open or close the console",
     },
     ShortcutHint {
         scope: ShortcutScope::Global,
@@ -1182,6 +1192,7 @@ mod tests {
                 $(assert_eq!($resolve($event), Some($kind::$action), "Help key {:?} in {}", $event, $label);)+
             }};
         }
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+t", ctrl(Char('t')) => ToggleConsole);
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+/", ctrl(Char('/')) => ToggleSideConversation);
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+f", ctrl(Char('f')) => OpenTranscriptSearch);
         bindings!(Global, global_shortcut, GlobalShortcut, "? / F1 / ctrl+k", plain(Char('?')) => ToggleShortcuts, plain(F(1)) => ToggleShortcuts, ctrl(Char('k')) => ToggleShortcuts);

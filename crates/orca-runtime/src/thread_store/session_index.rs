@@ -40,6 +40,39 @@ pub(crate) fn list_page(
     list_page_at(&home, offset, limit, include_archived, search_term)
 }
 
+pub(crate) fn list_page_with_parent_context(
+    offset: usize,
+    limit: usize,
+    search_term: Option<&str>,
+) -> io::Result<SessionSummaryPage> {
+    let mut page = list_page(offset, limit, false, search_term)?;
+    if search_term.is_none() {
+        return Ok(page);
+    }
+    let mut seen: HashSet<_> = page
+        .sessions
+        .iter()
+        .map(|session| session.session_id.clone())
+        .collect();
+    let parents: Vec<_> = page
+        .sessions
+        .iter()
+        .filter(|session| session.is_child_thread())
+        .filter_map(|session| session.parent_id.clone())
+        .collect();
+    for parent in parents {
+        if seen.insert(parent.clone())
+            && let Ok(Some(path)) = find_path(&parent, false)
+            && is_regular_history_file(&path)
+            && let Ok(summary) = summarize_session_with_archive_flag(&path, false)
+            && summary.session_id == parent
+        {
+            page.sessions.push(summary);
+        }
+    }
+    Ok(page)
+}
+
 /// Like [`list_page`] without archived sessions or a title search, counting
 /// only sessions whose working directory is exactly `cwd`.
 pub(crate) fn list_page_in_cwd(
@@ -884,6 +917,35 @@ mod tests {
     }
 
     #[test]
+    fn search_keeps_a_matching_child_when_its_parent_lookup_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let connection = open_index(home).unwrap();
+        let parent = write_legacy_session(home, 0);
+        let child = write_session_fixture(home, 1, home, Some(&parent.session_id));
+        upsert_summary_with_connection(&connection, &parent).unwrap();
+        upsert_summary_with_connection(&connection, &child).unwrap();
+
+        fs::remove_file(&parent.path).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1');
+                 CREATE TRIGGER fail_stale_parent_removal BEFORE DELETE ON sessions
+                 WHEN OLD.session_id = 'session-00'
+                 BEGIN SELECT RAISE(ABORT, 'could not remove stale parent'); END;",
+            )
+            .unwrap();
+
+        let page = history::with_test_orca_home(home, |_| {
+            list_page_with_parent_context(0, 1, Some(&child.title))
+        })
+        .expect("search should return the matching child despite the parent lookup failure");
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, child.session_id);
+        assert_eq!(page.next_offset, None);
+    }
+
+    #[test]
     fn a_filtered_page_does_not_reread_already_refreshed_rows() {
         let home = tempfile::tempdir().unwrap();
         let session = write_legacy_session(home.path(), 0);
@@ -1458,6 +1520,15 @@ mod tests {
     }
 
     fn write_legacy_session_in(home: &Path, index: usize, cwd: &Path) -> SessionSummary {
+        write_session_fixture(home, index, cwd, None)
+    }
+
+    fn write_session_fixture(
+        home: &Path,
+        index: usize,
+        cwd: &Path,
+        parent_id: Option<&str>,
+    ) -> SessionSummary {
         let mut meta = history::create_meta(
             cwd,
             "mock",
@@ -1465,6 +1536,7 @@ mod tests {
             &format!("indexed session {index:02}"),
         );
         meta.session_id = format!("session-{index:02}");
+        meta.parent_id = parent_id.map(str::to_owned);
         meta.created_at += chrono::Duration::milliseconds(index as i64);
         let path = home
             .join("sessions")

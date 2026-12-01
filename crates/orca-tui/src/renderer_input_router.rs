@@ -82,6 +82,39 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
             );
         }
         self.vim_state.cancel_pending_command();
+        if position.is_some_and(|position| {
+            crate::console::actions::scroll_column(self.state, position, lines)
+        }) {
+            return;
+        }
+        if position.is_some_and(|position| {
+            self.state
+                .console
+                .as_ref()
+                .and_then(|console| console.preview.area)
+                .is_some_and(|area| area.contains(position))
+        }) && crate::console::preview::scroll(self.state, lines as isize)
+        {
+            return;
+        }
+        if layer == Some(BlockingLayer::CommandSurface)
+            && position.is_some_and(|position| {
+                crate::command_surface_actions::scroll_external_detail(self.state, position, lines)
+            })
+        {
+            return;
+        }
+        if self.state.console_layout() != crate::console::ConsoleLayout::Off
+            && matches!(layer, None | Some(BlockingLayer::CommandSurface))
+            && position.is_some_and(|position| {
+                self.state
+                    .viewport
+                    .stack_area
+                    .is_none_or(|area| !area.contains(position))
+            })
+        {
+            return;
+        }
         let over_transcript = position.is_some_and(|position| {
             matches!(
                 layer,
@@ -118,6 +151,7 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
         mut clear_terminal: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Option<i32>> {
         match input {
+            #[cfg(test)]
             BatchedInputEvent::ScrollLines(lines) => {
                 self.route_scroll(lines, None, now);
                 Ok(None)
@@ -157,6 +191,12 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 {
                     return Ok(None);
                 }
+                if let Event::Paste(text) = &event
+                    && crate::console::actions::paste_into_column(self.state, text)
+                {
+                    self.vim_state.cancel_pending_command();
+                    return Ok(None);
+                }
                 if !surface_owns_input && matches!(event, Event::Paste(_)) {
                     flush_pending_insert_escape_before_non_key(
                         self.vim_state,
@@ -185,6 +225,12 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                         self.state,
                         self.config,
                     );
+                }
+                if let Event::Mouse(mouse) = event
+                    && crate::console::actions::handle_column_click(self.state, mouse)
+                {
+                    self.vim_state.cancel_pending_command();
+                    return Ok(None);
                 }
                 match handle_mouse_event(&event, self.state, self.textarea, now) {
                     MouseFlow::NotMouse => {}
@@ -616,7 +662,7 @@ mod tests {
             row: 0,
             modifiers: KeyModifiers::NONE,
         });
-        for event in crate::input_event_actions::coalesce_input_events([wheel], 3) {
+        for event in crate::input_event_actions::coalesce_input_events([wheel], 3, |x, y| (x, y)) {
             fixture
                 .route(event, now, || Ok(()))
                 .expect("scroll routing");
@@ -791,7 +837,11 @@ mod tests {
         fixture
     }
 
-    fn draw_surface_fixture(fixture: &mut Fixture, width: u16, height: u16) -> String {
+    fn draw_fixture_buffer(
+        fixture: &mut Fixture,
+        width: u16,
+        height: u16,
+    ) -> ratatui::buffer::Buffer {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
@@ -799,9 +849,11 @@ mod tests {
                 crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
             })
             .unwrap();
-        terminal
-            .backend()
-            .buffer()
+        terminal.backend().buffer().clone()
+    }
+
+    fn draw_surface_fixture(fixture: &mut Fixture, width: u16, height: u16) -> String {
+        draw_fixture_buffer(fixture, width, height)
             .content()
             .chunks(usize::from(width))
             .map(|row| {
@@ -998,9 +1050,2718 @@ mod tests {
         assert!(narrow.contains("First thread") && !narrow.contains("Preview for 0"));
     }
 
+    fn console_key(fixture: &mut Fixture, key: char) {
+        surface_key(fixture, KeyCode::Char(key), KeyModifiers::CONTROL);
+    }
+
     #[test]
-    fn ctrl_o_inside_a_surface_does_nothing_and_does_not_expand_tool_output() {
+    fn layout_changes_clear_all_painted_hit_targets() {
         let mut fixture = surface_fixture(2);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(fixture.state.viewport.transcript_area.is_some());
+        assert!(fixture.state.painted_surface_area.is_some());
+        assert!(fixture.state.surface_geometry.is_some());
+        route_surface_event(&mut fixture, Event::Resize(150, 40));
+        assert!(fixture.state.viewport.transcript_area.is_none());
+        assert!(fixture.state.viewport.input_area.is_none());
+        assert!(fixture.state.viewport.stack_area.is_none());
+        assert!(fixture.state.painted_surface_area.is_none());
+        assert!(fixture.state.surface_geometry.is_none());
+        assert!(fixture.state.agent_hit_areas.is_empty());
+
+        fixture.state.command_surface = None;
+        draw_surface_fixture(&mut fixture, 150, 40);
+        assert!(fixture.state.viewport.transcript_area.is_some());
+        fixture.state.panel_mode = crate::types::PanelMode::Agents;
+        draw_surface_fixture(&mut fixture, 150, 40);
+        assert!(fixture.state.viewport.transcript_area.is_none());
+    }
+
+    #[test]
+    fn console_width_change_clears_drag_before_mouse_up() {
+        let mut fixture = Fixture::new();
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::User(
+                "a long wrapped message ".repeat(30),
+            ));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let area = fixture.state.viewport.transcript_area.unwrap();
+        route_surface_event(&mut fixture, mouse_down(area.x + 4, area.y + 1));
+        for kind in [
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            if matches!(kind, MouseEventKind::Up(_)) {
+                assert!(
+                    fixture
+                        .state
+                        .viewport
+                        .selection
+                        .is_some_and(|selection| selection.dragging)
+                );
+                assert!(fixture.state.viewport.drag_edge_scroll.is_some());
+                console_key(&mut fixture, 't');
+                draw_surface_fixture(&mut fixture, 160, 40);
+            }
+            route_surface_event(
+                &mut fixture,
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 45,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+        }
+        assert!(fixture.state.viewport.selection.is_none());
+        assert!(fixture.state.viewport.drag_edge_scroll.is_none());
+        assert!(fixture.state.viewport.pending_clipboard_copy.is_none());
+    }
+
+    #[test]
+    fn ctrl_t_toggles_the_console_from_the_conversation() {
+        for status in [AppStatus::Idle, AppStatus::Running] {
+            let mut fixture = Fixture::new();
+            fixture.state.status = status;
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            assert_eq!(
+                fixture.state.console.as_ref().unwrap().focus,
+                crate::console::ConsoleFocus::Center
+            );
+            console_key(&mut fixture, 't');
+            assert!(fixture.state.console.is_none());
+            assert_eq!(fixture.state.status, status);
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn ctrl_t_inside_sessions_still_shows_test_sessions() {
+        let mut fixture = saved_sessions_fixture();
+        let before = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(before.contains("Ctrl+T to show test sessions"));
+        let page = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+        crate::surfaces::sessions::with_pages([(0, page)], || console_key(&mut fixture, 't'));
+        assert!(fixture.state.console.is_none());
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40).contains("Ctrl+T to hide test sessions")
+        );
+    }
+
+    #[test]
+    fn ctrl_t_inside_goals_still_pauses_the_goal() {
+        let mut fixture = Fixture::new();
+        fixture
+            .state
+            .replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+                session_id: "test".into(),
+                objective: "Add a parser regression test".into(),
+                status: orca_core::goal_types::ThreadGoalStatus::Active,
+                token_budget: None,
+                tokens_used: 0,
+                time_used_seconds: 0,
+                created_at: 0,
+                updated_at: 0,
+            }));
+        submit_slash(&mut fixture, "/goal");
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::GoalPause)
+        ));
+    }
+
+    #[test]
+    fn ctrl_t_inside_questionnaire_still_begins_chat() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        fixture.state.update(TuiEvent::UserInputRequested {
+            key: TuiInteractionKey::new(
+                orca_core::cancel::OperationIdAllocator::new().allocate(),
+                "questionnaire",
+                TuiInteractionKind::UserInput,
+            ),
+            questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                "Choose one",
+                vec!["Yes".into()],
+            ),
+        });
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert!(matches!(
+            fixture.state.user_input_dialog.as_ref().unwrap().mode(),
+            crate::user_input_dialog::UserInputDialogMode::Chat { .. }
+        ));
+    }
+
+    #[test]
+    fn ctrl_t_toggles_while_preserving_the_transcript_search() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'f');
+        surface_key(&mut fixture, KeyCode::Char('x'), KeyModifiers::NONE);
+        for open in [true, false] {
+            console_key(&mut fixture, 't');
+            assert_eq!(fixture.state.console.is_some(), open);
+            assert!(fixture.state.transcript.search.open);
+            assert_eq!(fixture.state.transcript.search.query(), "x");
+        }
+    }
+
+    #[test]
+    fn ctrl_t_after_shrinking_leaves_console_mode() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        draw_surface_fixture(&mut fixture, 90, 30);
+        let messages = fixture.state.transcript.messages.len();
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(fixture.state.transcript.messages.len(), messages);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert_eq!(
+            fixture.state.console_layout(),
+            crate::console::ConsoleLayout::Off
+        );
+    }
+
+    #[test]
+    fn ctrl_t_after_shrinking_leaves_console_mode_with_an_open_help_panel() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        draw_surface_fixture(&mut fixture, 90, 30);
+        let messages = fixture.state.transcript.messages.len();
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(fixture.state.transcript.messages.len(), messages);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::Help
+        );
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!fixture.state.command_surface.as_ref().unwrap().painted_page);
+    }
+
+    #[test]
+    fn ctrl_t_on_a_small_terminal_leaves_one_line() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 90, 30);
+        let count = fixture.state.transcript.messages.len();
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(fixture.state.transcript.messages.len(), count + 1);
+        assert_eq!(
+            crate::test_support::last_notice(&fixture.state),
+            Some("The console needs at least 100 columns and 24 rows.")
+        );
+    }
+
+    #[test]
+    fn ctrl_o_in_a_panel_opens_the_console_with_the_same_surface() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        for key in ['f', 'i', 'l'] {
+            surface_key(&mut fixture, KeyCode::Char(key), KeyModifiers::NONE);
+        }
+        let before = fixture.state.command_surface.as_ref().unwrap();
+        let selection = (before.selected, before.tab);
+        assert_eq!(before.query, "fil");
+        for open in [true, false] {
+            console_key(&mut fixture, 'o');
+            assert_eq!(fixture.state.console.is_some(), open);
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            assert_eq!(surface.query, "fil");
+            assert_eq!((surface.selected, surface.tab), selection);
+        }
+        draw_surface_fixture(&mut fixture, 90, 30);
+        console_key(&mut fixture, 'o');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .notice
+                .as_deref(),
+            Some("The console needs at least 100 columns and 24 rows.")
+        );
+    }
+
+    #[test]
+    fn console_chords_in_compacting_and_a_plain_input_request() {
+        for compacting in [false, true] {
+            let mut fixture = Fixture::new();
+            if compacting {
+                fixture.state.status = AppStatus::Compacting;
+            } else {
+                fixture.state.update(TuiEvent::UserInputRequested {
+                    key: TuiInteractionKey::new(
+                        orca_core::cancel::OperationIdAllocator::new().allocate(),
+                        "question",
+                        TuiInteractionKind::UserInput,
+                    ),
+                    questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                        "Type a response",
+                        vec![],
+                    ),
+                });
+                assert!(fixture.state.user_input_dialog.is_none());
+                assert_eq!(fixture.state.status, AppStatus::WaitingUserInput);
+            }
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            assert!(fixture.state.console.is_some());
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 'o');
+            assert!(fixture.state.console.is_some());
+            console_key(&mut fixture, 't');
+            assert!(fixture.state.console.is_none());
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_test_helper_sends_the_actual_console_chord() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::press_in_mcp_panel(&mut fixture.state, KeyCode::Char('o'));
+        assert!(fixture.state.console.is_some());
+    }
+
+    #[test]
+    fn ctrl_o_draws_each_layout_without_losing_the_in_progress_mcp_form() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("notes".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let (tab, selected, focus) = {
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            (
+                surface.tab,
+                surface.selected,
+                surface.form.as_ref().unwrap().focus,
+            )
+        };
+        assert!(tab > 0 || selected > 0);
+        for open in [true, false] {
+            console_key(&mut fixture, 'o');
+            draw_surface_fixture(&mut fixture, 160, 40);
+            assert_eq!(fixture.state.console.is_some(), open);
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            let form = surface.form.as_ref().unwrap();
+            assert_eq!(
+                (surface.tab, surface.selected, form.focus),
+                (tab, selected, focus)
+            );
+            assert!(
+                matches!(&form.fields[0].kind, crate::command_surface::FormFieldKind::Text { value, .. } if value == "notes")
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_o_during_small_screen_fallback_keeps_the_console_open() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        route_surface_event(&mut fixture, Event::Paste("fil".into()));
+        console_key(&mut fixture, 'o');
+        route_surface_event(&mut fixture, Event::Resize(90, 30));
+        assert_eq!(
+            fixture.state.console_layout(),
+            crate::console::ConsoleLayout::Off
+        );
+        draw_surface_fixture(&mut fixture, 90, 30);
+        console_key(&mut fixture, 'o');
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(
+            surface.notice.as_deref(),
+            Some(crate::console::CONSOLE_TOO_SMALL)
+        );
+        assert!(fixture.state.console.is_some());
+        assert_eq!(surface.query, "fil");
+
+        route_surface_event(&mut fixture, Event::Resize(160, 40));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Ctrl+O to shrink"), "{frame}");
+        assert!(
+            !frame.contains(crate::console::CONSOLE_TOO_SMALL),
+            "{frame}"
+        );
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().query, "fil");
+    }
+
+    #[test]
+    fn panel_hints_offer_ctrl_o_only_when_the_console_fits() {
+        let mut fixture = Fixture::new();
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        assert!(
+            draw_surface_fixture(&mut fixture, 120, 34)
+                .lines()
+                .any(|line| line.ends_with("Ctrl+O to expand"))
+        );
+        assert!(!draw_surface_fixture(&mut fixture, 90, 30).contains("Ctrl+O to expand"));
+    }
+
+    fn console_conversation_fixture() -> Fixture {
+        use crate::transcript_state::ChatMessage;
+        use orca_core::plan_types::{PlanItem, PlanStatus};
+
+        let mut fixture = usage_fixture();
+        fixture.state.push_message(ChatMessage::User(
+            "Read the todo tests and suggest a regression case.".into(),
+        ));
+        fixture.state.push_message(ChatMessage::ToolCall {
+            id: "read".into(),
+            name: "read_file".into(),
+            target: Some("tests/test_todo.py".into()),
+            status: "completed".into(),
+            output: Some("def test_complete():\n    assert complete(todo).done".into()),
+            diff: None,
+            kind: None,
+            expanded: true,
+        });
+        fixture.state.push_message(ChatMessage::Assistant(
+            "Completing a finished todo should keep it done.".into(),
+        ));
+        fixture.state.apply_plan_update(
+            None,
+            vec![
+                PlanItem {
+                    step: "Read the todo tests".into(),
+                    status: PlanStatus::Completed,
+                },
+                PlanItem {
+                    step: "Add a regression case".into(),
+                    status: PlanStatus::InProgress,
+                },
+            ],
+        );
+        let task = serde_json::from_value(serde_json::json!({
+            "id": "reviewer", "type": "subagent", "status": "running",
+            "description": "Review the test case", "createdAtMs": 0,
+            "subagentChildThreadId": "reviewer-thread", "subagentTurn": 1, "publicationRevision": 7,
+        }))
+        .unwrap();
+        fixture.state.replace_workflow_tasks_for_test(vec![task]);
+        fixture.textarea.insert_str(
+            "Add the regression case and check that it passes when the todo is already complete.",
+        );
+        fixture
+    }
+
+    #[test]
+    fn console_center_hit_targets_follow_the_composer_surface_and_dock() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let composer = fixture.state.viewport.input_area.unwrap();
+        assert_eq!((composer.x, composer.width), (35, 77));
+        route_surface_event(&mut fixture, mouse_down(composer.x + 5, composer.y + 1));
+        assert!(fixture.state.viewport.composer_mouse_selecting);
+        let dock = fixture.state.agent_hit_areas.iter().find(|hit| matches!(&hit.target, crate::agent_workspace::AgentHitTarget::DockAgent(id) if id == "reviewer")).unwrap().rect;
+        assert_eq!((dock.x, dock.width), (35, 77));
+        route_surface_event(&mut fixture, mouse_down(dock.x + 5, dock.y));
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::FocusChildThread { .. })
+        ));
+        submit_slash(&mut fixture, "/mcp");
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let geometry = fixture.state.surface_geometry.as_ref().unwrap();
+        let area = fixture.state.painted_surface_area.unwrap();
+        assert_eq!((area.x, area.width), (35, 77));
+        assert!((area.y..area.bottom()).any(|row| {
+            surface_hit_index(geometry, 35, row).is_some()
+                && surface_hit_index(geometry, 34, row).is_none()
+        }));
+    }
+
+    #[test]
+    fn conversation_stack_in_a_rect_matches_the_full_frame_view() {
+        let mut fixture = console_conversation_fixture();
+        let full = draw_fixture_buffer(&mut fixture, 77, 39);
+        draw_fixture_buffer(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let console = draw_fixture_buffer(&mut fixture, 160, 40);
+        for y in 0..38 {
+            for x in 0..77 {
+                assert_eq!(full[(x, y)], console[(35 + x, 1 + y)], "center at {x},{y}");
+            }
+        }
+    }
+
+    fn console_threads_fixture() -> Fixture {
+        use crate::session_catalog::SessionCatalog;
+        let mut fixture = console_conversation_fixture();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.replace_session_identity_for_test(
+            Some("current".into()),
+            Some("Current conversation".into()),
+        );
+        let mut page = paged_sessions(
+            &[
+                ("other", "/work/tools"),
+                ("current", "/work/demo-app"),
+                ("saved", "/work/demo-app"),
+                ("saved-child", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        let now = chrono::Utc::now();
+        for (session, title) in page.sessions.iter_mut().zip([
+            "Other project task",
+            "Current conversation",
+            "Saved parser tests",
+            "Saved helper",
+        ]) {
+            session.title = title.into();
+            session.updated_at = now - chrono::TimeDelta::minutes(5);
+            session.model = Some("deepseek-flash".into());
+        }
+        page.sessions[3].parent_id = Some("saved".into());
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(SessionCatalog::from_page(
+            &fixture.state.workspace_path,
+            page,
+        ));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        fixture
+    }
+
+    #[test]
+    fn large_threads_catalog_reuses_its_rows_for_end_and_streaming() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let names: Vec<_> = (0..5000)
+            .map(|index| format!("thread-{index:04}"))
+            .collect();
+        let sessions: Vec<_> = names
+            .iter()
+            .map(|id| (id.as_str(), workspace.as_str()))
+            .collect();
+        let page = paged_sessions(&sessions, None, true);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let builds = |fixture: &Fixture| {
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .projection_builds
+                .get()
+        };
+        let before = builds(&fixture);
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        let end = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            end.contains("› Usage") && end.contains("thread-4999"),
+            "{end}"
+        );
+        fixture.state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+        fixture
+            .state
+            .update(TuiEvent::MessageDelta("Streaming answer".into()));
+        let streamed = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(streamed.contains("› Usage"), "{streamed}");
+        assert_eq!(
+            builds(&fixture),
+            before,
+            "stable inputs reuse the row projection"
+        );
+    }
+
+    #[test]
+    fn threads_catalog_reads_on_a_worker_while_the_console_can_draw() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let (release, proceed) = mpsc::bounded(1);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, offset, _| {
+                assert_eq!(offset, 0);
+                assert_eq!(
+                    std::thread::current().name(),
+                    Some("orca-tui-threads-catalog")
+                );
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                Ok(paged_sessions(
+                    &[("Loaded saved thread", workspace)],
+                    None,
+                    true,
+                ))
+            },
+            || {
+                draw_surface_fixture(&mut fixture, 160, 40);
+                console_key(&mut fixture, 't');
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("New thread"));
+                assert!(!frame.contains("Loaded saved thread"));
+                release.send(()).unwrap();
+            },
+        );
+        fixture.state.update(
+            results
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Loaded saved thread"));
+    }
+
+    #[test]
+    fn reopening_threads_waits_for_the_catalog_reader_and_uses_latest_query() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let (reads, requests) = mpsc::unbounded();
+        let (release, proceed) = mpsc::unbounded();
+        let timeout = Duration::from_secs(2);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, _, query| {
+                reads.send(query.map(str::to_owned)).unwrap();
+                proceed.recv_timeout(timeout).ok();
+                Ok(paged_sessions(
+                    &[(query.unwrap_or("old"), workspace)],
+                    None,
+                    true,
+                ))
+            },
+            || {
+                draw_surface_fixture(&mut fixture, 160, 40);
+                console_key(&mut fixture, 't');
+                draw_surface_fixture(&mut fixture, 160, 40);
+                assert_eq!(requests.recv_timeout(timeout).unwrap(), None);
+                console_key(&mut fixture, 't');
+                console_key(&mut fixture, 't');
+                draw_surface_fixture(&mut fixture, 160, 40);
+                submit_slash(&mut fixture, "/resume intermediate");
+                crate::console::actions::set_threads_query(&mut fixture.state, "latest".into());
+                assert_eq!(
+                    requests.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert_eq!(
+                    requests.recv_timeout(timeout).unwrap().as_deref(),
+                    Some("latest")
+                );
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("› latest"), "{frame}");
+                assert!(requests.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn threads_refreshes_an_empty_query_result_after_backfill() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let (release, proceed) = mpsc::bounded(1);
+        let (reads, queries) = mpsc::unbounded();
+        let first_read = std::sync::atomic::AtomicBool::new(true);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, offset, query| {
+                assert_eq!(offset, 0);
+                reads.send(query.map(str::to_owned)).unwrap();
+                let page = if first_read.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    paged_sessions(&[], Some(0), false)
+                } else {
+                    proceed
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap();
+                    paged_sessions(&[("needle in history", workspace)], None, true)
+                };
+                Ok(page)
+            },
+            || {
+                fixture.state.console = Some(Default::default());
+                fixture.state.console.as_mut().unwrap().threads.query = "needle".into();
+                crate::console::catalog_loading::request(&mut fixture.state, false);
+                let timeout = std::time::Duration::from_secs(2);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert_eq!(
+                    queries.recv_timeout(timeout).unwrap().as_deref(),
+                    Some("needle")
+                );
+                assert!(
+                    !fixture
+                        .state
+                        .console
+                        .as_ref()
+                        .unwrap()
+                        .threads
+                        .catalog
+                        .as_ref()
+                        .unwrap()
+                        .backfill_complete()
+                );
+                release.send(()).unwrap();
+                fixture
+                    .state
+                    .update(results.recv_timeout(timeout).expect("backfill refresh"));
+                assert_eq!(
+                    queries.recv_timeout(timeout).unwrap().as_deref(),
+                    Some("needle")
+                );
+                let catalog = fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .threads
+                    .catalog
+                    .as_ref()
+                    .unwrap();
+                assert!(catalog.backfill_complete());
+                assert_eq!(catalog.sessions()[0].title, "needle in history");
+                let selection = &fixture.state.console.as_ref().unwrap().threads.selected_id;
+                assert!(
+                    matches!(selection, Some(crate::console::threads::RowIdentity::Saved(id)) if id == "needle in history")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn threads_ctrl_r_retries_the_same_catalog_query_after_a_failure() {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let timeout = std::time::Duration::from_secs(2);
+        let first = std::sync::atomic::AtomicBool::new(true);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, offset, query| {
+                assert_eq!((offset, query), (0, Some("retry")));
+                if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    Err(io::Error::other("offline index"))
+                } else {
+                    Ok(paged_sessions(&[("retry result", workspace)], None, true))
+                }
+            },
+            || {
+                route_surface_event(&mut fixture, Event::Paste("retry".into()));
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(
+                    frame.contains("Could not load saved") && frame.contains("Ctrl+R to retry."),
+                    "{frame}"
+                );
+                console_key(&mut fixture, 'r');
+                fixture.state.update(
+                    results
+                        .recv_timeout(timeout)
+                        .expect("retry of the current query"),
+                );
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(
+                    frame.contains("retry result") && !frame.contains("Ctrl+R to retry."),
+                    "{frame}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn threads_navigation_near_the_catalog_end_reads_page_two_on_the_worker() {
+        use crate::console::ConsoleFocus;
+        use crate::console::threads::{ConsoleEntry, RowIdentity};
+        let timeout = std::time::Duration::from_secs(2);
+        for key in [KeyCode::End, KeyCode::PageDown, KeyCode::Up] {
+            let mut fixture = Fixture::new();
+            let (events, results) = mpsc::unbounded();
+            fixture.state.console_event_tx = Some(events);
+            let (reads, offsets) = mpsc::unbounded();
+            let mut console = crate::console::ConsoleState {
+                focus: ConsoleFocus::Threads,
+                ..Default::default()
+            };
+            // Up crosses into the final catalog row from the first entry.
+            if key == KeyCode::Up {
+                console.threads.selected_id =
+                    Some(RowIdentity::Entry(ConsoleEntry::GoalsWorkflows));
+            }
+            fixture.state.console = Some(console);
+            crate::console::catalog_loading::with_catalog_loader(
+                move |workspace, offset, _| {
+                    assert_eq!(
+                        std::thread::current().name(),
+                        Some("orca-tui-threads-catalog")
+                    );
+                    reads.send(offset).unwrap();
+                    let page = if offset == 0 {
+                        paged_sessions(&[("Page one thread", workspace)], Some(1), true)
+                    } else {
+                        paged_sessions(&[("Page two thread", workspace)], None, true)
+                    };
+                    Ok(page)
+                },
+                || {
+                    draw_surface_fixture(&mut fixture, 160, 40);
+                    fixture
+                        .state
+                        .update(results.recv_timeout(timeout).expect("first page"));
+                    draw_surface_fixture(&mut fixture, 160, 40);
+                    assert_eq!(offsets.recv_timeout(timeout).unwrap(), 0);
+                    surface_key(&mut fixture, key, KeyModifiers::NONE);
+                    fixture.state.update(
+                        results
+                            .recv_timeout(timeout)
+                            .unwrap_or_else(|_| panic!("{key:?} requests page two")),
+                    );
+                    assert_eq!(offsets.recv_timeout(timeout).unwrap(), 1);
+                    let threads = &fixture.state.console.as_ref().unwrap().threads;
+                    let catalog = threads.catalog.as_ref().unwrap();
+                    assert_eq!(
+                        catalog
+                            .sessions()
+                            .iter()
+                            .map(|session| session.title.as_str())
+                            .collect::<Vec<_>>(),
+                        ["Page one thread", "Page two thread"]
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn threads_refresh_preserves_the_selection_on_an_already_loaded_later_page() {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(2);
+        crate::console::catalog_loading::with_catalog_loader(
+            |workspace, offset, _| match offset {
+                0 => Ok(paged_sessions(&[("first page", workspace)], Some(1), true)),
+                1 => Ok(paged_sessions(&[("second page", workspace)], None, true)),
+                _ => panic!("unexpected offset {offset}"),
+            },
+            || {
+                draw_surface_fixture(&mut fixture, 160, 40);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                draw_surface_fixture(&mut fixture, 160, 40);
+                surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                fixture.state.console.as_mut().unwrap().threads.selected_id = Some(
+                    crate::console::threads::RowIdentity::Saved("second page".into()),
+                );
+                assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› second page"));
+                fixture.state.update(TuiEvent::SavedSessionsUpdated {
+                    sessions: vec![],
+                    next_offset: None,
+                    backfill_complete: true,
+                    notice: "Saved catalog changed".into(),
+                });
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let refreshed = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(refreshed.contains("› second page"), "{refreshed}");
+            },
+        );
+    }
+
+    #[test]
+    fn threads_keeps_the_current_project_header_selected_and_collapsed_after_loading() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = workspace.path().display().to_string();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+        let page = paged_sessions(&[("saved", &fixture.state.workspace_path)], None, true);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("› ▸") && !frame.contains("Current conversation"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn threads_selects_the_nearest_surviving_row_above_a_removed_selection() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        select_saved_preview(&mut fixture, "");
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› Saved parser tests"));
+        let page = paged_sessions(
+            &[
+                ("inserted", "/work/demo-app"),
+                ("current", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("› ● current"), "{frame}");
+    }
+
+    #[test]
+    fn threads_selection_survives_an_agent_inserted_above_it() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        select_saved_preview(&mut fixture, "");
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("› Saved parser tests"), "{frame}");
+        let agent = console_conversation_fixture().state.workflow_tasks()[0].clone();
+        fixture.state.replace_workflow_tasks_for_test(vec![agent]);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+    }
+
+    #[test]
+    fn paste_follows_console_column_focus_and_preserves_the_draft() {
+        let mut fixture = console_threads_fixture();
+        let draft = textarea_text(&fixture.textarea);
+        route_surface_event(&mut fixture, Event::Paste("saved parser".into()));
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().threads.query,
+            "saved parser"
+        );
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+        draw_surface_fixture(&mut fixture, 120, 34);
+        for _ in 0..2 {
+            surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        }
+        route_surface_event(&mut fixture, Event::Paste("leave the draft alone".into()));
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+    }
+
+    #[test]
+    fn threads_lists_new_thread_current_project_first_and_entries_last() {
+        let mut fixture = console_threads_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let mut previous = 0;
+        for text in [
+            "+ New thread",
+            "Search threads",
+            "/work/demo-app",
+            "Current conversation",
+            "Saved parser tests",
+            "Saved helper",
+            "/work/tools · 1",
+            "Goals & workflows",
+            "Skills",
+            "MCP",
+            "Settings",
+            "Usage",
+        ] {
+            let position = frame[previous..]
+                .find(text)
+                .unwrap_or_else(|| panic!("missing {text} in {frame}"));
+            previous += position + text.len();
+        }
+        assert!(!frame.contains("Other project task"));
+    }
+
+    #[test]
+    fn threads_search_filters_titles_across_projects() {
+        let mut fixture = console_threads_fixture();
+        for character in "other".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Other project task"), "{frame}");
+        assert!(!frame.contains("Saved parser tests"), "{frame}");
+    }
+
+    #[test]
+    fn threads_child_only_search_shows_muted_parent_context() {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let mut page = paged_sessions(
+            &[
+                ("saved", "/work/demo-app"),
+                ("helper", "/work/demo-app"),
+                ("sibling", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        page.sessions[0].title = "Saved parser tests".into();
+        page.sessions[1].title = "Saved helper".into();
+        page.sessions[1].parent_id = Some("saved".into());
+        page.sessions[2].title = "Unrelated child".into();
+        page.sessions[2].parent_id = Some("saved".into());
+        crate::console::catalog_loading::with_catalog_loader(
+            move |_, offset, query| {
+                assert_eq!((offset, query), (0, Some("Saved helper")));
+                Ok(page.clone())
+            },
+            || {
+                route_surface_event(&mut fixture, Event::Paste("Saved helper".into()));
+                fixture
+                    .state
+                    .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+                let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                let context = frame
+                    .find("Saved parser tests")
+                    .expect("matching child's parent");
+                let child = frame[context..]
+                    .find("Saved helper")
+                    .expect("matching child");
+                assert!(child > 0 && !frame.contains("Unrelated child"), "{frame}");
+                let row = frame[..context].lines().count().saturating_sub(1) as u16;
+                let column = frame
+                    .lines()
+                    .nth(row as usize)
+                    .unwrap()
+                    .find("Saved parser tests")
+                    .unwrap() as u16;
+                assert_eq!(buffer[(column, row)].fg, fixture.theme.muted);
+            },
+        );
+    }
+
+    #[test]
+    fn enter_on_new_thread_starts_one_when_idle_and_refuses_while_running() {
+        for status in [AppStatus::Idle, AppStatus::Running] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.status = status;
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(fixture.action_rx.is_empty());
+            surface_key(&mut fixture, KeyCode::Home, KeyModifiers::NONE);
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            if status == AppStatus::Idle {
+                assert!(matches!(
+                    fixture.action_rx.try_recv(),
+                    Ok(UserAction::NewSession)
+                ));
+            } else {
+                assert!(fixture.action_rx.is_empty());
+                assert_eq!(
+                    crate::test_support::last_notice(&fixture.state),
+                    Some("Finish or stop the current turn first.")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enter_on_an_agent_row_opens_its_conversation() {
+        let mut fixture = console_threads_fixture();
+        for _ in 0..3 {
+            surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        }
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::FocusChildThread { task_id, expected_revision: 7 }) if task_id == "reviewer")
+        );
+    }
+
+    #[test]
+    fn enter_on_an_entry_opens_its_page_in_the_center() {
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        for _ in 0..2 {
+            surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        }
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::Mcp
+        );
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+    }
+
+    #[test]
+    fn tab_cycles_focus_and_yields_to_the_slash_menu_and_completion() {
+        use crate::console::ConsoleFocus::{Center, Details, Threads};
+        let mut fixture = console_threads_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        for focus in [Threads, Center, Details, Threads, Center] {
+            assert_eq!(fixture.state.console.as_ref().unwrap().focus, focus);
+            if focus == Details {
+                let frame = draw_surface_fixture(&mut fixture, 120, 34);
+                assert!(frame.contains("Review  Plan  Usage"));
+            }
+            surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        }
+        fixture.state.console.as_mut().unwrap().focus = Center;
+        fixture.textarea = TextArea::default();
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+        assert!(fixture.state.slash_menu.is_some());
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+        fixture.state.slash_menu = None;
+        fixture.state.mention.phase = Some(orca_file_search::SearchPhase::Searching);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+    }
+
+    #[test]
+    fn side_columns_open_help_with_function_and_control_keys_and_search_with_question_mark() {
+        use crate::console::ConsoleFocus::{Details, Threads};
+        for focus in [Threads, Details] {
+            for (key, mods) in [
+                (KeyCode::F(1), KeyModifiers::NONE),
+                (KeyCode::Char('k'), KeyModifiers::CONTROL),
+            ] {
+                let mut fixture = console_threads_fixture();
+                fixture.state.console.as_mut().unwrap().focus = focus;
+                surface_key(&mut fixture, key, mods);
+                assert_eq!(
+                    fixture
+                        .state
+                        .command_surface
+                        .as_ref()
+                        .map(|surface| surface.kind),
+                    Some(SurfaceKind::Help),
+                    "{focus:?} {key:?}"
+                );
+            }
+        }
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(fixture.state.console.as_ref().unwrap().threads.query, "?");
+        assert!(fixture.state.command_surface.is_none());
+        surface_key(
+            &mut fixture,
+            KeyCode::Char('€'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let expected = if cfg!(windows) { "?€" } else { "?" };
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().threads.query,
+            expected
+        );
+    }
+
+    #[test]
+    fn esc_in_threads_clears_search_then_focuses_the_center() {
+        use crate::console::ConsoleFocus::{Center, Threads};
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::Char('t'), KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        let console = fixture.state.console.as_ref().unwrap();
+        assert!(console.threads.query.is_empty());
+        assert_eq!(console.focus, Threads);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+        assert!(!textarea_text(&fixture.textarea).is_empty());
+    }
+
+    #[test]
+    fn threads_rows_fit_cjk_titles_at_minimum_width() {
+        let mut fixture = console_threads_fixture();
+        let baseline = draw_fixture_buffer(&mut fixture, 100, 24);
+        let mut page = paged_sessions(
+            &[
+                ("cjk", "/work/demo-app"),
+                ("other", "/项目/非常长的目录名非常长的目录名非常长的目录名"),
+            ],
+            None,
+            true,
+        );
+        page.sessions[0].title = "这个测试检查窗口宽度变化后是否正确显示中文标题".into();
+        page.sessions[0].model = Some("an-extremely-long-model-name".into());
+        page.sessions[0].updated_at = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let buffer = draw_fixture_buffer(&mut fixture, 100, 24);
+        let left = (1..24)
+            .map(|y| (0..27).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        let title = left
+            .iter()
+            .position(|row| row.replace(' ', "").starts_with("这个测试"))
+            .unwrap();
+        assert!(left[title].trim_end().ends_with('…'));
+        assert_eq!(left[title + 1].trim(), "5 min ago");
+        for y in [title as u16 + 1, title as u16 + 2] {
+            assert_eq!(buffer[(27, y)].symbol(), "│");
+            for x in 28..31 {
+                assert_eq!(buffer[(x, y)], baseline[(x, y)], "center cell {x},{y}");
+            }
+        }
+        assert!(
+            left.iter()
+                .any(|row| row.contains('项') && row.trim_end().ends_with("· 1"))
+        );
+    }
+
+    #[test]
+    fn an_approval_arriving_while_threads_has_focus_moves_focus_to_the_center() {
+        use crate::console::ConsoleFocus::{Center, Details, Threads};
+        for focus in [Threads, Details] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.console.as_mut().unwrap().focus = focus;
+            fixture.state.update(TuiEvent::ApprovalNeeded {
+                key: TuiInteractionKey::new(
+                    orca_core::cancel::OperationIdAllocator::new().allocate(),
+                    "approval",
+                    TuiInteractionKind::Approval,
+                ),
+                tool: "read_file".into(),
+                target: None,
+                preview: None,
+            });
+            assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+            surface_key(&mut fixture, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert!(matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::RespondToInteraction { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_questionnaire_replaces_the_two_column_overlay_and_receives_input() {
+        use crate::console::ConsoleFocus::{Center, Details, Threads};
+        for focus in [Threads, Details] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.console.as_mut().unwrap().focus = focus;
+            draw_surface_fixture(&mut fixture, 120, 34);
+            fixture.state.update(TuiEvent::UserInputRequested {
+                key: TuiInteractionKey::new(
+                    orca_core::cancel::OperationIdAllocator::new().allocate(),
+                    "questionnaire",
+                    TuiInteractionKind::UserInput,
+                ),
+                questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                    "Choose the test scope",
+                    vec!["Focused".into(), "Full".into()],
+                ),
+            });
+            assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+            let frame = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(
+                frame.contains("Choose the test scope")
+                    && frame.contains("Focused")
+                    && frame.contains("Threads"),
+                "{frame}"
+            );
+            surface_key(&mut fixture, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            assert!(matches!(
+                fixture.state.user_input_dialog.as_ref().unwrap().mode(),
+                crate::user_input_dialog::UserInputDialogMode::Chat { .. }
+            ));
+        }
+    }
+
+    fn preview_fixture() -> (Fixture, mpsc::Receiver<TuiEvent>) {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        (fixture, results)
+    }
+
+    fn select_saved_preview(fixture: &mut Fixture, query: &str) {
+        for character in query.chars() {
+            surface_key(fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        for _ in 0..2 {
+            surface_key(fixture, KeyCode::Down, KeyModifiers::NONE);
+        }
+    }
+
+    fn load_preview(fixture: &mut Fixture, results: &mpsc::Receiver<TuiEvent>, query: &str) {
+        crate::console::preview::with_loader(
+            |session| {
+                assert_eq!(
+                    std::thread::current().name(),
+                    Some("orca-tui-conversation-preview")
+                );
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    format!("Saved transcript for {session}"),
+                )])
+            },
+            || select_saved_preview(fixture, query),
+        );
+        fixture.state.update(
+            results
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn threads_previews_each_history_when_two_share_a_session_id() {
+        let (mut fixture, results) = preview_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let mut page = paged_sessions(
+            &[("first saved", &workspace), ("second saved", &workspace)],
+            None,
+            true,
+        );
+        for session in &mut page.sessions {
+            session.session_id = "current".into();
+        }
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.catalog = Some(crate::session_catalog::SessionCatalog::from_page(
+            &workspace, page,
+        ));
+        crate::console::preview::with_loader(
+            |selector| {
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    format!("Transcript for {selector}"),
+                )])
+            },
+            || {
+                select_saved_preview(&mut fixture, "saved");
+                for (index, selector) in ["first saved", "second saved"].into_iter().enumerate() {
+                    if index > 0 {
+                        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                    }
+                    fixture
+                        .state
+                        .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+                    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                    assert!(
+                        frame.contains(&format!("Transcript for {selector}")),
+                        "{frame}"
+                    );
+                }
+            },
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "second saved")
+        );
+    }
+
+    #[test]
+    fn selecting_another_session_shows_its_preview_after_loading() {
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Preview · Enter to switch")
+                && frame.contains("Saved transcript for saved"),
+            "{frame}"
+        );
+        assert!(frame.contains("Add the regression case"), "{frame}");
+        assert!(!frame.contains("Completing a finished todo"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Completing a finished todo"));
+    }
+
+    #[test]
+    fn threads_keeps_a_selected_conversation_when_it_becomes_current_and_saved_again() {
+        let mut fixture = console_threads_fixture();
+        select_saved_preview(&mut fixture, "saved parser");
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› Saved parser tests"));
+        fixture.state.replace_session_identity_for_test(
+            Some("saved".into()),
+            Some("Saved parser tests".into()),
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› ● Saved parser tests"));
+        fixture.state.replace_session_identity_for_test(
+            Some("next".into()),
+            Some("Next conversation".into()),
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› Saved parser tests"));
+    }
+
+    #[test]
+    fn threads_refreshes_the_preview_after_resuming_and_leaving_a_saved_session() {
+        use crate::console::ConsoleFocus;
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ResumeSavedSession { .. })
+        ));
+        fixture
+            .state
+            .replace_session_identity_for_test(Some("saved".into()), None);
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::Assistant(
+                "New turn".into(),
+            ));
+        fixture
+            .state
+            .replace_session_identity_for_test(Some("next".into()), None);
+        let timeout = std::time::Duration::from_secs(2);
+        let mut revised = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+        revised.sessions[0].title = "Saved parser revised".into();
+        revised.sessions[0].updated_at = chrono::Utc::now() + chrono::TimeDelta::seconds(1);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |_, offset, query| {
+                assert_eq!(offset, 0);
+                assert_eq!(query, Some("saved parser"));
+                Ok(revised.clone())
+            },
+            || {
+                fixture.state.update(TuiEvent::NewSessionStarted);
+                fixture.state.update(
+                    results
+                        .recv_timeout(timeout)
+                        .expect("new session refreshes Threads"),
+                );
+                crate::console::preview::with_loader(
+                    |_| {
+                        Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                            "New turn in saved conversation".into(),
+                        )])
+                    },
+                    || {
+                        fixture.state.console.as_mut().unwrap().focus = ConsoleFocus::Threads;
+                        draw_surface_fixture(&mut fixture, 160, 40);
+                        fixture.state.update(
+                            results
+                                .recv_timeout(timeout)
+                                .expect("new revision reloads preview"),
+                        );
+                    },
+                );
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(
+                    frame.contains("› Saved parser revised")
+                        && frame.contains("New turn in saved conversation"),
+                    "{frame}"
+                );
+                fixture.state.update(TuiEvent::SavedSessionsUpdated {
+                    sessions: vec![],
+                    next_offset: None,
+                    backfill_complete: true,
+                    notice: "Saved catalog changed".into(),
+                });
+                fixture.state.update(
+                    results
+                        .recv_timeout(timeout)
+                        .expect("catalog update refreshes Threads"),
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn holding_down_keeps_only_the_latest_large_preview_and_limits_first_paint() {
+        let (mut fixture, results) = preview_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        let page = paged_sessions(
+            &[
+                ("a", "/work/demo-app"),
+                ("b", "/work/demo-app"),
+                ("c", "/work/demo-app"),
+                ("d", "/work/demo-app"),
+                ("e", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let (started, starts) = mpsc::unbounded();
+        let (release, proceed) = mpsc::unbounded();
+        let timeout = std::time::Duration::from_secs(2);
+        crate::console::preview::with_loader(
+            move |session| {
+                started.send(session.to_owned()).unwrap();
+                proceed.recv_timeout(timeout).unwrap();
+                Ok((0..250)
+                    .map(|index| {
+                        crate::transcript_state::ChatMessage::Assistant(format!(
+                            "{session} message {index} {}",
+                            "x".repeat(10_000)
+                        ))
+                    })
+                    .collect())
+            },
+            || {
+                select_saved_preview(&mut fixture, "");
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                assert_eq!(starts.recv_timeout(timeout).unwrap(), "a");
+                for _ in 0..4 {
+                    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                }
+                assert_eq!(
+                    starts.recv_timeout(std::time::Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert_eq!(starts.recv_timeout(timeout).unwrap(), "e");
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                let laid_out = fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .preview
+                    .laid_out_messages();
+                assert!(
+                    (1..=200).contains(&laid_out),
+                    "laid out {laid_out} messages"
+                );
+                assert!(
+                    frame.contains("Earlier messages are not shown in the preview."),
+                    "{frame}"
+                );
+                assert!(
+                    frame.contains("e message 50") && !frame.contains("a message"),
+                    "{frame}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_late_preview_result_for_an_old_selection_is_dropped() {
+        let (mut fixture, results) = preview_fixture();
+        crate::console::preview::with_loader(
+            |session| {
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    session.into(),
+                )])
+            },
+            || {
+                select_saved_preview(&mut fixture, "saved parser");
+                let previous = results
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                console_key(&mut fixture, 'u');
+                select_saved_preview(&mut fixture, "other project");
+                fixture.state.update(previous);
+                let current = results
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                fixture.state.update(current);
+            },
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Preview · Open Orca in /work/tools to work there"),
+            "{frame}"
+        );
+        assert!(
+            frame.lines().any(|line| line.contains("●  other")),
+            "{frame}"
+        );
+        assert!(
+            !frame.lines().any(|line| line.contains("●  saved")),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn previewing_while_a_turn_runs_keeps_streaming_into_the_current_conversation() {
+        let (mut fixture, results) = preview_fixture();
+        fixture.state.enter_running();
+        load_preview(&mut fixture, &results, "saved parser");
+        fixture.state.update(TuiEvent::MessageDelta(
+            "Live response still streaming\n\n".into(),
+        ));
+        assert!(
+            !draw_surface_fixture(&mut fixture, 160, 40).contains("Live response still streaming")
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Finish or stop the current turn first."),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40).contains("Live response still streaming")
+        );
+    }
+
+    #[test]
+    fn enter_on_a_preview_switches_like_resume() {
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+        assert_eq!(fixture.state.status, AppStatus::Running);
+    }
+
+    #[test]
+    fn oversized_saved_conversation_can_switch_without_loading_a_preview() {
+        let (mut fixture, results) = preview_fixture();
+        crate::console::preview::with_loader(
+            |_| Err("This conversation is too large to preview.".into()),
+            || select_saved_preview(&mut fixture, "saved"),
+        );
+        fixture
+            .state
+            .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("This conversation is too large to preview."),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+    }
+
+    #[test]
+    fn saved_agent_preview_is_read_only() {
+        let (mut fixture, results) = preview_fixture();
+        select_saved_preview(&mut fixture, "saved helper");
+        crate::console::preview::with_loader(
+            |session| {
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    format!("Transcript for {session}"),
+                )])
+            },
+            || {
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            },
+        );
+        fixture
+            .state
+            .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Transcript for saved-child"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            fixture.action_rx.is_empty(),
+            "saved agents must stay read only"
+        );
+        assert!(
+            frame.contains("Preview · Agent conversation, read only"),
+            "{frame}"
+        );
+        assert!(!frame.contains("Enter to switch"), "{frame}");
+    }
+
+    #[test]
+    fn threads_and_preview_display_readable_windows_project_paths() {
+        for (raw, display) in [
+            (r"\\?\C:\work\tools", r"C:\work\tools"),
+            (r"\\?\UNC\server\share\tools", r"\\server\share\tools"),
+        ] {
+            let display = if cfg!(windows) { display } else { raw };
+            let mut fixture = console_threads_fixture();
+            let page = paged_sessions(&[("saved project", raw)], None, true);
+            fixture.state.console.as_mut().unwrap().threads.catalog =
+                Some(crate::session_catalog::SessionCatalog::from_page(
+                    &fixture.state.workspace_path,
+                    page,
+                ));
+            let threads = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(threads.contains(display), "{threads}");
+            select_saved_preview(&mut fixture, "saved project");
+            let preview = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(
+                preview.contains(&format!("Preview · Open Orca in {display}")),
+                "{preview}"
+            );
+            if cfg!(windows) {
+                assert!(!threads.contains(raw), "{threads}");
+                assert!(!preview.contains(raw), "{preview}");
+            }
+            let catalog = fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .catalog
+                .as_ref()
+                .unwrap();
+            assert_eq!(catalog.sessions()[0].cwd, raw);
+        }
+    }
+
+    #[test]
+    fn a_forked_conversation_can_switch_from_its_preview() {
+        let (mut fixture, results) = preview_fixture();
+        let mut page = paged_sessions(&[("forked parser", "/work/demo-app")], None, true);
+        page.sessions[0].parent_id = Some("source".into());
+        page.sessions[0].forked = true;
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        load_preview(&mut fixture, &results, "forked parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "forked parser")
+        );
+    }
+
+    #[test]
+    fn another_projects_preview_refuses_to_switch_and_names_its_path() {
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "other project");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Preview · Open Orca in /work/tools to work there"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_preview_reports_the_hosted_runtime_refusal() {
+        let _home = crate::test_support::isolate_orca_home();
+        let directory = tempfile::tempdir().unwrap();
+        let mut run_config = test_run_config();
+        run_config.cwd = Some(directory.path().to_owned());
+        run_config.history_mode = orca_core::config::HistoryMode::Record;
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let current = host
+            .start_thread(run_config.clone(), "Current conversation")
+            .unwrap();
+        let current_id = current.session_id().unwrap().to_owned();
+        current
+            .typed_surface()
+            .set_goal(
+                &current_id,
+                "Keep working on the parser".into(),
+                chrono::Utc::now().timestamp(),
+            )
+            .unwrap();
+        let (mut fixture, results) = preview_fixture();
+        fixture
+            .state
+            .replace_session_identity_for_test(Some(current_id.clone()), None);
+        load_preview(&mut fixture, &results, "saved parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let UserAction::ResumeSavedSession { session_id } = fixture.action_rx.try_recv().unwrap()
+        else {
+            panic!("expected a resume request");
+        };
+        let config = Arc::new(Mutex::new(run_config));
+        let (root_events, runtime_events) = mpsc::unbounded();
+        let mut events = root_events.clone();
+        let mut attachment = crate::protocol::SessionAttachmentId::new(1);
+        let routing = Arc::new(Mutex::new(
+            crate::attachment_routing::AttachmentRouting::new(attachment),
+        ));
+        let mut current = Some(current);
+        crate::hosted_session_lifecycle::handle_hosted_session_action(
+            crate::hosted_session_lifecycle::HostedSessionAction::ResumeSaved { session_id },
+            &mut current,
+            &host,
+            &config,
+            &fixture.preloaded,
+            &crate::bridge::PendingWorkflowNotifications::new(),
+            &root_events,
+            &mut events,
+            &mut attachment,
+            &routing,
+            &crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test(),
+        );
+        let refusal = runtime_events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(&refusal, TuiEvent::OperationRejected(text) if text == "current conversation has active work")
+        );
+        fixture.state.update(refusal);
+        assert_eq!(
+            fixture.state.current_session_id(),
+            Some(current_id.as_str())
+        );
+        assert_eq!(fixture.state.status, AppStatus::Idle);
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40)
+                .contains("current conversation has active work")
+        );
+        current.unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_missing_session_file_shows_an_inline_error() {
+        let (mut fixture, results) = preview_fixture();
+        let before = fixture.state.transcript.messages.len();
+        crate::console::preview::with_loader(
+            |_| Err("Saved conversation is missing.".into()),
+            || select_saved_preview(&mut fixture, "saved parser"),
+        );
+        fixture.state.update(
+            results
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Saved conversation is missing."), "{frame}");
+        assert_eq!(fixture.state.transcript.messages.len(), before);
+    }
+
+    #[test]
+    fn golden_console_preview() {
+        for (query, kind) in [
+            ("saved parser", "console-preview-160x40"),
+            ("other project", "console-preview-other-project-160x40"),
+        ] {
+            let (mut fixture, results) = preview_fixture();
+            load_preview(&mut fixture, &results, query);
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            crate::test_support::assert_golden(kind, &frame);
+        }
+    }
+
+    #[test]
+    fn surfaces_without_a_selection_offer_only_view_hints() {
+        let mut fixture = usage_fixture();
+        submit_slash(&mut fixture, "/status");
+        route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("Ctrl+Y to copy the value"), "{frame}");
+        assert!(
+            frame.contains("Tab to switch tabs") && frame.contains("Esc to close"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn mcp_enter_keeps_the_filtered_server_in_panel_and_pages() {
+        for (width, height) in [(90, 30), (120, 34), (160, 40)] {
+            let mut fixture = mcp_surface_fixture();
+            draw_surface_fixture(&mut fixture, width, height);
+            if width >= 100 {
+                console_key(&mut fixture, 'o');
+            }
+            route_surface_event(&mut fixture, Event::Paste("docs".into()));
+            let before = draw_surface_fixture(&mut fixture, width, height);
+            assert_eq!(
+                before.contains("/mcp__docs__summarize"),
+                width == 160,
+                "{before}"
+            );
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            let after = draw_surface_fixture(&mut fixture, width, height);
+            assert!(after.contains("/mcp__docs__summarize"), "{after}");
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            let view =
+                crate::surfaces::view(&fixture.state, surface, surface.input_width(&fixture.state));
+            assert_eq!(surface.query, "docs");
+            assert_eq!(view.items[surface.selected].id, "docs");
+            assert_eq!(surface.detail_open, width < 160);
+        }
+    }
+
+    #[test]
+    fn a_page_in_the_console_draws_its_detail_in_the_details_column() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'o');
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let details = (1..40)
+            .map(|y| {
+                (113..160)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            details
+                .iter()
+                .any(|row| row.contains("/mcp__docs__summarize")),
+            "{details:?}"
+        );
+        let area = fixture.state.painted_surface_area.unwrap();
+        assert_eq!((area.x, area.y, area.width, area.height), (35, 1, 77, 39));
+        assert!(fixture.state.viewport.input_area.is_none());
+    }
+
+    #[test]
+    fn escape_closes_a_page_with_external_details_after_growing_the_terminal() {
+        let mut fixture = saved_sessions_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        console_key(&mut fixture, 'o');
+        draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
+    fn external_details_do_not_arm_the_narrow_preview() {
+        for (mut fixture, key) in [
+            (saved_sessions_fixture(), KeyCode::Char(' ')),
+            (mcp_surface_fixture(), KeyCode::Enter),
+        ] {
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 'o');
+            let wide = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(!wide.contains("Space to preview"));
+            surface_key(&mut fixture, key, KeyModifiers::NONE);
+            assert!(!fixture.state.command_surface.as_ref().unwrap().detail_open);
+            let narrow = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(narrow.contains("Space to preview"), "{narrow}");
+            surface_key(&mut fixture, key, KeyModifiers::NONE);
+            assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Space to return"));
+            draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Space to preview"));
+        }
+    }
+
+    #[test]
+    fn surface_width_decisions_follow_the_painted_width() {
+        let mut fixture = saved_sessions_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        console_key(&mut fixture, 'o');
+        draw_surface_fixture(&mut fixture, 120, 34);
+        assert_eq!(fixture.state.painted_surface_area.unwrap().width, 92);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("History Healthy") && !frame.contains("Fix auth refresh"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn slash_command_in_the_console_opens_in_the_center() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        submit_slash(&mut fixture, "/status");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.lines().nth(1).unwrap().contains("Usage & status"),
+            "{frame}"
+        );
+        assert!(fixture.state.viewport.transcript_area.is_none());
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().tab, 1);
+    }
+
+    #[test]
+    fn resume_in_the_console_focuses_the_threads_search() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        submit_slash(&mut fixture, "/resume todo");
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
+        assert_eq!(console.threads.query, "todo");
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
+    fn resume_query_waits_then_selects_a_matching_conversation() {
+        for navigate in [false, true] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+            let (events, results) = mpsc::unbounded();
+            fixture.state.console_event_tx = Some(events);
+            let (release, proceed) = mpsc::bounded(1);
+            let timeout = Duration::from_secs(2);
+            crate::console::catalog_loading::with_catalog_loader(
+                move |workspace, _, query| {
+                    assert_eq!(query, Some("parser"));
+                    proceed.recv_timeout(timeout).unwrap();
+                    Ok(paged_sessions(&[("parser", workspace)], None, true))
+                },
+                || {
+                    submit_slash(&mut fixture, "/resume parser");
+                    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+                    assert!(fixture.action_rx.is_empty(), "Enter must wait for search");
+                    if navigate {
+                        surface_key(&mut fixture, KeyCode::Home, KeyModifiers::NONE);
+                    }
+                    release.send(()).unwrap();
+                    fixture.state.update(results.recv_timeout(timeout).unwrap());
+                    draw_surface_fixture(&mut fixture, 160, 40);
+                    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+                    let action = fixture.action_rx.try_recv().unwrap();
+                    if navigate {
+                        assert!(matches!(action, UserAction::NewSession));
+                    } else {
+                        assert!(
+                            matches!(action, UserAction::ResumeSavedSession { session_id } if session_id == "parser")
+                        );
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn cost_in_the_console_shows_the_usage_tab() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        submit_slash(&mut fixture, "/cost");
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Details);
+        assert_eq!(console.details_tab, crate::console::DetailsTab::Usage);
+        assert!(fixture.state.command_surface.is_none());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("Session usage"));
+    }
+
+    #[test]
+    fn ctrl_o_round_trip_keeps_query_tab_selection_and_form() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("work notes".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        fixture.state.command_surface.as_mut().unwrap().query = "notes".into();
+        let expected = fixture.state.command_surface.as_ref().unwrap();
+        let selection = (
+            expected.tab,
+            expected.selected,
+            expected.form.as_ref().unwrap().focus,
+        );
+        console_key(&mut fixture, 'o');
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert_eq!(fixture.state.painted_surface_area.unwrap().y, 1);
+        console_key(&mut fixture, 'o');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("work notes"), "{frame}");
+        assert!(fixture.state.painted_surface_area.unwrap().y > 1);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(surface.query, "notes");
+        assert_eq!(
+            (
+                surface.tab,
+                surface.selected,
+                surface.form.as_ref().unwrap().focus
+            ),
+            selection
+        );
+    }
+
+    #[test]
+    fn console_model_form_keeps_the_full_approval_choices_visible() {
+        let mut fixture = usage_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        submit_slash(&mut fixture, "/model");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("○ plan"), "{frame}");
+    }
+
+    #[test]
+    fn usage_entry_focuses_the_empty_usage_tab() {
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Details);
+        assert_eq!(console.details_tab, crate::console::DetailsTab::Usage);
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
+    fn golden_console_pages() {
+        let mcp = mcp_surface_fixture();
+        let mut model = usage_fixture();
+        submit_slash(&mut model, "/model");
+        for (mut fixture, width, height, golden) in [
+            (mcp, 160, 40, "console-page-mcp-160x40"),
+            (model, 160, 40, "console-page-model-160x40"),
+            (
+                saved_sessions_fixture(),
+                120,
+                34,
+                "console-page-sessions-120x34",
+            ),
+        ] {
+            fixture.state.workspace_path = "/work/demo-app".into();
+            draw_surface_fixture(&mut fixture, width, height);
+            console_key(&mut fixture, 'o');
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            if width == 120 {
+                assert!(
+                    frame.contains("Fix auth refresh")
+                        && frame.contains("Review the release checklist")
+                        && frame.contains("Space to preview"),
+                    "{frame}"
+                );
+                surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+                let detail = draw_surface_fixture(&mut fixture, width, height);
+                assert!(
+                    detail.contains("History Healthy")
+                        && detail.contains("Space to return")
+                        && !detail.contains("Fix auth refresh"),
+                    "{detail}"
+                );
+            }
+            crate::test_support::assert_golden(golden, &frame);
+        }
+    }
+
+    #[test]
+    fn top_bar_shows_review_diff_stats() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let top = frame.lines().next().unwrap();
+        assert!(
+            top.contains("git:review-demo") && top.contains("+1 −1"),
+            "{frame}"
+        );
+        crate::test_support::assert_golden("console-review-160x40", &frame);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("new parser") && frame.contains("Esc to return"),
+            "{frame}"
+        );
+        crate::test_support::assert_golden("console-review-diff-160x40", &frame);
+    }
+
+    #[test]
+    fn escape_in_small_screen_fallback_keeps_the_hidden_review_diff_open() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+        draw_surface_fixture(&mut fixture, 99, 30);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(textarea_text(&fixture.textarea).is_empty());
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_stops_the_foreground_command_after_review_loads() {
+        use std::process::{Command, Stdio};
+
+        let directory = tempfile::tempdir().unwrap();
+        if !crate::console::review::init_test_repository(directory.path()) {
+            return;
+        }
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        orca_tools::process::prepare_non_interactive_command(&mut command);
+        let (child, job, _) = orca_tools::process::spawn_user_trusted(
+            command,
+            "foreground command",
+            directory.path(),
+        )
+        .unwrap();
+        let pid = child.id();
+        let foreground = std::thread::spawn(move || {
+            orca_tools::process::wait_for_child_output_with_timeout(
+                child,
+                job,
+                Duration::from_secs(3),
+            )
+            .unwrap()
+        });
+        let interrupt = orca_tools::process::global_process_interrupt_handle();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while interrupt.current() != Some(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(interrupt.current(), Some(pid));
+
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = directory.path().display().to_string();
+        fixture.state.console = Some(Default::default());
+        fixture.state.enter_running();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        crate::console::review::with_worker(|| crate::console::review::refresh(&mut fixture.state));
+        assert!(matches!(
+            results.recv_timeout(Duration::from_secs(2)).unwrap(),
+            TuiEvent::ReviewLoaded {
+                result: Ok(Some(_)),
+                ..
+            }
+        ));
+        crate::workspace_status::snapshot(directory.path());
+
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let (_dispatcher, _commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            fixture.action_rx.clone(),
+            event_tx,
+            crate::operation_controller::TuiSurfaceTaskControl::new(),
+            1,
+            1,
+        )
+        .unwrap();
+        surface_key(&mut fixture, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let output = foreground.join().unwrap();
+        assert!(
+            !output.timed_out,
+            "Ctrl+C should have stopped the foreground command"
+        );
+        assert!(!output.status.success());
+    }
+
+    #[test]
+    fn review_refreshes_after_a_turn_completes() {
+        let directory = tempfile::tempdir().unwrap();
+        if !crate::console::review::init_test_repository(directory.path()) {
+            return;
+        }
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        fixture.state.workspace_path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
+        let timeout = Duration::from_secs(4);
+        crate::console::review::with_worker(|| {
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(
+                draw_surface_fixture(&mut fixture, 160, 40)
+                    .contains("No changes in the working tree.")
+            );
+            std::fs::write(directory.path().join("new-file.txt"), "new file").unwrap();
+            fixture.state.update(TuiEvent::SessionCompleted {
+                status: "success".into(),
+            });
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new-file.txt"));
+        });
+    }
+
+    fn begin_usage_turn(fixture: &mut Fixture) {
+        fixture.state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+    }
+
+    fn set_usage_totals(fixture: &mut Fixture, tokens: u64, cost: f64) {
+        fixture.state.update(TuiEvent::AcpMetricsUpdated(
+            crate::protocol::AcpMetricsSnapshot {
+                usage: orca_core::cost_types::UsageTotals {
+                    input_tokens: tokens,
+                    output_tokens: tokens / 10,
+                    cache_tokens: tokens * 9 / 10,
+                    estimated_cost_usd: cost,
+                    ..Default::default()
+                },
+                context_used_tokens: 1_500,
+                context_limit_tokens: 10_000,
+            },
+        ));
+    }
+
+    #[test]
+    fn turn_usage_records_each_completed_operation() {
+        let mut fixture = console_conversation_fixture();
+        set_usage_totals(&mut fixture, 100, 0.5);
+        for (tokens, cost) in [(100, 0.0123), (200, 0.0246)] {
+            begin_usage_turn(&mut fixture);
+            fixture.state.update(TuiEvent::OperationUsageFinalized(
+                orca_core::cost_types::UsageTotals {
+                    input_tokens: tokens,
+                    output_tokens: tokens / 10,
+                    cache_tokens: tokens * 9 / 10,
+                    estimated_cost_usd: cost,
+                    ..Default::default()
+                },
+            ));
+            fixture.state.update(TuiEvent::SessionCompleted {
+                status: "success".into(),
+            });
+        }
+        set_usage_totals(&mut fixture, 400, 0.5369);
+        let turns = fixture.state.surface_metrics.turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            (
+                turns[0].index,
+                turns[0].input_tokens,
+                turns[0].output_tokens,
+                turns[0].cache_tokens
+            ),
+            (1, 100, 10, 90)
+        );
+        assert_eq!(
+            (
+                turns[1].index,
+                turns[1].input_tokens,
+                turns[1].output_tokens,
+                turns[1].cache_tokens
+            ),
+            (2, 200, 20, 180)
+        );
+        assert!((turns[1].cost_usd - 0.0246).abs() < 1e-9);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::actions::focus_usage(&mut fixture.state);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("#2") && frame.contains("$0.0123") && frame.contains("90% cached"),
+            "{frame}"
+        );
+        crate::test_support::assert_golden("console-usage-160x40", &frame);
+    }
+
+    #[test]
+    fn turn_usage_ignores_agent_views_and_resets_on_switch() {
+        let mut fixture = Fixture::new();
+        let activate = |state: &mut AppState, id| {
+            let event = crate::protocol::AttachedTuiEvent {
+                attachment: Some(crate::protocol::SessionAttachmentId::new(id)),
+                event: TuiEvent::SessionAttachmentActivated,
+            };
+            crate::attachment_routing::accept_attached_tui_event(
+                state,
+                TuiEvent::Attached(Box::new(event)),
+            )
+            .unwrap();
+        };
+        activate(&mut fixture.state, 1);
+        let main = crate::surface_projection::SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(2),
+            session_id: Some("main".into()),
+            title: "Main session".into(),
+            usage_revision: 1,
+            usage: Default::default(),
+            context_revision: 1,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: vec![],
+            current_goal: None,
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        };
+        fixture
+            .state
+            .update(TuiEvent::SessionProjectionReset(Box::new(main.clone())));
+        begin_usage_turn(&mut fixture);
+        set_usage_totals(&mut fixture, 100, 1.0);
+        fixture.state.update(TuiEvent::OperationUsageFinalized(
+            orca_core::cost_types::UsageTotals {
+                input_tokens: 100,
+                ..Default::default()
+            },
+        ));
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        assert_eq!(fixture.state.surface_metrics.turns().len(), 1);
+        begin_usage_turn(&mut fixture);
+        activate(&mut fixture.state, 2);
+        fixture.state.update(TuiEvent::FinishedChildProjection {
+            task_id: "reviewer".into(),
+            main_status: crate::types::SideParentStatus::Idle,
+            projection: None,
+            closed_queue: None,
+        });
+        assert_eq!(
+            fixture.state.conversation_target().task_id(),
+            Some("reviewer")
+        );
+        assert_eq!(
+            fixture.state.surface_metrics.turns().len(),
+            1,
+            "entry keeps completed turns"
+        );
+        set_usage_totals(&mut fixture, 200, 2.0);
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        activate(&mut fixture.state, 1);
+        fixture.state.update(TuiEvent::ReturnedMainProjection(
+            Box::new(main.clone()),
+            None,
+        ));
+        assert!(fixture.state.conversation_target().task_id().is_none());
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        let turns = fixture.state.surface_metrics.turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].input_tokens, 100);
+        activate(&mut fixture.state, 3);
+        let replacement = crate::surface_projection::SurfaceProjectionState {
+            session_id: Some("replacement".into()),
+            ..main
+        };
+        fixture
+            .state
+            .update(TuiEvent::SessionProjectionReset(Box::new(replacement)));
+        assert!(fixture.state.surface_metrics.turns().is_empty());
+    }
+
+    #[test]
+    fn plan_tab_falls_back_to_the_last_archived_plan() {
+        use orca_core::plan_types::{PlanItem, PlanStatus};
+        let mut fixture = console_conversation_fixture();
+        fixture.state.clear_plan_panel();
+        for step in ["Old plan contents", "Latest archived task"] {
+            fixture
+                .state
+                .push_message(crate::transcript_state::ChatMessage::PlanUpdate {
+                    explanation: Some("Check the todo parser".into()),
+                    plan: vec![PlanItem {
+                        step: step.into(),
+                        status: PlanStatus::Completed,
+                    }],
+                });
+        }
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let details = (1..40)
+            .map(|row| {
+                (113..160)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            details.contains("Latest archived task") && !details.contains("Old plan contents"),
+            "{details}"
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::assert_golden("console-plan-160x40", &frame);
+    }
+
+    #[test]
+    fn golden_console_threads() {
+        let mut fixture = console_threads_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::assert_golden("console-threads-agents-160x40", &frame);
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::assert_golden("console-threads-160x40", &frame);
+    }
+
+    #[test]
+    fn two_columns_draw_details_over_the_center_when_focused() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("Review  Plan  Usage") && !frame.contains("Completing a finished todo"),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Add a regression case"));
+        fixture.state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+            reply_id: None,
+            selected: 1,
+            model: None,
+            reasoning_effort: None,
+        });
+        let blocked = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            blocked.contains("Enable Full Access?") && !blocked.contains("Review  Plan  Usage"),
+            "{blocked}"
+        );
+        fixture.state.full_access_confirmation = None;
+        assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Review  Plan  Usage"));
+        crate::test_support::assert_golden("console-two-details-120x34", &frame);
+    }
+
+    #[test]
+    fn shrinking_below_the_threshold_shows_the_conversation_view_and_growing_restores_the_console()
+    {
+        use crate::console::ConsoleFocus;
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Saved transcript for saved"));
+        for (width, height) in [(99, 30), (160, 23)] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let fallback = draw_surface_fixture(&mut fixture, width, height);
+            assert!(
+                fallback.contains("Completing a finished todo") && !fallback.contains("Preview ·"),
+                "{fallback}"
+            );
+            route_surface_event(&mut fixture, Event::Resize(160, 40));
+            let restored = draw_surface_fixture(&mut fixture, 160, 40);
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Threads);
+            assert_eq!(console.threads.query, "saved parser");
+            assert!(
+                restored.contains("› Saved parser tests")
+                    && restored.contains("Saved transcript for saved"),
+                "{restored}"
+            );
+            assert!(results.is_empty());
+        }
+    }
+
+    #[test]
+    fn shrinking_with_a_console_page_open_keeps_its_query_and_selection() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'o');
+        surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
+        route_surface_event(&mut fixture, Event::Paste("summarize".into()));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let identity = |fixture: &Fixture| {
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            let view =
+                crate::surfaces::view(&fixture.state, surface, surface.input_width(&fixture.state));
+            (
+                surface.tab,
+                surface.query.clone(),
+                surface.selected,
+                view.items.get(surface.selected).map(|item| item.id.clone()),
+            )
+        };
+        let initial = identity(&fixture);
+        assert!(initial.3.is_some());
+        route_surface_event(&mut fixture, mouse_down(10, 5));
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+        for (width, height, page) in [(90, 30, false), (160, 40, true)] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            assert!(
+                frame.contains("summarize") && frame.contains("MCP"),
+                "{frame}"
+            );
+            assert_eq!(identity(&fixture), initial);
+            assert_eq!(
+                fixture.state.command_surface.as_ref().unwrap().painted_page,
+                page
+            );
+        }
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .query
+                .is_empty()
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none() && fixture.state.console.is_some());
+
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'o');
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("work notes".into()));
+        for (width, height, page) in [(90, 30, false), (160, 40, true)] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            assert!(frame.contains("work notes"), "{frame}");
+            assert_eq!(
+                fixture.state.command_surface.as_ref().unwrap().painted_page,
+                page
+            );
+        }
+    }
+
+    #[test]
+    fn golden_responsive_console_layouts() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        for (width, height, golden) in [
+            (140, 30, "console-three-140x30"),
+            (120, 34, "console-two-120x34"),
+            (100, 24, "console-two-100x24"),
+            (99, 30, "console-off-99x30"),
+            (160, 23, "console-off-160x23"),
+        ] {
+            route_surface_event(&mut fixture, Event::Resize(width, height));
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(golden, &frame);
+        }
+    }
+
+    #[test]
+    fn centered_dialogs_stay_centered_on_the_frame_in_the_console() {
+        let mut fixture = console_conversation_fixture();
+        let confirmation = crate::types::FullAccessConfirmation {
+            reply_id: None,
+            selected: 1,
+            model: None,
+            reasoning_effort: None,
+        };
+        fixture.state.full_access_confirmation = Some(confirmation.clone());
+        let normal = draw_surface_fixture(&mut fixture, 160, 40);
+        let position = |view: &str| {
+            view.lines().enumerate().find_map(|(row, text)| {
+                text.find("Enable Full Access?")
+                    .map(|x| (row, unicode_width::UnicodeWidthStr::width(&text[..x])))
+            })
+        };
+        fixture.state.full_access_confirmation = None;
+        console_key(&mut fixture, 't');
+        fixture.state.full_access_confirmation = Some(confirmation);
+        let console = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(position(&normal).is_some());
+        assert_eq!(position(&console), position(&normal));
+    }
+
+    #[test]
+    fn wheel_over_the_center_scrolls_the_conversation() {
+        let mut fixture = Fixture::new();
+        for line in 0..60 {
+            fixture
+                .state
+                .push_message(crate::transcript_state::ChatMessage::User(format!(
+                    "Message {line}"
+                )));
+        }
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let area = fixture
+            .state
+            .viewport
+            .transcript_area
+            .expect("painted transcript");
+        assert_eq!((area.x, area.y, area.width), (35, 1, 77));
+        let offset = fixture.state.viewport.scroll_offset;
+        for column in [10, 159, 40] {
+            fixture
+                .route(
+                    BatchedInputEvent::ScrollAt {
+                        lines: -3,
+                        column,
+                        row: area.y + 2,
+                    },
+                    Instant::now(),
+                    || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(
+                fixture.state.viewport.scroll_offset,
+                if column == 40 { offset - 3 } else { offset }
+            );
+        }
+    }
+
+    #[test]
+    fn option_row_shows_the_mode_key_only_when_it_can_cycle() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        fixture.state.status = AppStatus::Compacting;
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("⇧Tab"), "{frame}");
+        fixture.state.status = AppStatus::Idle;
+        submit_slash(&mut fixture, "/model");
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::ModelMode
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("⇧Tab"), "{frame}");
+    }
+
+    #[test]
+    fn option_row_click_opens_model_and_mode() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.lines().last().unwrap().contains("⇧Tab"), "{frame}");
+        route_surface_event(&mut fixture, mouse_down(20, 39));
+        assert!(fixture.state.command_surface.is_none());
+        route_surface_event(&mut fixture, mouse_down(40, 39));
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::ModelMode
+        );
+        assert!(fixture.state.console.is_some());
+    }
+
+    #[test]
+    fn console_slash_popup_uses_the_painted_center() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let row = (1..39)
+            .find(|&y| {
+                (35..112)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("/new")
+            })
+            .expect("slash menu item");
+        assert!(crate::ui::slash_menu_hit_index(&fixture.state, 37, row).is_some());
+        assert!(!crate::ui::composer_popup_contains(&fixture.state, 34, row));
+    }
+
+    #[test]
+    fn golden_console_conversation() {
+        let mut fixture = console_conversation_fixture();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.workspace_git =
+            Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Review the test case"), "{frame}");
+        crate::test_support::assert_golden("console-conversation-160x40", &frame);
+    }
+
+    #[test]
+    fn ctrl_o_in_the_console_center_still_expands_tool_output() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_some());
         fixture
             .state
             .push_message(crate::transcript_state::ChatMessage::ToolCall {
@@ -1014,14 +3775,9 @@ mod tests {
                 expanded: false,
             });
         surface_key(&mut fixture, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        let surface = fixture.state.command_surface.as_ref().unwrap();
-        assert_eq!((surface.selected, surface.detail_open), (0, false));
         assert!(matches!(
             fixture.state.transcript.messages.last(),
-            Some(crate::transcript_state::ChatMessage::ToolCall {
-                expanded: false,
-                ..
-            })
+            Some(crate::transcript_state::ChatMessage::ToolCall { expanded: true, .. })
         ));
     }
 
@@ -1257,7 +4013,7 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        let batch = crate::input_event_actions::coalesce_input_events([event], 3);
+        let batch = crate::input_event_actions::coalesce_input_events([event], 3, |x, y| (x, y));
         for input in batch {
             fixture.route(input, Instant::now(), || Ok(())).unwrap();
         }
@@ -1299,6 +4055,7 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             })],
             3,
+            |x, y| (x, y),
         );
 
         for input in batch {
@@ -1310,12 +4067,16 @@ mod tests {
 
     #[test]
     fn surface_shortcuts_avoid_reserved_keys_and_each_other() {
-        for kind in SurfaceKind::ALL {
+        for (label, shortcuts) in SurfaceKind::ALL
+            .into_iter()
+            .map(|kind| (kind.title(), crate::surfaces::shortcuts(kind)))
+            .chain([("Threads", crate::console::threads::SHORTCUTS)])
+        {
             let mut seen = std::collections::HashSet::new();
-            for &(key, _) in crate::surfaces::shortcuts(kind) {
+            for &(key, _) in shortcuts {
                 let key = key.to_ascii_lowercase();
-                assert!(!"bcnopu".contains(key), "{kind:?} uses {key}");
-                assert!(seen.insert(key), "{kind:?} repeats {key}");
+                assert!(!"bcnopu".contains(key), "{label} uses {key}");
+                assert!(seen.insert(key), "{label} repeats {key}");
             }
         }
     }
@@ -1550,7 +4311,13 @@ mod tests {
             .as_ref()
             .expect("Help surface");
         let view = crate::surfaces::view(&fixture.state, surface, 110);
-        assert!(!view.items.is_empty());
+        assert!(view.items.iter().any(|item| {
+            item.title == "ctrl+t"
+                && item
+                    .meta
+                    .iter()
+                    .any(|meta| meta.text == "open or close the console")
+        }));
         for item in view.items {
             let hint = crate::shortcuts::shortcut_hints()
                 .find(|hint| {
@@ -1633,10 +4400,11 @@ mod tests {
             Implement,
             Settings,
             Submit,
+            ConsoleToggle,
             QuestionnaireEdit,
         }
         use Effect::*;
-        // Columns: Enter, Esc, ?, Ctrl+F, paste, composer click, coalesced wheel.
+        // Columns: Enter, Esc, ?, Ctrl+F, paste, composer click, coalesced wheel, Ctrl+T, Ctrl+O.
         let expected = [
             (
                 Setup,
@@ -1717,10 +4485,27 @@ mod tests {
                 row: 2,
                 modifiers: KeyModifiers::NONE,
             }),
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
         ];
         let mut mismatches = Vec::new();
         for (layer, effects) in expected {
-            for (column, (event, expected)) in events.iter().zip(effects).enumerate() {
+            for (column, (event, expected)) in events
+                .iter()
+                .zip(effects.into_iter().chain([
+                    if layer == Questionnaire {
+                        QuestionnaireEdit
+                    } else {
+                        Inert
+                    },
+                    if layer == CommandSurface {
+                        ConsoleToggle
+                    } else {
+                        Inert
+                    },
+                ]))
+                .enumerate()
+            {
                 let mut fixture = if matches!(layer, Confirm | CommandSurface) {
                     surface_fixture(2)
                 } else {
@@ -1802,6 +4587,9 @@ mod tests {
                     CommandSurface => {}
                 }
                 assert_eq!(state.blocking_layer(), Some(layer));
+                if column >= 7 {
+                    state.console = Some(Default::default());
+                }
                 draw_surface_fixture(&mut fixture, 100, 24);
                 let state = &mut fixture.state;
                 if layer == Recovery {
@@ -1815,7 +4603,11 @@ mod tests {
                 let text = textarea_text(&fixture.textarea);
                 let before_question = format!("{:?}", fixture.state.user_input_dialog);
                 let mut exit = None;
-                for event in crate::input_event_actions::coalesce_input_events([event.clone()], 3) {
+                for event in
+                    crate::input_event_actions::coalesce_input_events([event.clone()], 3, |x, y| {
+                        (x, y)
+                    })
+                {
                     exit = fixture.route(event, Instant::now(), || Ok(())).unwrap();
                 }
                 let state = &fixture.state;
@@ -1828,6 +4620,7 @@ mod tests {
                     }
                     Some(action) => panic!("{layer:?} column {column}: unexpected {action:?}"),
                     None if exit.is_some() => Exit,
+                    None if column >= 7 && state.console.is_none() => ConsoleToggle,
                     None if state.transcript.search.open => Find,
                     None if state.blocking_layer() != Some(layer) => Close,
                     None if textarea_text(&fixture.textarea) == "pasted" => DraftPaste,
@@ -1886,6 +4679,11 @@ mod tests {
     }
 
     fn saved_sessions_fixture() -> Fixture {
+        saved_sessions_fixture_with_age(chrono::TimeDelta::zero())
+    }
+
+    fn saved_sessions_fixture_with_age(age: chrono::TimeDelta) -> Fixture {
+        let now = chrono::Utc::now() - age;
         let mut fixture = Fixture::new();
         fixture.state.workspace_path = "/work/demo-app".into();
         let sessions = [
@@ -1893,17 +4691,19 @@ mod tests {
             ("first", "Fix auth refresh", "/work/demo-app"),
             ("second", "Review the release checklist", "/work/demo-app"),
         ]
-        .map(|(id, title, cwd)| {
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, title, cwd))| {
             serde_json::from_value(serde_json::json!({
                 "session_id": id, "storage_identity": id, "title": title, "cwd": cwd,
-                "provider": "deepseek", "model": "deepseek-flash", "created_at": chrono::Utc::now(),
-                "updated_at": chrono::Utc::now(), "path": format!("{id}.jsonl"), "archived": false,
+                "provider": "deepseek", "model": "deepseek-flash", "created_at": now,
+                "updated_at": now + chrono::TimeDelta::seconds(index as i64), "path": format!("{id}.jsonl"), "archived": false,
                 "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
                 "additional_working_directories": [], "network_domain_permissions": {},
             }))
             .unwrap()
         })
-        .to_vec();
+        .collect();
         crate::surfaces::sessions::show_session_page(
             &mut fixture.state,
             orca_runtime::history::SessionSummaryPage {
@@ -2083,7 +4883,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_wheel_loads_row_21_and_deduplicates_by_session_id() {
+    fn sessions_wheel_loads_row_21_and_deduplicates_repeated_records() {
         let mut fixture = Fixture::new();
         fixture.state.workspace_path = "/project".into();
         let ids: Vec<_> = (1..=20).map(|i| format!("{i:02}")).collect();
@@ -2098,7 +4898,6 @@ mod tests {
             None,
             true,
         );
-        next.sessions[0].storage_identity = "same-session-moved".into();
         next.sessions[2].archived = true;
         crate::surfaces::sessions::with_pages([(20, next)], || {
             crate::command_surface_actions::scroll_command_surface(&mut fixture.state, 1);
@@ -2323,8 +5122,19 @@ mod tests {
     }
 
     #[test]
-    fn golden_sessions_surface() {
+    fn expand_hint_preserves_sessions_content_on_short_frames() {
         let mut fixture = saved_sessions_fixture();
+        console_key(&mut fixture, 'a');
+        let frame = draw_surface_fixture(&mut fixture, 120, 24);
+        assert!(frame.contains("Other thread"), "{frame}");
+        assert!(frame.contains("History Healthy"), "{frame}");
+    }
+
+    #[test]
+    fn golden_sessions_surface() {
+        let mut fixture = saved_sessions_fixture_with_age(
+            chrono::TimeDelta::days(2) + chrono::TimeDelta::minutes(1),
+        );
         surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
         assert_surface_goldens(&mut fixture, "sessions");
     }
@@ -3215,6 +6025,74 @@ mod tests {
         fixture.config.cwd = Some("/work/demo-app".into());
         fixture.config.execution_profile = orca_core::capability::ExecutionProfile::ReadOnly;
         fixture
+    }
+
+    #[test]
+    fn top_bar_shows_the_pricing_window_cache_and_context() {
+        use orca_runtime::pricing::rates;
+        let mut fixture = usage_fixture();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.workspace_git =
+            Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+        fixture.state.status = AppStatus::Running;
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        for (now, pricing) in [
+            (rates::off_peak_instant(), "Off-peak · half price"),
+            (rates::peak_instant(), "Peak"),
+        ] {
+            fixture.state.console.as_mut().unwrap().clock = Some(now);
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            let line = frame.lines().next().unwrap();
+            assert!(line.starts_with("demo-app · git:main"), "{line}");
+            assert!(
+                line.ends_with(&format!(
+                    "Running · deepseek-flash · $0.13 · cache 25% · ctx 25% · {pricing}"
+                )),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_bar_at_100_columns_keeps_status_and_pricing() {
+        let mut fixture = usage_fixture();
+        fixture.state.workspace_path = format!("/work/{}", "修复流程".repeat(12));
+        fixture.state.workspace_git = Some(crate::workspace_status::GitIdentity::Detached(
+            "a1b2c3d4".repeat(8),
+        ));
+        fixture.state.status = AppStatus::Running;
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        for (width, model, cache) in [(128, true, true), (117, true, false), (100, false, false)] {
+            let frame = draw_surface_fixture(&mut fixture, width, 29);
+            let line = frame.lines().next().unwrap();
+            assert!(
+                line.contains('…') && line.contains("git:@a1b2c3d4"),
+                "{line}"
+            );
+            assert!(line.contains("Running") && line.contains("$0.13"), "{line}");
+            assert!(line.ends_with("Off-peak · half price"), "{line}");
+            assert!(!line.contains("ctx "), "{line}");
+            assert_eq!(line.contains("deepseek-flash"), model, "{line}");
+            assert_eq!(line.contains("cache 25%"), cache, "{line}");
+        }
+    }
+
+    #[test]
+    fn top_bar_omits_diff_stats_until_review_loads() {
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.workspace_git =
+            Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let line = frame.lines().next().unwrap();
+        assert_eq!(
+            line.split("Idle").next().unwrap().trim_end(),
+            "demo-app · git:main"
+        );
     }
 
     #[test]

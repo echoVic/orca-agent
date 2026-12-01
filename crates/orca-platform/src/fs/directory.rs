@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::PlatformError;
 
@@ -111,6 +111,12 @@ impl VerifiedDirectory {
     pub fn child_for_read(&self, name: &OsStr) -> io::Result<Self> {
         validate_name(name)?;
         self.0.child_for_read(name).map(Self)
+    }
+
+    /// Read the stored target of a link without following it.
+    pub fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        validate_name(name)?;
+        self.0.read_link(name)
     }
 
     pub fn entry_is_regular_file(&self, name: &OsStr) -> io::Result<bool> {
@@ -413,6 +419,11 @@ mod platform {
             Ok(())
         }
 
+        pub(super) fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+            let target = rustix::fs::readlinkat(&self.0, name, Vec::new())?;
+            Ok(PathBuf::from(OsStr::from_bytes(target.as_bytes())))
+        }
+
         pub(super) fn entry_is_regular_file(&self, name: &OsStr) -> io::Result<bool> {
             use rustix::fs::{AtFlags, FileType, statat};
             let entry = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -537,7 +548,6 @@ mod platform {
     use std::mem::{MaybeUninit, offset_of, size_of};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use std::path::PathBuf;
     use std::ptr::null;
     use std::sync::{Arc, Mutex};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -727,6 +737,69 @@ mod platform {
                 };
                 read_entry_batch(bytes, &mut visit)?;
             }
+        }
+
+        pub(super) fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+            use std::os::windows::ffi::OsStringExt;
+            use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_REPARSE_POINT;
+            use windows_sys::Win32::System::IO::DeviceIoControl;
+
+            // FSCTL_GET_REPARSE_POINT reads the link entry through its handle.
+            const GET_REPARSE_POINT: u32 = 0x0009_00a8;
+            const SYMLINK_TAG: u32 = 0xa000_000c;
+            const MOUNT_POINT_TAG: u32 = 0xa000_0003;
+            let file = self.open_child(
+                name,
+                FILE_READ_ATTRIBUTES,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT,
+                SHARE_READ_WRITE_DELETE,
+            )?;
+            let mut buffer = [0u8; 16 * 1024];
+            let mut returned = 0;
+            let result = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle(),
+                    GET_REPARSE_POINT,
+                    null(),
+                    0,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if result == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid link target");
+            let bytes = buffer.get(..returned as usize).ok_or_else(invalid)?;
+            let tag = u32::from_le_bytes(bytes.get(..4).ok_or_else(invalid)?.try_into().unwrap());
+            let path_offset = match tag {
+                SYMLINK_TAG => 20,
+                MOUNT_POINT_TAG => 16,
+                _ => return Err(invalid()),
+            };
+            let field = |offset| -> io::Result<usize> {
+                let field = bytes.get(offset..offset + 2).ok_or_else(invalid)?;
+                Ok(u16::from_le_bytes(field.try_into().unwrap()).into())
+            };
+            let (offset, len) = if field(14)? == 0 {
+                (field(8)?, field(10)?)
+            } else {
+                (field(12)?, field(14)?)
+            };
+            if offset % 2 != 0 || len == 0 || len % 2 != 0 {
+                return Err(invalid());
+            }
+            let start = path_offset + offset;
+            let target: Vec<_> = bytes
+                .get(start..start + len)
+                .ok_or_else(invalid)?
+                .chunks_exact(2)
+                .map(|unit| u16::from_le_bytes(unit.try_into().unwrap()))
+                .collect();
+            Ok(PathBuf::from(OsString::from_wide(&target)))
         }
 
         pub(super) fn entry_is_regular_file(&self, name: &OsStr) -> io::Result<bool> {

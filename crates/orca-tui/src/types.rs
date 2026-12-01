@@ -577,6 +577,7 @@ pub struct AppState {
     pub(crate) workspace_git: Option<GitIdentity>,
     #[allow(dead_code)]
     pub event_tx: mpsc::Sender<UserAction>,
+    pub(crate) console_event_tx: Option<mpsc::Sender<crate::protocol::TuiEvent>>,
     pub approval_dialog: Option<ApprovalDialog>,
     pub plan_approval_dialog: Option<PlanApprovalDialog>,
     /// The `/rewind` picker, while it is open.
@@ -606,6 +607,10 @@ pub struct AppState {
     pub(crate) attached_session: bool,
     pub full_access_confirmation: Option<FullAccessConfirmation>,
     pub(crate) command_surface: Option<CommandSurface>,
+    pub(crate) console: Option<crate::console::ConsoleState>,
+    pub(crate) preview_load: Option<u64>,
+    pub(crate) catalog_read: Option<u64>,
+    pub(crate) review_work: Option<u64>,
     pub(crate) confirm: Option<ConfirmRequest>,
     pub(crate) confirm_visible: bool,
     pub(crate) confirm_body_scroll: usize,
@@ -793,7 +798,14 @@ impl AppState {
         self.task_transcript.as_ref()
     }
 
+    pub(crate) fn tracks_main_turn_usage(&self) -> bool {
+        self.conversation_target == ConversationTarget::Main && !self.side_conversation_active()
+    }
+
     pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
+        if self.conversation_target != target {
+            self.surface_metrics.discard_turn();
+        }
         self.finished_child = false;
         self.conversation_target = target;
     }
@@ -1118,6 +1130,7 @@ impl AppState {
             lifecycle_cursor: None,
             workspace_git: None,
             event_tx,
+            console_event_tx: None,
             approval_dialog: None,
             plan_approval_dialog: None,
             rewind: None,
@@ -1130,6 +1143,10 @@ impl AppState {
             attached_session: false,
             full_access_confirmation: None,
             command_surface: None,
+            console: None,
+            preview_load: None,
+            catalog_read: None,
+            review_work: None,
             confirm: None,
             confirm_visible: false,
             confirm_body_scroll: 0,
@@ -1547,6 +1564,11 @@ impl AppState {
     }
 
     pub(crate) fn reset_session_projection(&mut self) {
+        self.surface_metrics.reset_turns();
+        self.reset_view_projection();
+    }
+
+    pub(crate) fn reset_view_projection(&mut self) {
         self.clear_command_surface();
         self.settings_receipts.clear();
         self.pending_tool_image_call_id = None;
@@ -1567,7 +1589,7 @@ impl AppState {
         self.focused_workflow_tasks.clear();
         self.recovery_prompt_visible = false;
         self.recovery_prompt_selected = 0;
-        self.surface_metrics.reset();
+        self.surface_metrics.reset_view();
         self.approval_dialog = None;
         self.interaction.pending_input = None;
         self.interaction.pending_mcp_elicitation_mode = None;
@@ -1802,6 +1824,14 @@ impl AppState {
             self.status = status;
             self.running_started_at = None;
             self.turn_diagnostic_seen = false;
+        }
+        if matches!(
+            status,
+            AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) && let Some(console) = self.console.as_mut()
+        {
+            console.focus = crate::console::ConsoleFocus::Center;
+            crate::console::preview::sync_preview(self);
         }
         if became_idle {
             crate::surfaces::rewind::request_list_when_idle(self);

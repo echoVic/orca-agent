@@ -53,12 +53,22 @@ pub(crate) struct CommandSurface {
     pub scroll: usize,
     pub detail_open: bool,
     pub detail_scroll: u16,
+    pub painted_width: u16,
+    pub painted_page: bool,
     pub form: Option<SurfaceForm>,
     pub notice: Option<String>,
     pub data: SurfaceData,
 }
 
 impl CommandSurface {
+    pub(crate) fn input_width(&self, state: &AppState) -> u16 {
+        if self.painted_width != 0 {
+            self.painted_width
+        } else {
+            state.effective_transcript_width().unwrap_or(0)
+        }
+    }
+
     pub(crate) fn reset_selection(&mut self) {
         self.selected = 0;
         self.scroll = 0;
@@ -195,12 +205,17 @@ pub(crate) fn open_surface(
         scroll: 0,
         detail_open: false,
         detail_scroll: 0,
+        painted_width: 0,
+        painted_page: false,
         form: None,
         notice: None,
         data,
     });
     state.surface_geometry = None;
     state.invalidate_selection();
+    if let Some(console) = &mut state.console {
+        console.focus = crate::console::ConsoleFocus::Center;
+    }
 }
 
 pub(crate) fn single_line(text: &str) -> String {

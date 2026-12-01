@@ -30,5 +30,5 @@ Goals & workflows  goal  workflows  scripts
                                                                   `tools.grep(args)` and `tools.git_status()` take the
                                                                   same arguments as the tools of those names and resolve
                                                                   to the same text; a call that fails rejects with an
-Tab to switch tabs · Esc to close
+Tab to switch tabs · Esc to close · Ctrl+O to expand
  auto-edit                                           /tmp                                           deepseek-flash · max

@@ -2778,6 +2778,7 @@ fn drain_operation_with_boundary(
     let mut terminal_receipt = None;
     let mut failure: Option<io::Error> = None;
     let mut projected_terminal_event = None;
+    let mut projected_terminal_usage = None;
     let mut projected_compacted_event = None;
     let mut delivery = OperationDeliveryGuard::for_reader(event_tx, operation_id, controller);
     while (!terminal_seen || terminal_receipt.is_none()) && !sealed {
@@ -2892,6 +2893,8 @@ fn drain_operation_with_boundary(
                             for event in events {
                                 if matches!(event, TuiEvent::SessionCompleted { .. }) {
                                     projected_terminal_event = Some(event);
+                                } else if matches!(event, TuiEvent::OperationUsageFinalized(_)) {
+                                    projected_terminal_usage = Some(event);
                                 } else if defer_compacted_until_terminal
                                     && matches!(&event, TuiEvent::Compacted { .. })
                                 {
@@ -2989,6 +2992,14 @@ fn drain_operation_with_boundary(
         controller.remember_surface_terminal_delivery(operation_id.clone());
         if let Some(compacted) = projected_compacted_event.take() {
             delivery.send(compacted, &terminal.cursor);
+        }
+        if let Some(event) = projected_terminal_usage.or_else(|| match &terminal.terminal {
+            OperationTerminal::Succeeded { usage } | OperationTerminal::Blocked { usage, .. } => {
+                Some(crate::surface_projection::operation_usage_event(usage))
+            }
+            _ => None,
+        }) {
+            delivery.send(event, &terminal.cursor);
         }
         if let Some(terminal_event) = projected_terminal_event {
             delivery.send(terminal_event, &terminal.cursor);
@@ -3211,7 +3222,20 @@ pub(crate) fn follow_queue_operation_with_read(
                         break;
                     }
                 };
+                let mut terminal_usage = None;
                 match final_snapshot(&thread).and_then(|snapshot| {
+                    terminal_usage = snapshot
+                        .operation_history
+                        .iter()
+                        .find_map(|operation| {
+                            operation
+                                .terminal
+                                .as_ref()
+                                .filter(|record| record.operation_id == follow.operation)
+                        })
+                        .map(|record| {
+                            crate::surface_projection::operation_usage_event(&record.usage)
+                        });
                     projection = TuiSurfaceProjection::from_surface_snapshot(&snapshot);
                     projection.focus_operation(follow.operation.clone());
                     projection
@@ -3234,6 +3258,9 @@ pub(crate) fn follow_queue_operation_with_read(
                         format!("queued terminal snapshot reconciliation failed: {error}"),
                         &terminal.cursor,
                     ),
+                }
+                if let Some(event) = terminal_usage {
+                    delivery.send(event, &terminal.cursor);
                 }
                 for event in operation_terminal_events(&terminal.terminal) {
                     delivery.send(event, &terminal.cursor);
@@ -3260,6 +3287,7 @@ pub(crate) fn follow_queue_operation_with_read(
                 _ => None,
             });
         let terminal = batch.events.as_slice().iter().any(|envelope| matches!(&envelope.event, SurfaceEvent::Operation(OperationPatch::Terminal { record }) if record.operation_id == follow.operation));
+        let mut completed = None;
         for event in events {
             let event = match (&event, start) {
                 (TuiEvent::TurnStarted { .. }, Some(id)) => TuiEvent::RuntimeTurnStarted {
@@ -3267,9 +3295,16 @@ pub(crate) fn follow_queue_operation_with_read(
                 },
                 _ => event,
             };
-            if !delivery.send(event, &batch.cursor_after) {
+            if matches!(event, TuiEvent::SessionCompleted { .. }) {
+                completed = Some(event);
+            } else if !delivery.send(event, &batch.cursor_after) {
                 return Ok(());
             }
+        }
+        if let Some(event) = completed
+            && !delivery.send(event, &batch.cursor_after)
+        {
+            return Ok(());
         }
         controller.remember_surface_delivery_watermark(
             follow.operation.clone(),

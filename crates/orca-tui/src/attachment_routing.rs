@@ -339,7 +339,10 @@ pub(crate) fn accept_attached_tui_event(
         mut event,
     } = *attached;
     if matches!(event, TuiEvent::SessionAttachmentActivated) {
-        state.active_session_attachment = attachment;
+        if state.active_session_attachment != attachment {
+            state.surface_metrics.discard_turn();
+            state.active_session_attachment = attachment;
+        }
         return Ok(None);
     }
     if attachment.is_some() && attachment != state.active_session_attachment {

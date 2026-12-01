@@ -119,6 +119,11 @@ where
         _ => {}
     }
 
+    if crate::console::actions::handle_console_key(state, *key, config, shared_config, action_tx) {
+        vim_state.cancel_pending_command();
+        return Ok(StatusKeyFlow::Continue);
+    }
+
     if matches!(
         state.status,
         AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput

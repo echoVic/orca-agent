@@ -20,5 +20,5 @@ Session usage                                                                   
   Cache hit rate
   25.0%
 
-Tab to switch tabs · Ctrl+Y to copy the value · Esc to close
+Tab to switch tabs · Ctrl+Y to copy the value · Esc to close · Ctrl+O to expand
  auto-edit                                             /work/demo-app                                             deepseek-flash · max · ctx ◔ 25% · 150 · $0.13

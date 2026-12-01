@@ -64,7 +64,18 @@ pub(crate) fn view_with_theme(
     let fixture = matches!(surface.data, SurfaceData::Fixture(_));
     #[cfg(not(test))]
     let fixture = false;
-    if !fixture
+    let selected = surface.form.is_some() || view.items.get(surface.selected).is_some();
+    if !selected {
+        view.hints.retain(|hint| {
+            hint == "Tab to switch tabs"
+                || surface.kind == SurfaceKind::Sessions
+                    && ["Ctrl+A to ", "Ctrl+T to ", "Ctrl+G to "]
+                        .iter()
+                        .any(|prefix| hint.starts_with(prefix))
+        });
+    }
+    if selected
+        && !fixture
         && !matches!(
             surface.kind,
             SurfaceKind::Mcp | SurfaceKind::Sessions | SurfaceKind::GoalsWorkflows
@@ -76,10 +87,13 @@ pub(crate) fn view_with_theme(
                 .map(|(key, verb)| format!("Ctrl+{} to {verb}", key.to_ascii_uppercase())),
         );
     }
-    if surface.form.is_none()
-        && width < crate::surface_view::DETAIL_MIN_WIDTH
-        && crate::surface_view::has_selected_detail(&view, surface)
-        && surface.query.is_empty()
+    if surface.query.is_empty()
+        && crate::surface_view::can_open_narrow_detail(
+            width,
+            state.external_surface_detail(),
+            &view,
+            surface,
+        )
     {
         view.hints.push(
             if surface.detail_open {
@@ -91,6 +105,21 @@ pub(crate) fn view_with_theme(
         );
     }
     view.hints.push("Esc to close".into());
+    if state.available_console_layout() != crate::console::ConsoleLayout::Off
+        && matches!(
+            state.blocking_layer(),
+            None | Some(crate::types::BlockingLayer::CommandSurface)
+        )
+    {
+        let hint = if state.console.is_some() {
+            "Ctrl+O to shrink"
+        } else {
+            "Ctrl+O to expand"
+        };
+        if state.console.is_some() || crate::chrome::final_hint_fits(width, &view.hints, hint) {
+            view.hints.push(hint.into());
+        }
+    }
     view
 }
 

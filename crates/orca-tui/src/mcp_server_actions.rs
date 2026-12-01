@@ -294,7 +294,7 @@ fn log_in_then_reconnect(
     }
 }
 
-/// `o`: deletes the login saved in `credentials_path` under `server`, the
+/// `Ctrl+X`: deletes the login saved in `credentials_path` under `server`, the
 /// server's config name, and then reconnects it with `reconnect`, whose
 /// notice it shows. With no login saved, it says so and reconnects nothing.
 fn log_out_then_reconnect(
@@ -567,9 +567,9 @@ mod tests {
             !state.mcp_catalog.servers.is_empty()
         });
 
-        // `o`, through the dispatcher the controller gave the path.
+        // `Ctrl+X`, through the dispatcher the controller gave the path.
         tui.command("/mcp");
-        tui.press('o');
+        tui.press('x');
         tui.until("the logout to end", |state| {
             state.mcp_actions_in_flight.is_empty()
         });
@@ -698,8 +698,8 @@ mod tests {
         );
         state.update(waiting);
 
-        // `r` and `o` still wait for it to end.
-        for key in ['r', 'o'] {
+        // `r` and `Ctrl+X` still wait for it to end.
+        for key in ['r', 'x'] {
             press_in_mcp_panel(&mut state, KeyCode::Char(key));
             assert!(sent.try_recv().is_err(), "'{key}' sent an action");
             assert_eq!(

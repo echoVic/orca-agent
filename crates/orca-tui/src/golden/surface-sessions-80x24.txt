@@ -12,10 +12,10 @@ Sessions · all projects
 ⌕ Search saved conversations
 /work/demo-app
 › Review the release checklist
-  just now · deepseek-flash
+  2 d ago · deepseek-flash
 
   Fix auth refresh
-  just now · deepseek-flash
+  2 d ago · deepseek-flash
 
 Enter to resume · Ctrl+F to fork · Ctrl+R to rename · Ctrl+E to archive
 Ctrl+D to delete · Ctrl+Y to copy the ID · Ctrl+A to show this project only

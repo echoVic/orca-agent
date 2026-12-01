@@ -1217,10 +1217,10 @@ fn parsed_line_count(parsed: &ParsedDiff) -> usize {
             .sum::<usize>()
 }
 
-fn render_raw_diff(raw_diff: &str, theme: &Theme) -> Vec<Line<'static>> {
+fn render_raw_diff(raw_diff: &str, theme: &Theme, limit: usize) -> Vec<Line<'static>> {
     let mut rendered = raw_diff
         .lines()
-        .take(MAX_RENDERED_DIFF_LINES)
+        .take(limit)
         .map(|line| {
             Line::from(Span::styled(
                 format!("    {line}"),
@@ -1228,7 +1228,7 @@ fn render_raw_diff(raw_diff: &str, theme: &Theme) -> Vec<Line<'static>> {
             ))
         })
         .collect::<Vec<_>>();
-    if raw_diff.lines().count() > MAX_RENDERED_DIFF_LINES {
+    if raw_diff.lines().count() > limit {
         rendered.push(Line::from(Span::styled(
             TRUNCATION_MARKER,
             Style::default().fg(theme.muted),
@@ -1252,12 +1252,13 @@ fn syntax_is_eligible(parsed: &ParsedDiff) -> bool {
 fn render_parsed_diff_with(
     parsed: &ParsedDiff,
     theme: &Theme,
+    limit: usize,
     mut render_hunk: impl FnMut(&DiffHunk, usize, usize) -> Vec<Line<'static>>,
 ) -> Vec<Line<'static>> {
     let total_lines = parsed_line_count(parsed);
     let gutter_width = parsed_gutter_width(parsed);
-    let mut remaining = MAX_RENDERED_DIFF_LINES;
-    let mut rendered = Vec::with_capacity(total_lines.min(MAX_RENDERED_DIFF_LINES) + 1);
+    let mut remaining = limit;
+    let mut rendered = Vec::with_capacity(total_lines.min(limit) + 1);
 
     for line in &parsed.prelude {
         if remaining == 0 {
@@ -1296,7 +1297,7 @@ fn render_parsed_diff_with(
         }
     }
 
-    if total_lines > MAX_RENDERED_DIFF_LINES {
+    if total_lines > limit {
         rendered.push(Line::from(Span::styled(
             TRUNCATION_MARKER,
             Style::default().fg(theme.muted),
@@ -1310,7 +1311,7 @@ pub(crate) fn render_parsed_diff(
     theme: &Theme,
     refined: Option<&RefinedDiffStyles>,
 ) -> Vec<Line<'static>> {
-    render_parsed_diff_at(parsed, theme, refined, None)
+    render_parsed_diff_at(parsed, theme, refined, None, MAX_RENDERED_DIFF_LINES)
 }
 
 fn render_parsed_diff_at(
@@ -1318,6 +1319,7 @@ fn render_parsed_diff_at(
     theme: &Theme,
     refined: Option<&RefinedDiffStyles>,
     fixed_inline_deadline: Option<Instant>,
+    limit: usize,
 ) -> Vec<Line<'static>> {
     if parsed.has_malformed_hunk {
         debug_assert!(
@@ -1326,11 +1328,11 @@ fn render_parsed_diff_at(
         );
         return parsed.raw_fallback.as_deref().map_or_else(
             || {
-                render_parsed_diff_with(parsed, theme, |hunk, entry_budget, gutter_width| {
+                render_parsed_diff_with(parsed, theme, limit, |hunk, entry_budget, gutter_width| {
                     render_hunk_fallback(hunk, entry_budget, theme, gutter_width, None)
                 })
             },
-            |raw_diff| render_raw_diff(raw_diff, theme),
+            |raw_diff| render_raw_diff(raw_diff, theme, limit),
         );
     }
 
@@ -1341,7 +1343,7 @@ fn render_parsed_diff_at(
     let refined = syntax_eligible.then_some(refined).flatten();
     let mut inline_deadline = fixed_inline_deadline;
 
-    render_parsed_diff_with(parsed, theme, |hunk, entry_budget, gutter_width| {
+    render_parsed_diff_with(parsed, theme, limit, |hunk, entry_budget, gutter_width| {
         if inline_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return render_hunk_fallback(hunk, entry_budget, theme, gutter_width, None);
         }
@@ -1381,7 +1383,13 @@ fn render_parsed_diff_with_inline_deadline(
     refined: Option<&RefinedDiffStyles>,
     deadline: Instant,
 ) -> Vec<Line<'static>> {
-    render_parsed_diff_at(parsed, theme, refined, Some(deadline))
+    render_parsed_diff_at(
+        parsed,
+        theme,
+        refined,
+        Some(deadline),
+        MAX_RENDERED_DIFF_LINES,
+    )
 }
 
 pub(crate) fn render_unified_diff(
@@ -1390,6 +1398,17 @@ pub(crate) fn render_unified_diff(
     refined: Option<&RefinedDiffStyles>,
 ) -> Vec<Line<'static>> {
     render_parsed_diff(&parse_unified_diff(diff), theme, refined)
+}
+
+pub(crate) fn render_review_diff(diff: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let (diff, truncated) = diff
+        .strip_suffix("\n… diff truncated")
+        .map_or((diff, false), |text| (text, true));
+    let mut lines = render_parsed_diff_at(&parse_unified_diff(diff), theme, None, None, usize::MAX);
+    if truncated {
+        lines.push(Line::styled("… diff truncated", theme.muted_style()));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -3525,8 +3544,11 @@ metadata instead of paired new header
         let visible_source_entries =
             super::MAX_RENDERED_DIFF_LINES - parsed.prelude.len() - parsed.hunks.len();
 
-        let rendered =
-            super::render_parsed_diff_with(&parsed, &theme, |hunk, entry_budget, gutter_width| {
+        let rendered = super::render_parsed_diff_with(
+            &parsed,
+            &theme,
+            super::MAX_RENDERED_DIFF_LINES,
+            |hunk, entry_budget, gutter_width| {
                 super::render_hunk_with(
                     hunk,
                     entry_budget,
@@ -3539,7 +3561,8 @@ metadata instead of paired new header
                         Some(vec![Span::raw(content.to_owned())])
                     },
                 )
-            });
+            },
+        );
 
         assert_eq!(rendered.len(), 81);
         assert_eq!(rendered_text(&rendered[79]), "     77 + let value_76 = 76;");
