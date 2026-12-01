@@ -196,14 +196,28 @@ pub(crate) fn apply_snapshot(
     {
         match result {
             Ok(Some(snapshot)) => {
-                let selected_path = match &review.state {
-                    ReviewState::Ready(previous) => {
-                        previous.files.get(review.selected).map(|file| &file.path)
-                    }
+                let selected_file = match &review.state {
+                    ReviewState::Ready(previous) => previous.files.get(review.selected),
                     _ => None,
                 };
-                review.selected = selected_path
-                    .and_then(|path| snapshot.files.iter().position(|file| &file.path == path))
+                review.selected = selected_file
+                    .and_then(|selected| {
+                        let mut same_path = snapshot
+                            .files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, file)| file.path == selected.path);
+                        let (first, file) = same_path.next()?;
+                        if file.status == selected.status {
+                            return Some(first);
+                        }
+                        let Some((second, file)) = same_path.next() else {
+                            return Some(first);
+                        };
+                        std::iter::once((second, file)).chain(same_path).find_map(
+                            |(index, file)| (file.status == selected.status).then_some(index),
+                        )
+                    })
                     .unwrap_or_else(|| review.selected.min(snapshot.files.len().saturating_sub(1)));
                 state.workspace_git.clone_from(&snapshot.branch);
                 review.last_stats = Some((
@@ -567,6 +581,90 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_refresh_keeps_the_selected_untracked_replacement() {
+        use crossterm::event::KeyModifiers;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        if !init_test_repository(&workspace) {
+            return;
+        }
+        std::fs::write(workspace.join("notes.txt"), "original notes\n").unwrap();
+        assert!(git(&workspace, &["add", "notes.txt"]).unwrap().success);
+        assert!(
+            git(
+                &workspace,
+                &[
+                    "-c",
+                    "user.name=Orca Test",
+                    "-c",
+                    "user.email=orca@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+            )
+            .unwrap()
+            .success
+        );
+        assert!(
+            git(&workspace, &["rm", "--cached", "notes.txt"])
+                .unwrap()
+                .success
+        );
+        std::fs::write(workspace.join("notes.txt"), "replacement notes\n").unwrap();
+
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            workspace.display().to_string(),
+        );
+        state.console = Some(Default::default());
+        let (events, results) = crossbeam_channel::unbounded();
+        state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(4);
+        with_worker(|| {
+            refresh(&mut state);
+            state.update(results.recv_timeout(timeout).unwrap());
+            let ReviewState::Ready(snapshot) = &state.console.as_ref().unwrap().review.state else {
+                panic!("expected the Review rows to be loaded");
+            };
+            let rows: Vec<_> = snapshot
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.status))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("notes.txt", ReviewStatus::Deleted),
+                    ("notes.txt", ReviewStatus::Untracked)
+                ]
+            );
+            handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            );
+            state.update(results.recv_timeout(timeout).unwrap());
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            let TuiEvent::ReviewDiffLoaded { result, .. } = results.recv_timeout(timeout).unwrap()
+            else {
+                panic!("expected the selected diff");
+            };
+            let diff = result.unwrap();
+            assert!(diff.contains("+replacement notes"), "{diff}");
+        });
+    }
 
     #[test]
     fn review_labels_a_file_that_disappears_after_listing_unreadable() {
