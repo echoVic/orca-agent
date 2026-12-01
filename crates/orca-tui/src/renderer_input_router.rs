@@ -1632,6 +1632,53 @@ mod tests {
     }
 
     #[test]
+    fn reopening_threads_waits_for_the_catalog_reader_and_uses_latest_query() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let (reads, requests) = mpsc::unbounded();
+        let (release, proceed) = mpsc::unbounded();
+        let timeout = Duration::from_secs(2);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, _, query| {
+                reads.send(query.map(str::to_owned)).unwrap();
+                proceed.recv_timeout(timeout).ok();
+                Ok(paged_sessions(
+                    &[(query.unwrap_or("old"), workspace)],
+                    None,
+                    true,
+                ))
+            },
+            || {
+                draw_surface_fixture(&mut fixture, 160, 40);
+                console_key(&mut fixture, 't');
+                draw_surface_fixture(&mut fixture, 160, 40);
+                assert_eq!(requests.recv_timeout(timeout).unwrap(), None);
+                console_key(&mut fixture, 't');
+                console_key(&mut fixture, 't');
+                draw_surface_fixture(&mut fixture, 160, 40);
+                submit_slash(&mut fixture, "/resume intermediate");
+                crate::console::actions::set_threads_query(&mut fixture.state, "latest".into());
+                assert_eq!(
+                    requests.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert_eq!(
+                    requests.recv_timeout(timeout).unwrap().as_deref(),
+                    Some("latest")
+                );
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("› latest"), "{frame}");
+                assert!(requests.is_empty());
+            },
+        );
+    }
+
+    #[test]
     fn threads_refreshes_an_empty_query_result_after_backfill() {
         let mut fixture = Fixture::new();
         let (events, results) = mpsc::unbounded();

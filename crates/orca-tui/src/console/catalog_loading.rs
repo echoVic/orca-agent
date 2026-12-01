@@ -33,8 +33,11 @@ fn failure_notice() -> String {
     format!("{LOAD_FAILED} Ctrl+{} to {verb}.", key.to_ascii_uppercase())
 }
 
-pub(crate) fn search_pending(threads: &super::threads::ThreadsState) -> bool {
-    !threads.query.is_empty() && threads.loading.pending.is_some()
+pub(crate) fn search_pending(state: &AppState, threads: &super::threads::ThreadsState) -> bool {
+    !threads.query.is_empty()
+        && state.catalog_read.is_some()
+        && (threads.loading.loaded_query.as_ref() != Some(&threads.query)
+            || threads.loading.pending.is_some())
 }
 
 pub(crate) fn refresh(state: &mut AppState) {
@@ -52,7 +55,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
         return;
     };
     let threads = &mut console.threads;
-    if threads.loading.pending.is_some() {
+    if state.catalog_read.is_some() {
         return;
     }
     let same_query = threads.loading.requested_query.as_ref() == Some(&threads.query);
@@ -145,12 +148,21 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
                 let _ = send(result, true);
             }
         }) {
-        Ok(_) => threads.loading.pending = Some(token),
+        Ok(_) => {
+            threads.loading.pending = Some(token);
+            state.catalog_read = Some(token);
+        }
         Err(_) => threads.notice = Some(failure_notice()),
     }
 }
 
 pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
+    if state.catalog_read != Some(completion.token) {
+        return;
+    }
+    if completion.final_read {
+        state.catalog_read = None;
+    }
     let Some(mut console) = state.console.take() else {
         return;
     };
@@ -195,6 +207,9 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
         }
     }
     state.console = Some(console);
+    if completion.final_read {
+        request(state, false);
+    }
 }
 
 #[cfg(test)]

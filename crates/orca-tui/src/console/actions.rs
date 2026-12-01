@@ -134,7 +134,7 @@ pub(crate) fn handle_console_key(
 
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let threads = &mut console.threads;
-    if key.code == KeyCode::Enter && catalog_loading::search_pending(threads) {
+    if key.code == KeyCode::Enter && catalog_loading::search_pending(state, threads) {
         state.console = Some(console);
         return true;
     }
