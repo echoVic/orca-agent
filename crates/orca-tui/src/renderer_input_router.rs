@@ -2635,6 +2635,7 @@ mod tests {
             (r"\\?\C:\work\tools", r"C:\work\tools"),
             (r"\\?\UNC\server\share\tools", r"\\server\share\tools"),
         ] {
+            let display = if cfg!(windows) { display } else { raw };
             let mut fixture = console_threads_fixture();
             let page = paged_sessions(&[("saved project", raw)], None, true);
             fixture.state.console.as_mut().unwrap().threads.catalog =
@@ -2643,17 +2644,17 @@ mod tests {
                     page,
                 ));
             let threads = draw_surface_fixture(&mut fixture, 160, 40);
-            assert!(
-                threads.contains(display) && !threads.contains(raw),
-                "{threads}"
-            );
+            assert!(threads.contains(display), "{threads}");
             select_saved_preview(&mut fixture, "saved project");
             let preview = draw_surface_fixture(&mut fixture, 160, 40);
             assert!(
                 preview.contains(&format!("Preview · Open Orca in {display}")),
                 "{preview}"
             );
-            assert!(!preview.contains(raw), "{preview}");
+            if cfg!(windows) {
+                assert!(!threads.contains(raw), "{threads}");
+                assert!(!preview.contains(raw), "{preview}");
+            }
             let catalog = fixture
                 .state
                 .console
