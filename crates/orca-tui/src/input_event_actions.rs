@@ -225,16 +225,11 @@ mod running_paste_tests {
     }
 }
 
-/// A terminal resize re-wraps every transcript line, so content positions
-/// captured under the old width no longer describe the same text. Drop the
-/// selection rather than let it highlight (and copy) unrelated rows.
 pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
     let Event::Resize(width, height) = *ev else {
         return false;
     };
-    state.surface_geometry = None;
-    state.viewport.stack_area = None;
-    state.viewport.option_row_area = None;
+    state.clear_painted_hit_targets();
     state.set_frame_area(ratatui::layout::Rect::new(0, 0, width, height));
     true
 }

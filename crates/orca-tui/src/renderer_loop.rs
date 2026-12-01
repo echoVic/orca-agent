@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel as mpsc;
+use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui_textarea::TextArea;
@@ -128,6 +129,7 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
             workspace_root,
         } = self;
 
+        let mut deferred_input = Vec::new();
         loop {
             let now = Instant::now();
             if state.command_surface.is_none()
@@ -146,8 +148,17 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
             }
             let poll_timeout = frame.prepare_iteration(now, state, presentation);
 
-            let input_events =
-                input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))?;
+            let mut input_events = if deferred_input.is_empty() {
+                input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))?
+            } else {
+                std::mem::take(&mut deferred_input)
+            };
+            let resized = input_events
+                .iter()
+                .position(|event| matches!(event, Event::Resize(..)));
+            if let Some(index) = resized {
+                deferred_input = input_events.split_off(index + 1);
+            }
 
             if interaction_acks.drain(state, textarea, vim_state, theme) {
                 frame.mark_dirty();
@@ -187,7 +198,11 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                 state,
                 textarea,
                 theme,
-                iteration.draw_at,
+                if resized.is_some() {
+                    Some(Instant::now())
+                } else {
+                    iteration.draw_at
+                },
                 |text| copy_clipboard(text),
                 |terminal, presentation, status| {
                     write_pending(terminal, presentation, status);
@@ -369,6 +384,62 @@ mod tests {
 
     fn terminal() -> Terminal<TestBackend> {
         Terminal::new(TestBackend::new(80, 24)).expect("test terminal")
+    }
+
+    #[test]
+    fn resize_draws_before_space_and_wheel_in_the_same_batch() {
+        use crate::command_surface::{SurfaceData, SurfaceItem, SurfaceKind};
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let mut fixture = Fixture::new();
+        for number in 0..80 {
+            fixture
+                .state
+                .push_message(ChatMessage::User(format!("Message {number}")));
+        }
+        fixture.state.console = Some(Default::default());
+        crate::command_surface::open_surface(
+            &mut fixture.state,
+            SurfaceKind::Sessions,
+            0,
+            "",
+            SurfaceData::Fixture(vec![SurfaceItem {
+                id: "saved".into(),
+                title: "Saved thread".into(),
+                meta: vec![],
+                marker: None,
+                group: None,
+            }]),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let bottom = fixture.state.viewport.scroll_offset;
+        terminal.backend_mut().resize(150, 40);
+        fixture.input_tx.send(Event::Resize(150, 40)).unwrap();
+        fixture.queue_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        fixture
+            .input_tx
+            .send(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 34,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
+        assert!(fixture.state.viewport.scroll_offset < bottom);
     }
 
     #[test]

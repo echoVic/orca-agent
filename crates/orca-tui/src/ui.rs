@@ -50,19 +50,8 @@ pub(crate) fn displayed_model_name(model_name: &str) -> &str {
 }
 
 pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, theme: &Theme) {
-    // Recomputed below when the widgets are actually shown; cleared here so
-    // panel/status switches never leave stale mouse hit targets behind.
-    state.viewport.jump_to_bottom_area = None;
     state.set_frame_area(frame.area());
-    state.viewport.input_area = None;
-    state.viewport.stack_area = None;
-    state.viewport.option_row_area = None;
-    state.surface_geometry = None;
-    state.painted_surface_area = None;
-    state.confirm_visible = false;
-    state.viewport.search_area = None;
-    state.viewport.recap_strip_area = None;
-    state.agent_hit_areas = Vec::new();
+    state.clear_painted_hit_targets();
     state.begin_image_render_frame();
     if state.status == AppStatus::Setup {
         render_setup(frame, state, textarea, theme);

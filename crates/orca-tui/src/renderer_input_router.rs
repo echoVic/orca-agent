@@ -1020,6 +1020,29 @@ mod tests {
     }
 
     #[test]
+    fn layout_changes_clear_all_painted_hit_targets() {
+        let mut fixture = surface_fixture(2);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(fixture.state.viewport.transcript_area.is_some());
+        assert!(fixture.state.painted_surface_area.is_some());
+        assert!(fixture.state.surface_geometry.is_some());
+        route_surface_event(&mut fixture, Event::Resize(150, 40));
+        assert!(fixture.state.viewport.transcript_area.is_none());
+        assert!(fixture.state.viewport.input_area.is_none());
+        assert!(fixture.state.viewport.stack_area.is_none());
+        assert!(fixture.state.painted_surface_area.is_none());
+        assert!(fixture.state.surface_geometry.is_none());
+        assert!(fixture.state.agent_hit_areas.is_empty());
+
+        fixture.state.command_surface = None;
+        draw_surface_fixture(&mut fixture, 150, 40);
+        assert!(fixture.state.viewport.transcript_area.is_some());
+        fixture.state.panel_mode = crate::types::PanelMode::Agents;
+        draw_surface_fixture(&mut fixture, 150, 40);
+        assert!(fixture.state.viewport.transcript_area.is_none());
+    }
+
+    #[test]
     fn console_width_change_clears_drag_before_mouse_up() {
         let mut fixture = Fixture::new();
         fixture

@@ -69,6 +69,22 @@ impl AppState {
         }
     }
 
+    pub(crate) fn clear_painted_hit_targets(&mut self) {
+        // Recomputed below when the widgets are actually shown; cleared here so
+        // panel/status switches never leave stale mouse hit targets behind.
+        self.viewport.jump_to_bottom_area = None;
+        self.viewport.transcript_area = None;
+        self.viewport.input_area = None;
+        self.viewport.stack_area = None;
+        self.viewport.option_row_area = None;
+        self.surface_geometry = None;
+        self.painted_surface_area = None;
+        self.confirm_visible = false;
+        self.viewport.search_area = None;
+        self.viewport.recap_strip_area = None;
+        self.agent_hit_areas.clear();
+    }
+
     fn effective_transcript_width(&self) -> Option<u16> {
         let width = self.viewport.frame_area?.width;
         Some(match self.console_layout() {
@@ -99,6 +115,7 @@ impl AppState {
             self.console = Some(ConsoleState::default());
         }
         self.clear_selection_if_width_changed(previous_width);
+        self.clear_painted_hit_targets();
         Ok(())
     }
 }
