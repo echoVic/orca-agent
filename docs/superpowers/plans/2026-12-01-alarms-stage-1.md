@@ -123,6 +123,12 @@ Task 1 ran at `c0d9db6e` (sources of `76948295`). Its report with every patch an
 
 **T6. Baseline at `c0d9db6e`:** clippy 529; validators clean; TUI lib 2,385 passed; the four prefix locks are entries of one test, `tool_invocation::tests::apply_patch_flag_off_preserves_the_serialized_provider_prefix`, which passes. In Codex's sandbox the runtime lib has 14 failures (nested Seatbelt, `/bin/ps`, and `workflow_bootstrap_retries_stdin_and_delivers_agent_results`); a task reports any failure outside that list.
 
+**T7. The tool is registered only where the flag is set (ruled 2026-12-02, on Task 3's stop).** Registering `alarm` in every registry, as `computer` is, would change two things on every host with the flag off: the count of Orca tools in the MCP startup estimate (`crates/orca-runtime/src/mcp_startup.rs:82`, which counts `default_tool_registry()`), and a configured external tool named `alarm`, which a built-in registered first displaces (`crates/orca-tools/src/registry.rs:239–248`, `:532–541`). So `alarm` follows `apply_patch` instead (`registry.rs:782`): it is registered only in a registry built for a session whose `config.alarms.interactive` is set, and `default_tool_registry()` never holds it.
+  - Flag off (every host but the TUI, and a kept agent's thread): nothing changes. The registry, the MCP estimate, an external tool named `alarm` and its dispatch are as today; a call to `alarm` with no such external tool fails as any unknown tool does.
+  - Flag on: the built-in is registered and wins over an external tool of the same name, as every built-in does. The `retain` of Task 3 still hides it at depth above 0 and under an allow-list, and a call that reaches the router there gets the "no store" refusal.
+  - The MCP startup estimate keeps counting the default registry, so in the TUI it is one short, as it is for `apply_patch`. Accepted.
+  - Wherever the code tells a flag-off `apply_patch` from the built-in (registration, the special dispatch, the event projector, display), `alarm` does the same; `tool_invocation::tests::apply_patch_flag_off_dispatches_the_external_tool` is the model for the test.
+
 ---
 
 ### Task 2: The alarm store and its saved record
@@ -245,7 +251,7 @@ This is your own note, not a new instruction from the user.
 ### Task 3: The `alarm` tool
 
 **Files:**
-- Modify: `crates/orca-core/src/tool_types.rs` (`ToolName` and its five tables, `:97–411`; `ToolCapability::Alarm` beside `PlanUpdate`, `:444–463` and the match at `:518`), `crates/orca-core/src/config/mod.rs` (a struct `AlarmsConfig { #[serde(skip)] pub interactive: bool }` on the run config, after the pattern of `computer_use.interactive`, `:27–36`), `crates/orca-tools/src/registry.rs` (registration after `update_plan`, `:1514–1555`; `BuiltinExecutor::Alarm`; the runtime-only fallback, `:2268–2337`; the two tool-name list tests), `crates/orca-runtime/src/runtime_special.rs:48–130`, `crates/orca-runtime/src/tool_router.rs` (a new arm), `crates/orca-runtime/src/tool_invocation.rs:212–226` (visibility), `crates/orca-runtime/src/command/launch.rs:75–82` (set the flag in `prepare_interactive` only), `crates/orca-runtime/src/runtime_host.rs:2580`, `:2629`, `:2649` (clear it where `computer_use.interactive` is cleared), `crates/orca-runtime/src/runtime_event_projector.rs` (`is_builtin_tool`), `crates/orca-tui/src/ui.rs` (`tool_display_name`: `Alarm`)
+- Modify: `crates/orca-core/src/tool_types.rs` (`ToolName` and its five tables, `:97–411`; `ToolCapability::Alarm` beside `PlanUpdate`, `:444–463` and the match at `:518`), `crates/orca-core/src/config/mod.rs` (a struct `AlarmsConfig { #[serde(skip)] pub interactive: bool }` on the run config, after the pattern of `computer_use.interactive`, `:27–36`), `crates/orca-tools/src/registry.rs` (registration under a session flag as `apply_patch` has, `:532–541`, `:557`, `:782`, amendment T7; `BuiltinExecutor::Alarm`; the runtime-only fallback, `:2268–2337`), every caller of `tool_registry_for_session` (each passes `config.alarms.interactive`), `crates/orca-runtime/src/runtime_special.rs:48–130`, `crates/orca-runtime/src/tool_router.rs` (a new arm), `crates/orca-runtime/src/tool_invocation.rs:212–226` (visibility), `crates/orca-runtime/src/command/launch.rs:75–82` (set the flag in `prepare_interactive` only), `crates/orca-runtime/src/runtime_host.rs:2580`, `:2629`, `:2649` (clear it where `computer_use.interactive` is cleared), `crates/orca-runtime/src/runtime_event_projector.rs` (`is_builtin_tool`), `crates/orca-tui/src/ui.rs` (`tool_display_name`: `Alarm`)
 
 **Interfaces:**
 - Consumes: Task 2's `AlarmStore`, `resolve_due`, `AlarmError`.
@@ -274,7 +280,9 @@ Results (the completed tool result's text):
 | a bad argument | failed: the message of `resolve_due` or of `AlarmError` |
 
 - [ ] **Step 1: Write the failing tests.**
-  - `crates/orca-tools/src/registry.rs`: extend the two tool-name list tests with `alarm`.
+  - `crates/orca-tools/src/registry.rs`: the two tool-name list tests pass unchanged (the default registry has no `alarm`); a new test that a registry built with the flag holds `alarm`, and one built without it does not.
+  - `alarm_flag_off_dispatches_the_external_tool`, after `apply_patch_flag_off_dispatches_the_external_tool`: with the flag off an external tool named `alarm` is offered and runs; with the flag on the built-in is the one offered.
+  - `crates/orca-runtime/src/mcp_startup.rs`: its tests pass unchanged.
   - `crates/orca-runtime/src/tool_invocation.rs` tests, beside the `computer` visibility tests:
     - `alarm_is_offered_only_to_the_tui_main_conversation`: with `config.alarms.interactive = true`, depth 0 and no allow-list, the definitions hold `alarm`; with the flag false, or depth 1, or an allow-list that names `alarm`, they do not.
     - The four prefix-digest tests pass unchanged (default config has the flag off).
@@ -284,7 +292,7 @@ Results (the completed tool result's text):
 
 - [ ] **Step 2: Run them and see them fail** for the reason that the tool does not exist.
 
-- [ ] **Step 3: Implement.** Visibility is one more `retain` beside the `computer` one: keep `alarm` only when `config.alarms.interactive && subagent_depth == 0 && tool_policy.allowed_tools().is_none()`. The router arm reads the store from the thread's extension store as the `TaskStop` arm reads the terminal service, refuses when `turn_context.task_id` is set or no store is there, and otherwise calls the store. Local times use `chrono::Local`.
+- [ ] **Step 3: Implement.** Registration is by the session's flag (amendment T7). Visibility is one more `retain` beside the `computer` one: keep `alarm` only when `config.alarms.interactive && subagent_depth == 0 && tool_policy.allowed_tools().is_none()`. The router arm reads the store from the thread's extension store as the `TaskStop` arm reads the terminal service, refuses when `turn_context.task_id` is set or no store is there, and otherwise calls the store. Local times use `chrono::Local`.
 
 - [ ] **Step 4: Run the tests and see them pass**; then `cargo test -p orca-tools -j 4 -- --test-threads 2`, the runtime lib, and the validators loop. If a frozen tool-count or prefix fixture fails, stop and report its name: the flag is meant to keep every default fixture unchanged.
 
