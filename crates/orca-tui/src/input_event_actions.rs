@@ -17,8 +17,13 @@ use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum BatchedInputEvent {
+    #[cfg(test)]
     ScrollLines(i32),
-    ScrollAt { lines: i32, column: u16, row: u16 },
+    ScrollAt {
+        lines: i32,
+        column: u16,
+        row: u16,
+    },
     Event(Event),
 }
 

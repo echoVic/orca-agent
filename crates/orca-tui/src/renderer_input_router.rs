@@ -151,6 +151,7 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
         mut clear_terminal: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Option<i32>> {
         match input {
+            #[cfg(test)]
             BatchedInputEvent::ScrollLines(lines) => {
                 self.route_scroll(lines, None, now);
                 Ok(None)

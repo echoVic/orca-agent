@@ -87,14 +87,16 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
         .spawn(move || {
             let filter = (!query.is_empty()).then_some(query.as_str());
             let send = |result: io::Result<SessionCatalog>, final_read| {
-                event_tx.send(TuiEvent::ThreadsCatalogLoaded(Box::new(
-                    CatalogCompletion {
-                        token,
-                        query: query.clone(),
-                        final_read,
-                        result: result.map_err(|error| error.to_string()),
-                    },
-                )))
+                event_tx
+                    .send(TuiEvent::ThreadsCatalogLoaded(Box::new(
+                        CatalogCompletion {
+                            token,
+                            query: query.clone(),
+                            final_read,
+                            result: result.map_err(|error| error.to_string()),
+                        },
+                    )))
+                    .is_ok()
             };
             let read_first = || {
                 loader(&workspace, 0, filter)
@@ -110,7 +112,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
             let provisional = result
                 .as_ref()
                 .is_ok_and(|catalog| !catalog.backfill_complete());
-            if send(result, !provisional).is_ok() && provisional {
+            if send(result, !provisional) && provisional {
                 #[cfg(not(test))]
                 let result =
                     orca_runtime::surface::RuntimeSurfaceHostHandle::wait_for_saved_session_index()
