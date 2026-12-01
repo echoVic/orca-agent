@@ -248,7 +248,7 @@ pub mod surface {
         ShutdownRequestCause, ShutdownScope, ShutdownSelectedCause, ShutdownThreadPlan,
         ShutdownThreadRequirement, SnapshotAtCursor, SnapshotRequired, SnapshotRequiredReason,
         SortDirection, StaleLiveCapsuleDescriptor, StaleMutationError, StartCommitDegradedState,
-        SteerOutput, StoreProviderCredential, StoreProviderCredentialError,
+        SteerOutput, StopOrigin, StoreProviderCredential, StoreProviderCredentialError,
         StoreProviderCredentialResult, SubagentPatch, SubagentRevision,
         SurfaceActivePermissionProfile, SurfaceActivityId, SurfaceAdditionalWorkingDirectory,
         SurfaceAdmissionLeaseId, SurfaceAgentLoopTurn, SurfaceAllowDeny, SurfaceApprovalMode,

@@ -5,7 +5,7 @@ use crate::commands::{self, GoalSlashCommand, QueueSlashCommand, SlashCommand, T
 use crate::display_text::path_for_display;
 use crate::full_access_confirmation_actions::{SettingsReceipt, request_settings_receipt};
 use crate::protocol::TuiMemoryScope;
-use crate::protocol::{GoalDraft, UserAction};
+use crate::protocol::{GoalDraft, MessageTarget, SubmissionTarget, UserAction};
 use crate::surface_actions::TuiHostActions;
 use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, AppStatus, RecapState};
@@ -58,7 +58,7 @@ fn run_mcp_prompt(
 ) {
     let command = commands::mcp_prompt_command(&server, &prompt);
     let view = state
-        .mcp_catalog
+        .composer_mcp_catalog()
         .prompts
         .iter()
         .find(|view| view.server == server && view.name == prompt);
@@ -88,6 +88,7 @@ fn run_mcp_prompt(
                 arguments,
                 attachment: state.active_session_attachment,
                 token,
+                target: state.submission_target(false),
             });
         }
         Err(usage) => state.push_message(ChatMessage::Error(usage)),
@@ -108,16 +109,13 @@ fn mcp_prompt_server_connecting(
         return None;
     }
     let command = text.split_whitespace().next()?.strip_prefix("/mcp__")?;
-    let server = state.mcp_catalog.servers.iter().find(|server| {
+    let catalog = state.composer_mcp_catalog();
+    let server = catalog.servers.iter().find(|server| {
         server.status == crate::surface_projection::McpServerStatusView::Starting
             && command
                 .strip_prefix(server.name.as_str())
                 .is_some_and(|rest| rest.starts_with("__"))
-            && state
-                .mcp_catalog
-                .server_prompts(&server.name)
-                .next()
-                .is_none()
+            && catalog.server_prompts(&server.name).next().is_none()
     })?;
     let text = format!(
         "MCP server {} is still connecting; try again in a moment.",
@@ -128,6 +126,52 @@ fn mcp_prompt_server_connecting(
         expanded: false,
     });
     state.scroll_to_bottom();
+    Some(SlashOutcome::Continue)
+}
+
+pub(crate) fn handle_conversation_stop(
+    text: &str,
+    target: &SubmissionTarget,
+    state: &mut AppState,
+    action_tx: &mpsc::Sender<UserAction>,
+) -> Option<SlashOutcome> {
+    let mut words = text.split_whitespace();
+    if words.next() != Some(commands::STOP_COMMAND.0) {
+        return None;
+    }
+    let error = match &target.destination {
+        MessageTarget::Agent { .. } if words.next().is_some() => {
+            "/stop takes no arguments.".to_owned()
+        }
+        MessageTarget::Agent { task_id, .. } => {
+            if action_tx
+                .send(UserAction::StopTask {
+                    task_id: task_id.clone(),
+                    origin: orca_runtime::surface::StopOrigin::AgentConversation,
+                    target: Some(target.clone()),
+                })
+                .is_err()
+            {
+                state.push_message(ChatMessage::Error(
+                    "stop action channel is closed".to_owned(),
+                ));
+            }
+            return Some(SlashOutcome::Continue);
+        }
+        MessageTarget::ReadOnly => {
+            state.push_message(ChatMessage::System {
+                text: crate::hosted_child::READ_ONLY.to_owned(),
+                expanded: false,
+            });
+            return Some(SlashOutcome::Continue);
+        }
+        MessageTarget::Main | MessageTarget::Side { .. } => {
+            commands::invalid_slash_command_message(text)
+        }
+    };
+    state.push_message(ChatMessage::Diagnostic(
+        crate::diagnostics::TuiDiagnostic::invalid_input(error),
+    ));
     Some(SlashOutcome::Continue)
 }
 
@@ -143,7 +187,8 @@ pub(crate) fn handle_slash_command(
         .as_deref()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let Some(command) = commands::parse_with_cwd(text, &cwd, &state.mcp_catalog.prompts) else {
+    let Some(command) = commands::parse_with_cwd(text, &cwd, &state.composer_mcp_catalog().prompts)
+    else {
         return mcp_prompt_server_connecting(text, config, state);
     };
     dispatch_slash_command(command, None, config, shared_config, state, action_tx)
@@ -163,7 +208,7 @@ pub(crate) fn handle_composer_slash_command(
         .as_deref()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    match commands::parse_with_cwd(visible_text, &cwd, &state.mcp_catalog.prompts) {
+    match commands::parse_with_cwd(visible_text, &cwd, &state.composer_mcp_catalog().prompts) {
         Some(SlashCommand::Goal(GoalSlashCommand::Set(objective))) => {
             let draft = GoalDraft {
                 objective: objective.clone(),
@@ -193,9 +238,11 @@ pub(crate) fn handle_composer_slash_command(
             )
         }
         _ => {
-            let Some(command) =
-                commands::parse_with_cwd(expanded_text, &cwd, &state.mcp_catalog.prompts)
-            else {
+            let Some(command) = commands::parse_with_cwd(
+                expanded_text,
+                &cwd,
+                &state.composer_mcp_catalog().prompts,
+            ) else {
                 return mcp_prompt_server_connecting(expanded_text, config, state);
             };
             dispatch_slash_command(command, None, config, shared_config, state, action_tx)
@@ -349,7 +396,10 @@ fn dispatch_slash_command(
                     expected_revision: revision,
                 },
             };
-            let _ = action_tx.send(UserAction::PromptQueueControl(action));
+            let _ = action_tx.send(UserAction::PromptQueueControl(
+                action,
+                state.submission_target(false),
+            ));
         }
         SlashCommand::SkillRun { id, args } => {
             let prompt = match args {
@@ -363,11 +413,14 @@ fn dispatch_slash_command(
             crate::idle_submit_actions::submit_user_message(
                 state,
                 action_tx,
-                prompt.clone(),
-                prompt,
-                bindings,
+                crate::idle_submit_actions::ComposerSubmission {
+                    visible_text: prompt.clone(),
+                    prompt,
+                    bindings,
+                    images: Vec::new(),
+                },
                 Vec::new(),
-                Vec::new(),
+                state.submission_target(false),
             );
         }
         SlashCommand::WorkflowList => {
@@ -1267,6 +1320,48 @@ mod tests {
             assert!(outcome.is_none());
             assert_eq!(state.transcript.messages.len(), before);
         }
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_child_mcp_prompt_for_a_server_still_connecting_says_so() {
+        use orca_core::conversation::ConversationTarget;
+
+        let mut state = mcp_state(&[]);
+        state.set_conversation_target(ConversationTarget::subagent("child"));
+        state.child_mcp_catalog.servers = vec![crate::surface_projection::McpServerView {
+            name: "srv".into(),
+            status: crate::surface_projection::McpServerStatusView::Starting,
+            prompts_error: None,
+        }];
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut run = |state: &mut AppState| {
+            handle_slash_command("/mcp__srv__x", &mut config, &shared, state, &action_tx)
+        };
+
+        assert!(matches!(run(&mut state), Some(SlashOutcome::Continue)));
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::System { text, .. })
+                if text == "MCP server srv is still connecting; try again in a moment."
+        ));
+
+        state.child_mcp_catalog.prompts = vec![crate::surface_projection::McpPromptView {
+            server: "srv".into(),
+            name: "other".into(),
+            description: None,
+            arguments: Vec::new(),
+        }];
+        assert!(
+            run(&mut state).is_none(),
+            "child server already listed prompts"
+        );
+        state.child_mcp_catalog.prompts.clear();
+        state.set_conversation_target(ConversationTarget::Main);
+        assert!(run(&mut state).is_none(), "main has no such server");
+        assert_eq!(state.transcript.messages.len(), 1);
         assert!(action_rx.try_recv().is_err());
     }
 

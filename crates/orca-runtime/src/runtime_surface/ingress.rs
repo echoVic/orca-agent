@@ -8,7 +8,7 @@ use orca_core::thread_item_projection::ModelResponseIdentity;
 use orca_core::tool_types::ToolResult;
 use orca_core::workflow_types::WorkflowAgentStatus;
 
-use crate::child_agent_types::SubagentActivityEvent;
+use crate::child_agent_types::{SubagentActivityEvent, SubagentActivityReceipt};
 use crate::model_response::RuntimeModelResponse;
 
 use super::{
@@ -101,8 +101,8 @@ pub trait RuntimeWorkflowLifecycleIngress: Send + Sync + std::fmt::Debug {
 }
 
 /// Actor-owned durable boundary for one ordered child-activity source event.
-/// Implementations acknowledge only after the event's source commit id has
-/// been committed or proven already committed by the runtime surface ledger.
+/// A committed receipt means the ledger has recorded the report. A dropped
+/// receipt accepts late kept-child progress without recording it.
 pub trait RuntimeSubagentActivityIngress: Send + Sync + std::fmt::Debug {
     #[allow(private_interfaces)]
     fn owner(&self) -> crate::child_agent_types::SubagentActivityOwner;
@@ -114,7 +114,7 @@ pub trait RuntimeSubagentActivityIngress: Send + Sync + std::fmt::Debug {
         None
     }
     #[allow(private_interfaces)]
-    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()>;
+    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt>;
 }
 
 pub trait RuntimeProviderResponseIngress: Send + Sync + std::fmt::Debug {

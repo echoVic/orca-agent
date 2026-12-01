@@ -46,6 +46,7 @@ pub(crate) fn run_hosted_goal_run(
         if queued_id.is_some() {
             send_submission_error_with_images(
                 event_tx,
+                control.submit_token(),
                 queued_id,
                 rejection_prompt.as_deref(),
                 rejection_bindings,
@@ -64,6 +65,7 @@ pub(crate) fn run_hosted_goal_run(
             if queued_id.is_some() {
                 send_submission_error_with_images(
                     event_tx,
+                    control.submit_token(),
                     queued_id,
                     rejection_prompt.as_deref(),
                     rejection_bindings,
@@ -98,6 +100,7 @@ pub(crate) fn run_hosted_goal_run(
                 ) {
                     send_submission_error_with_images(
                         event_tx,
+                        control.submit_token(),
                         None,
                         rejection_prompt.as_deref(),
                         rejection_bindings,
@@ -135,6 +138,7 @@ pub(crate) fn run_hosted_goal_run(
             ) {
                 send_submission_error_with_images(
                     event_tx,
+                    control.submit_token(),
                     None,
                     rejection_prompt.as_deref(),
                     rejection_bindings,

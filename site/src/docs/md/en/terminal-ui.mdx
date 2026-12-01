@@ -191,7 +191,9 @@ whose command was still running when Orca exited says `state unknown`.
 Select one and press `Enter`:
 
 - a subagent running inside the TUI opens its live conversation, even while
-  the main turn runs;
+  the main turn runs. `Enter` queues a message for the subagent's next turn,
+  and `Ctrl+Enter` tries to steer its current turn. Its queue appears above
+  the composer. Press `Alt+Up` to take back the last waiting message for editing;
 - a finished in-process subagent opens a read-only conversation, including
   after `--resume`. If it cannot be loaded, you see the last checkpoint if
   available;

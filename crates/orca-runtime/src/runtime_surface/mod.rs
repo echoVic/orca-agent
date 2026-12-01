@@ -66,7 +66,7 @@ pub use commands::{
     ShutdownHostOutput, ShutdownMissing, ShutdownOperationPlan, ShutdownOperationSourcePhase,
     ShutdownRequestCause, ShutdownScope, ShutdownSelectedCause, ShutdownThreadPlan,
     ShutdownThreadRequirement, SnapshotAtCursor, SnapshotRequired, SnapshotRequiredReason,
-    SortDirection, StaleMutationError, StartCommitDegradedState, SteerOutput,
+    SortDirection, StaleMutationError, StartCommitDegradedState, SteerOutput, StopOrigin,
     StoreProviderCredential, StoreProviderCredentialError, StoreProviderCredentialResult,
     SurfaceAttachAuthority, SurfaceAttachmentCapabilities, SurfaceCatalogEntry,
     SurfaceClientCommandError, SurfaceCommand, SurfaceCommitBatch,
@@ -287,4 +287,5 @@ pub use store::{
 };
 pub(crate) use store::{
     RuntimeSurfaceCommitLedger, StoredShutdownBarrierRecordV1, StoredSurfaceCommitBatchV1,
+    saved_tool_diffs,
 };

@@ -1,7 +1,7 @@
 use crate::command_surface::{CommandSurface, ConfirmRequest};
 use crate::surface_view::SurfaceGeometry;
 use crossbeam_channel as mpsc;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -288,6 +288,7 @@ pub(crate) enum McpActionInFlight {
 /// not come back yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingMcpPrompt {
+    pub(crate) target: crate::protocol::SubmissionTarget,
     /// What its run and its expansion carry, to find each other by.
     pub(crate) token: u64,
     pub(crate) attachment: Option<crate::protocol::SessionAttachmentId>,
@@ -646,6 +647,9 @@ pub struct AppState {
     /// the whole turn, where nothing shows it, and one sent a moment later,
     /// once the turn was active, the runtime's queue ahead of it.
     pub(crate) awaited_turn: Option<SubmitToken>,
+    pub(crate) optimistic_submit: Option<(SubmitToken, u64)>,
+    pub(crate) returned_queue_entries: HashSet<orca_runtime::prompt_queue::QueuedSubmissionId>,
+    pub(crate) returned_queue_notices: Vec<String>,
     /// Since when the TUI has sat idle with `awaited_turn` still set, for
     /// [`crate::idle_submit_actions::release_stale_turn_hold`].
     pub(crate) turn_hold_idle_since: Option<std::time::Instant>,
@@ -706,6 +710,10 @@ pub struct AppState {
     /// `None` when main itself is on screen.
     pub(crate) main_behind_child: Option<SideParentStatus>,
     pub(crate) finished_child: bool,
+    pub(crate) child_queue: QueuedSubmissionState,
+    pub(crate) returned_child_edit: Option<crate::queued_input::QueuedComposerState>,
+    pub(crate) child_input: Option<crate::protocol::ChildInputContext>,
+    pub(crate) child_mcp_catalog: McpCatalogView,
     /// Whether `/tasks` has expanded the background-task dock in the
     /// activity area above the composer. Distinct from `panel_mode`: the
     /// dock stays layered above the transcript instead of replacing it.
@@ -1155,6 +1163,9 @@ impl AppState {
             runtime_turn_id: None,
             startup_history_pending: false,
             awaited_turn: None,
+            optimistic_submit: None,
+            returned_queue_entries: HashSet::new(),
+            returned_queue_notices: Vec::new(),
             turn_hold_idle_since: None,
             next_submit_token: 0,
             held_submissions: Vec::new(),
@@ -1195,6 +1206,10 @@ impl AppState {
             agent_dock_selected_task_id: None,
             main_behind_child: None,
             finished_child: false,
+            child_input: None,
+            child_queue: QueuedSubmissionState::default(),
+            returned_child_edit: None,
+            child_mcp_catalog: McpCatalogView::default(),
             tasks_dock_expanded: false,
             announced_startup_warnings: std::collections::HashSet::new(),
             announced_subagent_batches: std::collections::HashSet::new(),
@@ -1585,20 +1600,22 @@ impl AppState {
         self.approval_allowlist.clear();
         self.slash_menu = None;
         self.mention = MentionPopupState::default();
-        self.mention_bindings.clear();
-        self.atomic_skill_tokens.clear();
         self.plan_approval_dialog = None;
         self.rewind = None;
         self.full_access_confirmation = None;
         self.user_input_dialog = None;
         self.pre_plan_approval_mode = None;
-        self.pending_pastes.clear();
-        self.composer_images.reset_for_new_session();
         self.reset_history_navigation();
         self.last_ctrl_c = None;
         self.panel_mode = PanelMode::Conversation;
         self.reset_workflow_panel();
         self.agent_dock_selected_task_id = None;
+        self.child_input = None;
+        if let Some(composer) = self.child_queue.take_pending_edit() {
+            self.returned_child_edit = Some(composer);
+        }
+        self.child_queue = QueuedSubmissionState::default();
+        self.child_mcp_catalog = McpCatalogView::default();
         self.set_conversation_target(ConversationTarget::Main);
         self.announced_startup_warnings.clear();
         self.announced_subagent_batches.clear();
@@ -2144,3 +2161,47 @@ impl AppState {
 #[cfg(test)]
 #[path = "state_integration_tests.rs"]
 mod tests;
+
+impl AppState {
+    pub(crate) fn submission_target(&self, steer: bool) -> crate::protocol::SubmissionTarget {
+        use crate::protocol::{MessageTarget, SubmissionTarget};
+
+        let thread_id = self.surface_session.thread_id();
+        let mut target = SubmissionTarget {
+            attachment: self.active_session_attachment,
+            ..SubmissionTarget::default()
+        };
+        if let Some(task_id) = self.conversation_target.task_id() {
+            target.destination = MessageTarget::ReadOnly;
+            if let Some(context) = self.child_input.as_ref()
+                && let Some(thread) = thread_id
+                && !self.finished_child
+                && context.thread_id == thread
+            {
+                target.destination = MessageTarget::Agent {
+                    owner: context.owner.clone(),
+                    task_id: task_id.to_owned(),
+                    thread,
+                };
+                if steer {
+                    target.operation = self.foreground_operation_id().cloned();
+                }
+            }
+        } else if self.side_conversation_active()
+            && let Some(thread) = thread_id
+        {
+            target.destination = MessageTarget::Side { thread };
+        } else {
+            target.main_thread = thread_id;
+        }
+        target
+    }
+
+    pub(crate) fn composer_mcp_catalog(&self) -> &McpCatalogView {
+        if self.conversation_target.task_id().is_some() {
+            &self.child_mcp_catalog
+        } else {
+            &self.mcp_catalog
+        }
+    }
+}

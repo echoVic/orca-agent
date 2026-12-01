@@ -623,6 +623,12 @@ fn a_queued_message_leaves_the_strip_once_it_is_sent() {
 
 #[test]
 fn tui_tasks_workspace_stops_one_subagent_without_terminal_spam() {
+    for from_conversation in [false, true] {
+        stop_one_subagent_without_terminal_spam(from_conversation);
+    }
+}
+
+fn stop_one_subagent_without_terminal_spam(from_conversation: bool) {
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n")
@@ -646,26 +652,57 @@ fn tui_tasks_workspace_stops_one_subagent_without_terminal_spam() {
         "parent did not expose the running child",
     );
 
-    process.write(b"/agents\r").expect("open Tasks workspace");
-    assert_screen_shows(
-        &process,
-        &mut output,
-        "Tasks Workspace",
-        "TUI did not open the unified Tasks workspace",
-    );
-    assert_screen_shows(
-        &process,
-        &mut output,
-        "mock_stream_release_marker",
-        "Tasks workspace did not expose the child",
-    );
-    process.write(b"s").expect("stop selected subagent");
-    assert_screen_shows(
-        &process,
-        &mut output,
-        "stopped by user",
-        "Tasks workspace did not converge to the actor-owned stop activity",
-    );
+    let mut cancellation_frames = Vec::new();
+    if from_conversation {
+        let dock = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains(" · running") && frame.contains("thinking, turn 1"),
+            "the child needs a bound conversation in the dock",
+        );
+        let row = dock
+            .lines()
+            .position(|line| line.contains(" · running"))
+            .unwrap()
+            + 1;
+        process
+            .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
+            .unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Main is running · Esc return",
+            "child was not focused",
+        );
+        process.write(b"/stop\r").expect("stop the focused child");
+        cancellation_frames.push(wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("This agent has finished. Its conversation is read-only."),
+            "the focused child did not stop",
+        ));
+    } else {
+        process.write(b"/agents\r").expect("open Tasks workspace");
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "Tasks Workspace",
+            "TUI did not open the unified Tasks workspace",
+        );
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "mock_stream_release_marker",
+            "Tasks workspace did not expose the child",
+        );
+        process.write(b"s").expect("stop selected subagent");
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "stopped by user",
+            "Tasks workspace did not converge to the actor-owned stop activity",
+        );
+    }
 
     process.write(&[0x1b]).expect("close Tasks workspace");
     std::thread::sleep(Duration::from_millis(400));
@@ -686,6 +723,23 @@ fn tui_tasks_workspace_stops_one_subagent_without_terminal_spam() {
         "Mock completed after tool execution.",
         "stopping one subagent ended the parent's turn instead of letting it go on",
     );
+    if from_conversation {
+        let saved: Vec<_> = std::fs::read_dir(home.path().join("task-sessions"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("tasks.json")).ok())
+            .collect();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|file| file
+                    .matches("the person using Orca stopped this subagent from its conversation;")
+                    .count())
+                .sum::<usize>(),
+            1,
+            "{saved:?}"
+        );
+    }
     let rendered = String::from_utf8_lossy(&output);
     assert!(
         rendered.matches("Stopping ").count() <= 3,
@@ -696,6 +750,47 @@ fn tui_tasks_workspace_stops_one_subagent_without_terminal_spam() {
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+    if from_conversation {
+        let mut process =
+            PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), "latest").unwrap();
+        let mut output = Vec::new();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Resumed saved conversation.",
+            "main did not resume",
+        );
+        process.write(b"/agents\r").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Tasks Workspace") && frame.contains("stopped by user"),
+            "stopped agent did not appear after resume",
+        );
+        process.write(b"\r").unwrap();
+        cancellation_frames.push(wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("This agent has finished. Its conversation is read-only."),
+            "stopped agent did not open after resume",
+        ));
+        process.write(&[0x1b]).unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        assert_eq!(
+            process.wait_for_exit(Duration::from_secs(5)).code(),
+            Some(130)
+        );
+        process.close_io_and_join();
+
+        for frame in &cancellation_frames {
+            assert!(
+                frame.contains("Task cancelled")
+                    && frame.contains("The current task was cancelled before completion.")
+                    && !frame.contains("Submit the request again to retry."),
+                "finished and resumed frames: {cancellation_frames:#?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -703,10 +798,14 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n").unwrap();
-    let marker = cwd.path().join("release-agents");
+    let sibling_marker = cwd.path().join("release-async");
+    let initial_marker = cwd.path().join("release-sync-first-turn");
+    let final_marker = cwd.path().join("release-sync-last-tool");
+    std::fs::write(cwd.path().join("witness.txt"), "hello").unwrap();
     let prompt = format!(
-        "subagent async_then_sync mock_stream_release_marker {}",
-        marker.display()
+        "subagent async_then_sync mock_stream_release_marker {}\nmock_second_child mock_stream_release_marker {}",
+        sibling_marker.display(),
+        initial_marker.display(),
     );
     let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), &prompt).unwrap();
     let mut output = Vec::new();
@@ -740,10 +839,72 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
             child_text(frame)
                 && frame.contains("Main is running · Esc return")
                 && frame.contains("Running ")
+                && frame.contains("› sync child · running")
         },
         "did not visit the sync child's own conversation",
     );
     assert!(!child.contains("Esc interrupt"), "{child}");
+    assert!(child.contains(" · /stop"), "{child}");
+    let follow_up = format!(
+        "mock_stream_tool_release_marker {}\r",
+        serde_json::json!({
+            "marker": final_marker,
+            "firstToolPrompt": "read witness.txt",
+            "toolPrompt": "read witness.txt"
+        })
+    );
+    process.write(follow_up.as_bytes()).unwrap();
+    assert_screen_has_text(&process, &mut output, "Queued 1", "sync follow-up queued");
+    std::fs::write(initial_marker, b"release").unwrap();
+    let child = wait_for_screen(
+        &process,
+        &mut output,
+        |frame| {
+            frame.contains("Main is running · Esc return")
+                && frame
+                    .lines()
+                    .any(|row| row.contains("✓ read") && row.contains("witness.txt"))
+                && frame
+                    .lines()
+                    .zip(frame.lines().skip(1))
+                    .any(|(row, detail)| {
+                        row.contains("› sync child · running")
+                            && detail.contains("thinking, turn 3")
+                    })
+        },
+        "sync child did not publish progress after reading the file",
+    );
+    let elapsed = |frame: &str| {
+        frame.lines().find_map(|line| {
+            let (_, running) = line.split_once("Running ")?;
+            let (elapsed, _) = running.split_once(" · ")?;
+            Some(elapsed.to_owned())
+        })
+    };
+    let before_enter = output.len();
+    let before_elapsed = elapsed(&child).expect("visible child timer");
+    process.write(b"\r").expect("reopen the marked child");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |frame| {
+            frame.contains("Main is running · Esc return")
+                && elapsed(frame).is_some_and(|elapsed| elapsed != before_elapsed)
+        },
+        "the visible child timer did not advance after Enter",
+    );
+    // A main activity row would stay visible across more than 64 bytes of
+    // updates, even when the PTY reader batches several draws together.
+    for end in (before_enter..output.len())
+        .step_by(64)
+        .chain(std::iter::once(output.len()))
+    {
+        let frame = reconstruct_screen(&output[..end]);
+        assert!(
+            !frame.contains("Esc interrupt"),
+            "Enter showed main:\n{frame}"
+        );
+    }
     process.write(b"/agents\r").unwrap();
     let sibling_selected = |frame: &str| {
         frame.lines().any(|line| {
@@ -831,7 +992,7 @@ fn tui_esc_closes_agents_before_returning_from_the_running_child() {
         !main.contains("Task cancelled") && !main.contains("Agent cancelled"),
         "{main}"
     );
-    std::fs::write(marker, b"release").unwrap();
+    std::fs::write(final_marker, b"release").unwrap();
     arm_idle_exit(&mut process, &mut output);
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();
@@ -933,6 +1094,16 @@ fn tui_return_from_an_agent_keeps_the_running_main() {
 }
 
 #[test]
+fn tui_an_agents_queued_messages_are_listed_above_its_composer() {
+    return_from_marker_held_agent(ReturnScenario::AgentQueue);
+}
+
+#[test]
+fn tui_a_stopped_agents_unsent_messages_come_back_to_the_composer() {
+    return_from_marker_held_agent(ReturnScenario::StopAgentWithQueue);
+}
+
+#[test]
 fn tui_return_from_an_agent_restores_the_queued_turns_open_text() {
     return_from_marker_held_agent(ReturnScenario::Queued);
 }
@@ -976,6 +1147,8 @@ enum ReturnScenario {
     QuitBySignal,
     QuitByKeyboard,
     Running,
+    AgentQueue,
+    StopAgentWithQueue,
     Queued,
     Interrupt,
     Approval,
@@ -983,11 +1156,24 @@ enum ReturnScenario {
     QueuedTool { visit: bool },
 }
 
+fn click_held_agent(process: &mut PtyProcess, frame: &str) {
+    let row = frame
+        .lines()
+        .position(|line| line.contains("mock_stream_release_marker") && !line.contains("subagent"))
+        .unwrap()
+        + 1;
+    process
+        .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
+        .unwrap();
+}
+
 fn return_from_marker_held_agent(scenario: ReturnScenario) {
     let interrupt = matches!(scenario, ReturnScenario::Interrupt);
     let queue_next_turn = !matches!(
         scenario,
         ReturnScenario::Running
+            | ReturnScenario::AgentQueue
+            | ReturnScenario::StopAgentWithQueue
             | ReturnScenario::Approval
             | ReturnScenario::QuitBySignal
             | ReturnScenario::QuitByKeyboard
@@ -1064,23 +1250,197 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert_screen_shows(&process, &mut output, "Queued", "main prompt not queued");
     }
     if visit {
-        let frame = reconstruct_screen(&output);
-        let row = frame
-            .lines()
-            .position(|line| {
-                line.contains("mock_stream_release_marker") && !line.contains("subagent")
-            })
-            .unwrap()
-            + 1;
-        process
-            .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
-            .unwrap();
+        click_held_agent(&mut process, &reconstruct_screen(&output));
         assert_screen_has_text(
             &process,
             &mut output,
             "Main is running · Esc return",
             "did not enter the live child",
         );
+    }
+    if matches!(scenario, ReturnScenario::StopAgentWithQueue) {
+        let first = "first unsent agent message";
+        let second = "second unsent agent message";
+        let draft = "newer unsent draft";
+        for (count, text) in [(1, first), (2, second)] {
+            process.write(format!("{text}\r").as_bytes()).unwrap();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                &format!("Queued {count}"),
+                "message did not queue",
+            );
+        }
+        process.write(draft.as_bytes()).unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            draft,
+            "newer draft was not displayed",
+        );
+        // Return to main, then open its Agents panel through the dock while
+        // leaving the shared composer alone.
+        process.write(b"\x1b").unwrap();
+        let main = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                let rows: Vec<_> = frame.lines().collect();
+                rows.windows(8).any(|rows| {
+                    rows[0].contains("Esc interrupt")
+                        && rows[1].contains("Agents 1 active")
+                        && rows[2].contains("Main [default]")
+                        && rows[3].contains("mock_stream_release_marker")
+                        && rows[5].starts_with('─')
+                        && rows[6].contains(draft)
+                        && rows[7].starts_with('─')
+                }) && !frame.contains("Esc return")
+                    && !frame.contains("Queued 2")
+            },
+            "Esc did not return to main with the draft",
+        );
+        let row = main
+            .lines()
+            .position(|line| line.contains("Agents 1 active"))
+            .unwrap()
+            + 1;
+        process
+            .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
+            .unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Tasks Workspace") && frame.contains("s stop"),
+            "agents panel did not open",
+        );
+        process.write(b"s").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Agent stopped: mock_stream_release_marker",
+            "agent did not stop",
+        );
+        let notice = format!(
+            "Messages queued for mock_stream_release_marker {} came back to the composer.",
+            marker.display()
+        );
+        let frame = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                let rows: Vec<_> = frame.lines().map(str::trim).collect();
+                rows.windows(5).any(|rows| {
+                    rows[0].contains(draft)
+                        && rows[1].is_empty()
+                        && rows[2].contains(first)
+                        && rows[3].is_empty()
+                        && rows[4].contains(second)
+                }) && frame.contains("Messages queued for")
+            },
+            "the draft and returned queue were not shown in order",
+        );
+        assert_eq!(frame.matches("Messages queued for").count(), 1, "{frame}");
+        assert!(
+            frame.contains(notice.split(" came back").next().unwrap())
+                && frame.contains("came back to the composer."),
+            "{frame}"
+        );
+        assert_eq!(user_lines_showing(&frame, first), 0, "{frame}");
+        assert_eq!(user_lines_showing(&frame, second), 0, "{frame}");
+        process.write(&[0x15]).unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        return;
+    }
+    if matches!(scenario, ReturnScenario::AgentQueue) {
+        let queued_release = cwd.path().join("queued-release");
+        let first = "mock_stage3 second";
+        let second = "mock_stage3 latest child message";
+        for (count, text) in [
+            (1, format!("{first} {}", queued_release.display())),
+            (2, second.to_owned()),
+        ] {
+            process.write(format!("{text}\r").as_bytes()).unwrap();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                &format!("Queued {count}"),
+                "agent prompt not queued on screen",
+            );
+        }
+        let both_rows = |frame: &str| {
+            let first_row = frame.find(&format!("↳ {first}"));
+            let second_row = frame.find(&format!("↳ {second}"));
+            matches!((first_row, second_row), (Some(first), Some(second)) if first < second)
+        };
+        wait_for_screen(
+            &process,
+            &mut output,
+            both_rows,
+            "both queued rows were not listed in order",
+        );
+        process.write(b"\x1b").unwrap();
+        let main = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains("Esc interrupt")
+                    && !frame.contains("Esc return")
+                    && user_lines_showing(frame, "subagent async") == 1
+                    && !frame.contains("↳ mock_stage3")
+            },
+            "Esc did not return to main",
+        );
+        assert!(!main.contains(first) && !main.contains(second), "{main}");
+        click_held_agent(&mut process, &main);
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Esc return") && both_rows(frame),
+            "reopened child did not hydrate both queued rows",
+        );
+
+        std::fs::write(&marker, b"").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains("Queued 1")
+                    && frame.contains(&format!("↳ {second}"))
+                    && !frame.contains(&format!("↳ {first}"))
+                    && user_lines_showing(frame, first) == 1
+            },
+            "the running message stayed in the queue preview",
+        );
+        std::fs::write(&queued_release, b"").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                !frame.contains("↳ mock_stage3")
+                    && user_lines_showing(frame, first) == 1
+                    && user_lines_showing(frame, second) == 1
+            },
+            "the actor did not drain both messages exactly once",
+        );
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "This agent has finished. Its conversation is read-only.",
+            "the child did not settle after draining",
+        );
+        let finished = reconstruct_screen(&output);
+        assert_eq!(user_lines_showing(&finished, first), 1, "{finished}");
+        assert_eq!(user_lines_showing(&finished, second), 1, "{finished}");
+        assert!(!finished.contains("↳ mock_stage3"), "{finished}");
+        process.write(b"\x1b").unwrap();
+        arm_idle_exit(&mut process, &mut output);
+        let status = process.wait_for_exit(Duration::from_secs(5));
+        process.close_io_and_join();
+        assert_eq!(status.code(), Some(130));
+        return;
     }
     if matches!(
         scenario,
@@ -1574,6 +1934,18 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n").unwrap();
+    let check_order = |frame: &str| {
+        let launch = "Delegating to 1 agent";
+        let end = "Agent completed: mock_usage";
+        let reply = "Mock completed after tool execution.";
+        for row in [launch, end, reply] {
+            assert_eq!(frame.matches(row).count(), 1, "{frame}");
+        }
+        assert!(
+            frame.find(launch) < frame.find(end) && frame.find(end) < frame.find(reply),
+            "{frame}"
+        );
+    };
     for resumed in [false, true] {
         let mut output = Vec::new();
         let mut process = if resumed {
@@ -1592,7 +1964,7 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
                 PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "subagent sync mock_usage")
                     .unwrap();
             accept_new_workspace(&mut process, &mut output);
-            wait_for_screen(
+            let frame = wait_for_screen(
                 &process,
                 &mut output,
                 |frame| {
@@ -1602,6 +1974,7 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
                 },
                 "main did not finish the delegation",
             );
+            check_order(&frame);
             process
         };
         process.write(b"/agents\r").unwrap();
@@ -1657,8 +2030,13 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
             "finished message not handed back",
         );
         assert!(frame.contains("keep this draft"), "{frame}");
+        assert!(!frame.contains("Input was not accepted"), "{frame}");
+        assert!(
+            !frame.contains("Correct the input and submit it again."),
+            "{frame}"
+        );
         process.write(&[0x1b]).unwrap();
-        wait_for_screen(
+        let returned = wait_for_screen(
             &process,
             &mut output,
             |frame| {
@@ -1674,6 +2052,7 @@ fn tui_a_finished_agent_opens_its_conversation_now_and_after_a_resume() {
             Some(130)
         );
         process.close_io_and_join();
+        check_order(&returned);
     }
 }
 

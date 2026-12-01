@@ -981,6 +981,7 @@ pub(crate) fn chat_messages_from_history(message: Message) -> Vec<ChatMessage> {
 #[derive(Default)]
 pub(crate) struct HistoryReplay {
     tool_names: HashMap<String, (String, Option<String>)>,
+    saved_diffs: HashMap<String, history::SavedToolDiff>,
     /// The script of each `run_script` call not yet answered, if its
     /// arguments held one.
     scripts: HashMap<String, Option<String>>,
@@ -999,6 +1000,13 @@ fn tool_target_from_arguments(name: &str, arguments: &str) -> Option<String> {
 }
 
 impl HistoryReplay {
+    pub(crate) fn with_saved_diffs(saved_diffs: HashMap<String, history::SavedToolDiff>) -> Self {
+        Self {
+            saved_diffs,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn convert(&mut self, message: Message) -> Vec<ChatMessage> {
         if let Message::Assistant { tool_calls, .. } = &message {
             for call in tool_calls {
@@ -1027,9 +1035,19 @@ impl HistoryReplay {
             && let Some(ChatMessage::ToolCall {
                 name: slot,
                 target: target_slot,
+                status,
+                diff,
+                kind,
                 ..
             }) = messages.first_mut()
         {
+            if let Some(saved) = self.saved_diffs.remove(&id)
+                && saved.tool_name == name
+                && status == "completed"
+            {
+                *diff = Some(saved.text);
+                *kind = Some("file_change".to_owned());
+            }
             *slot = name;
             *target_slot = target;
         }

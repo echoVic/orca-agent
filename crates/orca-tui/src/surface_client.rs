@@ -704,6 +704,7 @@ pub(crate) enum TaskStopError {
     /// Every try was refused because the agent's row had moved on since it
     /// was read. Holds the line a person is shown instead of an error.
     RowKeptChanging(String),
+    ConversationRefused(String),
     /// Any other refusal or failure, worded as the runtime or the attach
     /// gave it.
     Failed(String),
@@ -721,6 +722,7 @@ impl TaskStopError {
     pub(crate) fn into_event(self) -> TuiEvent {
         match self {
             Self::RowKeptChanging(line) => TuiEvent::Notice(line),
+            Self::ConversationRefused(line) => TuiEvent::CommandRefused(line),
             Self::Failed(error) => TuiEvent::Error(error),
         }
     }
@@ -764,6 +766,7 @@ pub(crate) type TaskStopResult = (SurfaceProjectionState, TaskStopDisposition);
 /// is `try_stop`'s `Err` and ends the tries as it is. `label` names the
 /// agent in the line shown when every try was refused as stale.
 fn stop_subagent_until_not_stale(
+    origin: orca_runtime::surface::StopOrigin,
     label: impl FnOnce() -> String,
     mut try_stop: impl FnMut() -> Result<SubagentStopTry, String>,
 ) -> Result<TaskStopDisposition, TaskStopError> {
@@ -774,8 +777,12 @@ fn stop_subagent_until_not_stale(
             SubagentStopTry::Stale => {}
         }
     }
+    let retry = match origin {
+        orca_runtime::surface::StopOrigin::AgentsPanel => "Press s again.",
+        orca_runtime::surface::StopOrigin::AgentConversation => "Run /stop again.",
+    };
     Err(TaskStopError::RowKeptChanging(format!(
-        "Could not stop {}. Press s again.",
+        "Could not stop {}. {retry}",
         label()
     )))
 }
@@ -823,6 +830,7 @@ fn attach_for_task_stop(
 pub(crate) fn stop_task(
     thread: &RuntimeSurfaceThreadHandle,
     task_id: &str,
+    origin: orca_runtime::surface::StopOrigin,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
 ) -> Result<TaskStopResult, TaskStopError> {
@@ -838,6 +846,14 @@ pub(crate) fn stop_task(
         detach(&surface, &attachment.client);
         return Err(format!("surface task '{task_id}' not found").into());
     };
+    if origin == orca_runtime::surface::StopOrigin::AgentConversation
+        && task.task_type != orca_runtime::surface::SurfaceTaskType::Subagent
+    {
+        detach(&surface, &attachment.client);
+        return Err(TaskStopError::ConversationRefused(
+            "the conversation is unavailable".to_owned(),
+        ));
+    }
     if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession {
         let mut activation =
             SurfaceActivationGuard::begin(controller).map_err(|error| error.to_string())?;
@@ -921,7 +937,7 @@ pub(crate) fn stop_task(
                 SurfaceProjectionState::from_surface_snapshot(&attachment.baseline.snapshot);
             crate::background_tasks::task_notice_label(&projection.workflow_tasks, task_id)
         };
-        let disposition = stop_subagent_until_not_stale(label, || {
+        let disposition = stop_subagent_until_not_stale(origin, label, || {
             let again;
             let (client, fence) = match first.take() {
                 Some(first) => first,
@@ -944,8 +960,10 @@ pub(crate) fn stop_task(
                     (again.client.clone(), task_stop_fence(task))
                 }
             };
-            let result =
-                client.task_control(SurfaceRequestId::new(), TaskControlAction::Stop { fence });
+            let result = client.task_control(
+                SurfaceRequestId::new(),
+                TaskControlAction::StopWithOrigin { fence, origin },
+            );
             detach(&surface, &client);
             match result.map_err(|error| format!("typed TUI subagent stop failed: {error:?}"))? {
                 MutationReply::Committed { .. } => Ok(SubagentStopTry::Taken),
@@ -956,6 +974,14 @@ pub(crate) fn stop_task(
                 MutationReply::Uncommitted {
                     mutation: UncommittedMutation::Stale { .. },
                 } => Ok(SubagentStopTry::Stale),
+                MutationReply::Uncommitted {
+                    mutation: UncommittedMutation::Invalid { error, .. },
+                } if origin == orca_runtime::surface::StopOrigin::AgentConversation
+                    && error.error().code
+                        == orca_runtime::surface::SurfaceMutationErrorCode::IllegalState =>
+                {
+                    Ok(SubagentStopTry::Stale)
+                }
                 MutationReply::Uncommitted { mutation } => Err(format!(
                     "typed TUI subagent stop did not commit: {mutation:?}"
                 )),
@@ -4855,6 +4881,7 @@ mod tests {
         let mut replies = replies.into_iter();
         let mut tries = 0;
         let result = stop_subagent_until_not_stale(
+            orca_runtime::surface::StopOrigin::AgentsPanel,
             || "\"alpha writes essay\"".to_string(),
             || {
                 tries += 1;
@@ -5099,9 +5126,14 @@ mod tests {
         };
 
         let controller = TuiSurfaceTaskControl::isolated_for_test();
-        let (projection, disposition) =
-            stop_task(&thread.typed_surface(), &task_id, &controller, &event_tx)
-                .expect("typed workflow stop");
+        let (projection, disposition) = stop_task(
+            &thread.typed_surface(),
+            &task_id,
+            orca_runtime::surface::StopOrigin::AgentsPanel,
+            &controller,
+            &event_tx,
+        )
+        .expect("typed workflow stop");
         assert_eq!(disposition, TaskStopDisposition::Stopping);
         assert!(
             projection.workflow_tasks.iter().any(|task| {

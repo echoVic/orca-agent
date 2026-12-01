@@ -1079,9 +1079,7 @@ fn queued_preview_lines(state: &AppState, width: u16, theme: &Theme) -> Vec<Line
         return preview_strip(header, theme.muted, held, width, theme);
     }
     // The runtime's queue is listed with keys that act from the composer.
-    if !matches!(state.status, AppStatus::Idle | AppStatus::Running)
-        || !state.queued_follow_up_pending_or_in_flight()
-    {
+    if !matches!(state.status, AppStatus::Idle | AppStatus::Running) {
         return Vec::new();
     }
     let Some(view) = state.queued_submission_view() else {
@@ -2016,7 +2014,10 @@ fn agent_workspace_list_item<'a>(
         }
     };
     let icon = if running { spinner_frame(tick) } else { "●" };
-    let text = truncate_to_display_width(&format!("{icon} {name} · {status} · {detail}"), width);
+    let text = truncate_to_display_width(
+        &one_line_label(&format!("{icon} {name} · {status} · {detail}")),
+        width,
+    );
     ListItem::new(Line::from(Span::styled(text, Style::default().fg(color))))
 }
 
@@ -2099,6 +2100,15 @@ fn agent_workspace_focus_lines<'a>(
                     format!(" recovery active · revision {}", continuation.revision)
                 };
                 lines.push(line(recovery, theme.muted));
+            }
+            if matches!(task.status, TaskStatus::Failed | TaskStatus::Blocked)
+                && let Some(error) = visible_task_error(task)
+            {
+                lines.extend(
+                    task_detail_text_rows(" error", error)
+                        .into_iter()
+                        .map(|detail| line(detail.to_string(), theme.error)),
+                );
             }
             lines
         }
@@ -2458,10 +2468,11 @@ fn subagent_progress_label_with_activity_limit(
 ) -> String {
     let mut parts = Vec::new();
     if let Some(activity) = live_activity(task) {
+        let activity = one_line_label(activity);
         parts.push(
             activity_limit
-                .map(|limit| clamp_label(activity, limit))
-                .unwrap_or_else(|| activity.to_string()),
+                .map(|limit| clamp_label(&activity, limit))
+                .unwrap_or(activity),
         );
     }
     if let Some(agent_type) = task.agent_type.as_deref() {
@@ -2491,6 +2502,10 @@ fn subagent_progress_label_with_activity_limit(
         }
     }
     parts.join(", ")
+}
+
+fn one_line_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn clamp_label(text: &str, max_chars: usize) -> String {
@@ -4987,6 +5002,8 @@ fn foreground_activity_line(state: &AppState, theme: &Theme) -> Option<Line<'sta
             ];
             if state.conversation_target().task_id().is_none() {
                 spans.push(Span::styled(" · Esc interrupt", theme.dim_style()));
+            } else if !state.finished_child {
+                spans.push(Span::styled(" · /stop", theme.dim_style()));
             }
             Some(Line::from(spans))
         }
@@ -5160,7 +5177,13 @@ fn background_task_activity_rows(
             };
             let target = Some(AgentHitTarget::DockAgent(task.id.clone()));
             lines.push((
-                activity_row(format!("  {marker} {name} · {status}"), color),
+                activity_row(
+                    format!(
+                        "  {}",
+                        one_line_label(&format!("{marker} {name} · {status}"))
+                    ),
+                    color,
+                ),
                 target.clone(),
             ));
             let detail = if live_activity(task).is_some() || !is_live(task) {
@@ -7167,6 +7190,53 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_agent_queue_keeps_its_unsent_snapshot_without_showing_rows() {
+        use orca_runtime::prompt_queue::{
+            PromptQueueAction, PromptQueueClosed, PromptQueueState, QueueCloseReason,
+        };
+
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut state = test_state();
+        state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent(
+            "agent",
+        ));
+        let mut queue = PromptQueueState::from_snapshot(Default::default());
+        let snapshot = queue
+            .apply(
+                PromptQueueAction::Add {
+                    input: "unsent agent input".into(),
+                },
+                1,
+            )
+            .unwrap();
+        let paused = queue
+            .apply(
+                PromptQueueAction::Pause {
+                    expected_revision: snapshot.revision,
+                },
+                2,
+            )
+            .unwrap();
+        state
+            .child_queue
+            .replace_runtime_projection(paused.clone(), None);
+        let lines = queued_preview_lines(&state, 80, &theme);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].to_string(), " ↳ unsent agent input");
+
+        let mut closed = paused;
+        closed.closed = Some(PromptQueueClosed {
+            reason: QueueCloseReason::Stopped,
+        });
+        state.child_queue.replace_runtime_projection(closed, None);
+        assert!(queued_preview_lines(&state, 80, &theme).is_empty());
+        assert_eq!(
+            state.child_queue.snapshot().items[0].input.text,
+            "unsent agent input"
+        );
+    }
+
+    #[test]
     fn held_messages_are_listed_above_the_composer_until_the_conversation_starts() {
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let mut state = test_state();
@@ -7174,7 +7244,11 @@ mod tests {
         for text in ["first", "second", "third"] {
             state
                 .held_submissions
-                .push(crate::queued_input::HeldSubmission::FollowUp(queued(text)));
+                .push(crate::queued_input::HeldSubmission::FollowUp(
+                    queued(text),
+                    Default::default(),
+                    crate::queued_input_actions::FollowUp::Queue,
+                ));
         }
 
         let lines = queued_preview_lines(&state, 80, &theme)
@@ -7226,9 +7300,11 @@ mod tests {
         state.awaited_turn = Some(crate::protocol::SubmitToken::new(1));
         state
             .held_submissions
-            .push(crate::queued_input::HeldSubmission::FollowUp(queued(
-                "held",
-            )));
+            .push(crate::queued_input::HeldSubmission::FollowUp(
+                queued("held"),
+                Default::default(),
+                crate::queued_input_actions::FollowUp::Queue,
+            ));
         assert!(
             queued_preview_lines(&state, 80, &theme)[0]
                 .to_string()
@@ -7295,9 +7371,11 @@ mod tests {
             state.startup_history_pending = true;
             state
                 .held_submissions
-                .push(crate::queued_input::HeldSubmission::FollowUp(queued(
-                    "typed before the history",
-                )));
+                .push(crate::queued_input::HeldSubmission::FollowUp(
+                    queued("typed before the history"),
+                    Default::default(),
+                    crate::queued_input_actions::FollowUp::Queue,
+                ));
             enter(&mut state);
 
             let frame = frame_string(&mut state, 80, 24);
@@ -12425,6 +12503,7 @@ mod tests {
             state.update(TuiEvent::ChildProjectionReset {
                 task_id: "child".into(),
                 main_status: Some(crate::types::SideParentStatus::Running),
+                input_context: None,
                 projection: Box::new(projection),
             });
             for event in
@@ -12446,6 +12525,7 @@ mod tests {
         );
         let row = activity_line(state, &theme).expect("running child activity row");
         assert!(row.contains("Running ") && !row.contains("Esc"), "{row}");
+        assert!(row.ends_with(" · /stop"), "{row}");
     }
 
     #[test]
@@ -12674,6 +12754,58 @@ mod tests {
             activity_line(&state, &theme).is_none(),
             "idle sessions must not render an activity line above the composer"
         );
+    }
+
+    #[test]
+    fn compact_agent_labels_collapse_multiline_activity_before_clamping() {
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        for (activity, expected) in [
+            ("line1\nline2".to_string(), "line1 line2"),
+            (
+                format!("bash: cat <<'EOF'\r\n{}hello\r\nEOF", "\t ".repeat(40)),
+                "bash: cat <<'EOF' hello EOF",
+            ),
+        ] {
+            let mut task = workflow_task_for_agent_dashboard(
+                "child",
+                "agent",
+                orca_core::workflow_types::WorkflowAgentStatus::Running,
+            );
+            task.task_type = TaskType::Subagent;
+            task.workflow_agents.clear();
+            task.subagent_current_activity = Some(activity.clone());
+            task.subagent_activity_history = vec![orca_core::task_types::SubagentActivityEntry {
+                occurred_at_ms: 1,
+                activity: activity.clone(),
+                turn: None,
+            }];
+            let row = AgentWorkspaceRow::Subagent {
+                task: &task,
+                parent: None,
+            };
+            let list = format!("{:?}", agent_workspace_list_item(row, &theme, 80, 0));
+            let focus = agent_workspace_focus_lines(row, &theme, 160, 0);
+            let mut state = test_state();
+            state.replace_workflow_tasks_for_test(vec![task]);
+            let dock = format!("{:?}", activity_lines(&state, &theme, 120));
+
+            assert!(
+                focus[2].spans[0]
+                    .content
+                    .ends_with(&format!("now {activity}")),
+                "{focus:?}"
+            );
+            assert!(
+                focus[3].spans[0]
+                    .content
+                    .ends_with(&format!("history {activity}")),
+                "{focus:?}"
+            );
+            assert!(
+                list.contains(expected) && dock.contains(expected),
+                "{list}\n{dock}"
+            );
+        }
     }
 
     #[test]

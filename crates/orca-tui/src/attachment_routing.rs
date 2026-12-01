@@ -110,6 +110,10 @@ impl AttachmentRouting {
         self.parent_lifecycle.clone()
     }
 
+    pub(crate) fn active_attachment(&self) -> Option<SessionAttachmentId> {
+        self.active
+    }
+
     pub(crate) fn new(active: SessionAttachmentId) -> Self {
         Self {
             active: Some(active),
@@ -330,7 +334,10 @@ pub(crate) fn accept_attached_tui_event(
     let TuiEvent::Attached(attached) = event else {
         return Ok(state.accept_surface_delivery(event));
     };
-    let AttachedTuiEvent { attachment, event } = *attached;
+    let AttachedTuiEvent {
+        attachment,
+        mut event,
+    } = *attached;
     if matches!(event, TuiEvent::SessionAttachmentActivated) {
         if state.active_session_attachment != attachment {
             state.surface_metrics.reset_turns();
@@ -339,7 +346,11 @@ pub(crate) fn accept_attached_tui_event(
         return Ok(None);
     }
     if attachment.is_some() && attachment != state.active_session_attachment {
-        return Err(());
+        match &mut event {
+            TuiEvent::SubmissionRejected { reset_turn, .. } => *reset_turn = false,
+            TuiEvent::TurnNotStarted { token: Some(_) } => {}
+            _ => return Err(()),
+        }
     }
     Ok(state.accept_surface_delivery(event))
 }
@@ -469,6 +480,14 @@ impl AttachmentRouting {
         attachment: SessionAttachmentId,
         event: TuiEvent,
     ) -> bool {
+        if matches!(
+            event,
+            TuiEvent::SubmissionRejected { .. } | TuiEvent::TurnNotStarted { token: Some(_) }
+        ) {
+            // A submission receipt owns a draft in the shared composer,
+            // even after its transcript attachment leaves the screen.
+            return send_attached_event(root_event_tx, attachment, event).is_ok();
+        }
         if self.deferred_parent_attachment == Some(attachment) {
             self.deferred_parent_events.push(event);
             return true;

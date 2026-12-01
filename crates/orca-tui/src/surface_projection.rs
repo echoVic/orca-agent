@@ -12,7 +12,7 @@ use orca_core::task_types::{
 };
 use orca_core::workflow_types::{WorkflowAgentStatus, WorkflowRunStatus};
 use orca_runtime::surface::{
-    AssistantChannel, AssistantPatch, ByteOffset, OperationPatch, OperationTerminal,
+    AssistantChannel, AssistantPatch, ByteOffset, ItemPatch, OperationPatch, OperationTerminal,
     SurfaceAssistantStream, SurfaceAssistantStreamState, SurfaceCommitBatch,
     SurfaceCompletedModelResponse, SurfaceCursor, SurfaceEvent, SurfaceFileChange, SurfaceGoal,
     SurfaceGoalPauseReason, SurfaceGoalReceiptState, SurfaceGoalState, SurfaceInputPresentation,
@@ -244,6 +244,12 @@ impl SurfaceSessionProjectionState {
 
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn thread_id(&self) -> Option<String> {
+        self.cursor
+            .as_ref()
+            .map(|cursor| uuid::Uuid::from_bytes(*cursor.thread_id.as_bytes()).to_string())
     }
 
     pub(crate) fn session_id(&self) -> Option<&str> {
@@ -1153,6 +1159,7 @@ pub(crate) struct TuiSurfaceProjection {
     assistant_streams: BTreeMap<SurfaceStreamId, SurfaceAssistantStream>,
     assistant_stream_order: Vec<SurfaceStreamId>,
     completed_items: Vec<SurfaceItem>,
+    project_user_messages: bool,
     operation_turn_ids: BTreeMap<SurfaceOperationId, Vec<orca_runtime::surface::SurfaceTurnId>>,
     focused_operation: Option<SurfaceOperationId>,
     pending_turn_started: Option<PendingTurnStart>,
@@ -1173,6 +1180,7 @@ impl TuiSurfaceProjection {
                 .map(|stream| (stream.stream_id.clone(), stream.clone()))
                 .collect(),
             completed_items: Vec::new(),
+            project_user_messages: false,
             operation_turn_ids: BTreeMap::new(),
             focused_operation: None,
             pending_turn_started: None,
@@ -1190,6 +1198,15 @@ impl TuiSurfaceProjection {
         started_at_ms: Option<u64>,
     ) -> Self {
         Self::from_surface_snapshot_with_clock(snapshot, started_at_ms, true)
+    }
+
+    pub(crate) fn for_child(
+        snapshot: &orca_runtime::surface::SurfaceSnapshot,
+        started_at_ms: Option<u64>,
+    ) -> Self {
+        let mut projection = Self::for_conversation(snapshot, started_at_ms);
+        projection.project_user_messages = true;
+        projection
     }
 
     fn from_surface_snapshot_with_clock(
@@ -1692,6 +1709,13 @@ impl TuiSurfaceProjection {
                         kind,
                     });
                 }
+                SurfaceEvent::Item(ItemPatch::Added {
+                    item: item @ SurfaceItem::UserMessage { .. },
+                }) if self.project_user_messages => {
+                    if let Some(message) = history_message_from_surface_item(item, &[]) {
+                        projected.push(TuiEvent::CommittedChildUserMessage(message));
+                    }
+                }
                 SurfaceEvent::Plan(plan) => projected.push(TuiEvent::PlanUpdated {
                     explanation: plan
                         .explanation
@@ -1986,6 +2010,18 @@ impl TuiSurfaceProjection {
     ) -> Option<BackgroundTaskSummary> {
         background_task_summary_for_operation(self.reducer_state.as_ref()?.snapshot(), operation_id)
     }
+}
+
+pub(crate) fn task_name<'a>(
+    snapshot: &'a orca_runtime::surface::SurfaceSnapshot,
+    task: &orca_runtime::surface::SurfaceTask,
+) -> Option<&'a str> {
+    let run_id = task.workflow_run_id.as_ref()?;
+    snapshot
+        .workflows
+        .iter()
+        .find(|run| &run.workflow_run_id == run_id)
+        .map(|run| run.name.as_str())
 }
 
 pub(crate) fn workflow_task_summaries(
@@ -2767,6 +2803,7 @@ mod tests {
             background_operations: Vec::new(),
             operation_history: Vec::new(),
             items: Vec::new(),
+            transcript_positions: Default::default(),
             assistant_streams: Vec::new(),
             tools: Vec::new(),
             plan: SurfacePlanSnapshot {
@@ -3065,6 +3102,111 @@ mod tests {
                 crate::subagent_lines::positioned_lines(&snapshot)[0].0,
                 4,
                 "immediately after acceptance"
+            );
+        });
+    }
+
+    #[test]
+    fn an_agent_that_ends_before_its_launch_result_still_appears_after_its_launch() {
+        use crate::transcript_state::ChatMessage;
+
+        crate::hosted_child::tests::with_streaming_main(|_, mut snapshot| {
+            let operation = snapshot.foreground_operation.as_ref().unwrap();
+            let turn_id = operation.agent_loop_turns[0].turn_id.clone();
+            let fence = operation.generations[0].fence.clone();
+            let template = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks = template.tasks;
+            snapshot.tasks[0].parent_operation = Some(operation.operation_id.clone());
+            snapshot.subagents = template.subagents;
+            snapshot.subagents[0].batch_id = NonEmptyText::try_new("async-accept").unwrap();
+            snapshot.subagents[0].owner = SurfaceSubagentOwner::Generation { fence };
+            snapshot.items.clear();
+            snapshot.tools.clear();
+
+            let (sender, _) = crossbeam_channel::unbounded();
+            let mut live = AppState::new(sender, "test".into(), "mock".into(), "/tmp".into());
+            let sync = |state: &mut AppState, snapshot: &SurfaceSnapshot| {
+                state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+                    SurfaceProjectionState::from_surface_snapshot(snapshot),
+                )));
+            };
+            let notes = |messages: &[ChatMessage]| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        ChatMessage::System { text, .. } | ChatMessage::Assistant(text) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let launch = "Delegating to 1 agent";
+            let end = "Agent failed: child";
+            let reply = "later reply";
+            let start_position = snapshot.cursor.next_seq.get();
+            let positions = |offset| SequenceNumber::new(start_position + offset);
+            let mut transcript_positions =
+                std::collections::BTreeMap::from([("start:agent-child".into(), positions(0))]);
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(1);
+            sync(&mut live, &snapshot);
+            assert_eq!(notes(&live.transcript.messages), [launch], "live start");
+
+            snapshot.tasks[0].status = SurfaceTaskStatus::Failed;
+            snapshot.tasks[0].completed_at = Some(UnixMillis::new(2));
+            snapshot.subagents[0].status = SurfaceSubagentStatus::Failed;
+            transcript_positions.insert("end:agent-child".into(), positions(1));
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(2);
+            sync(&mut live, &snapshot);
+            assert_eq!(notes(&live.transcript.messages), [launch, end], "live end");
+
+            let mut tool = completed_tool_view("async-accept", "subagent", "child", None);
+            tool.request.turn_id = turn_id.clone();
+            let result_id = SurfaceItemId::new();
+            transcript_positions.insert(format!("item:{}", result_id.as_str()), positions(2));
+            snapshot.items.push(SurfaceItem::ToolResultMessage {
+                id: result_id,
+                turn_id: turn_id.clone(),
+                tool_call_id: tool.request.tool_call_id.clone(),
+                content: DisplayText::new("running"),
+                terminal: tool.result.as_ref().unwrap().terminal.clone(),
+                pinned: false,
+            });
+            snapshot.tools.push(tool);
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(3);
+            sync(&mut live, &snapshot);
+            live.update(TuiEvent::AssistantResponseCompleted(
+                Some(reply.into()),
+                None,
+            ));
+            live.update(TuiEvent::SessionCompleted {
+                status: "success".into(),
+            });
+            let reply_id = SurfaceItemId::new();
+            transcript_positions.insert(format!("item:{}", reply_id.as_str()), positions(3));
+            snapshot.items.push(SurfaceItem::AssistantMessage {
+                id: reply_id,
+                turn_id,
+                text: DisplayText::new(reply),
+                pinned: false,
+                cut_short: None,
+            });
+            snapshot.transcript_positions = transcript_positions.into();
+            snapshot.cursor.next_seq = positions(4);
+
+            let expected = [launch, end, reply];
+            assert_eq!(
+                notes(&live.transcript.messages),
+                expected,
+                "live after result"
+            );
+            assert_eq!(
+                notes(&history_messages_from_surface_snapshot(&snapshot)),
+                expected,
+                "rebuilt transcript"
             );
         });
     }
@@ -5149,6 +5291,7 @@ mod tests {
             cursor: cursor(0, 1),
             assistant_streams: BTreeMap::new(),
             assistant_stream_order: Vec::new(),
+            project_user_messages: false,
             completed_items: Vec::new(),
             operation_turn_ids: BTreeMap::new(),
             focused_operation: None,
@@ -5445,6 +5588,7 @@ mod tests {
                 (plan.stream_id.clone(), plan.clone()),
             ]),
             assistant_stream_order: vec![message.stream_id.clone(), plan.stream_id.clone()],
+            project_user_messages: false,
             completed_items: vec![
                 SurfaceItem::AssistantMessage {
                     cut_short: None,
@@ -5545,6 +5689,7 @@ mod tests {
             cursor: cursor(0, 1),
             assistant_streams: BTreeMap::from([(stream_id.clone(), stream)]),
             assistant_stream_order: vec![stream_id],
+            project_user_messages: false,
             completed_items: vec![SurfaceItem::AssistantMessage {
                 cut_short: None,
                 id: item_id,

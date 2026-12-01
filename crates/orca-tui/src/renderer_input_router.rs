@@ -3686,7 +3686,7 @@ mod tests {
                 title: "Old action?".into(),
                 body: vec![],
                 confirm_label: "Run".into(),
-                action: UserAction::Submit("old".into()).into(),
+                action: UserAction::Submit("old".into(), Default::default()).into(),
             });
             assert!(fixture.state.surface_geometry.is_some());
             let expected = match &event {
@@ -3757,7 +3757,7 @@ mod tests {
         assert!(fixture.action_rx.try_recv().is_err());
         route_surface_event(&mut fixture, mouse_down(5, row));
         assert!(
-            matches!(fixture.action_rx.try_recv(), Ok(UserAction::Submit(text)) if text == "1")
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::Submit(text, ..)) if text == "1")
         );
     }
 
@@ -3945,7 +3945,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec!["Use the selected checkpoint.".into()],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()).into(),
+            action: UserAction::Submit("confirmed".into(), Default::default()).into(),
         });
         let frame = draw_surface_fixture(&mut fixture, 100, 24);
         let (row, line) = frame
@@ -3959,7 +3959,7 @@ mod tests {
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         assert!(fixture.state.confirm.is_none());
         assert!(
-            matches!(fixture.action_rx.try_recv(), Ok(UserAction::Submit(text)) if text == "confirmed")
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::Submit(text, ..)) if text == "confirmed")
         );
     }
 
@@ -3970,7 +3970,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec!["Restore the selected files.".into()],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()).into(),
+            action: UserAction::Submit("confirmed".into(), Default::default()).into(),
         });
         draw_surface_fixture(&mut fixture, 80, 24);
 
@@ -3994,7 +3994,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec![],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()).into(),
+            action: UserAction::Submit("confirmed".into(), Default::default()).into(),
         });
 
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
@@ -4010,7 +4010,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec!["Use the selected checkpoint.".into()],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()).into(),
+            action: UserAction::Submit("confirmed".into(), Default::default()).into(),
         });
         let frame = draw_surface_fixture(&mut fixture, 80, 4);
         assert!(!frame.contains("  Restore  "), "{frame}");
@@ -4026,7 +4026,7 @@ mod tests {
             title: "Restore files?".into(),
             body: vec!["Long explanation. ".repeat(80)],
             confirm_label: "Restore".into(),
-            action: UserAction::Submit("confirmed".into()).into(),
+            action: UserAction::Submit("confirmed".into(), Default::default()).into(),
         });
 
         let frame = draw_surface_fixture(&mut fixture, 80, 12);
@@ -4045,7 +4045,7 @@ mod tests {
             title: "Old action?".into(),
             body: vec![],
             confirm_label: "Run".into(),
-            action: UserAction::Submit("old".into()).into(),
+            action: UserAction::Submit("old".into(), Default::default()).into(),
         });
 
         fixture.state.update(TuiEvent::NewSessionStarted);
@@ -4063,7 +4063,7 @@ mod tests {
             title: "Old action?".into(),
             body: Vec::new(),
             confirm_label: "Run".into(),
-            action: UserAction::Submit("old".into()).into(),
+            action: UserAction::Submit("old".into(), Default::default()).into(),
         });
 
         fixture.state.update(TuiEvent::HistoryLoaded {
@@ -4085,7 +4085,7 @@ mod tests {
             title: "Old action?".into(),
             body: Vec::new(),
             confirm_label: "Run".into(),
-            action: UserAction::Submit("old".into()).into(),
+            action: UserAction::Submit("old".into(), Default::default()).into(),
         });
 
         crate::full_access_confirmation_actions::request_settings_change(
@@ -4437,7 +4437,8 @@ mod tests {
                             title: "Run?".into(),
                             body: vec![],
                             confirm_label: "Run".into(),
-                            action: UserAction::Submit("confirmed".into()).into(),
+                            action: UserAction::Submit("confirmed".into(), Default::default())
+                                .into(),
                         })
                     }
                     CommandSurface => {}
@@ -4471,7 +4472,9 @@ mod tests {
                     Some(UserAction::RespondToInteraction { .. }) => Answer,
                     Some(UserAction::ImplementApprovedPlan { .. }) => Implement,
                     Some(UserAction::SetModel(_)) => Settings,
-                    Some(UserAction::Submit(_) | UserAction::SubmitWithMentions { .. }) => Submit,
+                    Some(UserAction::Submit(_, ..) | UserAction::SubmitWithMentions { .. }) => {
+                        Submit
+                    }
                     Some(action) => panic!("{layer:?} column {column}: unexpected {action:?}"),
                     None if exit.is_some() => Exit,
                     None if column >= 7 && state.console.is_none() => ConsoleToggle,

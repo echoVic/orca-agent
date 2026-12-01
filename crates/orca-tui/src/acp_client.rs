@@ -412,6 +412,9 @@ impl TuiClient {
 
     fn reject_submission(&self, submission: Submission, message: String) {
         let _ = self.events.send(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token: None,
+            reset_turn: true,
             queued_id: submission.queued_id,
             prompt: submission.text,
             bindings: submission.bindings,
@@ -977,7 +980,7 @@ fn finish_prompt(
 
 fn reject_action(client: &TuiClient, action: UserAction, message: &str) {
     match action {
-        UserAction::Submit(text) => {
+        UserAction::Submit(text, ..) => {
             client.reject_submission(Submission::text(text), message.into())
         }
         UserAction::SubmitWithMentions {
@@ -990,11 +993,13 @@ fn reject_action(client: &TuiClient, action: UserAction, message: &str) {
             prompt,
             bindings,
             images,
+            ..
         }
         | UserAction::SubmitNow {
             prompt,
             bindings,
             images,
+            ..
         } => {
             client.reject_submission(
                 Submission {
@@ -1011,6 +1016,7 @@ fn reject_action(client: &TuiClient, action: UserAction, message: &str) {
             prompt,
             bindings,
             images,
+            ..
         } => {
             client.reject_submission(
                 Submission {
@@ -1304,7 +1310,7 @@ pub(crate) fn run(
                         UserAction::RespondToInteraction { key, response } => {
                             client.respond(key, response);
                         }
-                        UserAction::Submit(text) =>
+                        UserAction::Submit(text, ..) =>
                             submit(&connection, &id, Submission::text(text), &mut prompt, &client),
                         UserAction::SubmitWithMentions { prompt: text, bindings, images, .. } =>
                             submit(&connection, &id, Submission { text, bindings, images, queued_id: None }, &mut prompt, &client),
@@ -2353,7 +2359,10 @@ mod tests {
         let (client, events, _) = client();
         let (actions, receiver) = crossbeam_channel::unbounded();
         actions
-            .send(UserAction::Submit("not delivered".into()))
+            .send(UserAction::Submit(
+                "not delivered".into(),
+                Default::default(),
+            ))
             .unwrap();
         let stopped = AtomicBool::new(false);
         while_detached(async { Ok(()) }, &client, &receiver, &stopped)

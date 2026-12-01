@@ -85,7 +85,7 @@ pub(crate) fn run(
             state.begin_task_transcript_request(request.clone());
             SurfaceOutcome::CloseAndDispatch(UserAction::ReadTaskTranscript(request))
         }
-        WorkflowAction::Stop => SurfaceOutcome::Dispatch(UserAction::StopTask { task_id: task.id }),
+        WorkflowAction::Stop => SurfaceOutcome::Dispatch(UserAction::stop_task(task.id)),
         WorkflowAction::Foreground => {
             SurfaceOutcome::CloseAndDispatch(UserAction::ForegroundTask { task_id: task.id })
         }

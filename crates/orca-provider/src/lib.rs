@@ -424,8 +424,60 @@ async fn call_streaming_async_with_output_budget(
             {
                 return provider_worker_error(error);
             }
+            if let Some((case, marker)) = conversation
+                .last_user_message()
+                .and_then(|prompt| prompt.strip_prefix("mock_stage3 "))
+                .and_then(|prompt| prompt.split_once(' '))
+            {
+                if matches!(case, "hold" | "raw" | "second" | "steer") {
+                    on_step(&ProviderStep::MessageDelta(format!(
+                        "stage3 started {case}"
+                    )));
+                    while !std::path::Path::new(marker).exists() {
+                        if !sleep_with_cancel(Duration::from_millis(10), cancel).await {
+                            break;
+                        }
+                    }
+                }
+                let tokens = match case {
+                    "hold" | "raw" => 11,
+                    "second" => 22,
+                    "steer" => 33,
+                    "steered" => 44,
+                    _ => 55,
+                };
+                let reply = (case != "textless").then(|| format!("stage3 reply {case}"));
+                if let Some(reply) = &reply {
+                    on_step(&ProviderStep::MessageDelta(reply.clone()));
+                }
+                return ProviderResponse {
+                    steps: Vec::new(),
+                    assistant_content: reply,
+                    assistant_reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Some(Usage {
+                        input_tokens: tokens,
+                        output_tokens: tokens + 1,
+                        cache_tokens: 1,
+                    }),
+                };
+            }
             let gated_tool = mock_stream_tool_release_marker(conversation);
             let results = current_turn_tool_results(conversation).count();
+            if results > 0
+                && let Some((marker, _)) = mock_stage3_textless_parent(conversation)
+            {
+                while !std::path::Path::new(marker).exists()
+                    && sleep_with_cancel(Duration::from_millis(10), cancel).await
+                {}
+                return ProviderResponse {
+                    steps: Vec::new(),
+                    assistant_content: None,
+                    assistant_reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: None,
+                };
+            }
             let first_tool = gated_tool
                 .as_ref()
                 .and_then(|fixture| fixture.first_tool_prompt.as_deref());
@@ -994,6 +1046,13 @@ fn mock_stream_usage_delay_ms(conversation: &Conversation) -> Option<u64> {
         .map(|delay| delay.min(10_000))
 }
 
+fn mock_stage3_textless_parent(conversation: &Conversation) -> Option<(&str, &str)> {
+    conversation
+        .last_user_message()?
+        .strip_prefix("mock_stage3_textless_parent ")?
+        .split_once(' ')
+}
+
 fn current_turn_tool_results(conversation: &Conversation) -> impl Iterator<Item = &Message> {
     conversation
         .messages
@@ -1077,6 +1136,15 @@ fn mock_offered_tools(
 fn mock_call(conversation: &Conversation) -> ProviderResponse {
     let has_tool_results = current_turn_tool_results(conversation).next().is_some();
     let prompt = conversation.last_user_message().unwrap_or("");
+    if let Some((_, child)) = mock_stage3_textless_parent(conversation)
+        && let Some(response) = mock_stream_tool_response(
+            ProviderStep::ReasoningDelta("Mock launches a child.".into()),
+            &format!("subagent async {child}"),
+            "mock-tool-1",
+        )
+    {
+        return response;
+    }
 
     if prompt == "mock_echo_task_notifications" {
         let message = conversation
@@ -1604,14 +1672,19 @@ fn mock_call(conversation: &Conversation) -> ProviderResponse {
         };
     }
 
-    // Two async children with the same prompt, started in one response.
+    // Two async children started in one response. A second line can give
+    // the second child its own release marker.
     if let Some(child_prompt) = prompt.trim().strip_prefix("subagent batch async ") {
-        let requests = ["mock-tool-1", "mock-tool-2"].map(|id| {
-            let mut request = parse_mock_prompt(&format!("subagent async {child_prompt}"))
-                .expect("async subagent request");
-            request.id = id.to_string();
-            request
-        });
+        let (first, second) = child_prompt
+            .split_once("\nmock_second_child ")
+            .unwrap_or((child_prompt, child_prompt));
+        let requests =
+            [("mock-tool-1", first), ("mock-tool-2", second)].map(|(id, child_prompt)| {
+                let mut request = parse_mock_prompt(&format!("subagent async {child_prompt}"))
+                    .expect("async subagent request");
+                request.id = id.to_string();
+                request
+            });
         let tool_calls = requests
             .iter()
             .map(|request| RawToolCall {
@@ -1629,10 +1702,17 @@ fn mock_call(conversation: &Conversation) -> ProviderResponse {
         };
     }
 
-    // An async child, then a sync child, with the same prompt, started in
-    // one response; each is described as "<mode> child".
+    // An async child, then a sync child, started in one response. Each is
+    // described as "<mode> child". A second line can override the sync prompt.
     if let Some(child_prompt) = prompt.trim().strip_prefix("subagent async_then_sync ") {
-        let requests = [("mock-tool-1", "async"), ("mock-tool-2", "sync")].map(|(id, mode)| {
+        let (first, second) = child_prompt
+            .split_once("\nmock_second_child ")
+            .unwrap_or((child_prompt, child_prompt));
+        let requests = [
+            ("mock-tool-1", "async", first),
+            ("mock-tool-2", "sync", second),
+        ]
+        .map(|(id, mode, child_prompt)| {
             let mut request = parse_mock_prompt(&format!("subagent {mode} {child_prompt}"))
                 .expect("subagent request");
             let mut arguments: serde_json::Value =
@@ -1830,6 +1910,16 @@ fn mock_flaky_once_should_fail(key: &str) -> bool {
 
 fn parse_mock_prompt(prompt: &str) -> Option<ToolRequest> {
     let prompt = prompt.trim();
+
+    if let Some(arguments) = prompt.strip_prefix("mock_write_file ") {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WriteFile,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        });
+    }
 
     if let Some(rest) = prompt.strip_prefix("report_blocker ") {
         let (kind, summary) = rest.split_once(' ')?;

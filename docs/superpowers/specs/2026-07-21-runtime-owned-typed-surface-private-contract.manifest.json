@@ -13139,6 +13139,14 @@
       "Tombstoned(TransportRetired)"
     ]
   },
+  "runtime_surface_snapshot_fields": {
+    "transcript_positions": {
+      "type": "Arc<BTreeMap<String, SequenceNumber>>",
+      "keys": ["item:<id>", "start:<subagent-id>", "end:<subagent-id>"],
+      "source": "Derived from the thread's accepted events at cursor_before.next_seq + ordinal. Items from the same assistant response share its position.",
+      "compatibility": "Replay derives the same positions without new JSONL data. Transcript rows without a typed position keep the previous placement."
+    }
+  },
   "runtime_surface_public_exports": {
     "commands": [
       "ACP_CAPABILITY_CALL_DEADLINE_MS",
@@ -13336,6 +13344,7 @@
       "StaleMutationError",
       "StartCommitDegradedState",
       "SteerOutput",
+      "StopOrigin",
       "StoreProviderCredential",
       "StoreProviderCredentialError",
       "StoreProviderCredentialResult",

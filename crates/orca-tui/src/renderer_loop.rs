@@ -838,7 +838,7 @@ mod tests {
         fixture
             .state
             .composer_images
-            .defer_submit(DeferredImageSubmit::Submit);
+            .defer_submit(DeferredImageSubmit::Submit(Default::default()));
         fixture
             .runtime_tx
             .send(TuiEvent::ClipboardImagePasteCompleted {

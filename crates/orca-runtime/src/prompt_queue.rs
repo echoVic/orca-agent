@@ -166,12 +166,26 @@ pub enum QueueDispatchFence {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum QueueCloseReason {
+    Finished,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PromptQueueClosed {
+    pub reason: QueueCloseReason,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PromptQueueSnapshot {
     pub revision: QueueRevision,
     pub paused: bool,
     pub items: Vec<QueuedSubmission>,
     pub dispatch: Option<QueueDispatchFence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<PromptQueueClosed>,
 }
 
 impl PromptQueueSnapshot {
@@ -215,6 +229,9 @@ pub enum PromptQueueAction {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PromptQueueMutationError {
+    AgentFinished {
+        current: PromptQueueSnapshot,
+    },
     RevisionConflict {
         current: PromptQueueSnapshot,
     },
@@ -240,6 +257,7 @@ pub enum PromptQueueMutationError {
 impl std::fmt::Display for PromptQueueMutationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AgentFinished { .. } => formatter.write_str("the agent has finished"),
             Self::RevisionConflict { current } => write!(
                 formatter,
                 "prompt queue revision conflict; current revision is {}",
@@ -267,7 +285,9 @@ pub struct PromptQueueState {
 
 impl PromptQueueState {
     pub fn from_snapshot(mut snapshot: PromptQueueSnapshot) -> Self {
-        snapshot.items.truncate(PROMPT_QUEUE_CAPACITY);
+        if snapshot.closed.is_none() {
+            snapshot.items.truncate(PROMPT_QUEUE_CAPACITY);
+        }
         Self { snapshot }
     }
 
@@ -280,6 +300,11 @@ impl PromptQueueState {
         action: PromptQueueAction,
         now_unix_ms: i64,
     ) -> Result<PromptQueueSnapshot, PromptQueueMutationError> {
+        if self.snapshot.closed.is_some() && action != PromptQueueAction::List {
+            return Err(PromptQueueMutationError::AgentFinished {
+                current: self.snapshot(),
+            });
+        }
         match action {
             PromptQueueAction::List => return Ok(self.snapshot()),
             PromptQueueAction::Add { input } => {
@@ -376,8 +401,37 @@ impl PromptQueueState {
         Ok(self.snapshot())
     }
 
+    pub(crate) fn close(
+        &mut self,
+        reason: QueueCloseReason,
+        unapplied_steers: Vec<String>,
+        now_unix_ms: i64,
+    ) -> PromptQueueSnapshot {
+        self.consume_accepted();
+        self.snapshot.dispatch = None;
+        // These inputs were already accepted by the running operation. The
+        // capacity limit for new queue entries cannot discard them now.
+        self.snapshot.items.splice(
+            ..0,
+            unapplied_steers.into_iter().map(|text| QueuedSubmission {
+                id: QueuedSubmissionId::new(),
+                client_user_message_id: ClientUserMessageId::new(),
+                input: PromptQueueInput::text(text),
+                created_at_unix_ms: now_unix_ms,
+                updated_at_unix_ms: now_unix_ms,
+            }),
+        );
+        self.snapshot.revision = self.snapshot.revision.next();
+        self.snapshot.paused = false;
+        self.snapshot.closed = Some(PromptQueueClosed { reason });
+        self.snapshot()
+    }
+
     pub(crate) fn prepare_dispatch(&mut self) -> Option<(PromptQueueSnapshot, QueuedSubmission)> {
-        if self.snapshot.paused || self.snapshot.dispatch.is_some() {
+        if self.snapshot.closed.is_some()
+            || self.snapshot.paused
+            || self.snapshot.dispatch.is_some()
+        {
             return None;
         }
         let item = self.snapshot.items.first()?.clone();
@@ -429,6 +483,20 @@ impl PromptQueueState {
         self.snapshot.revision = self.snapshot.revision.next();
         self.snapshot.dispatch = None;
         self.snapshot()
+    }
+
+    /// A closed queue and its unsent drafts belong to the live task that
+    /// closed it. A new actor for the saved session starts with an open queue.
+    pub(crate) fn restore_for_actor(&mut self, accepted_turn: bool) -> Option<PromptQueueSnapshot> {
+        if self.snapshot.closed.is_some() {
+            self.snapshot = PromptQueueSnapshot {
+                revision: self.snapshot.revision.next(),
+                ..PromptQueueSnapshot::default()
+            };
+            Some(self.snapshot())
+        } else {
+            self.recover_dispatch(accepted_turn)
+        }
     }
 
     pub(crate) fn recover_dispatch(&mut self, accepted_turn: bool) -> Option<PromptQueueSnapshot> {

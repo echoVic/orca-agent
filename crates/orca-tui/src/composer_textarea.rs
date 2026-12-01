@@ -57,6 +57,18 @@ pub(crate) fn make_textarea_with_text_at_cursor<'a>(
     textarea
 }
 
+pub(crate) fn make_textarea_with_returned_text<'a>(
+    text: &str,
+    vim_state: &VimState,
+    theme: &Theme,
+) -> TextArea<'a> {
+    let mut textarea = TextArea::from(text.split('\n'));
+    configure_textarea(&mut textarea, vim_state, theme);
+    textarea.move_cursor(CursorMove::Bottom);
+    textarea.move_cursor(CursorMove::End);
+    textarea
+}
+
 fn configure_textarea(textarea: &mut TextArea, vim_state: &VimState, theme: &Theme) {
     textarea.set_placeholder_text("Message Orca…  / commands · @ files · $ skills");
     textarea.set_cursor_line_style(ratatui::style::Style::default());

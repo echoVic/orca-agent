@@ -134,6 +134,11 @@ pub(crate) fn parse_with_cwd(
 pub fn invalid_slash_command_message(input: &str) -> String {
     let command = input.trim().split_whitespace().next().unwrap_or("/");
     let usage = match command {
+        "/stop" => {
+            return format!(
+                "unknown slash command `{command}`. Type / to view available commands."
+            );
+        }
         "/workflow" => "/workflow:<name> [args]",
         "/model" => "/model or /model <name>",
         "/base-url" => "/base-url, /base-url <url>, or /base-url reset",
@@ -270,13 +275,22 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+pub(crate) const STOP_COMMAND: (&str, &str) = ("/stop", "Stop this agent");
+
+pub(crate) fn stop_available(state: &crate::types::AppState) -> bool {
+    matches!(
+        state.submission_target(false).destination,
+        crate::protocol::MessageTarget::Agent { .. }
+    )
+}
+
 pub(crate) fn command_group(name: &str) -> &'static str {
     match name.strip_prefix('/').unwrap_or(name) {
         "new" | "resume" | "fork" | "rename" | "rewind" | "compact" | "recap" | "clear" => {
             "Session"
         }
         "model" | "mode" | "config" | "base-url" | "plan" => "Model",
-        "agents" | "tasks" | "queue" | "side" | "cancel-operation" => "Tasks",
+        "agents" | "stop" | "tasks" | "queue" | "side" | "cancel-operation" => "Tasks",
         "status" | "cost" | "copy" | "remember" | "trust" => "Info",
         _ => "Tools",
     }
@@ -434,6 +448,7 @@ fn builtin_command_names() -> std::collections::BTreeSet<&'static str> {
         })
         .collect::<std::collections::BTreeSet<_>>();
     names.insert("clear");
+    names.insert("stop");
     // An alias of `/rewind`.
     names.insert("checkpoint");
     names

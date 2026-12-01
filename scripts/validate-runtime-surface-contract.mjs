@@ -1214,6 +1214,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   // (SetupFinished), and then sends the initial prompt.
   ["crates/orca-tui/src/setup_actions.rs:finish_setup:user_action.route", 1],
   ["crates/orca-tui/src/slash_command_actions.rs:dispatch_slash_command:user_action.route", 14],
+  ["crates/orca-tui/src/slash_command_actions.rs:handle_conversation_stop:user_action.route", 1],
   ["crates/orca-tui/src/slash_command_actions.rs:request_recap:user_action.route", 1],
   ["crates/orca-tui/src/mcp_dialog_actions.rs:start_action:user_action.route", 1],
   ["crates/orca-tui/src/slash_command_actions.rs:run_mcp_prompt:user_action.route", 1],
@@ -1269,9 +1270,12 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   // Function-local collections in a pure read of a &SurfaceSnapshot, not runtime mutations.
   ["crates/orca-tui/src/subagent_lines.rs:positioned_lines:tool_results.insert", 1],
   ["crates/orca-tui/src/subagent_lines.rs:positioned_lines:last_item.insert", 1],
-  ["crates/orca-tui/src/subagent_lines.rs:positioned_lines:batches.insert", 1],
   // The TUI's local map of followed operations, not a runtime mutation.
   ["crates/orca-tui/src/operation_controller.rs:bind_followed_surface:self.lock_hosted().followed_surfaces.insert", 1],
+  ["crates/orca-tui/src/hosted_view.rs:deliver_agent_input:slot.insert", 1],
+  ["crates/orca-tui/src/runtime_event_actions.rs:handle_runtime_event:state.returned_queue_entries.insert", 1],
+  ["crates/orca-tui/src/state_reducer.rs:reset_child_view:self.returned_queue_notices.clear", 1],
+  ["crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.returned_queue_notices.clear", 1],
   [
     "crates/orca-tui/src/background_approval_actions.rs:continue_allowed_background_approvals:state.continued_background_approvals.insert",
     1,
@@ -1326,7 +1330,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     1,
   ],
   ["crates/orca-tui/src/capability_backend.rs:clear:self.inner.clear", 1],
-  ["crates/orca-tui/src/commands/mod.rs:builtin_command_names:names.insert", 2],
+  ["crates/orca-tui/src/commands/mod.rs:builtin_command_names:names.insert", 3],
   ["crates/orca-tui/src/commands/mod.rs:collect_workflow_dir:seen.insert", 1],
   ["crates/orca-tui/src/diff_highlight.rs:accepts:self.hunk_ranges.insert", 1],
   ["crates/orca-tui/src/diff_highlight.rs:cluster_inline_segments:segments.insert", 4],
@@ -1461,12 +1465,12 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/types.rs:reset_message_tracking:self.transcript.message_revisions.clear", 1],
   ["crates/orca-tui/src/types.rs:reset_message_tracking:self.transcript.render_cache.clear", 1],
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.approval_allowlist.clear", 1],
-  ["crates/orca-tui/src/types.rs:reset_session_projection:self.atomic_skill_tokens.clear", 1],
-  ["crates/orca-tui/src/types.rs:reset_session_projection:self.mention_bindings.clear", 1],
-  ["crates/orca-tui/src/types.rs:reset_session_projection:self.pending_pastes.clear", 1],
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.pending_workflow_notifications.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.atomic_skill_tokens.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.mention_bindings.clear", 1],
+  ["crates/orca-tui/src/state_reducer.rs:update:self.pending_pastes.clear", 1],
+  ["crates/orca-tui/src/state_reducer.rs:update:self.returned_queue_entries.clear", 1],
+  ["crates/orca-tui/src/state_reducer.rs:update:self.returned_queue_notices.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.announced_subagent_batches.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:sync_subagent_transcript_messages:self.announced_subagent_batches.insert", 1],
   ["crates/orca-tui/src/types.rs:reset_session_projection:self.announced_subagent_batches.clear", 1],
@@ -1511,7 +1515,7 @@ const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256 = new Map([
   ],
   [
     "crates/orca-tui/src/surface_client.rs:stop_task",
-    "636e61f32223e3ac2c6e5141eb0e05aeb04c35268ca22cae1c70a976aed301da",
+    "c82e1f378534ac1642b3b4b1b5d3a30ed12286fb50da6a045916929a59111ad2",
   ],
 ]);
 const BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256 = new Map([]);
