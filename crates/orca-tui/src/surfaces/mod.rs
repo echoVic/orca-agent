@@ -97,7 +97,9 @@ pub(crate) fn view_with_theme(
         } else {
             "Ctrl+O to expand"
         };
-        view.hints.push(hint.into());
+        if crate::chrome::final_hint_fits(width, &view.hints, hint) {
+            view.hints.push(hint.into());
+        }
     }
     view
 }

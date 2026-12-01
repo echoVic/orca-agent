@@ -18,6 +18,7 @@
 
 
 
+
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Model & mode                                                                       Off-peak · half price until Mon 09:00
 
@@ -30,5 +31,4 @@ Model & mode                                                                    
   effort  ○ low  ○ high  ● max
   mode  ○ suggest  ● auto-edit  ○ full-auto  ○ plan
 ↑↓ to choose model · ←→ to change effort or mode · Tab to move between fields · Enter to apply · Esc to close
-Ctrl+O to expand
  auto-edit                                           /tmp                                           deepseek-flash · max

@@ -2783,6 +2783,15 @@ mod tests {
     }
 
     #[test]
+    fn expand_hint_preserves_sessions_content_on_short_frames() {
+        let mut fixture = saved_sessions_fixture();
+        console_key(&mut fixture, 'a');
+        let frame = draw_surface_fixture(&mut fixture, 120, 24);
+        assert!(frame.contains("Other thread"), "{frame}");
+        assert!(frame.contains("History Healthy"), "{frame}");
+    }
+
+    #[test]
     fn golden_sessions_surface() {
         let mut fixture = saved_sessions_fixture();
         surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);

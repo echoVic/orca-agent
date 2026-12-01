@@ -581,6 +581,18 @@ pub(crate) fn hint_sentences(theme: &Theme, width: u16, sentences: &[&str]) -> V
         .collect()
 }
 
+pub(crate) fn final_hint_fits(width: u16, hints: &[String], hint: &str) -> bool {
+    let sentences: Vec<_> = hints.iter().map(String::as_str).collect();
+    wrap_hint_sentences(width, &sentences)
+        .last()
+        .is_some_and(|last| {
+            UnicodeWidthStr::width(last.as_str())
+                + UnicodeWidthStr::width(HINT_SEPARATOR)
+                + UnicodeWidthStr::width(hint)
+                <= usize::from(width)
+        })
+}
+
 pub(crate) fn wrap_hint_sentences(width: u16, sentences: &[&str]) -> Vec<String> {
     let width = usize::from(width);
     let mut lines = Vec::new();
