@@ -2081,6 +2081,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_questionnaire_replaces_the_two_column_overlay_and_receives_input() {
+        use crate::console::ConsoleFocus::{Center, Details, Threads};
+        for focus in [Threads, Details] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.console.as_mut().unwrap().focus = focus;
+            draw_surface_fixture(&mut fixture, 120, 34);
+            fixture.state.update(TuiEvent::UserInputRequested {
+                key: TuiInteractionKey::new(
+                    orca_core::cancel::OperationIdAllocator::new().allocate(),
+                    "questionnaire",
+                    TuiInteractionKind::UserInput,
+                ),
+                questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                    "Choose the test scope",
+                    vec!["Focused".into(), "Full".into()],
+                ),
+            });
+            assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+            let frame = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(
+                frame.contains("Choose the test scope")
+                    && frame.contains("Focused")
+                    && frame.contains("Threads"),
+                "{frame}"
+            );
+            surface_key(&mut fixture, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            assert!(matches!(
+                fixture.state.user_input_dialog.as_ref().unwrap().mode(),
+                crate::user_input_dialog::UserInputDialogMode::Chat { .. }
+            ));
+        }
+    }
+
     fn preview_fixture() -> (Fixture, mpsc::Receiver<TuiEvent>) {
         let mut fixture = console_threads_fixture();
         let (events, results) = mpsc::unbounded();
@@ -2366,6 +2400,76 @@ mod tests {
             frame.contains("Preview · Open Orca in /work/tools to work there"),
             "{frame}"
         );
+    }
+
+    #[test]
+    fn enter_on_a_preview_reports_the_hosted_runtime_refusal() {
+        let _home = crate::test_support::isolate_orca_home();
+        let directory = tempfile::tempdir().unwrap();
+        let mut run_config = test_run_config();
+        run_config.cwd = Some(directory.path().to_owned());
+        run_config.history_mode = orca_core::config::HistoryMode::Record;
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let current = host
+            .start_thread(run_config.clone(), "Current conversation")
+            .unwrap();
+        let current_id = current.session_id().unwrap().to_owned();
+        current
+            .typed_surface()
+            .set_goal(
+                &current_id,
+                "Keep working on the parser".into(),
+                chrono::Utc::now().timestamp(),
+            )
+            .unwrap();
+        let (mut fixture, results) = preview_fixture();
+        fixture
+            .state
+            .replace_session_identity_for_test(Some(current_id.clone()), None);
+        load_preview(&mut fixture, &results, "saved parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let UserAction::ResumeSavedSession { session_id } = fixture.action_rx.try_recv().unwrap()
+        else {
+            panic!("expected a resume request");
+        };
+        let config = Arc::new(Mutex::new(run_config));
+        let (root_events, runtime_events) = mpsc::unbounded();
+        let mut events = root_events.clone();
+        let mut attachment = crate::protocol::SessionAttachmentId::new(1);
+        let routing = Arc::new(Mutex::new(
+            crate::attachment_routing::AttachmentRouting::new(attachment),
+        ));
+        let mut current = Some(current);
+        crate::hosted_session_lifecycle::handle_hosted_session_action(
+            crate::hosted_session_lifecycle::HostedSessionAction::ResumeSaved { session_id },
+            &mut current,
+            &host,
+            &config,
+            &fixture.preloaded,
+            &crate::bridge::PendingWorkflowNotifications::new(),
+            &root_events,
+            &mut events,
+            &mut attachment,
+            &routing,
+            &crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test(),
+        );
+        let refusal = runtime_events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(&refusal, TuiEvent::OperationRejected(text) if text == "current conversation has active work")
+        );
+        fixture.state.update(refusal);
+        assert_eq!(
+            fixture.state.current_session_id(),
+            Some(current_id.as_str())
+        );
+        assert_eq!(fixture.state.status, AppStatus::Idle);
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40)
+                .contains("current conversation has active work")
+        );
+        current.unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
     }
 
     #[test]
