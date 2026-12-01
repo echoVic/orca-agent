@@ -2039,6 +2039,80 @@ mod tests {
     }
 
     #[test]
+    fn holding_down_keeps_only_the_latest_large_preview_and_limits_first_paint() {
+        let (mut fixture, results) = preview_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        let page = paged_sessions(
+            &[
+                ("a", "/work/demo-app"),
+                ("b", "/work/demo-app"),
+                ("c", "/work/demo-app"),
+                ("d", "/work/demo-app"),
+                ("e", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let (started, starts) = mpsc::unbounded();
+        let (release, proceed) = mpsc::unbounded();
+        let timeout = std::time::Duration::from_secs(2);
+        crate::console::preview::with_loader(
+            move |session| {
+                started.send(session.to_owned()).unwrap();
+                proceed.recv_timeout(timeout).unwrap();
+                Ok((0..250)
+                    .map(|index| {
+                        crate::transcript_state::ChatMessage::Assistant(format!(
+                            "{session} message {index} {}",
+                            "x".repeat(10_000)
+                        ))
+                    })
+                    .collect())
+            },
+            || {
+                select_saved_preview(&mut fixture, "");
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                assert_eq!(starts.recv_timeout(timeout).unwrap(), "a");
+                for _ in 0..4 {
+                    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                }
+                assert_eq!(
+                    starts.recv_timeout(std::time::Duration::from_millis(80)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert_eq!(starts.recv_timeout(timeout).unwrap(), "e");
+                release.send(()).unwrap();
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                let laid_out = fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .preview
+                    .laid_out_messages();
+                assert!(
+                    (1..=200).contains(&laid_out),
+                    "laid out {laid_out} messages"
+                );
+                assert!(
+                    frame.contains("Earlier messages are not shown in the preview."),
+                    "{frame}"
+                );
+                assert!(
+                    frame.contains("e message 50") && !frame.contains("a message"),
+                    "{frame}"
+                );
+            },
+        );
+    }
+
+    #[test]
     fn a_late_preview_result_for_an_old_selection_is_dropped() {
         let (mut fixture, results) = preview_fixture();
         crate::console::preview::with_loader(
@@ -2054,11 +2128,11 @@ mod tests {
                     .unwrap();
                 console_key(&mut fixture, 'u');
                 select_saved_preview(&mut fixture, "other project");
+                fixture.state.update(previous);
                 let current = results
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .unwrap();
                 fixture.state.update(current);
-                fixture.state.update(previous);
             },
         );
         let frame = draw_surface_fixture(&mut fixture, 160, 40);

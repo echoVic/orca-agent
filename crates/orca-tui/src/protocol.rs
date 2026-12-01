@@ -383,7 +383,7 @@ pub enum TuiEvent {
     ConversationPreviewLoaded {
         session_id: String,
         token: u64,
-        result: Result<Vec<crate::transcript_state::ChatMessage>, String>,
+        result: Result<crate::console::preview::PreviewHistory, String>,
     },
     ToolImagesLoaded {
         call_id: String,
