@@ -20,7 +20,7 @@ pub(crate) fn handle_command_surface_key(
 ) -> Option<String> {
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let mut surface = state.command_surface.take()?;
-    let width = state.viewport.frame_area.map_or(0, |area| area.width);
+    let width = state.viewport.stack_area().map_or(0, |area| area.width);
     let previous_query = surface.query.clone();
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
@@ -305,7 +305,7 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
         } else {
             surface.insert_query(&pasted);
             surfaces::sessions::reload(&mut surface);
-            let width = state.viewport.frame_area.map_or(0, |area| area.width);
+            let width = state.viewport.stack_area().map_or(0, |area| area.width);
             navigate(state, &mut surface, width, 0);
         }
         state.command_surface = Some(surface);
@@ -315,7 +315,7 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
 
 pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
     if let Some(mut surface) = state.command_surface.take() {
-        let width = state.viewport.frame_area.map_or(0, |area| area.width);
+        let width = state.viewport.stack_area().map_or(0, |area| area.width);
         let view = surfaces::view(state, &surface, width);
         if surface.form.is_none() && !preview_replaces_list(width, &view, &surface) {
             let previous_id = scrolled_item_id(state, &surface, width);
@@ -354,7 +354,7 @@ pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16)
         let view = surfaces::view(
             state,
             surface,
-            state.viewport.frame_area.map_or(0, |area| area.width),
+            state.viewport.stack_area().map_or(0, |area| area.width),
         );
         if crate::surface_view::surface_item_id(geometry, index)
             != view.items.get(index).map(|item| item.id.as_str())

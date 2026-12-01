@@ -55,6 +55,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     state.viewport.jump_to_bottom_area = None;
     state.viewport.frame_area = Some(frame.area());
     state.viewport.input_area = None;
+    state.viewport.stack_area = None;
+    state.viewport.option_row_area = None;
     state.surface_geometry = None;
     state.painted_surface_area = None;
     state.confirm_visible = false;
@@ -68,30 +70,80 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     }
 
     let layout = state.console_layout();
-    if layout != crate::console::ConsoleLayout::Off {
-        let focus = state.console.as_ref().expect("console is open").focus;
-        state.viewport.transcript_area = None;
-        render_console_columns(frame, layout, focus, theme);
-        return;
+    if layout == crate::console::ConsoleLayout::Off {
+        render_conversation_stack(
+            frame,
+            frame.area(),
+            state,
+            textarea,
+            theme,
+            StackOptions {
+                status_line: true,
+                option_row: false,
+            },
+        );
+    } else {
+        crate::console::view::render_console(frame, layout, state, textarea, theme);
     }
 
+    if state.status == AppStatus::Idle && state.plan_approval_dialog.is_some() {
+        render_plan_approval_dialog(frame, state, theme);
+    }
+
+    if state.status == AppStatus::Idle && state.recovery_prompt_visible {
+        render_recovery_prompt(frame, state, theme);
+    }
+
+    if state.full_access_confirmation.is_some() {
+        render_full_access_confirmation(frame, state, theme);
+    }
+
+    if state.blocking_layer() == Some(BlockingLayer::Confirm) {
+        if state.rewind.is_some() {
+            state.confirm_visible = crate::rewind_panel::render_rewind_dialog(frame, state, theme);
+        } else if let Some(confirm) = &state.confirm {
+            state.confirm_visible =
+                surface_view::render_confirm(frame, confirm, state.confirm_body_scroll, theme);
+        }
+    }
+    if let Some(viewer) = state.image_viewer.clone() {
+        crate::image_preview::render_viewer(frame, &viewer, &mut state.image_renderer, theme);
+    }
+}
+
+pub(crate) struct StackOptions {
+    pub status_line: bool,
+    pub option_row: bool,
+}
+
+pub(crate) fn render_conversation_stack(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    textarea: &TextArea,
+    theme: &Theme,
+    options: StackOptions,
+) {
+    state.viewport.stack_area = Some(area);
+    let footer_height = u16::from(options.status_line) + u16::from(options.option_row);
+    let min_visible_height = 1 + footer_height;
     let search_height = u16::from(search_visible(state));
     let input_region = input_region(state);
     let show_composer_hardware_cursor =
         main_composer_hardware_cursor_visible(state) && search_height == 0;
     let composer_layout = (input_region == InputRegion::Composer)
-        .then(|| composer_visual_layout(frame.area().width, textarea, theme));
+        .then(|| composer_visual_layout(area.width, textarea, theme));
     let surface_view = (input_region == InputRegion::Surface).then(|| {
         let surface = state.command_surface.as_ref().expect("surface is open");
-        crate::surfaces::view_with_theme(state, surface, frame.area().width, Some(theme))
+        crate::surfaces::view_with_theme(state, surface, area.width, Some(theme))
     });
     let mut input_height = match input_region {
         InputRegion::Hidden => 0,
         InputRegion::Surface => surface_view::surface_height(
-            frame.area().height,
+            area.height,
             surface_view.as_ref().expect("surface view is ready"),
             state.command_surface.as_ref().expect("surface is open"),
-            frame.area().width,
+            area.width,
         ),
         InputRegion::Composer => composer_layout
             .as_ref()
@@ -100,23 +152,21 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         InputRegion::Interaction => state
             .user_input_dialog
             .as_ref()
-            .map(|dialog| user_input_region_height(frame.area().width, dialog))
+            .map(|dialog| user_input_region_height(area.width, dialog))
             .unwrap_or(0),
         InputRegion::Approval => state
             .approval_dialog
             .as_ref()
-            .map(|dialog| approval_region_height(frame.area(), dialog))
+            .map(|dialog| approval_region_height(area, dialog))
             .unwrap_or(0),
     }
-    .min(frame.area().height.saturating_sub(3));
+    .min(area.height.saturating_sub(min_visible_height + 1));
 
     let goal_height: u16 = if state.current_goal().is_some() { 3 } else { 0 };
     let plan_height = if input_region == InputRegion::Surface {
         plan_panel_height(state).min(
-            frame
-                .area()
-                .height
-                .saturating_sub(goal_height + input_height + 2),
+            area.height
+                .saturating_sub(goal_height + input_height + min_visible_height),
         )
     } else {
         plan_panel_height(state)
@@ -124,44 +174,40 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     // Live child work is visible from the conversation view. Keep the stack bounded so
     // a large fan-out cannot displace the transcript and composer entirely.
     let (activity_lines, activity_targets): (Vec<_>, Vec<_>) =
-        activity_rows(state, theme, frame.area().width)
-            .into_iter()
-            .unzip();
-    let queue_preview_lines = queued_preview_lines(state, frame.area().width, theme);
+        activity_rows(state, theme, area.width).into_iter().unzip();
+    let queue_preview_lines = queued_preview_lines(state, area.width, theme);
     let queue_preview_height = queue_preview_lines.len().min(3) as u16;
     if input_region == InputRegion::Surface {
         let surface = state.command_surface.as_ref().expect("surface is open");
         let view = surface_view.as_ref().expect("surface view is ready");
-        let budget = frame
-            .area()
+        let budget = area
             .height
             .saturating_sub(goal_height)
             .saturating_sub(plan_height)
             .saturating_sub(queue_preview_height)
             .saturating_sub(search_height)
-            .saturating_sub(2); // transcript + status
+            .saturating_sub(min_visible_height);
         input_height = surface_view::surface_height(
-            budget.saturating_add(2),
+            budget.saturating_add(min_visible_height),
             view,
             surface,
-            frame.area().width,
+            area.width,
         );
     }
-    let available_activity_height = frame
-        .area()
+    let available_activity_height = area
         .height
         .saturating_sub(goal_height)
         .saturating_sub(plan_height)
         .saturating_sub(search_height)
         .saturating_sub(input_height)
         .saturating_sub(queue_preview_height)
-        .saturating_sub(2); // status + at least one transcript row
+        .saturating_sub(min_visible_height);
     // The recap only gets the rows the activity rows leave over (after the
     // spacer), so a short terminal drops it before any activity row.
     let recap_lines = if state.panel_mode == PanelMode::Conversation {
         recap_view::strip_lines(
             state.visible_recap(),
-            frame.area().width,
+            area.width,
             usize::from(available_activity_height.saturating_sub(1))
                 .saturating_sub(activity_lines.len()),
             theme,
@@ -179,13 +225,16 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
             desired_activity_height.min(available_activity_height)
         };
     let chunks = main_layout(
-        frame.area(),
-        goal_height,
-        plan_height,
-        activity_height,
-        queue_preview_height,
-        search_height,
-        input_height,
+        area,
+        [
+            goal_height,
+            plan_height,
+            activity_height,
+            queue_preview_height,
+            search_height,
+            input_height,
+            footer_height,
+        ],
     );
 
     if goal_height > 0 {
@@ -289,13 +338,26 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     if state.panel_mode == PanelMode::Conversation {
         render_jump_to_bottom_pill(frame, state, theme);
     }
-    render_status(frame, chunks[7], state, theme);
+    let footer = chunks[7];
+    if options.status_line && !footer.is_empty() {
+        render_status(
+            frame,
+            Rect::new(footer.x, footer.y, footer.width, 1),
+            state,
+            theme,
+        );
+    }
+    if options.option_row && !footer.is_empty() {
+        let row = Rect::new(footer.x, footer.bottom() - 1, footer.width, 1);
+        state.viewport.option_row_area = Some(row);
+        crate::console::view::render_option_row(frame, row, state, theme);
+    }
 
     if state.blocking_layer().is_none()
         && !state.transcript.search.open
         && state.slash_menu.is_some()
     {
-        render_slash_menu(frame, chunks[6], state, theme);
+        render_slash_menu(frame, area, chunks[6], state, theme);
     }
 
     if state.blocking_layer().is_none()
@@ -303,7 +365,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         && state.mention.phase.is_some()
         && state.slash_menu.is_none()
     {
-        render_mention_candidates(frame, chunks[6], state, theme);
+        render_mention_candidates(frame, area, chunks[6], state, theme);
     }
 
     if composer_visible(state)
@@ -324,65 +386,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
             theme,
         );
     }
-
-    if state.status == AppStatus::Idle && state.plan_approval_dialog.is_some() {
-        render_plan_approval_dialog(frame, state, theme);
-    }
-
-    if state.status == AppStatus::Idle && state.recovery_prompt_visible {
-        render_recovery_prompt(frame, state, theme);
-    }
-
-    if state.full_access_confirmation.is_some() {
-        render_full_access_confirmation(frame, state, theme);
-    }
-
-    if state.blocking_layer() == Some(BlockingLayer::Confirm) {
-        if state.rewind.is_some() {
-            state.confirm_visible = crate::rewind_panel::render_rewind_dialog(frame, state, theme);
-        } else if let Some(confirm) = &state.confirm {
-            state.confirm_visible =
-                surface_view::render_confirm(frame, confirm, state.confirm_body_scroll, theme);
-        }
-    }
-    if let Some(viewer) = state.image_viewer.clone() {
-        crate::image_preview::render_viewer(frame, &viewer, &mut state.image_renderer, theme);
-    }
-}
-
-fn render_console_columns(
-    frame: &mut Frame,
-    layout: crate::console::ConsoleLayout,
-    focus: crate::console::ConsoleFocus,
-    theme: &Theme,
-) -> Rect {
-    use crate::chrome::{ColumnSide, column_block};
-    use crate::console::{ConsoleFocus, ConsoleLayout};
-
-    let (threads, details) = match layout {
-        ConsoleLayout::Three { threads, details } => (threads, details),
-        ConsoleLayout::Two { threads } => (threads, 0),
-        ConsoleLayout::Off => return frame.area(),
-    };
-    let [_, body] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
-    let [threads, center, details] = Layout::horizontal([
-        Constraint::Length(threads),
-        Constraint::Fill(1),
-        Constraint::Length(details),
-    ])
-    .areas(body);
-    frame.render_widget(
-        column_block(theme, ColumnSide::Right, focus != ConsoleFocus::Details),
-        threads,
-    );
-    if details.width > 0 {
-        frame.render_widget(
-            column_block(theme, ColumnSide::Left, focus != ConsoleFocus::Threads),
-            details,
-        );
-    }
-    center
 }
 
 fn render_recovery_prompt(frame: &mut Frame, state: &AppState, theme: &Theme) {
@@ -438,15 +441,16 @@ fn render_recovery_prompt(frame: &mut Frame, state: &AppState, theme: &Theme) {
     frame.render_widget(Paragraph::new(content).block(block), popup);
 }
 
-fn main_layout(
-    area: Rect,
-    goal_height: u16,
-    plan_height: u16,
-    activity_height: u16,
-    queue_preview_height: u16,
-    search_height: u16,
-    input_height: u16,
-) -> std::rc::Rc<[Rect]> {
+fn main_layout(area: Rect, heights: [u16; 7]) -> [Rect; 8] {
+    let [
+        goal_height,
+        plan_height,
+        activity_height,
+        queue_preview_height,
+        search_height,
+        input_height,
+        footer_height,
+    ] = heights;
     // The fixed chrome (goal banner, plan, activity line, input box, status line) MUST keep
     // its height so the input box stays pinned at the bottom; the message transcript takes
     // whatever is left. In ratatui 0.29 `Min` has the HIGHEST solver priority and `Fill` the
@@ -458,7 +462,7 @@ fn main_layout(
         .saturating_add(activity_height)
         .saturating_add(search_height)
         .saturating_add(input_height)
-        .saturating_add(1);
+        .saturating_add(footer_height);
     let queue_preview_height =
         queue_preview_height.min(area.height.saturating_sub(fixed_without_queue));
     Layout::vertical([
@@ -469,9 +473,9 @@ fn main_layout(
         Constraint::Length(queue_preview_height),
         Constraint::Length(search_height),
         Constraint::Length(input_height),
-        Constraint::Length(1),
+        Constraint::Length(footer_height),
     ])
-    .split(area)
+    .areas(area)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5410,7 +5414,7 @@ fn composer_popup_geometry(state: &AppState, popup: &ComposerPopup) -> Option<Po
         return None;
     }
     popup_geometry(
-        state.viewport.frame_area?,
+        state.viewport.stack_area()?,
         state.viewport.input_area?,
         popup,
     )
@@ -5455,26 +5459,53 @@ pub(crate) fn composer_popup_contains(state: &AppState, column: u16, row: u16) -
         .is_some_and(|geometry| geometry.area.contains(Position::new(column, row)))
 }
 
-fn render_slash_menu(frame: &mut Frame, input: Rect, state: &AppState, theme: &Theme) {
+fn render_slash_menu(
+    frame: &mut Frame,
+    bounds: Rect,
+    input: Rect,
+    state: &AppState,
+    theme: &Theme,
+) {
     if let Some(menu) = &state.slash_menu {
-        render_composer_popup(frame, input, &ComposerPopup::slash(menu), &[], theme);
+        render_composer_popup(
+            frame,
+            bounds,
+            input,
+            &ComposerPopup::slash(menu),
+            &[],
+            theme,
+        );
     }
 }
 
-fn render_mention_candidates(frame: &mut Frame, input: Rect, state: &AppState, theme: &Theme) {
+fn render_mention_candidates(
+    frame: &mut Frame,
+    bounds: Rect,
+    input: Rect,
+    state: &AppState,
+    theme: &Theme,
+) {
     if let Some(popup) = ComposerPopup::mentions(state) {
-        render_composer_popup(frame, input, &popup, &state.mention.candidates, theme);
+        render_composer_popup(
+            frame,
+            bounds,
+            input,
+            &popup,
+            &state.mention.candidates,
+            theme,
+        );
     }
 }
 
 fn render_composer_popup(
     frame: &mut Frame,
+    bounds: Rect,
     input: Rect,
     popup: &ComposerPopup,
     matches: &[orca_runtime::mentions::MentionCandidate],
     theme: &Theme,
 ) {
-    let Some(geometry) = popup_geometry(frame.area(), input, popup) else {
+    let Some(geometry) = popup_geometry(bounds, input, popup) else {
         return;
     };
     let area = geometry.area;
@@ -7533,7 +7564,7 @@ mod tests {
     #[test]
     fn open_search_reserves_one_row_without_squeezing_composer_or_status() {
         let area = Rect::new(0, 0, 80, 20);
-        let chunks = main_layout(area, 0, 0, 2, 0, 1, 3);
+        let chunks = main_layout(area, [0, 0, 2, 0, 1, 3, 1]);
         assert_eq!(chunks[5].height, 1);
         assert_eq!(chunks[6].height, 3);
         assert_eq!(chunks[7].height, 1);
@@ -7542,7 +7573,7 @@ mod tests {
 
     #[test]
     fn compact_search_layout_preserves_fixed_chrome_before_transcript() {
-        let chunks = main_layout(Rect::new(0, 0, 20, 6), 0, 0, 0, 0, 1, 3);
+        let chunks = main_layout(Rect::new(0, 0, 20, 6), [0, 0, 0, 0, 1, 3, 1]);
         assert_eq!(chunks[1].height, 1);
         assert_eq!(chunks[5].height, 1);
         assert_eq!(chunks[6].height, 3);
@@ -7552,8 +7583,8 @@ mod tests {
     #[test]
     fn queue_preview_yields_before_search_composer_and_status() {
         let area = Rect::new(0, 0, 20, 5);
-        let without_queue = main_layout(area, 0, 0, 0, 0, 1, 3);
-        let with_queue = main_layout(area, 0, 0, 0, 3, 1, 3);
+        let without_queue = main_layout(area, [0, 0, 0, 0, 1, 3, 1]);
+        let with_queue = main_layout(area, [0, 0, 0, 3, 1, 3, 1]);
 
         assert_eq!(with_queue[4].height, 0);
         assert_eq!(with_queue[5].height, without_queue[5].height);
@@ -7564,7 +7595,7 @@ mod tests {
     #[test]
     fn crowded_bottom_chrome_stays_non_overlapping() {
         let area = Rect::new(0, 0, 50, 14);
-        let chunks = main_layout(area, 0, 0, 5, 3, 1, 3);
+        let chunks = main_layout(area, [0, 0, 5, 3, 1, 3, 1]);
         for pair in chunks.windows(2) {
             assert!(
                 pair[0].bottom() <= pair[1].y,
@@ -10700,7 +10731,7 @@ mod tests {
             .expect("test backend");
         terminal
             .draw(|frame| {
-                render_slash_menu(frame, Rect::new(0, 18, 70, 1), &state, &theme);
+                render_slash_menu(frame, frame.area(), Rect::new(0, 18, 70, 1), &state, &theme);
             })
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
@@ -10726,7 +10757,13 @@ mod tests {
         state.mention.phase = Some(orca_file_search::SearchPhase::Complete);
         terminal
             .draw(|frame| {
-                render_mention_candidates(frame, Rect::new(0, 18, 70, 1), &state, &theme);
+                render_mention_candidates(
+                    frame,
+                    frame.area(),
+                    Rect::new(0, 18, 70, 1),
+                    &state,
+                    &theme,
+                );
             })
             .expect("draw");
         let rendered = format!("{:?}", terminal.backend().buffer());
@@ -10819,7 +10856,13 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                render_mention_candidates(frame, Rect::new(0, 10, 70, 1), &state, &theme);
+                render_mention_candidates(
+                    frame,
+                    frame.area(),
+                    Rect::new(0, 10, 70, 1),
+                    &state,
+                    &theme,
+                );
             })
             .expect("draw");
         let rendered = terminal
@@ -10995,7 +11038,13 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                render_mention_candidates(frame, Rect::new(0, 5, 20, 1), &state, &theme);
+                render_mention_candidates(
+                    frame,
+                    frame.area(),
+                    Rect::new(0, 5, 20, 1),
+                    &state,
+                    &theme,
+                );
             })
             .expect("draw");
 
@@ -11028,7 +11077,13 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                render_mention_candidates(frame, Rect::new(0, 4, 12, 1), &state, &theme);
+                render_mention_candidates(
+                    frame,
+                    frame.area(),
+                    Rect::new(0, 4, 12, 1),
+                    &state,
+                    &theme,
+                );
             })
             .expect("draw");
 
@@ -16485,6 +16540,7 @@ mod tests {
         for (name, source) in [
             ("ui.rs", include_str!("ui.rs")),
             ("chrome.rs", include_str!("chrome.rs")),
+            ("console/view.rs", include_str!("console/view.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),

@@ -234,6 +234,8 @@ pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
     };
     state.invalidate_selection();
     state.surface_geometry = None;
+    state.viewport.stack_area = None;
+    state.viewport.option_row_area = None;
     state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, height));
     true
 }
@@ -612,6 +614,16 @@ pub(crate) fn handle_mouse_event(
             if crate::ui::composer_popup_contains(state, mouse.column, mouse.row) {
                 state.viewport.selection = None;
                 state.viewport.last_left_click = None;
+                return MouseFlow::Handled;
+            }
+
+            if layer.is_none()
+                && state.console_layout() != crate::console::ConsoleLayout::Off
+                && state.viewport.option_row_area.is_some_and(|area| {
+                    area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                })
+            {
+                crate::surfaces::model_mode::open(state, 0);
                 return MouseFlow::Handled;
             }
 

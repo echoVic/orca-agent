@@ -82,6 +82,17 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
             );
         }
         self.vim_state.cancel_pending_command();
+        if self.state.console_layout() != crate::console::ConsoleLayout::Off
+            && matches!(layer, None | Some(BlockingLayer::CommandSurface))
+            && position.is_some_and(|position| {
+                self.state
+                    .viewport
+                    .stack_area
+                    .is_none_or(|area| !area.contains(position))
+            })
+        {
+            return;
+        }
         let over_transcript = position.is_some_and(|position| {
             matches!(
                 layer,
@@ -791,7 +802,11 @@ mod tests {
         fixture
     }
 
-    fn draw_surface_fixture(fixture: &mut Fixture, width: u16, height: u16) -> String {
+    fn draw_fixture_buffer(
+        fixture: &mut Fixture,
+        width: u16,
+        height: u16,
+    ) -> ratatui::buffer::Buffer {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
@@ -799,9 +814,11 @@ mod tests {
                 crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
             })
             .unwrap();
-        terminal
-            .backend()
-            .buffer()
+        terminal.backend().buffer().clone()
+    }
+
+    fn draw_surface_fixture(fixture: &mut Fixture, width: u16, height: u16) -> String {
+        draw_fixture_buffer(fixture, width, height)
             .content()
             .chunks(usize::from(width))
             .map(|row| {
@@ -1139,20 +1156,176 @@ mod tests {
         assert!(!draw_surface_fixture(&mut fixture, 90, 30).contains("Ctrl+O to expand"));
     }
 
+    fn console_conversation_fixture() -> Fixture {
+        use crate::transcript_state::ChatMessage;
+        use orca_core::plan_types::{PlanItem, PlanStatus};
+
+        let mut fixture = Fixture::new();
+        fixture.state = crate::test_support::golden_state();
+        fixture.state.push_message(ChatMessage::User(
+            "Read the todo tests and suggest a regression case.".into(),
+        ));
+        fixture.state.push_message(ChatMessage::ToolCall {
+            id: "read".into(),
+            name: "read_file".into(),
+            target: Some("tests/test_todo.py".into()),
+            status: "completed".into(),
+            output: Some("def test_complete():\n    assert complete(todo).done".into()),
+            diff: None,
+            kind: None,
+            expanded: true,
+        });
+        fixture.state.push_message(ChatMessage::Assistant(
+            "Completing a finished todo should keep it done.".into(),
+        ));
+        fixture.state.apply_plan_update(
+            None,
+            vec![
+                PlanItem {
+                    step: "Read the todo tests".into(),
+                    status: PlanStatus::Completed,
+                },
+                PlanItem {
+                    step: "Add a regression case".into(),
+                    status: PlanStatus::InProgress,
+                },
+            ],
+        );
+        let task = serde_json::from_value(serde_json::json!({
+            "id": "reviewer", "type": "subagent", "status": "running",
+            "description": "Review the test case", "createdAtMs": 0,
+            "subagentChildThreadId": "reviewer-thread", "subagentTurn": 1,
+        }))
+        .unwrap();
+        fixture.state.replace_workflow_tasks_for_test(vec![task]);
+        fixture.textarea.insert_str(
+            "Add the regression case and check that it passes when the todo is already complete.",
+        );
+        fixture
+    }
+
     #[test]
-    fn golden_console_skeleton() {
+    fn conversation_stack_in_a_rect_matches_the_full_frame_view() {
+        let mut fixture = console_conversation_fixture();
+        let full = draw_fixture_buffer(&mut fixture, 77, 39);
+        draw_fixture_buffer(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let console = draw_fixture_buffer(&mut fixture, 160, 40);
+        for y in 0..38 {
+            for x in 0..77 {
+                assert_eq!(full[(x, y)], console[(35 + x, 1 + y)], "center at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn centered_dialogs_stay_centered_on_the_frame_in_the_console() {
+        let mut fixture = console_conversation_fixture();
+        let confirmation = crate::types::FullAccessConfirmation {
+            reply_id: None,
+            selected: 1,
+            model: None,
+            reasoning_effort: None,
+        };
+        fixture.state.full_access_confirmation = Some(confirmation.clone());
+        let normal = draw_surface_fixture(&mut fixture, 160, 40);
+        let position = |view: &str| {
+            view.lines().enumerate().find_map(|(row, text)| {
+                text.find("Enable Full Access?")
+                    .map(|x| (row, unicode_width::UnicodeWidthStr::width(&text[..x])))
+            })
+        };
+        fixture.state.full_access_confirmation = None;
+        console_key(&mut fixture, 't');
+        fixture.state.full_access_confirmation = Some(confirmation);
+        let console = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(position(&normal).is_some());
+        assert_eq!(position(&console), position(&normal));
+    }
+
+    #[test]
+    fn wheel_over_the_center_scrolls_the_conversation() {
+        let mut fixture = Fixture::new();
+        for line in 0..60 {
+            fixture
+                .state
+                .push_message(crate::transcript_state::ChatMessage::User(format!(
+                    "Message {line}"
+                )));
+        }
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let area = fixture
+            .state
+            .viewport
+            .transcript_area
+            .expect("painted transcript");
+        assert_eq!((area.x, area.y, area.width), (35, 1, 77));
+        let offset = fixture.state.viewport.scroll_offset;
+        for column in [10, 159, 40] {
+            fixture
+                .route(
+                    BatchedInputEvent::ScrollAt {
+                        lines: -3,
+                        column,
+                        row: area.y + 2,
+                    },
+                    Instant::now(),
+                    || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(
+                fixture.state.viewport.scroll_offset,
+                if column == 40 { offset - 3 } else { offset }
+            );
+        }
+    }
+
+    #[test]
+    fn option_row_click_opens_model_and_mode() {
         let mut fixture = Fixture::new();
         draw_surface_fixture(&mut fixture, 160, 40);
         console_key(&mut fixture, 't');
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.lines().last().unwrap().contains("⇧Tab"), "{frame}");
+        route_surface_event(&mut fixture, mouse_down(20, 39));
+        assert!(fixture.state.command_surface.is_none());
+        route_surface_event(&mut fixture, mouse_down(40, 39));
         assert_eq!(
-            frame
-                .lines()
-                .filter(|row| row.matches('│').count() == 2)
-                .count(),
-            39
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::ModelMode
         );
-        crate::test_support::assert_golden("console-skeleton-160x40", &frame);
+        assert!(fixture.state.console.is_some());
+    }
+
+    #[test]
+    fn console_slash_popup_uses_the_painted_center() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let row = (1..39)
+            .find(|&y| {
+                (35..112)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("/new")
+            })
+            .expect("slash menu item");
+        assert!(crate::ui::slash_menu_hit_index(&fixture.state, 37, row).is_some());
+        assert!(!crate::ui::composer_popup_contains(&fixture.state, 34, row));
+    }
+
+    #[test]
+    fn golden_console_conversation() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Review the test case"), "{frame}");
+        crate::test_support::assert_golden("console-conversation-160x40", &frame);
     }
 
     #[test]

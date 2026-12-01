@@ -30,6 +30,8 @@ pub(crate) struct ViewportState {
     pub(crate) drag_edge_scroll: Option<(i8, u16)>,
     pub(crate) jump_to_bottom_area: Option<Rect>,
     pub(crate) frame_area: Option<Rect>,
+    pub(crate) stack_area: Option<Rect>,
+    pub(crate) option_row_area: Option<Rect>,
     pub(crate) input_area: Option<Rect>,
     pub(crate) search_area: Option<Rect>,
     pub(crate) recap_strip_area: Option<Rect>,
@@ -47,6 +49,10 @@ impl Default for ViewportState {
 }
 
 impl ViewportState {
+    pub(crate) fn stack_area(&self) -> Option<Rect> {
+        self.stack_area.or(self.frame_area)
+    }
+
     const fn default_fields() -> Self {
         Self {
             scroll_offset: 0,
@@ -63,6 +69,8 @@ impl ViewportState {
             drag_edge_scroll: None,
             jump_to_bottom_area: None,
             frame_area: None,
+            stack_area: None,
+            option_row_area: None,
             input_area: None,
             search_area: None,
             recap_strip_area: None,

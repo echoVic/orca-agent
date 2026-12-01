@@ -1,3 +1,5 @@
+pub(crate) mod view;
+
 use crate::types::AppState;
 
 pub(crate) const CONSOLE_TOO_SMALL: &str = "The console needs at least 100 columns and 24 rows.";
