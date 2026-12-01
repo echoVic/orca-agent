@@ -740,13 +740,9 @@ fn emit_history_from_snapshot(
         && let HistoryMode::Resume(selector) | HistoryMode::Fork(selector) = mode
     {
         let transcript = load_saved_history_fallback(selector)?;
-        let mut replay = HistoryReplay::default();
-        messages = transcript
-            .messages
-            .into_iter()
-            .flat_map(|message| replay.convert(message))
-            .chain(messages)
-            .collect();
+        let mut replayed = HistoryReplay::default().convert_all(transcript.messages);
+        replayed.extend(messages);
+        messages = replayed;
         if plan.is_none() {
             plan = transcript.plan;
         }
@@ -866,10 +862,15 @@ pub(crate) fn emit_empty_history_snapshot(event_tx: &mpsc::Sender<TuiEvent>, lab
 
 #[cfg(test)]
 pub(crate) fn chat_message_from_history(message: Message) -> Option<ChatMessage> {
-    chat_messages_from_history(message).into_iter().next()
+    chat_messages_from_history(message, |_| false)
+        .into_iter()
+        .next()
 }
 
-pub(crate) fn chat_messages_from_history(message: Message) -> Vec<ChatMessage> {
+fn chat_messages_from_history(
+    message: Message,
+    has_later_result: impl Fn(&str) -> bool,
+) -> Vec<ChatMessage> {
     match message {
         Message::System { .. } => Vec::new(),
         Message::User {
@@ -918,18 +919,20 @@ pub(crate) fn chat_messages_from_history(message: Message) -> Vec<ChatMessage> {
                     text: reasoning,
                     expanded: false,
                 }]
-            } else if !tool_calls.is_empty() {
+            } else {
                 let names = tool_calls
                     .iter()
+                    .filter(|tool| !has_later_result(&tool.id))
                     .map(|tool| tool.function_name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>();
+                if names.is_empty() {
+                    return Vec::new();
+                }
+                let names = names.join(", ");
                 vec![ChatMessage::System {
                     text: format!("Previous assistant requested tools: {names}"),
                     expanded: false,
                 }]
-            } else {
-                Vec::new()
             }
         }
         Message::Tool {
@@ -1007,7 +1010,36 @@ impl HistoryReplay {
         }
     }
 
-    pub(crate) fn convert(&mut self, message: Message) -> Vec<ChatMessage> {
+    pub(crate) fn convert_all(mut self, history: Vec<Message>) -> Vec<ChatMessage> {
+        // Collect the last position for each result so an earlier result
+        // cannot hide a later call that reused the same ID.
+        let last_result_positions: HashMap<_, _> = history
+            .iter()
+            .enumerate()
+            .filter_map(|(position, message)| match message {
+                Message::Tool { tool_call_id, .. } => Some((tool_call_id.clone(), position)),
+                _ => None,
+            })
+            .collect();
+
+        history
+            .into_iter()
+            .enumerate()
+            .flat_map(|(position, message)| {
+                self.convert(message, |id| {
+                    last_result_positions
+                        .get(id)
+                        .is_some_and(|result_position| *result_position > position)
+                })
+            })
+            .collect()
+    }
+
+    fn convert(
+        &mut self,
+        message: Message,
+        has_later_result: impl Fn(&str) -> bool,
+    ) -> Vec<ChatMessage> {
         if let Message::Assistant { tool_calls, .. } = &message {
             for call in tool_calls {
                 if call.function_name == crate::script_run::SCRIPT_TOOL {
@@ -1029,7 +1061,7 @@ impl HistoryReplay {
             Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
             _ => None,
         };
-        let mut messages = chat_messages_from_history(message);
+        let mut messages = chat_messages_from_history(message, has_later_result);
         if let Some(id) = tool_call_id.clone()
             && let Some((name, target)) = self.tool_names.remove(&id)
             && let Some(ChatMessage::ToolCall {
@@ -1091,21 +1123,21 @@ mod tests {
         let record = r#"{"trust":"untrusted_observation_data","description":"Save button","query":"inspect","image_count":1,"provenance":null}"#;
         let analysis = Message::user(format!("{header}\n{record}"));
         assert!(
-            chat_messages_from_history(analysis).is_empty(),
+            chat_messages_from_history(analysis, |_| false).is_empty(),
             "a persisted analysis is runtime context, not a user turn"
         );
 
         // Text that merely mentions the format stays the user's own turn.
         let prose = Message::user("[Image analysis:please explain this syntax".to_string());
         assert!(matches!(
-            chat_messages_from_history(prose).as_slice(),
+            chat_messages_from_history(prose, |_| false).as_slice(),
             [ChatMessage::User(text)] if text == "[Image analysis:please explain this syntax"
         ));
 
         // A pinned user prompt (headless `--save-history`) is a real turn.
         let pinned = Message::pinned_user("do the thing".to_string());
         assert!(matches!(
-            chat_messages_from_history(pinned).as_slice(),
+            chat_messages_from_history(pinned, |_| false).as_slice(),
             [ChatMessage::User(text)] if text == "do the thing"
         ));
     }
@@ -1413,8 +1445,7 @@ mod tests {
 
     fn replayed_script_row(arguments: &str, content: &str, status: &str) -> ChatMessage {
         use orca_core::conversation::{Message, RawToolCall};
-        let mut replay = HistoryReplay::default();
-        let _ = replay.convert(Message::Assistant {
+        let assistant = Message::Assistant {
             cut_short: None,
             content: None,
             reasoning_content: None,
@@ -1424,7 +1455,7 @@ mod tests {
                 arguments: arguments.into(),
             }],
             pinned: false,
-        });
+        };
         let terminal = (status != "completed").then(|| {
             serde_json::from_value::<orca_core::tool_types::ToolTerminal>(serde_json::json!({
                 "status": status,
@@ -1434,13 +1465,14 @@ mod tests {
             }))
             .expect("terminal")
         });
-        let mut rows = replay.convert(Message::Tool {
+        let result = Message::Tool {
             tool_call_id: "call_1".into(),
             content: content.into(),
             images: Vec::new(),
             terminal,
             pinned: false,
-        });
+        };
+        let mut rows = HistoryReplay::default().convert_all(vec![assistant, result]);
         rows.remove(0)
     }
 
@@ -1525,8 +1557,7 @@ mod tests {
     #[test]
     fn history_replay_converts_a_read_file_pair_as_before() {
         use orca_core::conversation::{Message, RawToolCall};
-        let mut replay = HistoryReplay::default();
-        let _ = replay.convert(Message::Assistant {
+        let assistant = Message::Assistant {
             cut_short: None,
             content: None,
             reasoning_content: None,
@@ -1536,14 +1567,15 @@ mod tests {
                 arguments: r#"{"path":"a.rs","script":"x"}"#.into(),
             }],
             pinned: false,
-        });
-        let rows = replay.convert(Message::Tool {
+        };
+        let result = Message::Tool {
             tool_call_id: "call_2".into(),
             content: "text".into(),
             images: Vec::new(),
             terminal: None,
             pinned: false,
-        });
+        };
+        let rows = HistoryReplay::default().convert_all(vec![assistant, result]);
         let ChatMessage::ToolCall {
             name,
             target,
@@ -1561,7 +1593,6 @@ mod tests {
     #[test]
     fn history_replay_restores_tool_names_and_targets_from_assistant_calls() {
         use orca_core::conversation::{Message, RawToolCall};
-        let mut replay = HistoryReplay::default();
         let assistant = Message::Assistant {
             cut_short: None,
             content: None,
@@ -1573,7 +1604,6 @@ mod tests {
             }],
             pinned: false,
         };
-        let _ = replay.convert(assistant);
         let tool = Message::Tool {
             tool_call_id: "call_1".into(),
             content: "ok".into(),
@@ -1581,11 +1611,86 @@ mod tests {
             terminal: None,
             pinned: false,
         };
-        let messages = replay.convert(tool);
+        let messages = HistoryReplay::default().convert_all(vec![assistant, tool]);
         let ChatMessage::ToolCall { name, target, .. } = &messages[0] else {
             panic!("tool call")
         };
         assert_eq!(name, "bash");
         assert_eq!(target.as_deref(), Some("cargo test"));
+    }
+
+    fn replay_tool_only_history(len: usize) -> Vec<ChatMessage> {
+        use orca_core::conversation::RawToolCall;
+
+        let result = |id: &str| Message::Tool {
+            tool_call_id: id.into(),
+            content: "ok".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let mut history = vec![
+            Message::user("Check the workspace".into()),
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                cut_short: None,
+                tool_calls: vec![
+                    RawToolCall {
+                        id: "call_1".into(),
+                        function_name: "bash".into(),
+                        arguments: r#"{"command":"pwd"}"#.into(),
+                    },
+                    RawToolCall {
+                        id: "call_2".into(),
+                        function_name: "read_file".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                ],
+                pinned: false,
+            },
+            result("call_1"),
+            result("call_2"),
+            Message::Assistant {
+                content: Some("Checked.".into()),
+                reasoning_content: None,
+                cut_short: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            },
+        ];
+        history.truncate(len);
+        HistoryReplay::default().convert_all(history)
+    }
+
+    #[test]
+    fn replay_of_answered_calls_shows_only_the_tool_rows() {
+        let rows = replay_tool_only_history(5);
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [ChatMessage::User(user),
+                 ChatMessage::ToolCall { name: first, target: Some(first_target), .. },
+                 ChatMessage::ToolCall { name: second, target: Some(second_target), .. },
+                 ChatMessage::Assistant(reply)]
+                if user == "Check the workspace" && first == "bash" && first_target == "pwd"
+                    && second == "read_file" && second_target == "a.rs" && reply == "Checked."
+            ),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn replay_of_partly_answered_calls_names_only_the_unanswered_call() {
+        let rows = replay_tool_only_history(3);
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [ChatMessage::User(_), ChatMessage::System { text, .. },
+                 ChatMessage::ToolCall { name, target: Some(target), .. }]
+                if text == "Previous assistant requested tools: read_file" && name == "bash" && target == "pwd"
+            ),
+            "{rows:?}"
+        );
     }
 }

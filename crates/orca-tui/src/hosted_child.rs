@@ -1234,10 +1234,10 @@ fn cold_conversation(
     transcript: Option<orca_runtime::history::SessionTranscript>,
     checkpoint: impl FnOnce() -> Vec<orca_runtime::surface::TaskTranscriptItem>,
 ) -> HostedConversation {
-    if let Some(saved) = transcript.filter(|saved| {
+    if let Some(mut saved) = transcript.filter(|saved| {
         saved.meta.session_id == child_id && saved.meta.parent_id.as_deref() == Some(parent_id)
     }) {
-        let mut replay =
+        let replay =
             crate::hosted_session::HistoryReplay::with_saved_diffs(saved.saved_tool_diffs());
         let terminal = saved
             .semantic_events
@@ -1261,14 +1261,13 @@ fn cold_conversation(
             .map(crate::transcript_state::ChatMessage::Diagnostic),
             _ => None,
         };
+        saved.messages.retain(|message| {
+            !matches!(message, Message::User { content, .. } if is_delegated_child_context(content))
+        });
+        let mut messages = replay.convert_all(saved.messages);
+        messages.extend(cancellation);
         return HostedConversation {
-            messages: saved
-                .messages
-                .into_iter()
-                .filter(|message| !matches!(message, Message::User { content, .. } if is_delegated_child_context(content)))
-                .flat_map(|message| replay.convert(message))
-                .chain(cancellation)
-                .collect(),
+            messages,
             plan: saved.plan,
             agent_lines: Default::default(),
         };
@@ -7183,6 +7182,8 @@ pub(crate) mod tests {
 
     #[test]
     fn finished_child_write_keeps_its_saved_diff_after_resume() {
+        use orca_core::conversation::Message;
+
         let parent = parent_with_kept_agents();
         let (sender, _events) = crossbeam_channel::unbounded();
         let file = "stage3-patch.txt";
@@ -7191,7 +7192,7 @@ pub(crate) mod tests {
         run_child_turn(
             &parent.thread,
             parent.config.clone(),
-            &format!("subagent sync mock_write_file {args}"),
+            &format!("subagent sync mock_stream_tool_delay_ms 0 mock_write_file {args}"),
             &sender,
         );
         let row = agent_row(&parent);
@@ -7209,9 +7210,20 @@ pub(crate) mod tests {
             row.subagent_child_thread_id.as_deref().unwrap(),
         )
         .unwrap();
+        assert!(
+            saved.messages.iter().any(|message| matches!(message,
+                Message::Assistant { content: None, reasoning_content: None, tool_calls, .. }
+                    if tool_calls.iter().any(|call| call.function_name == "write_file")
+            )),
+            "the saved fixture must include an assistant message containing only a write call"
+        );
         let log = std::fs::read_to_string(&saved.path).unwrap();
         resumed.shutdown();
         for (label, frame) in [("live", live), ("resumed", cold)] {
+            assert!(
+                !frame.contains("Previous assistant requested tools"),
+                "{label}\n{frame}"
+            );
             assert!(
                 frame.contains("✎ write  stage3-patch.txt  +1 −0"),
                 "{label}\n{frame}"
