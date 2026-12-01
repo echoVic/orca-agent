@@ -78,6 +78,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.30":
+        "In the terminal UI you can message a running subagent from its own conversation. Enter queues a message, Ctrl+Enter sends it into the current turn, and Alt+Up takes the last waiting one back. /stop there stops that agent only, and main is told you stopped it. Messages still waiting when an agent ends come back to the composer. A finished agent's conversation is read-only and shows saved write diffs after a resume.",
       "v0.5.29":
         "Terminal commands open searchable panels above the composer. Sessions starts in the current project, Ctrl+A shows all projects, and Ctrl+G opens the archive, where Ctrl+E restores a conversation. Model & mode shows DeepSeek pricing, and Usage & status shows spending and context use. Changes saved in /mcp apply to the next conversation. Rewind loads checkpoints when the current turn ends, and Goals & workflows can find nested runs.",
       "v0.5.28":
@@ -732,6 +734,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.30":
+        "在终端界面里，可以进入正在运行的子 Agent 的对话直接给它发消息。按 Enter 排队，按 Ctrl+Enter 发进当前轮次，按 Alt+Up 取回最后一条还在排队的消息。在那里输入 /stop 只停止这一个 Agent，主对话会知道是你停的。Agent 结束时还没发出的消息会回到输入框。已结束的 Agent 的对话只读，恢复会话后可以展开查看保存的写入 diff。",
       "v0.5.29":
         "终端命令现在会在输入框上方打开可搜索的面板。Sessions 默认显示当前项目，按 Ctrl+A 查看所有项目，按 Ctrl+G 查看归档，再按 Ctrl+E 取消归档。Model & mode 显示 DeepSeek 价格，Usage & status 显示费用和上下文用量。在 /mcp 保存的改动从下一次打开会话时生效。Rewind 会在当前轮次结束后自动加载检查点，Goals & workflows 可以搜索嵌套的工作流运行记录。",
       "v0.5.28":
