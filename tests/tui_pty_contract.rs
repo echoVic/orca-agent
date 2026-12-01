@@ -5008,3 +5008,69 @@ fn tui_running_slash_menu_closes_without_interrupting_and_opens_status() {
     process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
+
+#[test]
+fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
+    use orca_core::conversation::{Message, RawToolCall};
+    use orca_runtime::history::{SessionWriter, create_meta};
+
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    let previous_home = orca_core::home::current_test_orca_home();
+    orca_core::home::install_test_orca_home(Some(home.path().to_path_buf()));
+    let workspace = cwd.path().canonicalize().unwrap();
+    let parent = create_meta(&workspace, "mock", None, "Preview parent");
+    let mut child = create_meta(&workspace, "mock", None, "Preview saved agent");
+    child.parent_id = Some(parent.session_id.clone());
+    drop(SessionWriter::start_from_meta(parent).unwrap());
+    let mut writer = SessionWriter::start_from_meta(child).unwrap();
+    writer.enter_turn(orca_core::thread_identity::TurnId::new());
+    writer
+        .append_message(&Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "preview-call".into(),
+                function_name: "read_file".into(),
+                arguments: r#"{"path":"preview-proof.txt"}"#.into(),
+            }],
+            pinned: false,
+        })
+        .unwrap();
+    writer
+        .append_message(&Message::Tool {
+            tool_call_id: "preview-call".into(),
+            content: "The saved tool result".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        })
+        .unwrap();
+    drop(writer);
+    orca_core::home::install_test_orca_home(previous_home);
+
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"/resume preview saved agent\r").unwrap();
+    let preview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Preview · Agent conversation, read only")
+                && screen.contains("preview-proof.txt")
+        },
+        "the saved agent preview did not show the tool row",
+    );
+    assert_eq!(preview.matches("preview-proof.txt").count(), 1, "{preview}");
+    assert!(
+        !preview.contains("Previous assistant requested tools"),
+        "{preview}"
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}

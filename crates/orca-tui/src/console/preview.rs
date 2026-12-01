@@ -323,11 +323,9 @@ fn spawn_preview_load(
         )
         .map_err(|error| format!("Could not load saved conversation {selector}: {error}"))?
         .ok_or("This conversation is too large to preview.")?;
-        let mut replay = crate::hosted_session::HistoryReplay::default();
-        Ok(saved
-            .messages
+        Ok(crate::hosted_session::HistoryReplay::default()
+            .convert_all(saved.messages)
             .into_iter()
-            .flat_map(|message| replay.convert(message))
             .collect())
     };
     std::thread::Builder::new()
