@@ -1984,6 +1984,30 @@ pub fn reduce_batch(
     SurfaceReduceResult::Applied { state: candidate }
 }
 
+fn transcript_position(
+    batch: &SurfaceCommitBatch,
+    envelope: &SurfaceEventEnvelope,
+) -> SequenceNumber {
+    SequenceNumber::new(
+        batch
+            .cursor_before
+            .next_seq
+            .get()
+            .saturating_add(u64::from(envelope.ordinal)),
+    )
+}
+
+fn record_item_position(
+    snapshot: &mut SurfaceSnapshot,
+    item: &SurfaceItem,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+) {
+    Arc::make_mut(&mut snapshot.transcript_positions)
+        .entry(format!("item:{}", surface_item_id(item).as_str()))
+        .or_insert_with(|| transcript_position(batch, envelope));
+}
+
 fn apply_event(
     state: &mut SurfaceReducerState,
     envelope: &SurfaceEventEnvelope,
@@ -2066,7 +2090,26 @@ fn apply_event(
             apply_interaction_patch(&mut state.snapshot, envelope, batch, patch)
         }
         SurfaceEvent::Workflow(patch) => apply_workflow_patch(&mut state.snapshot, envelope, patch),
-        SurfaceEvent::Subagent(patch) => apply_subagent_patch(&mut state.snapshot, envelope, patch),
+        SurfaceEvent::Subagent(patch) => {
+            apply_subagent_patch(&mut state.snapshot, envelope, patch)?;
+            let key = match patch {
+                SubagentPatch::Started { subagent, .. } => Some(format!(
+                    "start:{}",
+                    subagent.as_subagent().subagent_id.as_str()
+                )),
+                SubagentPatch::Completed { subagent_id, .. }
+                | SubagentPatch::Stopped { subagent_id, .. }
+                | SubagentPatch::Settled { subagent_id, .. } => {
+                    Some(format!("end:{}", subagent_id.as_str()))
+                }
+                SubagentPatch::ChildThreadBound { .. } | SubagentPatch::Progress { .. } => None,
+            };
+            if let Some(key) = key {
+                Arc::make_mut(&mut state.snapshot.transcript_positions)
+                    .insert(key, transcript_position(batch, envelope));
+            }
+            Ok(())
+        }
         SurfaceEvent::Goal(goal) => {
             apply_goal_patch(state, envelope, goal)?;
             state.applied_goal_receipts.insert((
@@ -4177,6 +4220,7 @@ fn apply_item_patch(
                     "derived item lacks its matching typed patch",
                 ));
             }
+            record_item_position(snapshot, item, envelope, batch);
             snapshot.items.push(item.clone());
             Ok(())
         }
@@ -4264,6 +4308,15 @@ fn apply_item_patch(
                     )
                 })?;
             snapshot.items.remove(position);
+            // Compaction can remove and re-add a retained item in one batch.
+            if !batch.events.as_slice().iter().any(|event| {
+                event.ordinal > envelope.ordinal
+                    && matches!(&event.event, SurfaceEvent::Item(ItemPatch::Added { item })
+                        if surface_item_id(item) == item_id)
+            }) {
+                Arc::make_mut(&mut snapshot.transcript_positions)
+                    .remove(&format!("item:{}", item_id.as_str()));
+            }
             Ok(())
         }
     }
@@ -4516,6 +4569,7 @@ fn apply_assistant_patch(
                         "completed assistant item already exists",
                     ));
                 }
+                record_item_position(snapshot, &item, envelope, batch);
                 snapshot.items.push(item);
             }
             Ok(())
@@ -9748,6 +9802,7 @@ pub(crate) mod tests {
             background_operations: Vec::new(),
             operation_history: Vec::new(),
             items: Vec::new(),
+            transcript_positions: Default::default(),
             assistant_streams: Vec::new(),
             tools: Vec::new(),
             plan: SurfacePlanSnapshot {

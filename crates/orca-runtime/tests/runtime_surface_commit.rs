@@ -93,6 +93,7 @@ fn snapshot() -> SurfaceSnapshot {
         background_operations: Vec::new(),
         operation_history: Vec::new(),
         items: Vec::new(),
+        transcript_positions: Default::default(),
         assistant_streams: Vec::new(),
         tools: Vec::new(),
         plan: SurfacePlanSnapshot {

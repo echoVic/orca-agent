@@ -58,8 +58,10 @@ pub(super) fn view(state: &AppState, surface: &CommandSurface) -> SurfaceView {
             .collect();
         (items, "Search shortcuts", "No shortcuts match your search.")
     } else {
+        let stop = crate::commands::stop_available(state).then_some(&crate::commands::STOP_COMMAND);
         let mut items = crate::commands::all_commands()
             .iter()
+            .chain(stop)
             .filter(|(name, description)| matches(name, description))
             .map(|(name, description)| {
                 row(

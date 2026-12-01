@@ -62,7 +62,10 @@ impl ComputerTui {
 
     fn send(&mut self, arguments: serde_json::Value) {
         self.actions
-            .send(UserAction::Submit(format!("computer {arguments}")))
+            .send(UserAction::Submit(
+                format!("computer {arguments}"),
+                Default::default(),
+            ))
             .unwrap();
     }
 

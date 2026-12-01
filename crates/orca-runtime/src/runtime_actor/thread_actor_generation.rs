@@ -88,7 +88,18 @@ fn settled_subagent_batch(
     let person_stopped = kept
         && record.is_some_and(|record| {
             record.status == TaskStatus::Stopped
-                && record.result.as_deref() == Some(crate::tasks::SUBAGENT_STOPPED_BY_PERSON)
+                && match record.control.stopped_by_person() {
+                    Some(origin) => {
+                        crate::tasks::is_a_persons_stop(Some(origin), record.result.as_deref())
+                    }
+                    None => matches!(
+                        record.result.as_deref(),
+                        Some(
+                            crate::tasks::SUBAGENT_STOPPED_BY_PERSON
+                                | crate::tasks::SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION
+                        )
+                    ),
+                }
         });
     let (task_status, status, activity) =
         match record.map_or(TaskStatus::Failed, |record| record.status) {
@@ -1227,30 +1238,27 @@ impl ThreadActor {
         active: &ActiveOperation,
         fence: surface::SurfaceOperationFence,
         event: SubagentActivityEvent,
-    ) -> io::Result<()> {
-        // A later turn of this thread is running; the end belongs to the
-        // earlier one that owned the child.
-        if active.surface_operation.as_ref() != Some(&fence)
-            && self.is_late_kept_subagent_end(&event)
+    ) -> io::Result<SubagentActivityReceipt> {
+        let phase = self.surface_generation_phase(&fence);
+        if (active.surface_operation.as_ref() != Some(&fence)
+            || phase == Some(surface::GenerationPhase::Stopped))
+            && self.keeps_children_in_process()
+            && matches!(event.owner, SubagentActivityOwner::Generation { .. })
         {
-            return self.commit_late_kept_subagent_end(&fence, &active.task_registry, event);
+            return self.receive_late_kept_subagent_activity(&fence, &active.task_registry, event);
         }
         // The running turn's own generation, should its surface already show
         // it stopped, takes a child's end only from a host that keeps the
         // child, as the idle and later-turn routes do. The actor does not
         // hold a generation its surface shows stopped today; this keeps the
         // gate from relying on that.
-        if !own_generation_takes(
-            self.surface_generation_phase(&fence),
-            &event,
-            self.keeps_children_in_process(),
-        ) {
+        if !own_generation_takes(phase, &event, self.keeps_children_in_process()) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "subagent activity generation fence is stale or terminalizing",
             ));
         }
-        self.commit_subagent_activity_inner(
+        self.commit_subagent_activity_checked(
             Some(active),
             Some(&fence),
             &active.task_registry,
@@ -1258,18 +1266,7 @@ impl ThreadActor {
         )
     }
 
-    /// Whether `event` is the end of a child this host keeps in its process.
-    /// Such a child is owned by its parent's generation, and an interrupted
-    /// turn stops it without waiting for it, so its end can come after that
-    /// generation has stopped: while the thread is idle, or while a later
-    /// turn of it runs.
-    pub(super) fn is_late_kept_subagent_end(&self, event: &SubagentActivityEvent) -> bool {
-        matches!(&event.payload, SubagentActivityPayload::Completed { .. })
-            && matches!(&event.owner, SubagentActivityOwner::Generation { .. })
-            && self.keeps_children_in_process()
-    }
-
-    fn keeps_children_in_process(&self) -> bool {
+    pub(super) fn keeps_children_in_process(&self) -> bool {
         self.agent_controller
             .as_ref()
             .is_some_and(|controller| controller.keeps_subagents_in_process())
@@ -1283,18 +1280,15 @@ impl ThreadActor {
         surface::generation_phase(self.resident_surface.coordinator.state().snapshot(), fence)
     }
 
-    /// Commits the end of a kept child, reported for `fence`, once that
-    /// generation is no longer the one running here. It is committed as any
-    /// end is, at the scope of the generation that owned the child, and the
-    /// surface permit decides: the end of a stopped generation's child is
-    /// admitted only while the child's row still runs under it.
-    pub(super) fn commit_late_kept_subagent_end(
+    /// A kept child's end is committed under the generation that started it.
+    /// Progress from that child is dropped once the generation has stopped.
+    pub(super) fn receive_late_kept_subagent_activity(
         &mut self,
         fence: &surface::SurfaceOperationFence,
         task_registry: &crate::tasks::TaskRegistry,
         event: SubagentActivityEvent,
-    ) -> io::Result<()> {
-        self.commit_subagent_activity_inner(None, Some(fence), task_registry, event)
+    ) -> io::Result<SubagentActivityReceipt> {
+        self.commit_subagent_activity_checked(None, Some(fence), task_registry, event)
     }
 
     /// Commits a detached child event after the parent generation has ended.
@@ -1304,26 +1298,8 @@ impl ThreadActor {
         &mut self,
         task_registry: &crate::tasks::TaskRegistry,
         event: SubagentActivityEvent,
-    ) -> io::Result<()> {
-        self.commit_subagent_activity_inner(None, None, task_registry, event)
-    }
-
-    fn commit_subagent_activity_inner(
-        &mut self,
-        active: Option<&ActiveOperation>,
-        fence: Option<&surface::SurfaceOperationFence>,
-        task_registry: &crate::tasks::TaskRegistry,
-        event: SubagentActivityEvent,
-    ) -> io::Result<()> {
-        let ending_task = matches!(&event.payload, SubagentActivityPayload::Completed { .. })
-            .then(|| event.task_id.clone());
-        let result = self.commit_subagent_activity_checked(active, fence, task_registry, event);
-        // A child ends once, whether its end is committed or refused, so a
-        // person's stop of it is no longer awaited either way.
-        if let Some(task_id) = ending_task {
-            self.subagents_stopped_by_person.remove(task_id.as_str());
-        }
-        result
+    ) -> io::Result<SubagentActivityReceipt> {
+        self.commit_subagent_activity_checked(None, None, task_registry, event)
     }
 
     fn commit_subagent_activity_checked(
@@ -1332,7 +1308,7 @@ impl ThreadActor {
         fence: Option<&surface::SurfaceOperationFence>,
         task_registry: &crate::tasks::TaskRegistry,
         event: SubagentActivityEvent,
-    ) -> io::Result<()> {
+    ) -> io::Result<SubagentActivityReceipt> {
         // A generation that is ending admits no new child, but a child it
         // already started still reports, up to how it ended: refused, it
         // would stay running after the operation, and a cancelled turn would
@@ -1434,6 +1410,18 @@ impl ThreadActor {
         };
 
         let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let late_fence = fence.filter(|_| active.is_none());
+        if let Some(fence) = late_fence
+            && (fence.thread_id != snapshot.thread.thread_id
+                || fence.thread_owner_epoch != snapshot.thread.owner_epoch
+                || surface::generation_phase(&snapshot, fence)
+                    != Some(surface::GenerationPhase::Stopped))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "subagent activity generation fence is stale or terminalizing",
+            ));
+        }
         if let Some(binding) = detached_binding.as_ref() {
             let Some(parent_fence) = binding.parent_fence.as_ref() else {
                 return Err(io::Error::new(
@@ -1493,7 +1481,7 @@ impl ThreadActor {
                 .find(|subagent| subagent.subagent_id == event.subagent_id)
                 .map_or(0, |subagent| subagent.revision.get());
             if event.source_sequence <= current_sequence {
-                return Ok(());
+                return Ok(SubagentActivityReceipt::Committed);
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1525,7 +1513,7 @@ impl ThreadActor {
             .find(|(commit_id, _)| *commit_id == event.surface_commit_id)
         {
             if *digest == event.digest {
-                return Ok(());
+                return Ok(SubagentActivityReceipt::Committed);
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1537,6 +1525,32 @@ impl ThreadActor {
             .subagents
             .iter()
             .find(|subagent| subagent.subagent_id == event.subagent_id);
+        if late_fence.is_some()
+            && !matches!(event.payload, SubagentActivityPayload::Completed { .. })
+        {
+            let record = task_registry.get(event.task_id.as_str());
+            if !matches!(event.payload, SubagentActivityPayload::Started { .. })
+                && existing_subagent.is_some_and(|subagent| {
+                    subagent.task_id == event.task_id
+                        && subagent.owner == projection_owner
+                        && subagent.source.attempt_id == surface_attempt_id
+                        && subagent.source.turn_id == event.turn_id
+                        && subagent.source.source_sequence.checked_add(1)
+                            == Some(event.source_sequence)
+                        && super::thread_actor_operation::is_local_kept_subagent(
+                            subagent,
+                            self.keeps_children_in_process(),
+                            record.as_ref(),
+                        )
+                })
+            {
+                return Ok(SubagentActivityReceipt::Dropped);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "subagent activity generation fence is stale or terminalizing",
+            ));
+        }
         let existing_task = snapshot
             .tasks
             .iter()
@@ -1550,9 +1564,15 @@ impl ThreadActor {
                 status: surface::SurfaceSubagentTerminalStatus::Cancelled,
                 ..
             }
-        ) && self
-            .subagents_stopped_by_person
-            .contains(event.task_id.as_str());
+        ) && task_registry.get(event.task_id.as_str()).is_some_and(
+            |record| {
+                record.status == TaskStatus::Stopped
+                    && crate::tasks::is_a_persons_stop(
+                        record.control.stopped_by_person(),
+                        record.result.as_deref(),
+                    )
+            },
+        );
         let activity = if stopped_by_person {
             surface::DisplayText::new("stopped by user")
         } else {
@@ -1900,7 +1920,7 @@ impl ThreadActor {
             usage,
             event.occurred_at.get(),
         );
-        Ok(())
+        Ok(SubagentActivityReceipt::Committed)
     }
 
     /// Replays detached child events through the same actor-owned commit path.
@@ -2128,10 +2148,7 @@ impl ThreadActor {
                 continue;
             };
             let batch = self.surface_event_batch_with_commit_id(events, None);
-            if self.commit_surface_actor_batch_with_retry(&batch).is_ok() {
-                self.subagents_stopped_by_person
-                    .remove(task.task_id.as_str());
-            }
+            let _ = self.commit_surface_actor_batch_with_retry(&batch);
         }
     }
 
@@ -6727,6 +6744,10 @@ mod task_transcript_query_tests {
             ..subagent.clone()
         };
         use surface::{SurfaceSubagentTerminalStatus as Agent, SurfaceTaskStatus as Task};
+        let home = tempfile::tempdir().unwrap();
+        let persisted =
+            crate::tasks::TaskRegistry::new_persistent("stop-rebuild".into(), home.path().into())
+                .unwrap();
         for (status, result, expected_task, expected_agent) in [
             (None, None, Task::Failed, Agent::Failed),
             (
@@ -6759,6 +6780,14 @@ mod task_transcript_query_tests {
                 Task::Stopped,
                 Agent::Cancelled,
             ),
+            (
+                Some(TaskStatus::Stopped),
+                Some(
+                    "the person using Orca stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+                ),
+                Task::Stopped,
+                Agent::Cancelled,
+            ),
         ] {
             let ended = status.map(|status| {
                 let mut ended = record.clone();
@@ -6769,6 +6798,22 @@ mod task_transcript_query_tests {
                 }
                 ended
             });
+            let ended = if expected_task == Task::Stopped {
+                let saved = persisted.create_subagent("kept child".into(), None);
+                persisted.mark_running(&saved.id).unwrap();
+                persisted.stop(&saved.id, result.unwrap().into()).unwrap();
+                let reopened = crate::tasks::TaskRegistry::new_persistent(
+                    "stop-rebuild".into(),
+                    home.path().into(),
+                )
+                .unwrap();
+                let mut record = reopened.get(&saved.id).unwrap();
+                assert_eq!(record.result.as_deref(), result);
+                record.error = Some(crate::agent_controller::AGENT_CANCELLED.into());
+                Some(record)
+            } else {
+                ended
+            };
             let events = settled_subagent_batch(
                 &task,
                 &kept,

@@ -145,6 +145,7 @@ fn write_prompt_queue_error<W: Write>(
 ) -> io::Result<()> {
     let current = match error {
         crate::prompt_queue::PromptQueueMutationError::RevisionConflict { current }
+        | crate::prompt_queue::PromptQueueMutationError::AgentFinished { current }
         | crate::prompt_queue::PromptQueueMutationError::NotFound { current }
         | crate::prompt_queue::PromptQueueMutationError::CapacityExceeded { current }
         | crate::prompt_queue::PromptQueueMutationError::DispatchInProgress { current }

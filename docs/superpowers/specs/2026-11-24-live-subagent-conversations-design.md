@@ -466,6 +466,55 @@ boundary on its thread so opening it cannot show a later task's work.
 A saved-snapshot reader should show the child's committed facts after a
 resume without leasing, repairing or restarting its thread.
 
+Run on 2026-12-01 at the end of stage 3 (`deepseek-flash` with a real key in
+auto-edit, a 150x50 pty read with `pyte`, at `5a371cd7`; frames under
+`/tmp/orca-stage3/run-1/out` and, after the resume, `/tmp/orca-stage3/run-1r/out`).
+What the stage promised holds. Each agent was to write several essays of
+600–700 words to separate files, checking each with `wc`, and to obey any
+message from the person. 1: in Gamma's view the running row read
+`Running 1m 10s · thinking · /stop` above `Main is running · Esc return`.
+Enter put one message under `Queued 1 · Ctrl+Enter send now · Alt+Up edit latest`;
+a second message sent with Ctrl+Enter reached Gamma in its current turn.
+Gamma finished the essay it was on, did what the steer asked, then took the
+queued message as its next turn and did that too; its task ended only then,
+and main's reply named both instructions. 2: with Epsilon and Zeta running,
+a message was queued for Epsilon and Zeta was steered from its own view,
+where Epsilon's queue row was not shown. Back in Epsilon's view, `/stop`
+was sent with the message still queued and a draft typed straight after.
+Epsilon's row read `stopped`; its view ended with the `Task cancelled` card
+(no retry advice), `This agent has finished. Its conversation is read-only.`
+and `Messages queued for Epsilon writes twelve desert essays came back to the composer.`
+The composer held the draft, a blank line, then the queued message. Main's
+reply said Epsilon was stopped by the person from the conversation, that
+this was not a failure, and that it had not restarted it; Zeta had ended on
+its own after its steer. 3: after two Ctrl+C and `--resume latest`, main's
+launch lines, end lines and replies were in the order they had on screen
+before; `/agents` listed all six agents with Epsilon `stopped`; Epsilon's
+conversation opened read-only with its last write's saved diff and the same
+card; `/stop` there gave the read-only notice, and a message came back to
+the composer with `this agent has finished: return to the main conversation to send a message`.
+Zeta's conversation opened read-only at its report. The message queued for
+Epsilon was not in the composer after the resume, as documented.
+The workspace suite ran at `19cfb726` (`cargo nextest run --workspace
+--all-targets --locked --profile ci --no-fail-fast --retries 0`): 5910 tests,
+all passed. That profile leaves out the TUI library and the PTY contract,
+which ran on their own: the TUI library at the same commit (2234 passed),
+and the PTY contract at `0e5e585b`, which changes only that test file (66
+passed). An earlier run at
+`1d5750fe` had 19 failures: 17 were the run's own setup (the Seatbelt
+fixtures refuse a `HOME` under `/tmp`), and two were timing cases in code
+this stage did not touch (`window_reads_stop_at_the_resolution_deadline`,
+and the loopback `network_reads_that_need_approval_run_one_by_one`). Seen in the run and fixed before the stage
+closed: Enter on the dock mark of the agent already on screen refocused it
+and showed main's conversation for about a second (`a9460815`, `19cfb726`: opening the agent already on screen now changes
+nothing). Seen and
+left: a finished agent's conversation rebuilt after a resume shows
+`Previous assistant requested tools: bash` before a tool row, which the
+live view does not; while a turn runs, the slash menu acts on its highlight
+only for `/stop`; a person's stop claimed by main after a restart reaches
+the model with the caveat that follows a subagent's own report, because
+the marker is not saved; a skill whose ID is `stop` has no slash form.
+
 ## Not in this change
 
 - Asking the person, or the main agent, on a subagent's behalf.

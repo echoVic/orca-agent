@@ -127,8 +127,14 @@ In the TUI:
   is idle. The agent you open is marked. Shift+↑↓ moves the mark; Enter
   opens the marked agent without going back to main. A nested agent's row
   in this view opens the Agents panel instead.
-- Text sent to a running subagent goes back to the composer with
-  `this is an agent's conversation: return to the main conversation to send a message`.
+- In a running subagent's view, `Enter` queues a message for that agent. It
+  takes the next message when its current turn ends. On success, the task
+  finishes when the agent has answered and its queue is empty.
+  `Ctrl+Enter` sends plain text into its current turn. If the turn can't
+  accept it, or the message has images or attached references, Orca queues
+  it and tries to put it first. The agent's queued messages appear above the
+  composer. `Alt+Up` takes the last waiting message back for editing. Main
+  can keep running while you do this, and its queue stays separate.
 - A finished subagent's view ends with `This agent has finished. Its conversation is read-only.`
   This also holds if it finished on screen or you opened it after a resume.
   Text goes back to the composer with
@@ -136,13 +142,18 @@ In the TUI:
   If the conversation cannot be read, or another task continued it, you see
   `This agent's conversation could not be loaded. Showing its last checkpoint.`
   Only this task's checkpoint is shown. If there is none, you see just the
-  checkpoint and read-only notices.
+  checkpoint and read-only notices. After a resume, expand a write in the
+  finished conversation to see its saved diff when available. The checkpoint
+  view has no diff.
 - Where main started its agents, it shows one launch line per batch: `Delegating to 1 agent` or
   `Delegating to N agents in parallel`. Each agent gets one end line:
   `Agent completed: <name>`, `Agent stopped: <name>`, `Agent cancelled: <name>`,
-  `Agent failed: <error>` or `Agent blocked: <error>` (the name if there is no
-  error). These lines belong to main wherever you were looking. They are
-  there when you return or resume. Main's running row and timer continue
+  `Agent failed: <name>` or `Agent blocked: <name>` (with the reason in the task details).
+  These lines belong to main wherever you were looking. They are
+  there when you return or resume. Main's replies, launch lines and end
+  lines keep their recorded order. If a session only saved task records for
+  a launch or end, Orca places the line using the tool result, task dates
+  or the turn that started the agent. Main's running row and timer continue
   across the visit.
 - Esc or Ctrl+C on the running main turn stops its subagents with it. Their
   rows leave the dock and read `cancelled` in the Agents panel.
@@ -154,8 +165,23 @@ In the TUI:
   fail. Do not start it again unless they ask.` A `subagent` call of main's
   that was waiting for the stopped one returns it, and a subagent started in
   the background reads `stopped` in main's `task_wait`, with it as the
-  result. Its completion notice gives the same line, without the caveat that
-  follows a subagent's own report.
+  result. Its completion notice gives the same sentence. If that notice
+  is delivered after a resume, it also tells main to check the evidence.
+- In a running subagent's conversation, `/stop` stops just that agent. It
+  appears only there in the slash menu and help. The running row ends with
+  `· /stop`. If you add an argument, Orca shows `/stop takes no arguments.`
+  Main's model is told `the person using Orca stopped this subagent from
+  its conversation; it was not stopped by you and it did not fail. Do not
+  start it again unless they ask.` In main or Side, typing `/stop` gives
+  ``unknown slash command `/stop`. Type / to view available commands.``
+  In a finished agent's view it shows the read-only notice.
+- `stop` is reserved. Run a saved workflow named `stop` with
+  `/workflow:stop`. A skill with the ID `stop` has no slash command.
+- If you stop an agent or it ends early with messages still waiting, Orca
+  adds them in queue order after any draft in the composer, with a blank
+  line between messages. The notice reads
+  `Messages queued for <name> came back to the composer.` After quitting
+  Orca, you start without those messages when you resume.
 - Ctrl+C works the same in main and in a subagent's view. While main runs,
   the first Ctrl+C stops main's turn and its subagents with it. Once none
   are running, the next says `Press Ctrl+C again to quit.` Press it again
@@ -163,6 +189,8 @@ In the TUI:
   first says `1 agent is still running. Press Ctrl+C again to quit and stop it.`
   With several it says `N agents are still running. Press Ctrl+C again to quit and stop them.`
   Quitting stops those agents and records them as stopped.
+- After `--resume`, an agent you stopped reads `stopped` in the Agents
+  panel, and main still shows `Agent stopped: <name>`.
 - If Orca was killed while a subagent ran, after `--resume` its row reads
   `failed`. Main shows `Agent failed: …` once. The quit line does not count
   that agent as running.

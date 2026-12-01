@@ -33,7 +33,7 @@ use crate::child_agent_types::{
     ChildAgentActivityEmitter, ChildAgentActivityPublisher, ChildAgentActivitySink,
     ChildAgentCheckpointObserver, ChildAgentCompatibilityIdentity, ChildAgentContinuationStart,
     SubagentActivityEvent, SubagentActivityIdentity, SubagentActivityOwner,
-    SubagentActivityPayload, child_event_output,
+    SubagentActivityPayload, SubagentActivityReceipt, child_event_output,
 };
 use crate::child_permission::{ChildPermissionHandler, ChildPermissionIdentity};
 use crate::cost::CostTracker;
@@ -53,7 +53,7 @@ use crate::runtime_tool_call::RuntimeToolCallRuntime;
 use crate::schema_validation::validate_json_schema_subset;
 use crate::subagent::{SubagentIsolation, SubagentRequest};
 use crate::subagent_async_worker::SubagentLeaseHeartbeat;
-use crate::tasks::{SUBAGENT_STOPPED_BY_PERSON, TaskRegistry};
+use crate::tasks::{TaskRegistry, person_stop_result};
 use crate::workflow::ipc::WorkflowIpcContext;
 use crate::worktree::{WorktreeGuard, WorktreeOutcome};
 
@@ -111,7 +111,7 @@ impl RuntimeSubagentActivityIngress for TestSubagentActivityCollector {
         }
     }
 
-    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         if !event.verify_digest() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -122,7 +122,7 @@ impl RuntimeSubagentActivityIngress for TestSubagentActivityCollector {
             .lock()
             .map_err(|_| io::Error::other("headless activity collector lock poisoned"))?
             .push(event);
-        Ok(())
+        Ok(SubagentActivityReceipt::Committed)
     }
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn test_activity_ingress() -> Arc<dyn RuntimeSubagentActivityIngress>
 }
 
 impl ChildAgentActivitySink for RuntimeSubagentActivitySink {
-    fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         if !event.verify_digest() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -147,9 +147,9 @@ impl ChildAgentActivitySink for RuntimeSubagentActivitySink {
 struct LegacySubagentActivitySink;
 
 impl ChildAgentActivitySink for LegacySubagentActivitySink {
-    fn publish(&self, event: SubagentActivityEvent) -> io::Result<()> {
+    fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
         if event.verify_digest() {
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -345,6 +345,11 @@ fn enqueue_accepted_subagent(
     if invocation.request.resume_from.is_some() {
         invocation.agent_controller = None;
     }
+    let kept_threaded = invocation
+        .agent_controller
+        .as_ref()
+        .is_some_and(|controller| controller.keeps_subagents_in_process())
+        && request_for_controller(&invocation).is_some();
     let worker_registry = registry.clone();
     let worker_id = id.clone();
     registry
@@ -362,14 +367,14 @@ fn enqueue_accepted_subagent(
             let mut lifecycle = RuntimeSessionLifecycle::new(format!("subagent-{worker_id}"));
             let started = lifecycle.start_task(RuntimeTaskKind::Subagent).clone();
             let output = run_subagent_worker(invocation, lifecycle, started, cancel);
-            // A child that was asked to stop and settled as stopped stays
-            // stopped: the reason it gives, or a parent turn that has ended
-            // before it could be told, does not make the stop a failure.
-            let stopped = worker_registry
-                .get(&worker_id)
-                .is_some_and(|task| task.status == orca_core::task_types::TaskStatus::Stopped);
+            // A kept worker that settled its own failure already recorded
+            // the usage. A stop stays a stop even if reporting it failed.
+            let settled = worker_registry.get(&worker_id).is_some_and(|task| {
+                task.status == orca_core::task_types::TaskStatus::Stopped
+                    || (kept_threaded && task.status == orca_core::task_types::TaskStatus::Failed)
+            });
             if let Some(error) = output.event_error
-                && !stopped
+                && !settled
             {
                 let _ = worker_registry.fail(&worker_id, error);
             }
@@ -1429,17 +1434,19 @@ fn run_threaded_agent_worker(
             // only in a host that keeps its children here. An interrupt, a
             // quit, a `deadline_ms` expiry and the `task_stop` tool do not:
             // their child ends cancelled, as it always has.
-            let stopped_by_person = kept_in_process
-                && !launch.running
-                && status == RunStatus::Cancelled
-                && registry_task_id
-                    .as_deref()
-                    .and_then(|task_id| task_registry.get(task_id))
-                    .is_some_and(|record| record.control.stopped_by_person());
+            let stop_origin =
+                (kept_in_process && !launch.running && status == RunStatus::Cancelled)
+                    .then(|| {
+                        registry_task_id
+                            .as_deref()
+                            .and_then(|task_id| task_registry.get(task_id))
+                            .and_then(|record| record.control.stopped_by_person())
+                    })
+                    .flatten();
             // A person's stop ends the child and not the turn waiting on it:
             // the turn is told it was stopped and goes on. A stop that came
             // with the parent's own cancel is the turn's, and still ends it.
-            let stopped_alone = stopped_by_person && !cancel.is_cancelled();
+            let stopped_alone = stop_origin.filter(|_| !cancel.is_cancelled());
             let mut output = if launch.running {
                 let agent_id = registry_task_id
                     .as_deref()
@@ -1514,8 +1521,8 @@ fn run_threaded_agent_worker(
                     }
                     (RunStatus::Cancelled, Some(task_id)) => task_registry.stop_with_usage(
                         task_id,
-                        if stopped_by_person {
-                            SUBAGENT_STOPPED_BY_PERSON.to_string()
+                        if let Some(origin) = stop_origin {
+                            person_stop_result(origin).to_string()
                         } else {
                             launch
                                 .error
@@ -1576,11 +1583,13 @@ fn run_threaded_agent_worker(
             let task = Some(started_task.with_status(task_status));
             // Its record and its row end as stopped above, and its task as
             // cancelled; only what the turn reads of it says it may go on.
-            if stopped_alone && status == RunStatus::Cancelled {
+            if let Some(origin) = stopped_alone
+                && status == RunStatus::Cancelled
+            {
                 status = RunStatus::Success;
                 result = ToolResult::completed(
                     &tool_request,
-                    SUBAGENT_STOPPED_BY_PERSON.to_string(),
+                    person_stop_result(origin).to_string(),
                     false,
                 );
             }
@@ -1661,9 +1670,8 @@ fn threaded_sync_surface_activity(
             ingress: activity_ingress,
         }),
     );
-    // A kept child's end is taken after its parent's turn is over, when
-    // anything else it reports is refused; see the emitter's
-    // `end_takes_a_refused_reports_place`.
+    // A kept child's end may arrive after the parent stops accepting its
+    // progress. Allow the end even if a pending progress report fails again.
     let emitter = Arc::new(if kept_in_process {
         emitter.end_takes_a_refused_reports_place()
     } else {
@@ -3515,6 +3523,7 @@ mod tests {
             depth: 1,
             task_id: Some(task_id.clone()),
             continued_task: Default::default(),
+            task_gated: false,
         };
         let admitted = AgentTurnAdmission::acquire(
             &policy,
@@ -3865,12 +3874,15 @@ mod tests {
             }
         }
 
-        fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<()> {
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
             self.events
                 .lock()
                 .expect("recording ingress lock")
                 .push(event);
-            Ok(())
+            Ok(SubagentActivityReceipt::Committed)
         }
     }
 

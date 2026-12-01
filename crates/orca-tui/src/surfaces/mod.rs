@@ -163,11 +163,15 @@ mod fixture {
         command: SurfaceCommand,
     ) -> SurfaceOutcome {
         match command {
-            SurfaceCommand::Primary => matching(surface, items)
-                .nth(surface.selected)
-                .map_or(SurfaceOutcome::Stay, |item| {
-                    SurfaceOutcome::Dispatch(UserAction::Submit(item.id.clone()))
-                }),
+            SurfaceCommand::Primary => matching(surface, items).nth(surface.selected).map_or(
+                SurfaceOutcome::Stay,
+                |item| {
+                    SurfaceOutcome::Dispatch(UserAction::Submit(
+                        item.id.clone(),
+                        Default::default(),
+                    ))
+                },
+            ),
             _ => SurfaceOutcome::Stay,
         }
     }

@@ -812,6 +812,7 @@ mod agent_visit {
             ),
             crate::protocol::SessionAttachmentId::new(2),
             &sender,
+            None,
         )
         .unwrap();
         apply_attached(state, events);
@@ -927,6 +928,7 @@ mod agent_visit {
                 task_id: "child".into(),
                 main_status: crate::types::SideParentStatus::Idle,
                 projection,
+                closed_queue: None,
             });
             let frame = crate::test_support::frame_string(&mut state, 100, 40);
             assert!(
@@ -2330,6 +2332,7 @@ fn child_projection_reset_preserves_parent_agent_dock() {
         task_id: child.id.clone(),
         main_status: Some(SideParentStatus::Running),
         projection: Box::new(projection),
+        input_context: None,
     });
 
     assert_eq!(
@@ -3115,6 +3118,9 @@ fn submission_rejection_removes_optimistic_user_and_returns_idle() {
     });
 
     state.update(TuiEvent::SubmissionRejected {
+        routing_refusal: false,
+        token: None,
+        reset_turn: true,
         queued_id: None,
         prompt: "review @gone.txt".to_string(),
         bindings: MentionBindings::default(),
@@ -3159,8 +3165,8 @@ fn a_follow_up_refused_elsewhere_leaves_the_running_conversation_as_it_is() {
     assert_eq!(state.status, AppStatus::Running);
     assert!(matches!(
         state.transcript.messages.as_slice(),
-        [ChatMessage::User(a), ChatMessage::Assistant(b), ChatMessage::Diagnostic(_)]
-            if a == "hi" && b == "working"
+        [ChatMessage::User(a), ChatMessage::Assistant(b), ChatMessage::System { text, .. }]
+            if a == "hi" && b == "working" && text == "why"
     ));
 }
 

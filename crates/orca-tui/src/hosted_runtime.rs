@@ -73,6 +73,7 @@ pub(crate) fn send_submission_error(
 ) {
     send_submission_error_with_images(
         event_tx,
+        None,
         queued_id,
         rejection_prompt,
         orca_runtime::mentions::MentionBindings::default(),
@@ -83,6 +84,7 @@ pub(crate) fn send_submission_error(
 
 pub(crate) fn send_submission_error_with_images(
     event_tx: &crossbeam_channel::Sender<TuiEvent>,
+    token: Option<crate::protocol::SubmitToken>,
     queued_id: Option<u64>,
     rejection_prompt: Option<&str>,
     bindings: orca_runtime::mentions::MentionBindings,
@@ -91,6 +93,9 @@ pub(crate) fn send_submission_error_with_images(
 ) {
     if let Some(prompt) = rejection_prompt {
         let _ = event_tx.send(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token,
+            reset_turn: true,
             queued_id,
             prompt: prompt.to_string(),
             bindings,

@@ -31,7 +31,7 @@ use crate::hosted_side::{
     shutdown_attached_side_on_controller_exit,
 };
 use crate::hosted_submission::{handle_hosted_queued_prompt, handle_hosted_submitted_turn};
-use crate::hosted_view::{Adoption, HostedView};
+use crate::hosted_view::HostedView;
 use crate::hosted_workflow::{HostedWorkflowAction, handle_hosted_workflow_action};
 use crate::operation_controller::TuiSurfaceTaskControl;
 use crate::prestart_mcp::start_prestart_mcp;
@@ -135,7 +135,7 @@ pub(crate) fn spawn_recap_request(
 fn supersedes_recap(action: &UserAction) -> bool {
     matches!(
         action,
-        UserAction::Submit(_)
+        UserAction::Submit(..)
             | UserAction::SubmitWithMentions { .. }
             | UserAction::SubmitNow { .. }
             | UserAction::SubmitQueued { .. }
@@ -294,41 +294,6 @@ fn resume_startup_conversation(
     }
 }
 
-/// Moves what the controller operates on to what is on screen, and binds
-/// the prompt queue to it. Only between actions: a running turn keeps the
-/// thread it started on. `true` when the operating thread changed.
-/// `on_child` is whether the controller now operates on a child: its own
-/// state, which cannot change under the loop.
-fn follow_view(
-    view: &HostedView,
-    thread: &mut Option<RuntimeThreadHandle>,
-    event_tx: &mut mpsc::Sender<TuiEvent>,
-    session_attachment: &mut SessionAttachmentId,
-    side_active: bool,
-    control: &TuiSurfaceTaskControl,
-    active_recap_request_id: &mut Option<orca_runtime::recap::RecapRequestId>,
-    on_child: &mut bool,
-) -> bool {
-    let previous = thread.clone();
-    match view.adopt(thread, event_tx, session_attachment, side_active) {
-        Adoption::Unchanged => return false,
-        Adoption::Child => *on_child = true,
-        Adoption::Main => *on_child = false,
-    }
-    // A recap still being written describes the conversation that left the
-    // screen; withdrawing it also stops the provider call.
-    if let Some(request_id) = active_recap_request_id.take()
-        && let Some(previous) = previous.as_ref()
-    {
-        let _ = crate::surface_actions::TuiSurfaceActions::new(previous.typed_surface())
-            .cancel_recap(request_id);
-    }
-    if let Some(runtime_thread) = thread.as_ref() {
-        announce_runtime_ready(runtime_thread, event_tx, control);
-    }
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hosted_tui_controller_loop(
     config: Arc<Mutex<RunConfig>>,
@@ -364,12 +329,11 @@ pub(crate) fn hosted_tui_controller_loop(
         session_attachment,
     );
     control.bind_view(view.clone());
-    let mut on_child = false;
     control.bind_hosted_settings_config(config.clone());
     let mut last_idle_projection_cursor = None;
-    let mut last_parent_projection_cursor = None;
     let mut next_recap_request_id = 1_u64;
     let mut active_recap_request_id = None;
+    let mut recap_owner: Option<(RuntimeThreadHandle, SessionAttachmentId)> = None;
     let (recap_completion_tx, recap_completion_rx) = mpsc::unbounded();
     let mut last_auto_recap: Option<(
         SessionAttachmentId,
@@ -400,62 +364,56 @@ pub(crate) fn hosted_tui_controller_loop(
     }
 
     loop {
-        if follow_view(
-            &view,
-            &mut thread,
-            &mut event_tx,
-            &mut session_attachment,
+        view.record_controller_binding(
+            thread.as_ref(),
+            &event_tx,
+            session_attachment,
             side_parent.is_some(),
-            &control,
-            &mut active_recap_request_id,
-            &mut on_child,
-        ) {
-            last_idle_projection_cursor = None;
-            last_parent_projection_cursor = None;
-        }
-        control.restrict_hosted_settings(side_parent.is_some() || on_child || view.has_focus());
-        let action: Result<UserAction, ()> = if control.is_shutdown() {
-            Ok(UserAction::Cancel)
+        );
+        control.restrict_hosted_settings(side_parent.is_some() || view.has_focus());
+        let action = if control.is_shutdown() {
+            Some(Ok(UserAction::Cancel))
         } else {
             match action_rx.recv_timeout(IDLE_SURFACE_PROJECTION_POLL_INTERVAL) {
-                Ok(action) => Ok(action),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if on_child {
-                        poll_idle_surface_projection(
-                            view.main_runtime(&control).as_ref(),
-                            &view.main_sender(),
-                            &mut last_parent_projection_cursor,
-                        );
-                    }
-                    poll_idle_surface_projection(
-                        thread.as_ref(),
-                        &event_tx,
-                        &mut last_idle_projection_cursor,
-                    );
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                Ok(action) => Some(Ok(action)),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(())),
             }
         };
-        if follow_view(
-            &view,
-            &mut thread,
-            &mut event_tx,
-            &mut session_attachment,
+        view.record_controller_binding(
+            thread.as_ref(),
+            &event_tx,
+            session_attachment,
             side_parent.is_some(),
-            &control,
-            &mut active_recap_request_id,
-            &mut on_child,
-        ) {
-            last_idle_projection_cursor = None;
-            last_parent_projection_cursor = None;
+        );
+        let visible_attachment = view.visible_binding(None, &event_tx, session_attachment).2;
+        if recap_owner
+            .as_ref()
+            .is_some_and(|(_, attachment)| *attachment != visible_attachment)
+            && let Some((owner, _)) = recap_owner.take()
+            && let Some(request_id) = active_recap_request_id.take()
+        {
+            let _ = crate::surface_actions::TuiSurfaceActions::new(owner.typed_surface())
+                .cancel_recap(request_id);
         }
         while let Ok(completed_request_id) = recap_completion_rx.try_recv() {
-            clear_completed_recap_request(&mut active_recap_request_id, completed_request_id);
+            if clear_completed_recap_request(&mut active_recap_request_id, completed_request_id) {
+                recap_owner = None;
+            }
         }
-        if let Some(reason) = action.as_ref().ok().and_then(|action| {
-            restricted_command(action, side_parent.is_some(), on_child || view.has_focus())
-        }) {
+        let Some(action) = action else {
+            poll_idle_surface_projection(
+                thread.as_ref(),
+                &event_tx,
+                &mut last_idle_projection_cursor,
+            );
+            continue;
+        };
+        if let Some(reason) = action
+            .as_ref()
+            .ok()
+            .and_then(|action| restricted_command(action, side_parent.is_some(), view.has_focus()))
+        {
             let _ = view
                 .focused_sender()
                 .as_ref()
@@ -464,6 +422,27 @@ pub(crate) fn hosted_tui_controller_loop(
             control.cancel_surface_activation_if_idle();
             continue;
         }
+        let action = match action {
+            Ok(action)
+                if action.submission_target().is_some_and(|target| {
+                    !HostedView::controller_accepts(
+                        target,
+                        thread.as_ref(),
+                        Some(session_attachment),
+                        side_parent.as_ref().is_some_and(|side| {
+                            thread.as_ref().is_some_and(|current| {
+                                current.thread_id() == side.side_thread.thread_id()
+                            })
+                        }),
+                    )
+                }) =>
+            {
+                crate::action_dispatcher::refuse_controller_submission(&root_event_tx, action);
+                control.cancel_surface_activation_if_idle();
+                continue;
+            }
+            action => action,
+        };
         // These handlers can start a turn before returning to this loop.
         // Keep direct settings unavailable throughout the attachment change.
         if matches!(
@@ -480,7 +459,7 @@ pub(crate) fn hosted_tui_controller_loop(
         ) {
             view.set_side_active(true);
         }
-        if (on_child || view.has_focus())
+        if (view.has_focus())
             && matches!(
                 &action,
                 Ok(UserAction::StartSideConversation { .. }
@@ -496,7 +475,7 @@ pub(crate) fn hosted_tui_controller_loop(
         }
         if action.as_ref().is_ok_and(supersedes_recap)
             && let Some(request_id) = active_recap_request_id.take()
-            && let Some(runtime_thread) = thread.as_ref()
+            && let Some((runtime_thread, _)) = recap_owner.take()
         {
             let _ = crate::surface_actions::TuiSurfaceActions::new(runtime_thread.typed_surface())
                 .cancel_recap(request_id);
@@ -718,7 +697,7 @@ pub(crate) fn hosted_tui_controller_loop(
                     &pending_workflow_notifications,
                 );
             }
-            Ok(UserAction::Submit(prompt)) => handle_submitted_turn(
+            Ok(UserAction::Submit(prompt, ..)) => handle_submitted_turn(
                 None,
                 SubmittedTurn::user(prompt),
                 &hosted_config_for_active(side_parent.as_ref(), thread.as_ref(), &config),
@@ -734,6 +713,7 @@ pub(crate) fn hosted_tui_controller_loop(
                 bindings,
                 images,
                 token,
+                ..
             }) => {
                 handle_submitted_turn(
                     token,
@@ -754,11 +734,13 @@ pub(crate) fn hosted_tui_controller_loop(
                     prompt,
                     bindings,
                     images,
+                    ..
                 }
                 | UserAction::SubmitNow {
                     prompt,
                     bindings,
                     images,
+                    ..
                 },
             ) => {
                 handle_hosted_queued_prompt(
@@ -773,7 +755,7 @@ pub(crate) fn hosted_tui_controller_loop(
                     &host,
                 );
             }
-            Ok(UserAction::PromptQueueControl(action)) => {
+            Ok(UserAction::PromptQueueControl(action, _)) => {
                 let deleted_id = match &action {
                     orca_runtime::prompt_queue::PromptQueueAction::Delete { id, .. } => {
                         Some(id.clone())
@@ -807,6 +789,7 @@ pub(crate) fn hosted_tui_controller_loop(
                 prompt,
                 bindings,
                 images,
+                ..
             }) => {
                 handle_hosted_submitted_turn(
                     SubmittedTurn::queued_user_with_mentions(id, prompt, bindings, images),
@@ -939,7 +922,9 @@ pub(crate) fn hosted_tui_controller_loop(
                 }
                 let request_id = orca_runtime::recap::RecapRequestId(next_recap_request_id);
                 next_recap_request_id = next_recap_request_id.wrapping_add(1).max(1);
-                let Some(runtime_thread) = thread.clone() else {
+                let (visible, event_tx, session_attachment) =
+                    view.visible_binding(thread.clone(), &event_tx, session_attachment);
+                let Some(runtime_thread) = visible else {
                     continue;
                 };
                 let actions =
@@ -986,6 +971,7 @@ pub(crate) fn hosted_tui_controller_loop(
                     focus_cycle,
                 ));
                 active_recap_request_id = Some(request_id);
+                recap_owner = Some((runtime_thread.clone(), session_attachment));
                 spawn_recap_request(
                     runtime_thread,
                     request,
@@ -997,7 +983,7 @@ pub(crate) fn hosted_tui_controller_loop(
             }
             Ok(UserAction::RequestRecap) => {
                 if let Some(active_id) = active_recap_request_id.take()
-                    && let Some(runtime_thread) = thread.as_ref()
+                    && let Some((runtime_thread, _)) = recap_owner.take()
                 {
                     let _ = crate::surface_actions::TuiSurfaceActions::new(
                         runtime_thread.typed_surface(),
@@ -1007,7 +993,9 @@ pub(crate) fn hosted_tui_controller_loop(
                 let request_id = orca_runtime::recap::RecapRequestId(next_recap_request_id);
                 next_recap_request_id = next_recap_request_id.wrapping_add(1).max(1);
                 // No runtime thread yet means nothing has been said.
-                let Some(runtime_thread) = thread.clone() else {
+                let (visible, event_tx, session_attachment) =
+                    view.visible_binding(thread.clone(), &event_tx, session_attachment);
+                let Some(runtime_thread) = visible else {
                     let _ = event_tx.send(TuiEvent::RecapSkipped {
                         request_id,
                         attachment: session_attachment,
@@ -1052,6 +1040,7 @@ pub(crate) fn hosted_tui_controller_loop(
                     trigger: orca_runtime::recap::RecapTrigger::Manual,
                 });
                 active_recap_request_id = Some(request_id);
+                recap_owner = Some((runtime_thread.clone(), session_attachment));
                 spawn_recap_request(
                     runtime_thread,
                     request,
@@ -1105,7 +1094,15 @@ pub(crate) fn hosted_tui_controller_loop(
                     &control,
                 );
             }
-            Ok(UserAction::StopTask { task_id }) => {
+            Ok(UserAction::StopTask {
+                origin: orca_runtime::surface::StopOrigin::AgentConversation,
+                ..
+            }) => {
+                let _ = event_tx.send(TuiEvent::CommandRefused(
+                    "the conversation is unavailable".to_owned(),
+                ));
+            }
+            Ok(UserAction::StopTask { task_id, .. }) => {
                 let main = control.main_runtime();
                 handle_hosted_task_action(
                     HostedTaskAction::Stop { task_id },
@@ -1141,8 +1138,8 @@ pub(crate) fn hosted_tui_controller_loop(
                 );
             }
             Ok(UserAction::OpenToolImages { call_id }) => {
-                let thread = thread.clone();
-                let event_tx = event_tx.clone();
+                let (thread, event_tx, _) =
+                    view.visible_binding(thread.clone(), &event_tx, session_attachment);
                 std::thread::spawn(move || {
                     let result =
                         thread.as_ref().map_or_else(
@@ -1169,11 +1166,12 @@ pub(crate) fn hosted_tui_controller_loop(
             }
             Ok(UserAction::ResolveBackgroundApproval { id, approved }) => {
                 let owner = control.main_or_side_runtime();
+                let reply_to = view.focused_sender();
                 handle_hosted_task_action(
                     HostedTaskAction::ResolveBackgroundApproval { id, approved },
                     owner.as_ref(),
                     &control,
-                    &event_tx,
+                    reply_to.as_ref().unwrap_or(&event_tx),
                 );
             }
             Ok(UserAction::GoalShow) => {
@@ -1225,19 +1223,13 @@ pub(crate) fn hosted_tui_controller_loop(
                 );
             }
             Ok(UserAction::GoalPause) => {
-                let mut main = on_child.then(|| (control.main_runtime(), view.main_sender()));
-                let (owner, sender) = main
-                    .as_mut()
-                    .map_or((&mut thread, &event_tx), |(thread, sender)| {
-                        (thread, &*sender)
-                    });
                 handle_hosted_goal_action(
                     HostedGoalAction::Pause,
-                    owner,
+                    &mut thread,
                     &host,
                     &config,
                     &preloaded,
-                    sender,
+                    &event_tx,
                     &control,
                     &pending_workflow_notifications,
                 );
@@ -1367,9 +1359,7 @@ mod tests {
             assert_eq!(super::restricted_command(&action, true, false), side);
             assert_eq!(super::restricted_command(&action, false, true), child);
         }
-        let stop = UserAction::StopTask {
-            task_id: "main-task".into(),
-        };
+        let stop = UserAction::stop_task("main-task".into());
         assert_eq!(super::restricted_command(&stop, true, false), side);
         assert_eq!(super::restricted_command(&stop, false, true), None);
         assert_eq!(
@@ -1416,6 +1406,76 @@ mod tests {
     }
 
     #[test]
+    fn a_message_in_main_starts_a_turn_while_a_side_conversation_is_parked() {
+        use crate::test_support::hosted_tui::{Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut tui = Tui::start(config(home.path(), Vec::new()));
+        let completed = |event: &TuiEvent| matches!(event, TuiEvent::SessionCompleted { .. });
+        let runtime_ready = |event: &TuiEvent| matches!(event, TuiEvent::MentionRuntimeReady(_));
+        tui.send("start main");
+        tui.until_event("main's first turn to complete", completed);
+        let main = tui.control().runtime_thread().unwrap();
+        let main_target = tui.state.submission_target(false);
+        let assert_refused = |tui: &mut Tui, target, text: &str| {
+            tui.state
+                .event_tx
+                .send(UserAction::Submit(text.to_string(), target))
+                .unwrap();
+            tui.until_event("stale submit outcome", |event| match event {
+                TuiEvent::SubmissionRejected {
+                    prompt, message, ..
+                } => {
+                    assert_eq!(prompt, text);
+                    assert_eq!(message, "the conversation is unavailable");
+                    true
+                }
+                event if completed(event) => panic!("a stale submission started a turn"),
+                _ => false,
+            });
+        };
+
+        tui.command("/side");
+        tui.until("side to open", |state| state.side_conversation_active());
+        tui.until_event("side runtime to bind", runtime_ready);
+        let side = tui.control().runtime_thread().unwrap();
+        assert_ne!(side.thread_id(), main.thread_id());
+        let side_target = tui.state.submission_target(false);
+        assert_refused(&mut tui, main_target.clone(), "stale main message");
+        tui.send("a turn on the side");
+        tui.until_event("side turn to complete", completed);
+        tui.state
+            .event_tx
+            .send(UserAction::ToggleSideConversation)
+            .unwrap();
+        tui.until("main on screen with side parked", |state| {
+            state.side_conversation_available() && !state.side_conversation_active()
+        });
+        tui.until_event("main runtime to bind again", runtime_ready);
+        assert_eq!(tui.state.submission_target(false), main_target);
+        assert_refused(&mut tui, side_target, "stale side message");
+
+        let prompt = "a new turn on main";
+        tui.send(prompt);
+        tui.until_event("main submit outcome", |event| match event {
+            TuiEvent::SubmissionRejected { message, .. }
+            | TuiEvent::RefusedElsewhere { message, .. } => {
+                panic!("main input was refused: {message}")
+            }
+            event => completed(event),
+        });
+        let saved = orca_runtime::thread_store::load_session(main.session_id().unwrap()).unwrap();
+        assert!(saved.messages.iter().any(|message| matches!(message,
+            orca_core::conversation::Message::User { content, .. } if content == prompt
+        )));
+        assert!(matches!(
+            side.state().unwrap(),
+            orca_runtime::runtime_host::RuntimeThreadState::Idle
+        ));
+        assert!(tui.state.side_conversation_available());
+    }
+
+    #[test]
     fn a_recap_is_requested_only_for_a_conversation_that_has_something_to_recap() {
         // Recaps read the typed surface, which only a recorded session has.
         let (_home, action_tx, event_rx, mut runtime) =
@@ -1433,7 +1493,10 @@ mod tests {
         ));
 
         action_tx
-            .send(UserAction::Submit("tidy the relay drain".to_string()))
+            .send(UserAction::Submit(
+                "tidy the relay drain".to_string(),
+                Default::default(),
+            ))
             .expect("submit action");
         wait_for_turn_end(&event_rx);
 
@@ -1443,9 +1506,7 @@ mod tests {
             .send(UserAction::RequestAutomaticRecap { focus_cycle: 1 })
             .expect("automatic recap action");
         action_tx
-            .send(UserAction::StopTask {
-                task_id: "missing".to_string(),
-            })
+            .send(UserAction::stop_task("missing".to_string()))
             .expect("stop action");
         let next = loop {
             match next_controller_event(&event_rx) {
@@ -1690,6 +1751,7 @@ mod tests {
         action_tx
             .send(UserAction::Submit(
                 "subagent batch async mock_stream_slow_cancel_ms 3000".to_string(),
+                Default::default(),
             ))
             .expect("submit action");
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -1804,9 +1866,7 @@ mod tests {
         ));
 
         action_tx
-            .send(UserAction::StopTask {
-                task_id: "task-stop".to_string(),
-            })
+            .send(UserAction::stop_task("task-stop".to_string()))
             .expect("stop action");
         action_tx
             .send(UserAction::ForegroundTask {
@@ -1893,6 +1953,7 @@ mod tests {
 
     fn submit_with_a_token(prompt: &str, token: Option<SubmitToken>) -> UserAction {
         UserAction::SubmitWithMentions {
+            target: Default::default(),
             prompt: prompt.to_string(),
             bindings: orca_runtime::mentions::MentionBindings::new(prompt),
             images: Vec::new(),
@@ -1918,7 +1979,7 @@ mod tests {
         let turn = events_of_the_turn(
             &action_tx,
             &event_rx,
-            UserAction::Submit("tidy the relay drain".to_string()),
+            UserAction::Submit("tidy the relay drain".to_string(), Default::default()),
         );
         let after = events_until_the_controller_ends(&action_tx, &event_rx, &mut runtime);
 
@@ -1968,7 +2029,7 @@ mod tests {
         events.extend(events_of_the_turn(
             &action_tx,
             &event_rx,
-            UserAction::Submit("three".to_string()),
+            UserAction::Submit("three".to_string(), Default::default()),
         ));
         events.extend(events_until_the_controller_ends(
             &action_tx,
@@ -2012,6 +2073,7 @@ mod tests {
                 }],
             );
             UserAction::SubmitWithMentions {
+                target: Default::default(),
                 prompt: prompt.to_string(),
                 bindings,
                 images: Vec::new(),
@@ -2085,9 +2147,7 @@ mod tests {
         ));
 
         action_tx
-            .send(UserAction::StopTask {
-                task_id: "after-malformed-model".to_string(),
-            })
+            .send(UserAction::stop_task("after-malformed-model".to_string()))
             .expect("follow-up stop action");
         assert!(matches!(
             next_controller_event(&event_rx),

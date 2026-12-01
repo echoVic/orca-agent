@@ -2120,25 +2120,7 @@ impl ThreadActor {
         })
     }
 
-    /// Whether a person's stop names a child, running on this surface, that
-    /// the turn `active` keeps on a thread of this process; see
-    /// [`is_running_kept_subagent`].
-    fn is_running_kept_subagent(
-        &self,
-        active: &ActiveOperation,
-        subagent: &surface::SurfaceSubagent,
-    ) -> bool {
-        is_running_kept_subagent(
-            active.surface_operation.as_ref(),
-            subagent,
-            self.agent_controller
-                .as_ref()
-                .is_some_and(|controller| controller.keeps_subagents_in_process()),
-            active.task_registry.get(subagent.task_id.as_str()).as_ref(),
-        )
-    }
-
-    /// Stops one child the running turn keeps on a thread of this process.
+    /// Stops one child this thread keeps on a thread of this process.
     ///
     /// The registry marks the child stopping and cancels its turn, and
     /// returns at once; this actor does not wait for the child, whose end
@@ -2157,18 +2139,18 @@ impl ThreadActor {
     /// remembered, or stopping and remembered.
     fn stop_kept_subagent(
         &mut self,
-        active: &ActiveOperation,
+        registry: &crate::tasks::TaskRegistry,
         request_id: surface::SurfaceRequestId,
         target: surface::MutationTarget,
         task: &surface::SurfaceTask,
         current_revision: Option<surface::SurfaceMutationRevision>,
+        origin: surface::StopOrigin,
     ) -> Result<
         surface::MutationReply<surface::TaskControlOutput>,
         surface::SurfaceClientCommandError,
     > {
         let task_id = task.task_id.as_str();
-        let record = active
-            .task_registry
+        let record = registry
             .get(task_id)
             .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
         if !record.status.is_active() {
@@ -2182,25 +2164,21 @@ impl ThreadActor {
         // The record's control carries the stop to the child's worker, which
         // tells the parent that the person stopped it.
         if remember {
-            self.subagents_stopped_by_person.insert(task_id.to_string());
-            record.control.mark_stopped_by_person();
+            record.control.mark_stopped_by_person(origin);
         }
         let reply = match self.commit_running_task_refresh(request_id.clone(), target.clone(), task)
         {
             Ok(reply) => reply,
             Err(error) => {
                 if remember {
-                    self.subagents_stopped_by_person.remove(task_id);
                     record.control.forget_stopped_by_person();
                 }
                 return Err(error);
             }
         };
-        if remember && active.task_registry.request_stop(task_id).is_err() {
-            self.subagents_stopped_by_person.remove(task_id);
+        if remember && registry.request_stop(task_id).is_err() {
             record.control.forget_stopped_by_person();
-            let ended = active
-                .task_registry
+            let ended = registry
                 .get(task_id)
                 .is_none_or(|record| !record.status.is_active());
             if !ended {
@@ -2224,8 +2202,8 @@ impl ThreadActor {
         Ok(reply)
     }
 
-    /// `active` is the turn running on this thread, if one is: a child it
-    /// keeps on a thread of this process can be stopped only while it runs.
+    /// Before a kept child's thread is bound, its running parent generation
+    /// still identifies it. After binding, the child can outlive that turn.
     pub(super) fn control_surface_task(
         &mut self,
         client: &surface::RuntimeSurfaceClientHandle,
@@ -2239,15 +2217,28 @@ impl ThreadActor {
         let has_active_task_ownership = self.background_controller.task_ownership().is_some();
         if self.resident_surface.coordinator.has_incomplete_batch()
             || (has_active_task_ownership
-                && !matches!(&action, surface::TaskControlAction::Stop { .. }))
+                && !matches!(
+                    &action,
+                    surface::TaskControlAction::Stop { .. }
+                        | surface::TaskControlAction::StopWithOrigin { .. }
+                ))
         {
             return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
         }
-        let (fence, control) = match action {
-            surface::TaskControlAction::Foreground { fence } => (fence, "foreground"),
-            surface::TaskControlAction::Stop { fence } => (fence, "stop"),
-            surface::TaskControlAction::Resume { fence } => (fence, "resume"),
-            surface::TaskControlAction::Retry { fence } => (fence, "retry"),
+        let (fence, control, origin) = match action {
+            surface::TaskControlAction::Foreground { fence } => {
+                (fence, "foreground", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::Stop { fence } => {
+                (fence, "stop", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::StopWithOrigin { fence, origin } => (fence, "stop", origin),
+            surface::TaskControlAction::Resume { fence } => {
+                (fence, "resume", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::Retry { fence } => {
+                (fence, "retry", surface::StopOrigin::AgentsPanel)
+            }
             surface::TaskControlAction::FollowUp { fence, prompt } => {
                 return self.continue_surface_subagent(
                     request_id,
@@ -2306,7 +2297,10 @@ impl ThreadActor {
                 },
             });
         }
-        if has_active_task_ownership && task.task_type != surface::SurfaceTaskType::Subagent {
+        let from_conversation = origin == surface::StopOrigin::AgentConversation;
+        if (has_active_task_ownership || from_conversation)
+            && task.task_type != surface::SurfaceTaskType::Subagent
+        {
             return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
         }
         if task.task_type == surface::SurfaceTaskType::Subagent {
@@ -2351,28 +2345,47 @@ impl ThreadActor {
             else {
                 return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
             };
-            if let Some(active) = active
-                && self.is_running_kept_subagent(active, &subagent)
+            let task_registry = self.handle.task_registry();
+            let registry = active.map_or(&task_registry, |active| &active.task_registry);
+            let record = registry.get(task.task_id.as_str());
+            let running = active.and_then(|active| active.surface_operation.as_ref());
+            let kept = self
+                .agent_controller
+                .as_ref()
+                .is_some_and(|controller| controller.keeps_subagents_in_process());
+            if has_kept_subagent_binding(&snapshot, &subagent, kept, record.as_ref())
+                || (!from_conversation
+                    && is_running_kept_subagent(running, &subagent, kept, record.as_ref()))
             {
                 return self.stop_kept_subagent(
-                    active,
+                    registry,
                     request_id,
                     target,
                     &task,
                     current_revision,
+                    origin,
                 );
             }
-            if !matches!(
-                subagent.owner,
-                surface::SurfaceSubagentOwner::DetachedTask { .. }
-            ) || subagent.status != surface::SurfaceSubagentStatus::Running
+            if from_conversation
+                || !matches!(
+                    subagent.owner,
+                    surface::SurfaceSubagentOwner::DetachedTask { .. }
+                )
+                || subagent.status != surface::SurfaceSubagentStatus::Running
             {
+                // The conversation client rereads the task on IllegalState
+                // because its registry record can end ahead of the row.
+                let code = if from_conversation {
+                    surface::SurfaceMutationErrorCode::UnsupportedOperation
+                } else {
+                    surface::SurfaceMutationErrorCode::IllegalState
+                };
                 return Ok(surface::MutationReply::Uncommitted {
                     mutation: surface::UncommittedMutation::Invalid {
                         request_id,
                         target: Some(target),
                         error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
-                            code: surface::SurfaceMutationErrorCode::IllegalState,
+                            code,
                             message: surface::DisplayText::new(
                                 "this subagent cannot be stopped independently",
                             ),
@@ -2383,7 +2396,6 @@ impl ThreadActor {
                 });
             }
 
-            let task_registry = self.handle.task_registry();
             task_registry
                 .request_stop_detached(task.task_id.as_str())
                 .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
@@ -4062,7 +4074,9 @@ impl ThreadActor {
     ) -> Result<OperationHandle, RuntimeHostError> {
         // Seam for a_delegated_turn_that_the_surface_refuses_still_runs; cf. RuntimeSurfaceBackgroundControl::for_canonical_input.
         #[cfg(test)]
-        if prompt == REFUSE_DELEGATED_SURFACE_TURN_FOR_TEST {
+        if prompt == REFUSE_DELEGATED_SURFACE_TURN_FOR_TEST
+            || prompt.starts_with("mock_stage3 raw ")
+        {
             return Err(RuntimeHostError::ThreadStartFailed {
                 message: "the child's surface was told to refuse the turn".to_string(),
             });
@@ -4965,7 +4979,7 @@ impl ThreadActor {
             .collect::<Vec<_>>();
         let answered_by_the_surface = runtime_started
             .as_ref()
-            .is_none_or(|started| started.surface_observers.is_some());
+            .is_none_or(RuntimeStartedTurn::answered_by_surface);
         let mut hosted_request =
             if matches!(operation.intent.origin, surface::OperationOrigin::Headless) {
                 HostedTurnRequest::headless_session(provider_input)
@@ -9700,13 +9714,39 @@ fn is_running_kept_subagent(
     let surface::SurfaceSubagentOwner::Generation { fence } = &subagent.owner else {
         return false;
     };
-    running == Some(fence)
-        && subagent.status == surface::SurfaceSubagentStatus::Running
+    running == Some(fence) && is_local_kept_subagent(subagent, keeps, record)
+}
+
+pub(super) fn is_local_kept_subagent(
+    subagent: &surface::SurfaceSubagent,
+    keeps: bool,
+    record: Option<&crate::tasks::TaskRecord>,
+) -> bool {
+    subagent.status == surface::SurfaceSubagentStatus::Running
         && keeps
         && record.is_some_and(|record| {
             record.task_type == orca_core::task_types::TaskType::Subagent
                 && record.worker_pid.is_none()
                 && record.control.runs_on_its_own_thread()
+        })
+}
+
+fn has_kept_subagent_binding(
+    snapshot: &surface::SurfaceSnapshot,
+    subagent: &surface::SurfaceSubagent,
+    keeps: bool,
+    record: Option<&crate::tasks::TaskRecord>,
+) -> bool {
+    let surface::SurfaceSubagentOwner::Generation { fence } = &subagent.owner else {
+        return false;
+    };
+    fence.thread_id == snapshot.thread.thread_id
+        && fence.thread_owner_epoch == snapshot.thread.owner_epoch
+        && is_local_kept_subagent(subagent, keeps, record)
+        && subagent.child_thread_id.as_ref().is_some_and(|child| {
+            let thread_id = uuid::Uuid::from_bytes(*child.as_bytes()).to_string();
+            record.and_then(|record| record.subagent_child_thread_id.as_deref())
+                == Some(thread_id.as_str())
         })
 }
 

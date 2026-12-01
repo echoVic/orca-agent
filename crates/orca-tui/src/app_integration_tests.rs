@@ -250,6 +250,7 @@ fn pending_insert_escape_flushes_before_submit_and_paste_ownership() {
         &mut config,
         &shared,
         &action_tx,
+        None,
     ));
     assert!(matches!(
         action_rx.try_recv(),
@@ -1650,6 +1651,7 @@ fn stale_bound_file_preparation_emits_submission_rejected() {
         let mut harness = HostedTuiHarness::start(config, None);
 
         harness.send(UserAction::SubmitWithMentions {
+            target: Default::default(),
             prompt: prompt.to_string(),
             bindings,
             images: Vec::new(),
@@ -1698,6 +1700,7 @@ fn queued_stale_bound_file_rejection_preserves_queued_identity() {
         let mut harness = HostedTuiHarness::start(config, None);
 
         harness.send(UserAction::SubmitQueued {
+            target: Default::default(),
             id: 42,
             prompt: prompt.to_string(),
             bindings,
@@ -1836,13 +1839,16 @@ fn start_backgrounded_mock_tool(
 ) -> orca_core::task_types::BackgroundTaskSummary {
     let release_marker = home.join("release-background-tool-call");
     action_tx
-        .send(UserAction::Submit(format!(
-            "mock_stream_tool_release_marker {}",
-            serde_json::json!({
-                "marker": release_marker.display().to_string(),
-                "toolPrompt": tool_prompt,
-            })
-        )))
+        .send(UserAction::Submit(
+            format!(
+                "mock_stream_tool_release_marker {}",
+                serde_json::json!({
+                    "marker": release_marker.display().to_string(),
+                    "toolPrompt": tool_prompt,
+                })
+            ),
+            Default::default(),
+        ))
         .expect("submit release-marker tool stream");
 
     loop {
@@ -2273,7 +2279,9 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
     open(&mut state, &mut config);
     assert!(state.command_surface.is_some());
     shortcut(&mut state, 's');
-    assert!(matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "run"));
+    assert!(
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "run")
+    );
     shortcut(&mut state, 'x');
     assert_eq!(state.command_surface.as_ref().unwrap().selected, 1);
     press(&mut state, KeyCode::Up, KeyModifiers::NONE);
@@ -2355,7 +2363,7 @@ fn workflow_search_selects_a_matching_child_of_a_collapsed_run() {
         );
     }
     assert!(
-        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "step")
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "step")
     );
 }
 
@@ -2378,7 +2386,7 @@ fn workflow_actions_keep_the_selected_run_across_a_task_update() {
         &tx,
     );
     assert!(
-        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id }) if task_id == "selected")
+        matches!(actions.try_recv(), Ok(UserAction::StopTask { task_id, .. }) if task_id == "selected")
     );
 }
 
@@ -2622,7 +2630,7 @@ fn resumed_registry_only_approval_is_not_advertised_as_actionable() {
         });
 
         action_tx
-            .send(UserAction::Submit("hello".to_string()))
+            .send(UserAction::Submit("hello".to_string(), Default::default()))
             .unwrap();
 
         let mut seen = Vec::new();
@@ -2718,9 +2726,7 @@ fn resumed_tui_projects_reconciled_terminal_legacy_task_as_non_actionable() {
         );
         let accepted_cursor = projection.cursor.clone();
 
-        harness.send(UserAction::StopTask {
-            task_id: task_id.clone(),
-        });
+        harness.send(UserAction::stop_task(task_id.clone()));
         harness.send(UserAction::ForegroundTask {
             task_id: task_id.clone(),
         });
@@ -2830,6 +2836,7 @@ fn background_approval_action_denial_stops_task_and_refreshes_tasks() {
         action_tx
             .send(UserAction::Submit(
                 "turn after denied background approval".to_string(),
+                Default::default(),
             ))
             .unwrap();
         let mut next_turn_started = false;
@@ -3120,7 +3127,7 @@ fn visiting_background_approval_denies_mains_request() {
         harness.send(UserAction::Submit(format!(
             "mock_stream_tool_release_marker {}",
             serde_json::json!({"marker":marker,"toolPrompt":"edit witness.txt :: before => after"})
-        )));
+        ), Default::default()));
         harness.recv_until(|event|matches!(event,TuiEvent::MessageDelta(text) if text.contains("slow tool stream started")));
         harness.send(UserAction::BackgroundCurrentTurn);
         harness.recv_until(|event| {
@@ -3137,10 +3144,15 @@ fn visiting_background_approval_denies_mains_request() {
             harness.recv_until(|event| matching_task_update(event.clone(), request).is_some());
         let row = matching_task_update(event, request).unwrap();
         let hold_agent = home.join("hold-agent");
-        harness.send(UserAction::Submit(format!(
-            "subagent async mock_stream_release_marker {}",
-            hold_agent.display()
-        )));
+        let finish_parent = home.join("finish-parent");
+        harness.send(UserAction::Submit(
+            format!(
+                "mock_stage3_textless_parent {} mock_stream_release_marker {}",
+                finish_parent.display(),
+                hold_agent.display()
+            ),
+            Default::default(),
+        ));
         let TuiEvent::ApprovalNeeded { key, .. } =
             harness.recv_until(|event| matches!(event, TuiEvent::ApprovalNeeded { .. }))
         else {
@@ -3151,14 +3163,34 @@ fn visiting_background_approval_denies_mains_request() {
             response: TuiInteractionResponse::Approval(true),
         });
         let main = focus_mains_running_agent(&mut harness);
+        assert_eq!(
+            harness.state.child_input.as_ref().unwrap().owner,
+            main.thread_id()
+        );
+        assert_eq!(
+            harness
+                .runtime
+                .controller()
+                .runtime_thread()
+                .unwrap()
+                .thread_id(),
+            main.thread_id()
+        );
         harness.send(UserAction::ForegroundTask {
             task_id: row.id.clone(),
         });
         assert!(
             matches!(harness.recv_until(|event|matches!(event,TuiEvent::CommandRefused(_) | TuiEvent::Error(_))), TuiEvent::CommandRefused(text) if text=="this command is unavailable in an agent's conversation; return to main first")
         );
-        std::fs::write(hold_agent, "").unwrap();
-        harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(thread) if thread.thread_id() != main.thread_id()));
+        // Let the controller finish main's foreground turn without closing
+        // the visited agent or settling the earlier background approval.
+        std::fs::write(finish_parent, "").unwrap();
+        assert!(
+            harness
+                .runtime
+                .controller()
+                .wait_for_surface_inactive(Duration::from_secs(5))
+        );
         harness.send(UserAction::ResolveBackgroundApproval {
             id: row.pending_tool_call.unwrap().id,
             approved: false,
@@ -3189,6 +3221,7 @@ fn visiting_background_approval_denies_mains_request() {
                     && task.pending_tool_call.is_none())
         );
         assert_eq!(std::fs::read_to_string(witness).unwrap(), "before");
+        std::fs::write(hold_agent, "").unwrap();
     });
 }
 
@@ -3208,10 +3241,13 @@ fn visiting_mcp_catalog_follows_main_until_return() {
                 });
         }
         let mut harness = AttachedHostedTuiHarness::start(config);
-        harness.send(UserAction::Submit(format!(
-            "subagent async mock_stream_release_marker {}",
-            home.join("hold").display()
-        )));
+        harness.send(UserAction::Submit(
+            format!(
+                "subagent async mock_stream_release_marker {}",
+                home.join("hold").display()
+            ),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
         let main = focus_mains_running_agent(&mut harness);
         let registry = main.mcp_registry();
@@ -3272,7 +3308,10 @@ fn hosted_tui_submit_clears_actor_operation_before_terminal_ui_event() {
         .expect("hosted TUI runtime");
 
         action_tx
-            .send(UserAction::Submit("hello from hosted TUI".to_string()))
+            .send(UserAction::Submit(
+                "hello from hosted TUI".to_string(),
+                Default::default(),
+            ))
             .unwrap();
         loop {
             if let TuiEvent::SessionCompleted { status } =
@@ -3345,7 +3384,10 @@ fn hosted_tui_projects_provider_usage_into_cumulative_metrics() {
         .expect("hosted TUI runtime");
 
         action_tx
-            .send(UserAction::Submit("mock_usage".to_string()))
+            .send(UserAction::Submit(
+                "mock_usage".to_string(),
+                Default::default(),
+            ))
             .unwrap();
         let (mut state, _state_actions) = test_state();
         let mut latest_usage = None;
@@ -3576,7 +3618,10 @@ fn hosted_tui_foreground_turn_uses_canonical_verifier_terminal() {
         config.verifier = Some("false".to_string());
         let mut harness = HostedTuiHarness::start(config, None);
 
-        harness.send(UserAction::Submit("verify canonical TUI turn".to_string()));
+        harness.send(UserAction::Submit(
+            "verify canonical TUI turn".to_string(),
+            Default::default(),
+        ));
         let terminal =
             harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
 
@@ -3593,7 +3638,10 @@ fn hosted_tui_provider_failure_surfaces_diagnostic_before_terminal() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
 
-        harness.send(UserAction::Submit("mock_provider_error".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_provider_error".to_string(),
+            Default::default(),
+        ));
         let error = harness.recv_until_timeout(Duration::from_secs(30), |event| {
             matches!(event, TuiEvent::Diagnostic(_))
         });
@@ -3621,10 +3669,14 @@ fn hosted_tui_provider_failure_surfaces_diagnostic_before_terminal() {
 fn hosted_tui_runtime_queue_continues_after_busy_submission() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("mock_stream_delay_ms 1000".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 1000".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
 
         harness.send(UserAction::QueuePrompt {
+            target: Default::default(),
             prompt: "mock_history_echo".to_string(),
             bindings: orca_runtime::mentions::MentionBindings::new("mock_history_echo"),
             images: Vec::new(),
@@ -3643,7 +3695,10 @@ fn hosted_tui_runtime_queue_continues_after_busy_submission() {
                 if snapshot.running_item().is_none()
         ));
 
-        harness.send(UserAction::Submit("mock_history_echo".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_history_echo".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| {
             matches!(
                 event,
@@ -3666,9 +3721,13 @@ fn hosted_tui_runtime_queue_continues_after_busy_submission() {
 fn hosted_tui_queued_user_input_round_trips_through_the_tui() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("mock_stream_delay_ms 500".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 500".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
         harness.send(UserAction::QueuePrompt {
+            target: Default::default(),
             prompt: "ask continue?".to_string(),
             bindings: orca_runtime::mentions::MentionBindings::new("ask continue?"),
             images: Vec::new(),
@@ -3694,7 +3753,10 @@ fn hosted_tui_queued_user_input_round_trips_through_the_tui() {
 fn hosted_tui_new_session_preserves_old_history_and_starts_with_empty_context() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("old conversation prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "old conversation prompt".to_string(),
+            Default::default(),
+        ));
         let old_session_id =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => thread
@@ -3747,7 +3809,10 @@ fn hosted_tui_new_session_preserves_old_history_and_starts_with_empty_context() 
             new_session_id
         );
 
-        harness.send(UserAction::Submit("mock_history_echo".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_history_echo".to_string(),
+            Default::default(),
+        ));
         let echo = harness.recv_until(|event| {
                 matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock history users:"))
             });
@@ -3764,7 +3829,10 @@ fn hosted_tui_new_session_preserves_old_history_and_starts_with_empty_context() 
 fn hosted_side_switches_project_recorded_parent_and_ephemeral_side_identity() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("parent identity prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "parent identity prompt".to_string(),
+            Default::default(),
+        ));
         let parent_id =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => thread
@@ -3832,7 +3900,10 @@ fn hosted_side_switches_project_recorded_parent_and_ephemeral_side_identity() {
 fn hosted_side_reentry_rebinds_background_presentation_to_active_attachment() {
     with_orca_home(|_| {
         let mut harness = AttachedHostedTuiHarness::start(test_config(HistoryMode::Record));
-        harness.send(UserAction::Submit("parent identity prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "parent identity prompt".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
 
         harness.send(UserAction::StartSideConversation {
@@ -3900,7 +3971,10 @@ fn hosted_side_reentry_rebinds_background_presentation_to_active_attachment() {
 fn hosted_side_background_task_foreground_uses_surface_projection() {
     with_orca_home(|_| {
         let mut harness = AttachedHostedTuiHarness::start(test_config(HistoryMode::Record));
-        harness.send(UserAction::Submit("parent identity prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "parent identity prompt".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
 
         harness.send(UserAction::StartSideConversation {
@@ -4075,7 +4149,10 @@ fn session_preflight_failure_preserves_previous_runtime_and_projection() {
 fn hosted_tui_fork_preserves_source_and_projects_copied_history() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("investigate auth".to_string()));
+        harness.send(UserAction::Submit(
+            "investigate auth".to_string(),
+            Default::default(),
+        ));
         let source_id =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => {
@@ -4126,7 +4203,10 @@ fn hosted_tui_fork_preserves_source_and_projects_copied_history() {
 fn picker_fork_replaces_source_transcript() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("source-only prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "source-only prompt".to_string(),
+            Default::default(),
+        ));
         let source_id =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => {
@@ -4156,7 +4236,10 @@ fn picker_fork_replaces_source_transcript() {
             }
         }
         let current_id = current_id.expect("current recorded session id");
-        harness.send(UserAction::Submit("current-only prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "current-only prompt".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
 
         harness.send(UserAction::ForkSavedSession {
@@ -4212,7 +4295,10 @@ fn a_new_conversation_takes_its_title_from_its_first_prompt() {
     // title in /resume whatever was asked in it.
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("first conversation".to_string()));
+        harness.send(UserAction::Submit(
+            "first conversation".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
 
         harness.send(UserAction::NewSession);
@@ -4233,6 +4319,7 @@ fn a_new_conversation_takes_its_title_from_its_first_prompt() {
         let current_id = current_id.expect("new conversation id");
         harness.send(UserAction::Submit(
             "  explain   the retry\nloop in the provider  ".to_string(),
+            Default::default(),
         ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
 
@@ -4243,7 +4330,10 @@ fn a_new_conversation_takes_its_title_from_its_first_prompt() {
         assert_eq!(title, "explain the retry loop in the provider");
 
         // Only the first prompt names it.
-        harness.send(UserAction::Submit("and the backoff?".to_string()));
+        harness.send(UserAction::Submit(
+            "and the backoff?".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
         let title = history::load_session(&current_id)
             .expect("new conversation transcript")
@@ -4258,7 +4348,10 @@ fn a_new_conversation_takes_its_title_from_its_first_prompt() {
 fn picker_resume_requires_authoritative_session_reset() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("resume-source prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "resume-source prompt".to_string(),
+            Default::default(),
+        ));
         let source_id =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => {
@@ -4274,7 +4367,10 @@ fn picker_resume_requires_authoritative_session_reset() {
 
         harness.send(UserAction::NewSession);
         harness.recv_until(|event| matches!(event, TuiEvent::NewSessionStarted));
-        harness.send(UserAction::Submit("current-only prompt".to_string()));
+        harness.send(UserAction::Submit(
+            "current-only prompt".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
 
         harness.send(UserAction::ResumeSavedSession {
@@ -4306,7 +4402,10 @@ fn picker_resume_requires_authoritative_session_reset() {
 fn startup_yolo_is_consumed_before_later_picker_session_switches() {
     with_orca_home(|_| {
         let mut source = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        source.send(UserAction::Submit("saved suggest session".to_string()));
+        source.send(UserAction::Submit(
+            "saved suggest session".to_string(),
+            Default::default(),
+        ));
         let source_id =
             match source.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => thread.session_id().unwrap().to_string(),
@@ -4332,7 +4431,10 @@ fn startup_yolo_is_consumed_before_later_picker_session_switches() {
         cfg.execution_profile = orca_core::capability::ExecutionProfile::TrustedHost;
         cfg.startup_approval_mode = Some(ApprovalMode::FullAuto);
         let mut harness = HostedTuiHarness::start(cfg, None);
-        harness.send(UserAction::Submit("first yolo task".to_string()));
+        harness.send(UserAction::Submit(
+            "first yolo task".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
         harness.recv_until(
             |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
@@ -4364,7 +4466,10 @@ fn startup_yolo_is_consumed_before_later_picker_session_switches() {
 fn picker_resume_restores_runtime_settings_before_next_submit() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("seed settings session".to_string()));
+        harness.send(UserAction::Submit(
+            "seed settings session".to_string(),
+            Default::default(),
+        ));
         let source_id =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => {
@@ -4419,7 +4524,10 @@ fn picker_resume_restores_runtime_settings_before_next_submit() {
                 .display_name(),
             orca_core::model::FLASH_MODEL
         );
-        harness.send(UserAction::Submit("continue restored session".to_string()));
+        harness.send(UserAction::Submit(
+            "continue restored session".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(
             |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
         );
@@ -4431,7 +4539,10 @@ fn picker_resume_restores_runtime_settings_before_next_submit() {
 fn hosted_tui_rename_updates_durable_title_and_projection_event() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("release notes".to_string()));
+        harness.send(UserAction::Submit(
+            "release notes".to_string(),
+            Default::default(),
+        ));
         let (session_id, surface) =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => (
@@ -4518,7 +4629,10 @@ fn hosted_tui_rename_updates_durable_title_and_projection_event() {
 fn hosted_tui_rename_restores_runtime_projection_when_durable_write_fails() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("original title".to_string()));
+        harness.send(UserAction::Submit(
+            "original title".to_string(),
+            Default::default(),
+        ));
         let (session_id, surface) =
             match harness.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_))) {
                 TuiEvent::MentionRuntimeReady(thread) => (
@@ -4572,10 +4686,10 @@ fn hosted_tui_new_session_rejects_active_background_work() {
     with_orca_home(|home| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
         let release_marker = home.join("release-new-session-background-work");
-        harness.send(UserAction::Submit(format!(
-            "mock_stream_release_marker {}",
-            release_marker.display()
-        )));
+        harness.send(UserAction::Submit(
+            format!("mock_stream_release_marker {}", release_marker.display()),
+            Default::default(),
+        ));
         assert!(
             harness
                 .runtime
@@ -4605,9 +4719,7 @@ fn hosted_tui_new_session_rejects_active_background_work() {
             });
         assert!(matches!(rejected, TuiEvent::OperationRejected(_)));
 
-        harness.send(UserAction::StopTask {
-            task_id: task.id.clone(),
-        });
+        harness.send(UserAction::stop_task(task.id.clone()));
         harness.recv_until(|event| {
             matching_task_update(event.clone(), |candidate| {
                 candidate.id == task.id
@@ -4627,7 +4739,10 @@ fn hosted_tui_background_handoff_without_capacity_completes_successfully() {
             None,
             0,
         );
-        harness.send(UserAction::Submit("mock_stream_delay_ms 1000".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 1000".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| {
                 matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock slow stream started."))
             });
@@ -4659,6 +4774,7 @@ fn hosted_tui_background_key_on_a_turn_with_a_running_subagent_shows_why_it_stay
         // The agent's own turn streams for 3 s; the main turn waits for it.
         harness.send(UserAction::Submit(
             "subagent async mock_stream_delay_ms 3000".to_string(),
+            Default::default(),
         ));
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -4744,10 +4860,10 @@ fn hosted_tui_backgrounded_canonical_provider_can_be_stopped_once() {
     with_orca_home(|home| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
         let release_marker = home.join("release-stop-backgrounded-provider");
-        harness.send(UserAction::Submit(format!(
-            "mock_stream_release_marker {}",
-            release_marker.display()
-        )));
+        harness.send(UserAction::Submit(
+            format!("mock_stream_release_marker {}", release_marker.display()),
+            Default::default(),
+        ));
         harness.recv_until(|event| {
                 matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock release-marker stream started."))
             });
@@ -4769,9 +4885,7 @@ fn hosted_tui_backgrounded_canonical_provider_can_be_stopped_once() {
 
         // Exercise a stop after the old fixed-duration stream would have finished.
         std::thread::sleep(Duration::from_millis(1200));
-        harness.send(UserAction::StopTask {
-            task_id: task.id.clone(),
-        });
+        harness.send(UserAction::stop_task(task.id.clone()));
         let stopped = loop {
             let event = harness
                 .event_rx
@@ -4786,9 +4900,7 @@ fn hosted_tui_backgrounded_canonical_provider_can_be_stopped_once() {
         };
         assert!(stopped.is_backgrounded);
 
-        harness.send(UserAction::StopTask {
-            task_id: task.id.clone(),
-        });
+        harness.send(UserAction::stop_task(task.id.clone()));
         let duplicate_stop = harness.recv_until(
                 |event| matches!(event, TuiEvent::Error(message) if message.contains("already cancelled")),
             );
@@ -4801,7 +4913,10 @@ fn hosted_tui_backgrounded_canonical_provider_can_be_stopped_once() {
 fn hosted_tui_backgrounded_canonical_provider_can_be_foregrounded_once() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("mock_stream_delay_ms 3000".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 3000".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| {
                 matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock slow stream started."))
             });
@@ -4876,6 +4991,7 @@ fn hosted_canonical_approval_uses_operation_fence_and_resumes_turn() {
         let mut harness = HostedTuiHarness::start(config, None);
         harness.send(UserAction::Submit(
             "edit approval.txt :: old => new".to_string(),
+            Default::default(),
         ));
 
         let key = match harness.recv_until(|event| matches!(event, TuiEvent::ApprovalNeeded { .. }))
@@ -4909,6 +5025,7 @@ fn hosted_canonical_permission_uses_operation_fence_and_resumes_turn() {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
         harness.send(UserAction::Submit(
             "request_network_permissions_then_done example.com".to_string(),
+            Default::default(),
         ));
 
         let key = match harness
@@ -4944,6 +5061,7 @@ fn model_form_applies_pro_and_reports_refused_mode_during_an_auto_edit_turn() {
         let mut harness = HostedTuiHarness::start(config, None);
         harness.send(UserAction::Submit(
             "request_network_permissions_then_done example.com".into(),
+            Default::default(),
         ));
         harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
         let mut state = AppState::new(
@@ -5002,11 +5120,14 @@ fn hosted_approval_wait_allows_full_access_and_then_resumes_the_same_turn() {
             config.cwd = Some(home.to_path_buf());
             std::fs::write(home.join("approval.txt"), "old").unwrap();
             let mut harness = HostedTuiHarness::start(config.clone(), None);
-            harness.send(UserAction::Submit(if permission {
-                "request_network_permissions_then_done example.com".to_string()
-            } else {
-                "edit approval.txt :: old => new".to_string()
-            }));
+            harness.send(UserAction::Submit(
+                if permission {
+                    "request_network_permissions_then_done example.com".to_string()
+                } else {
+                    "edit approval.txt :: old => new".to_string()
+                },
+                Default::default(),
+            ));
             let approval = harness.recv_until(|event| {
                 matches!(
                     event,
@@ -5099,6 +5220,7 @@ fn hosted_full_access_supersedes_older_queued_mode_but_keeps_reasoning_change() 
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
         harness.send(UserAction::Submit(
             "request_network_permissions_then_done example.com".to_string(),
+            Default::default(),
         ));
         let approval =
             harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
@@ -5168,6 +5290,7 @@ fn rejected_active_full_access_keeps_the_pending_approval_answerable() {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
         harness.send(UserAction::Submit(
             "request_network_permissions_then_done example.com".to_string(),
+            Default::default(),
         ));
         let approval =
             harness.recv_until(|event| matches!(event, TuiEvent::PermissionApprovalNeeded { .. }));
@@ -5208,7 +5331,10 @@ fn rejected_active_full_access_keeps_the_pending_approval_answerable() {
 fn hosted_canonical_user_input_uses_operation_fence_and_resumes_turn() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("ask continue?".to_string()));
+        harness.send(UserAction::Submit(
+            "ask continue?".to_string(),
+            Default::default(),
+        ));
 
         let (key, question_id) = match harness
             .recv_until(|event| matches!(event, TuiEvent::UserInputRequested { .. }))
@@ -5267,7 +5393,10 @@ fn hosted_tui_interrupt_targets_activation_race_and_waits_for_terminal() {
         .expect("hosted TUI runtime");
 
         action_tx
-            .send(UserAction::Submit("mock_stream_delay_ms 1000".to_string()))
+            .send(UserAction::Submit(
+                "mock_stream_delay_ms 1000".to_string(),
+                Default::default(),
+            ))
             .unwrap();
         action_tx.send(UserAction::Interrupt).unwrap();
         loop {
@@ -5359,7 +5488,10 @@ fn action_commands_leave_one_receipt_line() {
                 .count(),
             1
         );
-        harness.send(UserAction::Submit("receipt seed".into()));
+        harness.send(UserAction::Submit(
+            "receipt seed".into(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
         let tx = harness.action_tx.clone();
         for (command, expect) in [
@@ -5733,7 +5865,10 @@ fn hosted_tui_shutdown_cancels_and_joins_active_operation() {
         .unwrap();
 
         action_tx
-            .send(UserAction::Submit("mock_stream_delay_ms 1000".to_string()))
+            .send(UserAction::Submit(
+                "mock_stream_delay_ms 1000".to_string(),
+                Default::default(),
+            ))
             .unwrap();
         loop {
             if matches!(
@@ -5944,16 +6079,20 @@ fn resumed_uuid_session_emits_typed_history_before_accepting_initial_turn() {
     with_orca_home(|_| {
         let mut source = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
         let secret = "sk-test-typed-history-secret-1234567890";
-        source.send(UserAction::Submit(format!(
-            "restored prompt api_key={secret}"
-        )));
+        source.send(UserAction::Submit(
+            format!("restored prompt api_key={secret}"),
+            Default::default(),
+        ));
         let source_terminal =
             source.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
         assert!(matches!(
             source_terminal,
             TuiEvent::SessionCompleted { status } if status == "success"
         ));
-        source.send(UserAction::Submit("mock_history_echo".to_string()));
+        source.send(UserAction::Submit(
+            "mock_history_echo".to_string(),
+            Default::default(),
+        ));
         let echo_terminal =
             source.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
         assert!(matches!(
@@ -6030,7 +6169,10 @@ fn resumed_uuid_session_emits_typed_history_before_accepting_initial_turn() {
             "startup projection must preserve durable title"
         );
 
-        harness.send(UserAction::Submit("mock_history_echo".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_history_echo".to_string(),
+            Default::default(),
+        ));
         let mut saw_restored_history = false;
         loop {
             match harness
@@ -6400,7 +6542,10 @@ fn preloaded_goal_resume_projects_elapsed_before_first_turn_started() {
         });
 
         action_tx
-            .send(UserAction::Submit("mock_stream_delay_ms 250".to_string()))
+            .send(UserAction::Submit(
+                "mock_stream_delay_ms 250".to_string(),
+                Default::default(),
+            ))
             .unwrap();
         let mut projected_goal = None;
         loop {
@@ -6862,10 +7007,10 @@ fn backgrounded_hosted_tui_accepts_next_submit_before_first_turn_completes() {
         });
 
         action_tx
-            .send(UserAction::Submit(format!(
-                "mock_stream_release_marker {}",
-                release_marker.display()
-            )))
+            .send(UserAction::Submit(
+                format!("mock_stream_release_marker {}", release_marker.display()),
+                Default::default(),
+            ))
             .unwrap();
 
         loop {
@@ -6893,7 +7038,10 @@ fn backgrounded_hosted_tui_accepts_next_submit_before_first_turn_completes() {
             }
         };
         action_tx
-            .send(UserAction::Submit("mock_history_echo".to_string()))
+            .send(UserAction::Submit(
+                "mock_history_echo".to_string(),
+                Default::default(),
+            ))
             .unwrap();
 
         let first_followup = loop {
@@ -6937,7 +7085,10 @@ fn backgrounded_hosted_tui_accepts_next_submit_before_first_turn_completes() {
 fn cancelled_hosted_tui_turn_does_not_cancel_next_submit() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("mock_stream_delay_ms 1000".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 1000".to_string(),
+            Default::default(),
+        ));
 
         loop {
             match harness
@@ -6971,7 +7122,10 @@ fn cancelled_hosted_tui_turn_does_not_cancel_next_submit() {
             }
         }
 
-        harness.send(UserAction::Submit("mock_history_echo".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_history_echo".to_string(),
+            Default::default(),
+        ));
 
         let mut saw_second_start = false;
         let mut saw_second_output = false;
@@ -8055,7 +8209,10 @@ fn running_queue_preview_restore_and_terminal_dispatch_frames_are_consistent() {
 fn hosted_tui_runs_app_state_queued_follow_ups_one_at_a_time_in_fifo_order() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
-        harness.send(UserAction::Submit("mock_stream_delay_ms 100".to_string()));
+        harness.send(UserAction::Submit(
+            "mock_stream_delay_ms 100".to_string(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
         let first_terminal = harness.recv_until(
             |event| matches!(event, TuiEvent::SessionCompleted { status } if status == "success"),
@@ -8563,6 +8720,7 @@ fn large_paste_submits_full_content_and_clears_pending_payload() {
         &mut config,
         &shared_config,
         &action_tx,
+        None,
     ));
 
     assert!(matches!(
@@ -8624,6 +8782,7 @@ fn large_paste_rebases_atomic_mention_binding_before_submit() {
         &mut config,
         &shared_config,
         &action_tx,
+        None,
     ));
 
     let action = action_rx.try_recv().expect("submit action");
@@ -8663,6 +8822,7 @@ fn waiting_user_input_submit_sends_typed_user_input_response() {
         &mut config,
         &shared_config,
         &action_tx,
+        None,
     ));
 
     assert!(matches!(
@@ -8701,6 +8861,7 @@ fn waiting_mcp_elicitation_submit_sends_typed_mcp_response() {
         &mut config,
         &shared_config,
         &action_tx,
+        None,
     ));
 
     assert!(matches!(
@@ -8791,6 +8952,7 @@ fn idle_submit_carries_atomic_mention_bindings() {
         &mut config,
         &shared_config,
         &action_tx,
+        None,
     ));
 
     let action = action_rx.try_recv().expect("submit action");
@@ -9620,7 +9782,7 @@ fn hosted_tui_summarize_rewind_calls_the_runtime_summarizer() {
             harness
                 .state
                 .push_message(ChatMessage::User(prompt.to_string()));
-            harness.send(UserAction::Submit(prompt.to_string()));
+            harness.send(UserAction::Submit(prompt.to_string(), Default::default()));
             let terminal = harness.recv_until_timeout(Duration::from_secs(30), |event| {
                 matches!(event, TuiEvent::SessionCompleted { .. })
             });

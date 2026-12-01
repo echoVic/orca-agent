@@ -3015,6 +3015,134 @@ impl SurfaceCommitHeader {
             subagent_source_digest: subagent_source_digest(batch),
         }
     }
+
+    fn matches_receipt(
+        &self,
+        event_count: u32,
+        batch_digest: &[u8],
+        cursor_after: u64,
+        durable_revision: u64,
+    ) -> bool {
+        event_count == self.event_count
+            && batch_digest == self.batch_digest.as_bytes()
+            && cursor_after == self.cursor_after.next_seq.get()
+            && matches!(self.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
+    }
+}
+
+/// Bounded inspection for the child transcript. Only batches containing a
+/// unified diff need digest validation, so unrelated asset-backed batches can
+/// be skipped without reading their image files.
+pub(crate) fn saved_tool_diffs(
+    path: &Path,
+    session_id: &str,
+) -> Option<std::collections::HashMap<String, crate::history::SavedToolDiff>> {
+    use super::projection::{SurfaceFileChange, SurfaceToolResultKind};
+    use crate::history::SavedToolDiff;
+    use crate::thread_store::{
+        HydrateImages, INDEX_BUDGET, SessionRecord, SessionRecords, StoredSessionHealth,
+    };
+
+    let mut records = SessionRecords::open(path, Some(INDEX_BUDGET), HydrateImages::None).ok()?;
+    let SessionRecord::Meta(meta) = records.next()?.ok()? else {
+        return None;
+    };
+    if meta.session_id != session_id {
+        return None;
+    }
+    let mut pending = BTreeMap::new();
+    let mut committed = BTreeSet::new();
+    let mut diffs = std::collections::HashMap::new();
+    for record in records.by_ref() {
+        match record.ok()? {
+            SessionRecord::SurfaceCommitPrepared {
+                commit_id,
+                event_count,
+                batch_digest,
+                cursor_before,
+                cursor_after,
+                durable_revision,
+                batch: Some(stored),
+            } => {
+                let entries = stored
+                    .events
+                    .iter()
+                    .filter_map(|envelope| {
+                        let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) =
+                            &envelope.event
+                        else {
+                            return None;
+                        };
+                        let Some(SurfaceFileChange::UnifiedDiff { text, .. }) = &result.file_change
+                        else {
+                            return None;
+                        };
+                        (result.terminal.kind == SurfaceToolResultKind::Success).then(|| {
+                            (
+                                result.tool_call_id.as_str().to_owned(),
+                                SavedToolDiff {
+                                    tool_name: result.name.as_str().to_owned(),
+                                    text: text.as_str().to_owned(),
+                                },
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if entries.is_empty() {
+                    continue;
+                }
+                let batch = stored.into_live().ok()?;
+                let header = SurfaceCommitHeader::from_batch(&batch);
+                if canonical_id(SurfaceCommitIndex::commit_id(&batch)) != commit_id
+                    || canonical_id(&batch.cursor_before.thread_id) != session_id
+                    || cursor_before != header.cursor_before.next_seq.get()
+                    || !header.matches_receipt(
+                        event_count,
+                        &batch_digest,
+                        cursor_after,
+                        durable_revision,
+                    )
+                {
+                    return None;
+                }
+                if let Some(existing) = pending.get(&commit_id) {
+                    let (existing_header, _) = existing;
+                    if existing_header != &header {
+                        return None;
+                    }
+                } else if !committed.contains(&commit_id) {
+                    pending.insert(commit_id, (header, entries));
+                }
+            }
+            SessionRecord::SurfaceCommitCommitted {
+                commit_id,
+                event_count,
+                batch_digest,
+                cursor_after,
+                durable_revision,
+            } => {
+                let Some((header, entries)) = pending.remove(&commit_id) else {
+                    continue;
+                };
+                if !header.matches_receipt(
+                    event_count,
+                    &batch_digest,
+                    cursor_after,
+                    durable_revision,
+                ) {
+                    return None;
+                }
+                committed.insert(commit_id);
+                for (call, diff) in entries {
+                    if diffs.insert(call, diff).is_some() {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (records.health == StoredSessionHealth::Healthy).then_some(diffs)
 }
 
 #[derive(Clone, Default)]
@@ -3086,11 +3214,12 @@ impl SurfaceCommitIndex {
                     let entry = index
                         .get_mut(&id)
                         .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
-                    if event_count != entry.header.event_count
-                        || batch_digest != entry.header.batch_digest.as_bytes()
-                        || cursor_after != entry.header.cursor_after.next_seq.get()
-                        || !matches!(entry.header.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
-                    {
+                    if !entry.header.matches_receipt(
+                        event_count,
+                        &batch_digest,
+                        cursor_after,
+                        durable_revision,
+                    ) {
                         return Err(SurfaceLedgerError::CommitIdentityConflict);
                     }
                     entry.committed = true;

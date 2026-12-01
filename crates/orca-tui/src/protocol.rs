@@ -577,14 +577,15 @@ pub enum TuiEvent {
         task_id: String,
         main_status: crate::types::SideParentStatus,
         projection: Option<Box<crate::surface_projection::SurfaceProjectionState>>,
+        closed_queue: Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
     },
-    /// A focused child recovered its subscription from a fresh snapshot. The
-    /// reducer resets its visible projection but retains the child focus so
-    /// Escape continues to return to the parent.
+    /// Installs a live child projection. Subscription recovery keeps the
+    /// existing input context and sends no `input_context`.
     ChildProjectionReset {
         task_id: String,
         main_status: Option<SideParentStatus>,
         projection: Box<crate::surface_projection::SurfaceProjectionState>,
+        input_context: Option<ChildInputContext>,
     },
     SavedSessionsUpdated {
         sessions: Vec<orca_runtime::history::SessionSummary>,
@@ -617,11 +618,27 @@ pub enum TuiEvent {
         generation: u64,
     },
     MentionRuntimeReady(RuntimeSurfaceThreadHandle),
+    ChildQueueUpdated {
+        thread_id: String,
+        attachment: SessionAttachmentId,
+        snapshot: orca_runtime::prompt_queue::PromptQueueSnapshot,
+        edit: Option<ChildQueueEdit>,
+    },
+    CommittedChildUserMessage(ChatMessage),
     ClipboardImagePasteCompleted {
         request_id: u64,
         result: Result<Vec<crate::clipboard_image::ClipboardImagePayload>, String>,
     },
+    QueuedMessagesReturned {
+        task_id: String,
+        label: String,
+        entries: Vec<orca_runtime::prompt_queue::QueuedSubmission>,
+    },
     SubmissionRejected {
+        routing_refusal: bool,
+        token: Option<SubmitToken>,
+        /// Roll back the local turn presentation when the submit entered it.
+        reset_turn: bool,
         queued_id: Option<u64>,
         prompt: String,
         bindings: MentionBindings,
@@ -866,6 +883,56 @@ impl SubmitToken {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ChildInputContext {
+    pub(crate) owner: String,
+    pub(crate) thread_id: String,
+    pub(crate) surface: RuntimeSurfaceThreadHandle,
+    pub(crate) roots: Vec<std::path::PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ChildQueueEdit {
+    Deleted(orca_runtime::prompt_queue::QueuedSubmissionId),
+    RevisionConflict {
+        id: orca_runtime::prompt_queue::QueuedSubmissionId,
+        message: String,
+    },
+}
+
+/// The destination the renderer accepted before it deferred or sent a message.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubmissionTarget {
+    pub(crate) destination: MessageTarget,
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) main_thread: Option<String>,
+    pub(crate) operation: Option<SurfaceOperationId>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum MessageTarget {
+    #[default]
+    Main,
+    Side {
+        thread: String,
+    },
+    Agent {
+        owner: String,
+        task_id: String,
+        thread: String,
+    },
+    ReadOnly,
+}
+
+impl SubmissionTarget {
+    pub(crate) fn is_agent_view(&self) -> bool {
+        matches!(
+            self.destination,
+            MessageTarget::Agent { .. } | MessageTarget::ReadOnly
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UserAction {
     OpenToolImages {
@@ -911,8 +978,9 @@ pub enum UserAction {
     DeleteSavedSession {
         session_id: String,
     },
-    Submit(String),
+    Submit(String, SubmissionTarget),
     SubmitWithMentions {
+        target: SubmissionTarget,
         prompt: String,
         bindings: MentionBindings,
         images: Vec<ComposerImageAttachment>,
@@ -923,6 +991,7 @@ pub enum UserAction {
         token: Option<SubmitToken>,
     },
     QueuePrompt {
+        target: SubmissionTarget,
         prompt: String,
         bindings: MentionBindings,
         images: Vec<ComposerImageAttachment>,
@@ -930,12 +999,17 @@ pub enum UserAction {
     /// `Ctrl+Enter` while a turn runs: steer the follow-up into the running
     /// turn when it can take it, else queue it ahead of every other one.
     SubmitNow {
+        target: SubmissionTarget,
         prompt: String,
         bindings: MentionBindings,
         images: Vec<ComposerImageAttachment>,
     },
-    PromptQueueControl(orca_runtime::prompt_queue::PromptQueueAction),
+    PromptQueueControl(
+        orca_runtime::prompt_queue::PromptQueueAction,
+        SubmissionTarget,
+    ),
     SubmitQueued {
+        target: SubmissionTarget,
         id: u64,
         prompt: String,
         bindings: MentionBindings,
@@ -972,6 +1046,8 @@ pub enum UserAction {
     },
     StopTask {
         task_id: String,
+        origin: orca_runtime::surface::StopOrigin,
+        target: Option<SubmissionTarget>,
     },
     ResumeTask {
         task_id: String,
@@ -1038,6 +1114,7 @@ pub enum UserAction {
     /// `prompt` with `arguments` (name, value), which `McpPromptExpanded`
     /// brings back with the run's `token`.
     RunMcpPrompt {
+        target: SubmissionTarget,
         server: String,
         prompt: String,
         arguments: Vec<(String, String)>,
@@ -1048,4 +1125,26 @@ pub enum UserAction {
     /// accepted and an API key is set. The MCP servers held back until then
     /// start connecting.
     SetupFinished,
+}
+
+impl UserAction {
+    pub(crate) fn stop_task(task_id: String) -> Self {
+        Self::StopTask {
+            task_id,
+            origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        }
+    }
+
+    pub(crate) fn submission_target(&self) -> Option<&SubmissionTarget> {
+        match self {
+            Self::Submit(_, target)
+            | Self::SubmitWithMentions { target, .. }
+            | Self::QueuePrompt { target, .. }
+            | Self::SubmitNow { target, .. }
+            | Self::SubmitQueued { target, .. }
+            | Self::PromptQueueControl(_, target) => Some(target),
+            _ => None,
+        }
+    }
 }

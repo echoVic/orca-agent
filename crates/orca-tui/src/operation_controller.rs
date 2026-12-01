@@ -297,7 +297,10 @@ impl TuiSurfaceTaskControl {
         prompt: String,
         bindings: orca_runtime::mentions::MentionBindings,
         images: Vec<orca_core::conversation::ImageInput>,
-    ) -> io::Result<Option<orca_runtime::prompt_queue::PromptQueueSnapshot>> {
+    ) -> Result<
+        Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
+        Box<orca_runtime::prompt_queue::PromptQueueMutationError>,
+    > {
         let surface = self.lock_hosted().surface_active.clone();
         let Some(surface) = surface else {
             return Ok(None);
@@ -312,7 +315,7 @@ impl TuiSurfaceTaskControl {
                 },
             })
             .map(Some)
-            .map_err(|error| io::Error::other(format!("runtime prompt queue failed: {error:?}")))
+            .map_err(Box::new)
     }
 
     /// `Ctrl+Enter` while a turn runs. Plain text joins the running turn
@@ -325,17 +328,10 @@ impl TuiSurfaceTaskControl {
         prompt: String,
         bindings: orca_runtime::mentions::MentionBindings,
         images: Vec<orca_core::conversation::ImageInput>,
-    ) -> io::Result<SubmitNowOutcome> {
+    ) -> Result<SubmitNowOutcome, Box<orca_runtime::prompt_queue::PromptQueueMutationError>> {
         let (surface, runtime) = {
             let hosted = self.lock_hosted();
-            // A child in view has the queue bound to its thread; its turn is
-            // not the one Ctrl+Enter speaks to.
-            let runtime = hosted
-                .focused_child_surface
-                .is_none()
-                .then(|| hosted.queue_runtime.clone())
-                .flatten();
-            (hosted.surface_active.clone(), runtime)
+            (hosted.surface_active.clone(), hosted.queue_runtime.clone())
         };
         // Steering needs only the running turn, which the runtime may have
         // started itself (a queued message, or a wake after background agents
@@ -358,7 +354,7 @@ impl TuiSurfaceTaskControl {
                     images,
                 },
             })
-            .map_err(|error| io::Error::other(format!("runtime prompt queue failed: {error:?}")))?;
+            .map_err(Box::new)?;
         let Some(ordered_ids) = newest_first_order(&queued) else {
             return Ok(SubmitNowOutcome::Queued(queued));
         };
@@ -391,10 +387,25 @@ impl TuiSurfaceTaskControl {
     pub(crate) fn stop_background_task(
         &self,
         task_id: &str,
+        origin: orca_runtime::surface::StopOrigin,
+        target: Option<&crate::protocol::SubmissionTarget>,
         event_tx: &Sender<TuiEvent>,
     ) -> Result<Option<crate::surface_client::TaskStopResult>, crate::surface_client::TaskStopError>
     {
-        let runtime = self.main_runtime();
+        use crate::surface_client::TaskStopError;
+        use orca_runtime::surface::StopOrigin;
+        let runtime = match origin {
+            StopOrigin::AgentsPanel => self.main_runtime(),
+            StopOrigin::AgentConversation => {
+                let (view, target) = self.view().zip(target).ok_or_else(|| {
+                    TaskStopError::ConversationRefused("the conversation is unavailable".to_owned())
+                })?;
+                Some(
+                    view.conversation_stop_parent(target, task_id)
+                        .map_err(TaskStopError::ConversationRefused)?,
+                )
+            }
+        };
         let Some(runtime) = runtime else {
             return Ok(None);
         };
@@ -405,7 +416,7 @@ impl TuiSurfaceTaskControl {
         {
             return Ok(None);
         }
-        crate::surface_client::stop_task(&runtime.typed_surface(), task_id, self, event_tx)
+        crate::surface_client::stop_task(&runtime.typed_surface(), task_id, origin, self, event_tx)
             .map(Some)
     }
 
@@ -439,24 +450,6 @@ impl TuiSurfaceTaskControl {
 
     pub(crate) fn view(&self) -> Option<crate::hosted_view::HostedView> {
         self.lock_hosted().view.clone()
-    }
-
-    /// Whether a message sent now would miss the conversation on screen: a
-    /// child is on screen, which has nowhere to take a message yet, or the
-    /// controller runs a turn, or is about to, on a child that is not.
-    pub(crate) fn message_would_miss_the_conversation_in_view(
-        &self,
-    ) -> Option<crate::hosted_view::OutOfStep> {
-        let (view, turn_active) = {
-            let hosted = self.lock_hosted();
-            (
-                hosted.view.clone(),
-                hosted.surface_active.is_some() || hosted.surface_activation_armed,
-            )
-        };
-        view?
-            .out_of_step()
-            .filter(|reason| *reason != crate::hosted_view::OutOfStep::AgentRuns || turn_active)
     }
 
     pub(crate) fn bind_hosted_settings_config(
@@ -498,13 +491,9 @@ impl TuiSurfaceTaskControl {
     }
 
     pub(crate) fn stamp_settings_action(&self, encoded: String) -> String {
-        let thread_id = self.runtime_thread().map(|bound| {
-            self.view()
-                .and_then(|view| view.returned_to_parent_of(&bound))
-                .unwrap_or(bound)
-                .thread_id()
-                .to_owned()
-        });
+        let thread_id = self
+            .runtime_thread()
+            .map(|bound| bound.thread_id().to_owned());
         crate::hosted_settings::QueuedSettings {
             sequence: self
                 .hosted
@@ -605,12 +594,6 @@ impl TuiSurfaceTaskControl {
             (runtime, config, event_tx, restricted)
         };
         if !runtime.is_busy() {
-            return false;
-        }
-        if self
-            .view()
-            .is_some_and(|view| view.returned_to_parent_of(&runtime).is_some())
-        {
             return false;
         }
         if restricted {
@@ -2015,7 +1998,7 @@ fn steer_running_turn(
 /// The queue order that puts the item `Add` just appended first — right after
 /// a running item, which the runtime keeps at the front while it is being
 /// dispatched. `None` when it is already there.
-fn newest_first_order(
+pub(crate) fn newest_first_order(
     snapshot: &orca_runtime::prompt_queue::PromptQueueSnapshot,
 ) -> Option<Vec<orca_runtime::prompt_queue::QueuedSubmissionId>> {
     let front = usize::from(snapshot.running_item().is_some());
@@ -2112,71 +2095,6 @@ mod tests {
     use orca_runtime::surface::{ByteOffset, SurfaceOperationId, SurfaceStreamId};
 
     use crate::surface_projection::TuiStreamDeliveryWatermark;
-
-    // The refusing result needs a child on screen and a turn the controller
-    // runs, which takes a live child thread; it is checked in a real
-    // terminal, not here.
-    #[test]
-    fn a_message_is_never_refused_while_main_is_on_screen() {
-        let control = TuiSurfaceTaskControl::isolated_for_test();
-        assert!(control.view().is_none());
-        assert!(
-            control
-                .message_would_miss_the_conversation_in_view()
-                .is_none(),
-            "no view, no turn: nothing to miss"
-        );
-
-        let host = orca_runtime::runtime_host::RuntimeHost::start_with_background_capacity(1)
-            .expect("runtime host");
-        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
-        let attachment = crate::protocol::SessionAttachmentId::new(1);
-        control.bind_view(crate::hosted_view::HostedView::new(
-            host.handle(),
-            event_tx.clone(),
-            std::sync::Arc::new(std::sync::Mutex::new(
-                crate::attachment_routing::AttachmentRouting::new(attachment),
-            )),
-            event_tx,
-            attachment,
-        ));
-        assert!(control.view().is_some());
-        assert!(
-            control
-                .message_would_miss_the_conversation_in_view()
-                .is_none(),
-            "main is on screen"
-        );
-
-        control.unbind_view();
-        assert!(control.view().is_none());
-    }
-
-    #[test]
-    fn a_message_in_an_agents_view_is_handed_back_whether_or_not_a_turn_runs() {
-        let on_child = crate::hosted_child::live_child_for_test::ViewOnChild::start();
-        let control = &on_child.control;
-        assert!(on_child.view.has_focus(), "a child is on screen");
-        // No surface operation is active and none is armed.
-        assert_eq!(
-            control.message_would_miss_the_conversation_in_view(),
-            Some(crate::hosted_view::OutOfStep::AgentOnScreen)
-        );
-        // A turn the controller runs changes nothing about it.
-        {
-            let mut hosted = control.lock_hosted();
-            hosted.surface_activation_armed = true;
-        }
-        assert_eq!(
-            control.message_would_miss_the_conversation_in_view(),
-            Some(crate::hosted_view::OutOfStep::AgentOnScreen)
-        );
-        {
-            let mut hosted = control.lock_hosted();
-            hosted.surface_activation_armed = false;
-        }
-        on_child.shutdown();
-    }
 
     fn test_surface_operation_id(seed: u8) -> SurfaceOperationId {
         let mut bytes = [seed; 16];

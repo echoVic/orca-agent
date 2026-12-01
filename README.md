@@ -138,8 +138,10 @@ Full Access on resume. Headless `exec` and shared daemons default to `auto-edit`
   they do not change the default mode in your config.
 - **Background work.** `/tasks` shows the tasks dock under the conversation,
   where background turns, subagents, commands, monitors, and workflow children
-  appear. In `/agents`, press `Enter` to read an in-process subagent's live or
-  finished conversation, or `s` to stop it while it runs. Other tasks offer
+  appear. In `/agents`, press `Enter` to open an in-process subagent's
+  conversation. While it runs, `Enter` queues a message for it and
+  `Ctrl+Enter` tries to steer its current turn. Finished conversations are
+  read-only. Press `s` in `/agents` to stop a running subagent. Other tasks offer
   a transcript and controls such as resume or retry when available. Orca
   can continue with background subagent results while you are idle.
   `/workflows` keeps the workflow run tree.
@@ -228,9 +230,10 @@ recall, storage, privacy, and deletion.
   accepted overflow queues without creating a worker, and parents waiting for
   children yield their lease before re-entering the fair queue.
 - Keeps up to four active child summaries visible in the conversation and up to
-  eight durable activity entries per child. `/agents` opens live and read-only
-  subagent conversations, `s` stops one while it runs, and other tasks offer
-  resume, retry, or a follow-up where they support it.
+  eight durable activity entries per child. `/agents` opens live subagent
+  conversations where you can queue or steer messages, and read-only
+  conversations for finished subagents. `s` stops one while it runs. Other
+  tasks offer resume, retry, or a follow-up where they support it.
 - Learns a bounded set of durable project facts after successfully committed
   turns and retrieves only prompt-relevant facts on later turns.
 - Runs with no implicit turn ceiling; optional `[budget]` limits

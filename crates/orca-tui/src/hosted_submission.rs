@@ -98,6 +98,9 @@ pub(crate) fn handle_hosted_queued_prompt(
         control,
     ) {
         let _ = event_tx.send(TuiEvent::SubmissionRejected {
+            routing_refusal: false,
+            token: None,
+            reset_turn: false,
             queued_id: None,
             prompt: rejection_prompt,
             bindings: rejection_bindings,
@@ -129,6 +132,9 @@ pub(crate) fn handle_hosted_queued_prompt(
         Ok(input) => input,
         Err(error) => {
             let _ = event_tx.send(TuiEvent::SubmissionRejected {
+                routing_refusal: false,
+                token: None,
+                reset_turn: false,
                 queued_id: None,
                 prompt: rejection_prompt,
                 bindings: rejection_bindings,
@@ -150,6 +156,9 @@ pub(crate) fn handle_hosted_queued_prompt(
         }
         Err(error) => {
             let _ = event_tx.send(TuiEvent::SubmissionRejected {
+                routing_refusal: crate::action_dispatcher::queue_routing_refusal(&error),
+                token: None,
+                reset_turn: false,
                 queued_id: None,
                 prompt: rejection_prompt,
                 bindings: rejection_bindings,
@@ -188,6 +197,7 @@ pub(crate) fn handle_hosted_submitted_turn(
     ) {
         send_submission_error_with_images(
             event_tx,
+            control.submit_token(),
             queued_id,
             rejection_prompt.as_deref(),
             rejection_bindings,
@@ -220,6 +230,7 @@ pub(crate) fn handle_hosted_submitted_turn(
         Err(error) => {
             send_submission_error_with_images(
                 event_tx,
+                control.submit_token(),
                 queued_id,
                 rejection_prompt.as_deref(),
                 rejection_bindings,
@@ -243,6 +254,7 @@ pub(crate) fn handle_hosted_submitted_turn(
         ) {
             send_submission_error_with_images(
                 event_tx,
+                control.submit_token(),
                 None,
                 rejection_prompt.as_deref(),
                 rejection_bindings,
@@ -270,6 +282,7 @@ pub(crate) fn handle_hosted_submitted_turn(
                 ) {
                     send_submission_error_with_images(
                         event_tx,
+                        control.submit_token(),
                         None,
                         rejection_prompt.as_deref(),
                         rejection_bindings,

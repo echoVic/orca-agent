@@ -311,7 +311,10 @@ mod tests {
         let (event_tx, _event_rx) = crossbeam_channel::unbounded();
         let operation_events = event_tx.clone();
         action_tx
-            .send(UserAction::Submit("fill command mailbox".to_string()))
+            .send(UserAction::Submit(
+                "fill command mailbox".to_string(),
+                Default::default(),
+            ))
             .expect("fill action mailbox");
         let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         let control = TuiSurfaceTaskControl::isolated_for_test();

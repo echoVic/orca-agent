@@ -2679,6 +2679,7 @@ mod tests {
                 updated_at_unix_ms: 1,
             }],
             dispatch: None,
+            closed: None,
         };
 
         write_prompt_queue_snapshot(path.path(), &snapshot).expect("persist prompt queue snapshot");
