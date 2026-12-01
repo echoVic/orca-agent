@@ -1178,6 +1178,23 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_t_after_shrinking_leaves_console_mode() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        draw_surface_fixture(&mut fixture, 90, 30);
+        let messages = fixture.state.transcript.messages.len();
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(fixture.state.transcript.messages.len(), messages);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert_eq!(
+            fixture.state.console_layout(),
+            crate::console::ConsoleLayout::Off
+        );
+    }
+
+    #[test]
     fn ctrl_t_on_a_small_terminal_leaves_one_line() {
         let mut fixture = Fixture::new();
         draw_surface_fixture(&mut fixture, 90, 30);

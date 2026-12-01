@@ -56,8 +56,10 @@ pub(crate) fn handle_command_surface_key(
         };
         None
     } else if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
-        if let Err(notice) = state.toggle_console() {
-            surface.notice = Some(notice.into());
+        if state.available_console_layout() == crate::console::ConsoleLayout::Off {
+            surface.notice = Some(crate::console::CONSOLE_TOO_SMALL.into());
+        } else {
+            let _ = state.toggle_console();
         }
         state.command_surface = Some(surface);
         state.surface_geometry = None;

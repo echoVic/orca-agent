@@ -107,7 +107,7 @@ impl AppState {
     }
 
     pub(crate) fn toggle_console(&mut self) -> Result<(), &'static str> {
-        if self.available_console_layout() == ConsoleLayout::Off {
+        if self.console.is_none() && self.available_console_layout() == ConsoleLayout::Off {
             return Err(CONSOLE_TOO_SMALL);
         }
         let previous_width = self.effective_transcript_width();
