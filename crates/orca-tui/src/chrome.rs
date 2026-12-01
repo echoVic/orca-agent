@@ -188,6 +188,9 @@ fn fit_top_bar_fields(
             break;
         }
         if !spans.is_empty() {
+            if budget <= separator_width {
+                break;
+            }
             spans.push(Span::styled(HINT_SEPARATOR, theme.muted_style()));
             budget -= separator_width;
         }
@@ -721,6 +724,24 @@ mod tests {
                 assert_eq!(buffer[(3 - column, 0)].symbol(), " ");
             }
         }
+    }
+
+    #[test]
+    fn top_bar_fits_when_a_truncated_field_leaves_no_room_for_the_next_separator() {
+        let line = top_bar_line(
+            &theme(),
+            vec![
+                Span::raw("a".repeat(24)),
+                Span::raw(format!("{}…", "b".repeat(23))),
+                Span::raw("third"),
+            ],
+            vec![],
+            52,
+        );
+        assert_eq!(
+            text(&line),
+            format!("{}{HINT_SEPARATOR}{}…", "a".repeat(24), "b".repeat(23))
+        );
     }
 
     #[test]
