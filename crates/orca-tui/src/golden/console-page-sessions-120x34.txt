@@ -1,15 +1,15 @@
 demo-app                                                                        Idle · mock · $0 · Off-peak · half price
 Threads                    │Sessions · this project
   + New thread             │⌕ Search saved conversations
-⌕ Search threads           │Review the release checklist
-  ▾ /work/demo-app         │/work/demo-app
-  ● Current conversation   │Session ID second
-  mock                     │Provider deepseek
-  Goals & workflows        │Model deepseek-flash
-  Skills                   │Updated just now
-  MCP                      │Mode Default
-  Settings                 │Permission rules 0
-  Usage                    │History Healthy
+⌕ Search threads           │/work/demo-app
+  ▾ /work/demo-app         │› Review the release checklist
+  ● Current conversation   │  just now · deepseek-flash
+  mock                     │
+  Goals & workflows        │  Fix auth refresh
+  Skills                   │  just now · deepseek-flash
+  MCP                      │
+  Settings                 │
+  Usage                    │
                            │
                            │
                            │
@@ -31,4 +31,4 @@ Threads                    │Sessions · this project
                            │
                            │Enter to resume · Ctrl+F to fork · Ctrl+R to rename · Ctrl+E to archive · Ctrl+D to delete
                            │Ctrl+Y to copy the ID · Ctrl+A to show all projects · Ctrl+T to show test sessions
-                           │Ctrl+G to show archived conversations · Space to return · Esc to close · Ctrl+O to shrink
+                           │Ctrl+G to show archived conversations · Space to preview · Esc to close · Ctrl+O to shrink

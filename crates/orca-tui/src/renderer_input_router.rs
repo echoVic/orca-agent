@@ -2427,10 +2427,23 @@ mod tests {
             fixture.state.workspace_path = "/work/demo-app".into();
             draw_surface_fixture(&mut fixture, width, height);
             console_key(&mut fixture, 'o');
-            if width == 120 {
-                surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
-            }
             let frame = draw_surface_fixture(&mut fixture, width, height);
+            if width == 120 {
+                assert!(
+                    frame.contains("Fix auth refresh")
+                        && frame.contains("Review the release checklist")
+                        && frame.contains("Space to preview"),
+                    "{frame}"
+                );
+                surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+                let detail = draw_surface_fixture(&mut fixture, width, height);
+                assert!(
+                    detail.contains("History Healthy")
+                        && detail.contains("Space to return")
+                        && !detail.contains("Fix auth refresh"),
+                    "{detail}"
+                );
+            }
             crate::test_support::assert_golden(golden, &frame);
         }
     }
