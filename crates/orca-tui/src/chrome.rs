@@ -30,7 +30,7 @@ fn renderer_cell_width(text: &str) -> usize {
         .sum()
 }
 
-fn truncate_renderer_width(text: &str, max_width: usize) -> String {
+pub(crate) fn truncate_renderer_width(text: &str, max_width: usize) -> String {
     if renderer_cell_width(text) <= max_width {
         return text.to_owned();
     }
@@ -105,13 +105,13 @@ pub(crate) fn column_block(theme: &Theme, side: ColumnSide, focused: bool) -> Bl
 }
 
 /// Joins fields within each side and aligns the right side to the edge.
-/// Status and pricing bracket the optional fields on the right.
-#[allow(dead_code)] // Used by the console top bar in the next task.
+/// Each drop index addresses the remaining right fields after earlier drops.
 pub(crate) fn top_bar_line(
     theme: &Theme,
     left: Vec<Span<'static>>,
     mut right: Vec<Span<'static>>,
     width: u16,
+    drop_order: impl IntoIterator<Item = usize>,
 ) -> Line<'static> {
     let width = usize::from(width);
     let left_width = top_bar_fields_width(&left);
@@ -120,8 +120,11 @@ pub(crate) fn top_bar_line(
     } else {
         2
     };
-    while right.len() > 2 && left_width + gap + top_bar_fields_width(&right) > width {
-        right.remove(1);
+    for index in drop_order {
+        if left_width + gap + top_bar_fields_width(&right) <= width {
+            break;
+        }
+        right.remove(index);
     }
 
     let right = fit_top_bar_fields(theme, right, width);
@@ -692,6 +695,7 @@ mod tests {
                     .map(Span::raw)
                     .collect(),
                 width,
+                [1, 1],
             )
         };
         let wide = render(64);

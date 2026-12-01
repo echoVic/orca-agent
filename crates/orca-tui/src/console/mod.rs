@@ -50,6 +50,8 @@ pub(crate) struct ConsoleState {
     pub focus: ConsoleFocus,
     #[allow(dead_code)]
     pub details_tab: DetailsTab,
+    #[cfg(test)]
+    pub(crate) clock: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AppState {
@@ -68,13 +70,12 @@ impl AppState {
     }
 
     pub(crate) fn toggle_console(&mut self) -> Result<(), &'static str> {
-        if self.console.take().is_some() {
-            return Ok(());
-        }
         if self.available_console_layout() == ConsoleLayout::Off {
             return Err(CONSOLE_TOO_SMALL);
         }
-        self.console = Some(ConsoleState::default());
+        if self.console.take().is_none() {
+            self.console = Some(ConsoleState::default());
+        }
         Ok(())
     }
 }

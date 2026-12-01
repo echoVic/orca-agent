@@ -1145,6 +1145,37 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_o_during_small_screen_fallback_keeps_the_console_open() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        route_surface_event(&mut fixture, Event::Paste("fil".into()));
+        console_key(&mut fixture, 'o');
+        route_surface_event(&mut fixture, Event::Resize(90, 30));
+        assert_eq!(
+            fixture.state.console_layout(),
+            crate::console::ConsoleLayout::Off
+        );
+        draw_surface_fixture(&mut fixture, 90, 30);
+        console_key(&mut fixture, 'o');
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(
+            surface.notice.as_deref(),
+            Some(crate::console::CONSOLE_TOO_SMALL)
+        );
+        assert!(fixture.state.console.is_some());
+        assert_eq!(surface.query, "fil");
+
+        route_surface_event(&mut fixture, Event::Resize(160, 40));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Ctrl+O to shrink"), "{frame}");
+        assert!(
+            !frame.contains(crate::console::CONSOLE_TOO_SMALL),
+            "{frame}"
+        );
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().query, "fil");
+    }
+
+    #[test]
     fn panel_hints_offer_ctrl_o_only_when_the_console_fits() {
         let mut fixture = Fixture::new();
         surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
@@ -1160,8 +1191,7 @@ mod tests {
         use crate::transcript_state::ChatMessage;
         use orca_core::plan_types::{PlanItem, PlanStatus};
 
-        let mut fixture = Fixture::new();
-        fixture.state = crate::test_support::golden_state();
+        let mut fixture = usage_fixture();
         fixture.state.push_message(ChatMessage::User(
             "Read the todo tests and suggest a regression case.".into(),
         ));
@@ -1321,6 +1351,9 @@ mod tests {
     #[test]
     fn golden_console_conversation() {
         let mut fixture = console_conversation_fixture();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.workspace_git =
+            Some(crate::workspace_status::GitIdentity::Branch("main".into()));
         draw_surface_fixture(&mut fixture, 160, 40);
         console_key(&mut fixture, 't');
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
@@ -3546,6 +3579,74 @@ mod tests {
         fixture.config.cwd = Some("/work/demo-app".into());
         fixture.config.execution_profile = orca_core::capability::ExecutionProfile::ReadOnly;
         fixture
+    }
+
+    #[test]
+    fn top_bar_shows_the_pricing_window_cache_and_context() {
+        use orca_runtime::pricing::rates;
+        let mut fixture = usage_fixture();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.workspace_git =
+            Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+        fixture.state.status = AppStatus::Running;
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        for (now, pricing) in [
+            (rates::off_peak_instant(), "Off-peak · half price"),
+            (rates::peak_instant(), "Peak"),
+        ] {
+            fixture.state.console.as_mut().unwrap().clock = Some(now);
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            let line = frame.lines().next().unwrap();
+            assert!(line.starts_with("demo-app · git:main"), "{line}");
+            assert!(
+                line.ends_with(&format!(
+                    "Running · deepseek-flash · $0.13 · cache 25% · ctx 25% · {pricing}"
+                )),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_bar_at_100_columns_keeps_status_and_pricing() {
+        let mut fixture = usage_fixture();
+        fixture.state.workspace_path = format!("/work/{}", "修复流程".repeat(12));
+        fixture.state.workspace_git = Some(crate::workspace_status::GitIdentity::Detached(
+            "a1b2c3d4".repeat(8),
+        ));
+        fixture.state.status = AppStatus::Running;
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        for (width, model, cache) in [(128, true, true), (117, true, false), (100, false, false)] {
+            let frame = draw_surface_fixture(&mut fixture, width, 29);
+            let line = frame.lines().next().unwrap();
+            assert!(
+                line.contains('…') && line.contains("git:@a1b2c3d4"),
+                "{line}"
+            );
+            assert!(line.contains("Running") && line.contains("$0.13"), "{line}");
+            assert!(line.ends_with("Off-peak · half price"), "{line}");
+            assert!(!line.contains("ctx "), "{line}");
+            assert_eq!(line.contains("deepseek-flash"), model, "{line}");
+            assert_eq!(line.contains("cache 25%"), cache, "{line}");
+        }
+    }
+
+    #[test]
+    fn top_bar_omits_diff_stats_until_review_loads() {
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.workspace_git =
+            Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let line = frame.lines().next().unwrap();
+        assert_eq!(
+            line.split("Idle").next().unwrap().trim_end(),
+            "demo-app · git:main"
+        );
     }
 
     #[test]

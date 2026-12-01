@@ -1,14 +1,20 @@
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use orca_runtime::pricing::rates;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::text::Line;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui_textarea::TextArea;
 
 use super::{ConsoleFocus, ConsoleLayout};
-use crate::chrome::HINT_SEPARATOR;
+use crate::chrome::{self, HINT_SEPARATOR};
 use crate::theme::Theme;
-use crate::types::AppState;
+use crate::types::{AppState, AppStatus};
 use crate::ui::{StackOptions, displayed_model_name, render_conversation_stack};
+use crate::workspace_status::GitIdentity;
 
 pub(crate) fn render_console(
     frame: &mut Frame,
@@ -17,8 +23,13 @@ pub(crate) fn render_console(
     textarea: &TextArea,
     theme: &Theme,
 ) {
-    let focus = state.console.as_ref().expect("console is open").focus;
-    let center = render_console_columns(frame, layout, focus, theme);
+    let console = state.console.as_ref().expect("console is open");
+    let [top, center] = render_console_columns(frame, layout, console.focus, theme);
+    #[cfg(test)]
+    let now = console.clock.unwrap_or_else(rates::off_peak_instant);
+    #[cfg(not(test))]
+    let now = Utc::now();
+    frame.render_widget(Paragraph::new(top_bar(state, theme, top.width, now)), top);
     render_conversation_stack(
         frame,
         center,
@@ -30,6 +41,68 @@ pub(crate) fn render_console(
             option_row: true,
         },
     );
+}
+
+fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> Line<'static> {
+    const LABEL_WIDTH: usize = 24;
+    let basename = Path::new(&state.workspace_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&state.workspace_path);
+    let label = |text: &str| {
+        chrome::truncate_renderer_width(&crate::command_surface::single_line(text), LABEL_WIDTH)
+    };
+    let mut left = vec![Span::styled(
+        label(basename),
+        theme.accent_style().add_modifier(Modifier::BOLD),
+    )];
+    if let Some(git) = state.workspace_git.as_ref().map(GitIdentity::label) {
+        left.push(Span::styled(label(&git), theme.muted_style()));
+    }
+
+    let (status, style) = match state.status {
+        AppStatus::Setup => ("Setup", theme.muted_style()),
+        AppStatus::Idle => ("Idle", theme.muted_style()),
+        AppStatus::Running => ("Running", Style::default().fg(theme.success)),
+        AppStatus::Compacting => ("Compacting", theme.accent_style()),
+        AppStatus::WaitingApproval => ("Needs approval", Style::default().fg(theme.warning)),
+        AppStatus::WaitingUserInput => ("Needs input", Style::default().fg(theme.warning)),
+    };
+    let usage = state.usage();
+    let mut right = vec![
+        Span::styled(status, style),
+        Span::styled(
+            displayed_model_name(&state.model_name).to_owned(),
+            theme.muted_style(),
+        ),
+        Span::styled(
+            crate::surfaces::usage_status::money(usage.estimated_cost_usd),
+            theme.muted_style(),
+        ),
+    ];
+    let first_optional = right.len();
+    if usage.input_tokens > 0 {
+        let hits = usage.cache_tokens.min(usage.input_tokens);
+        let percent = 100.0 * hits as f64 / usage.input_tokens as f64;
+        right.push(Span::styled(
+            format!("cache {percent:.0}%"),
+            theme.muted_style(),
+        ));
+    }
+    let limit = state.context_limit_tokens();
+    if limit > 0 {
+        let used = state.context_used_tokens().min(limit);
+        let percent = (used as u128 * 100) / limit as u128;
+        right.push(Span::styled(format!("ctx {percent}%"), theme.muted_style()));
+    }
+    // Drop context, then cache, then model while keeping status, spend and pricing visible.
+    let drop_order = (first_optional..right.len()).rev().chain([1]);
+    right.push(if rates::is_peak(now) {
+        Span::styled("Peak", theme.muted_style())
+    } else {
+        Span::styled("Off-peak · half price", Style::default().fg(theme.success))
+    });
+    chrome::top_bar_line(theme, left, right, width, drop_order)
 }
 
 pub(crate) fn render_option_row(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
@@ -50,15 +123,15 @@ fn render_console_columns(
     layout: ConsoleLayout,
     focus: ConsoleFocus,
     theme: &Theme,
-) -> Rect {
+) -> [Rect; 2] {
     use crate::chrome::{ColumnSide, column_block};
 
     let (threads, details) = match layout {
         ConsoleLayout::Three { threads, details } => (threads, details),
         ConsoleLayout::Two { threads } => (threads, 0),
-        ConsoleLayout::Off => return frame.area(),
+        ConsoleLayout::Off => return [Rect::default(), frame.area()],
     };
-    let [_, body] =
+    let [top, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
     let [threads, center, details] = Layout::horizontal([
         Constraint::Length(threads),
@@ -76,7 +149,7 @@ fn render_console_columns(
             details,
         );
     }
-    center
+    [top, center]
 }
 
 #[cfg(test)]

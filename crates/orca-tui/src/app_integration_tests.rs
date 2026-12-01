@@ -9098,7 +9098,9 @@ fn rewind_surface_preserves_indentation_and_diff_flags() {
 }
 
 #[test]
-fn pending_rewind_confirmation_keeps_the_submitted_choice() {
+fn pending_rewind_confirmation_keeps_the_submitted_choice_when_expanding_console() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
     let (mut state, actions) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
         0, true,
@@ -9115,6 +9117,16 @@ fn pending_rewind_confirmation_keeps_the_submitted_choice() {
             ..
         })
     ));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("Preparing the restore preview…"));
+    assert!(frame.contains("Ctrl+O to expand"));
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.console.is_some());
     let form = state
         .command_surface
         .as_ref()

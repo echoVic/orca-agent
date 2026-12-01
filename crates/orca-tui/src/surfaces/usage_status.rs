@@ -95,7 +95,7 @@ fn count(value: u64) -> String {
     formatted
 }
 
-fn money(amount: f64) -> String {
+pub(crate) fn money(amount: f64) -> String {
     if amount == 0.0 {
         return "$0".into();
     }

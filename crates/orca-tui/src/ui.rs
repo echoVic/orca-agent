@@ -69,6 +69,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         return;
     }
 
+    if state.available_console_layout() != crate::console::ConsoleLayout::Off
+        && let Some(surface) = state.command_surface.as_mut()
+        && surface.notice.as_deref() == Some(crate::console::CONSOLE_TOO_SMALL)
+    {
+        surface.notice = None;
+    }
     let layout = state.console_layout();
     if layout == crate::console::ConsoleLayout::Off {
         render_conversation_stack(

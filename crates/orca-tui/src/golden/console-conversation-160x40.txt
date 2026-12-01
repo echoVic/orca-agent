@@ -1,4 +1,4 @@
-
+demo-app · git:main                                                                  Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
                                   │ ›  Read the todo tests and suggest a regression case.                       │
                                   │                                                                             │
                                   │    ✓ read  tests/test_todo.py                                               │

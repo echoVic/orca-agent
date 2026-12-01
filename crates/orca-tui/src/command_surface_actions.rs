@@ -55,19 +55,15 @@ pub(crate) fn handle_command_surface_key(
             _ => surface.detail_scroll,
         };
         None
-    } else if surfaces::rewind::confirmation_pending(&surface) {
-        None
     } else if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
-        match state.toggle_console() {
-            Err(notice) => surface.notice = Some(notice.into()),
-            Ok(()) if surface.notice.as_deref() == Some(crate::console::CONSOLE_TOO_SMALL) => {
-                surface.notice = None;
-            }
-            Ok(()) => {}
+        if let Err(notice) = state.toggle_console() {
+            surface.notice = Some(notice.into());
         }
         state.command_surface = Some(surface);
         state.surface_geometry = None;
         return None;
+    } else if surfaces::rewind::confirmation_pending(&surface) {
+        None
     } else if let Some(form) = &mut surface.form {
         handle_form_key(form, key)
     } else {
