@@ -64,7 +64,18 @@ pub(crate) fn view_with_theme(
     let fixture = matches!(surface.data, SurfaceData::Fixture(_));
     #[cfg(not(test))]
     let fixture = false;
-    if !fixture
+    let selected = surface.form.is_some() || view.items.get(surface.selected).is_some();
+    if !selected {
+        view.hints.retain(|hint| {
+            hint == "Tab to switch tabs"
+                || surface.kind == SurfaceKind::Sessions
+                    && ["Ctrl+A to ", "Ctrl+T to ", "Ctrl+G to "]
+                        .iter()
+                        .any(|prefix| hint.starts_with(prefix))
+        });
+    }
+    if selected
+        && !fixture
         && !matches!(
             surface.kind,
             SurfaceKind::Mcp | SurfaceKind::Sessions | SurfaceKind::GoalsWorkflows
@@ -77,6 +88,10 @@ pub(crate) fn view_with_theme(
         );
     }
     if surface.form.is_none()
+        && !matches!(
+            state.console_layout(),
+            crate::console::ConsoleLayout::Three { .. }
+        )
         && width < crate::surface_view::DETAIL_MIN_WIDTH
         && crate::surface_view::has_selected_detail(&view, surface)
         && surface.query.is_empty()
@@ -102,7 +117,7 @@ pub(crate) fn view_with_theme(
         } else {
             "Ctrl+O to expand"
         };
-        if crate::chrome::final_hint_fits(width, &view.hints, hint) {
+        if state.console.is_some() || crate::chrome::final_hint_fits(width, &view.hints, hint) {
             view.hints.push(hint.into());
         }
     }

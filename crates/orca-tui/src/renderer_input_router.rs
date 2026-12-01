@@ -97,6 +97,13 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
         {
             return;
         }
+        if layer == Some(BlockingLayer::CommandSurface)
+            && position.is_some_and(|position| {
+                crate::command_surface_actions::scroll_external_detail(self.state, position, lines)
+            })
+        {
+            return;
+        }
         if self.state.console_layout() != crate::console::ConsoleLayout::Off
             && matches!(layer, None | Some(BlockingLayer::CommandSurface))
             && position.is_some_and(|position| {
@@ -1865,6 +1872,178 @@ mod tests {
     }
 
     #[test]
+    fn surfaces_without_a_selection_offer_only_view_hints() {
+        let mut fixture = usage_fixture();
+        submit_slash(&mut fixture, "/status");
+        route_surface_event(&mut fixture, Event::Paste("zzzz".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("Ctrl+Y to copy the value"), "{frame}");
+        assert!(
+            frame.contains("Tab to switch tabs") && frame.contains("Esc to close"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn a_page_in_the_console_draws_its_detail_in_the_details_column() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 'o');
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let details = (1..40)
+            .map(|y| {
+                (113..160)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            details
+                .iter()
+                .any(|row| row.contains("/mcp__docs__summarize")),
+            "{details:?}"
+        );
+        let area = fixture.state.painted_surface_area.unwrap();
+        assert_eq!((area.x, area.y, area.width, area.height), (35, 1, 77, 39));
+        assert!(fixture.state.viewport.input_area.is_none());
+    }
+
+    #[test]
+    fn surface_width_decisions_follow_the_painted_width() {
+        let mut fixture = saved_sessions_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        console_key(&mut fixture, 'o');
+        draw_surface_fixture(&mut fixture, 120, 34);
+        assert_eq!(fixture.state.painted_surface_area.unwrap().width, 92);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("History Healthy") && !frame.contains("Fix auth refresh"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn slash_command_in_the_console_opens_in_the_center() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        submit_slash(&mut fixture, "/status");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.lines().nth(1).unwrap().contains("Usage & status"),
+            "{frame}"
+        );
+        assert!(fixture.state.viewport.transcript_area.is_none());
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().tab, 1);
+    }
+
+    #[test]
+    fn resume_in_the_console_focuses_the_threads_search() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        submit_slash(&mut fixture, "/resume todo");
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
+        assert_eq!(console.threads.query, "todo");
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
+    fn cost_in_the_console_shows_the_usage_tab() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        submit_slash(&mut fixture, "/cost");
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Details);
+        assert_eq!(console.details_tab, crate::console::DetailsTab::Usage);
+        assert!(fixture.state.command_surface.is_none());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("Session usage"));
+    }
+
+    #[test]
+    fn ctrl_o_round_trip_keeps_query_tab_selection_and_form() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("work notes".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        fixture.state.command_surface.as_mut().unwrap().query = "notes".into();
+        let expected = fixture.state.command_surface.as_ref().unwrap();
+        let selection = (
+            expected.tab,
+            expected.selected,
+            expected.form.as_ref().unwrap().focus,
+        );
+        console_key(&mut fixture, 'o');
+        draw_surface_fixture(&mut fixture, 160, 40);
+        assert_eq!(fixture.state.painted_surface_area.unwrap().y, 1);
+        console_key(&mut fixture, 'o');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("work notes"), "{frame}");
+        assert!(fixture.state.painted_surface_area.unwrap().y > 1);
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(surface.query, "notes");
+        assert_eq!(
+            (
+                surface.tab,
+                surface.selected,
+                surface.form.as_ref().unwrap().focus
+            ),
+            selection
+        );
+    }
+
+    #[test]
+    fn console_model_form_keeps_the_full_approval_choices_visible() {
+        let mut fixture = usage_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        submit_slash(&mut fixture, "/model");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("○ plan"), "{frame}");
+    }
+
+    #[test]
+    fn usage_entry_focuses_the_empty_usage_tab() {
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Details);
+        assert_eq!(console.details_tab, crate::console::DetailsTab::Usage);
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
+    fn golden_console_pages() {
+        let mcp = mcp_surface_fixture();
+        let mut model = usage_fixture();
+        submit_slash(&mut model, "/model");
+        for (mut fixture, width, height, golden) in [
+            (mcp, 160, 40, "console-page-mcp-160x40"),
+            (model, 160, 40, "console-page-model-160x40"),
+            (
+                saved_sessions_fixture(),
+                120,
+                34,
+                "console-page-sessions-120x34",
+            ),
+        ] {
+            fixture.state.workspace_path = "/work/demo-app".into();
+            draw_surface_fixture(&mut fixture, width, height);
+            console_key(&mut fixture, 'o');
+            if width == 120 {
+                surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+            }
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(golden, &frame);
+        }
+    }
+
+    #[test]
     fn golden_console_threads() {
         let mut fixture = console_threads_fixture();
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
@@ -1945,7 +2124,7 @@ mod tests {
         console_key(&mut fixture, 't');
         fixture.state.status = AppStatus::Compacting;
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(!frame.lines().last().unwrap().contains("⇧Tab"), "{frame}");
+        assert!(!frame.contains("⇧Tab"), "{frame}");
         fixture.state.status = AppStatus::Idle;
         submit_slash(&mut fixture, "/model");
         assert_eq!(
@@ -1953,7 +2132,7 @@ mod tests {
             SurfaceKind::ModelMode
         );
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(!frame.lines().last().unwrap().contains("⇧Tab"), "{frame}");
+        assert!(!frame.contains("⇧Tab"), "{frame}");
     }
 
     #[test]

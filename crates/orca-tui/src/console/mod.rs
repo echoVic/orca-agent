@@ -90,6 +90,10 @@ impl AppState {
         self.viewport.stack_area = None;
         self.viewport.option_row_area = None;
         self.surface_geometry = None;
+        if let Some(surface) = &mut self.command_surface {
+            surface.painted_width = 0;
+            surface.painted_external_detail = false;
+        }
         self.painted_surface_area = None;
         self.confirm_visible = false;
         self.viewport.search_area = None;
@@ -103,7 +107,7 @@ impl AppState {
         }
     }
 
-    fn effective_transcript_width(&self) -> Option<u16> {
+    pub(crate) fn effective_transcript_width(&self) -> Option<u16> {
         let width = self.viewport.frame_area?.width;
         Some(match self.console_layout() {
             ConsoleLayout::Three { threads, details } => width - threads - details,

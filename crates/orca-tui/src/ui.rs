@@ -314,19 +314,15 @@ pub(crate) fn render_conversation_stack(
     match input_region {
         InputRegion::Hidden => {}
         InputRegion::Surface => {
-            let surface_focused = state.confirm.is_none();
-            let surface = state.command_surface.as_mut().expect("surface is open");
-            let geometry = surface_view::render_command_surface(
+            paint_command_surface(
                 frame,
                 chunks[6],
+                None,
+                state,
                 surface_view.as_ref().expect("surface view is ready"),
-                surface,
                 theme,
-                surface_focused,
+                false,
             );
-            surface.scroll = geometry.first_item;
-            state.painted_surface_area = Some(geometry.area);
-            state.surface_geometry = Some(geometry);
         }
         InputRegion::Composer => {
             state.viewport.input_area = Some(chunks[6]);
@@ -529,6 +525,38 @@ fn input_region(state: &AppState) -> InputRegion {
     } else {
         InputRegion::Composer
     }
+}
+
+pub(crate) fn command_surface_visible(state: &AppState) -> bool {
+    input_region(state) == InputRegion::Surface
+}
+
+pub(crate) fn paint_command_surface(
+    frame: &mut Frame,
+    area: Rect,
+    detail_area: Option<Rect>,
+    state: &mut AppState,
+    view: &crate::command_surface::SurfaceView,
+    theme: &Theme,
+    page: bool,
+) {
+    let focused = state.confirm.is_none();
+    let surface = state.command_surface.as_mut().expect("surface is open");
+    surface.painted_width = area.width;
+    surface.painted_page = page;
+    surface.painted_external_detail = detail_area.is_some();
+    let geometry = surface_view::render_command_surface(
+        frame,
+        area,
+        detail_area,
+        view,
+        surface,
+        theme,
+        focused,
+    );
+    surface.scroll = geometry.first_item;
+    state.painted_surface_area = Some(geometry.area);
+    state.surface_geometry = Some(geometry);
 }
 
 fn composer_visible(state: &AppState) -> bool {

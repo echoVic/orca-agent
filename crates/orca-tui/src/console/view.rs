@@ -13,7 +13,10 @@ use super::{ConsoleFocus, ConsoleLayout};
 use crate::chrome::{self, HINT_SEPARATOR};
 use crate::theme::Theme;
 use crate::types::{AppState, AppStatus};
-use crate::ui::{StackOptions, displayed_model_name, render_conversation_stack};
+use crate::ui::{
+    StackOptions, command_surface_visible, displayed_model_name, paint_command_surface,
+    render_conversation_stack,
+};
 use crate::workspace_status::GitIdentity;
 
 pub(crate) fn render_console(
@@ -38,6 +41,7 @@ pub(crate) fn render_console(
     };
     super::threads::render(frame, threads, state, theme);
     super::preview::sync_preview(state);
+    let page_visible = command_surface_visible(state);
     let console = state.console.as_mut().unwrap();
     console.threads_area = Some(threads);
     let details = if details.width > 0 {
@@ -47,12 +51,19 @@ pub(crate) fn render_console(
             details.width - 1,
             details.height,
         ))
-    } else if focus == ConsoleFocus::Details {
+    } else if focus == ConsoleFocus::Details && !page_visible {
         Some(center)
     } else {
         None
     };
     console.details_area = details;
+    if page_visible {
+        state.viewport.stack_area = Some(center);
+        let surface = state.command_surface.as_ref().expect("visible page");
+        let view = crate::surfaces::view_with_theme(state, surface, center.width, Some(theme));
+        paint_command_surface(frame, center, details, state, &view, theme, true);
+        return;
+    }
     if let Some(details) = details {
         let tabs = Rect {
             height: 1,

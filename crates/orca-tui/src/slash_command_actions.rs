@@ -262,6 +262,9 @@ fn dispatch_slash_command(
                 Err(error) => state.push_message(ChatMessage::Error(error)),
             },
         },
+        SlashCommand::Cost if state.console_layout() != crate::console::ConsoleLayout::Off => {
+            crate::console::actions::focus_usage(state);
+        }
         SlashCommand::Cost => crate::surfaces::usage_status::open(state, config, 0),
         SlashCommand::Mcp => {
             if !state.attached_session
@@ -408,6 +411,15 @@ fn dispatch_slash_command(
                 // The runtime supplies the checkpoints for the surface.
                 let _ = action_tx.send(UserAction::ListRewindCheckpoints);
             }
+        }
+        SlashCommand::Resume(query)
+            if state.console_layout() != crate::console::ConsoleLayout::Off =>
+        {
+            state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
+            crate::console::actions::set_threads_query(
+                state,
+                crate::command_surface::single_line(&query),
+            );
         }
         SlashCommand::Resume(query) => crate::surfaces::sessions::open(state, &query),
         SlashCommand::Fork(title) => {

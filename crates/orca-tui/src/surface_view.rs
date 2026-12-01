@@ -63,6 +63,10 @@ impl SurfaceGeometry {
             .min(usize::from(u16::MAX)) as u16
     }
 
+    pub(crate) fn external_detail_contains(&self, position: Position) -> bool {
+        !self.area.contains(position) && self.detail.contains(position)
+    }
+
     pub(crate) fn has_detail(&self) -> bool {
         !self.detail.is_empty()
     }
@@ -217,10 +221,11 @@ pub(crate) fn surface_height(
 
 pub(crate) fn surface_geometry(
     area: Rect,
+    detail_area: Option<Rect>,
     view: &SurfaceView,
     surface: &CommandSurface,
 ) -> SurfaceGeometry {
-    let header_rows = HEADER_ROWS.min(area.height);
+    let header_rows = (HEADER_ROWS - u16::from(surface.painted_page)).min(area.height);
     let footer_budget = area
         .height
         .saturating_sub(header_rows + minimum_body_rows(area.width, view, surface));
@@ -237,7 +242,16 @@ pub(crate) fn surface_geometry(
         notice.y.saturating_sub(area.y + header_rows),
     );
     let (list, detail) = if surface.form.is_some() {
-        (Rect::default(), Rect::default())
+        (Rect::default(), detail_area.unwrap_or_default())
+    } else if let Some(detail) = detail_area {
+        (
+            content,
+            if has_selected_detail(view, surface) {
+                detail
+            } else {
+                Rect::default()
+            },
+        )
     } else if preview_replaces_list(area.width, view, surface) {
         (Rect::default(), content)
     } else if area.width >= DETAIL_MIN_WIDTH && has_selected_detail(view, surface) {
@@ -303,14 +317,15 @@ pub(crate) fn surface_hit_index(
 pub(crate) fn render_command_surface(
     frame: &mut Frame,
     area: Rect,
+    detail_area: Option<Rect>,
     view: &SurfaceView,
     surface: &CommandSurface,
     theme: &Theme,
     focused: bool,
 ) -> SurfaceGeometry {
-    let mut geometry = surface_geometry(area, view, surface);
+    let mut geometry = surface_geometry(area, detail_area, view, surface);
     let tabs: Vec<_> = view.tabs.iter().map(String::as_str).collect();
-    geometry.tabs = tab_hit_areas(area, view, surface.tab);
+    geometry.tabs = tab_hit_areas(area, view, u16::from(!surface.painted_page));
     geometry.detail_rows = detail_row_count(view, surface, geometry.detail.width);
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
@@ -342,6 +357,7 @@ pub(crate) fn render_command_surface(
         },
     ]
     .into_iter()
+    .skip(usize::from(surface.painted_page))
     .enumerate()
     .take(usize::from(area.height))
     {
@@ -350,11 +366,12 @@ pub(crate) fn render_command_surface(
     if let Some(form) = &surface.form {
         render_form(
             frame,
-            geometry.content,
+            detail_area.unwrap_or(geometry.content),
             form,
             &view.items,
             view.form_error.as_deref(),
             theme,
+            detail_area.is_some(),
         );
     } else {
         if !geometry.list.is_empty() && view.items.is_empty() {
@@ -430,7 +447,7 @@ pub(crate) fn render_command_surface(
     geometry
 }
 
-fn tab_hit_areas(area: Rect, view: &SurfaceView, _active_tab: usize) -> Vec<(Rect, usize)> {
+fn tab_hit_areas(area: Rect, view: &SurfaceView, title_row: u16) -> Vec<(Rect, usize)> {
     let tabs_width: usize = view
         .tabs
         .iter()
@@ -447,7 +464,7 @@ fn tab_hit_areas(area: Rect, view: &SurfaceView, _active_tab: usize) -> Vec<(Rec
         .enumerate()
         .map(|(index, tab)| {
             let width = UnicodeWidthStr::width(tab.as_str()) as u16;
-            let rect = Rect::new(x, area.y + 1, width, 1);
+            let rect = Rect::new(x, area.y + title_row, width, 1);
             x += width + 2;
             (rect, index)
         })
@@ -490,6 +507,7 @@ fn render_form(
     items: &[SurfaceItem],
     error: Option<&str>,
     theme: &Theme,
+    wrap_choices: bool,
 ) {
     let mut lines = Vec::new();
     let required = 1 + u16::from(error.is_some());
@@ -541,6 +559,56 @@ fn render_form(
                 }
                 continue;
             }
+        }
+        if wrap_choices
+            && let FormFieldKind::Choice {
+                options,
+                selected,
+                layout: ChoiceLayout::Inline,
+            } = &field.kind
+            && field.label.width()
+                + 4
+                + options
+                    .iter()
+                    .map(|option| option.width() + 4)
+                    .sum::<usize>()
+                    .saturating_sub(2)
+                > usize::from(area.width)
+        {
+            lines.push(
+                chrome::item_lines(
+                    theme,
+                    index == form.focus,
+                    None,
+                    &field.label,
+                    &[],
+                    area.width,
+                )[0]
+                .clone(),
+            );
+            for (choice, option) in options.iter().enumerate() {
+                let mark = if choice == *selected { '●' } else { '○' };
+                lines.push(
+                    chrome::item_lines(
+                        theme,
+                        false,
+                        None,
+                        &format!("  {mark} {option}"),
+                        &[],
+                        area.width,
+                    )[0]
+                    .clone(),
+                );
+            }
+            if index == form.focus
+                && let Some(error) = error
+            {
+                lines.push(Line::styled(
+                    truncate_to_display_width(error, usize::from(area.width)),
+                    theme.muted_style(),
+                ));
+            }
+            continue;
         }
         let inline_value;
         let value = match &field.kind {

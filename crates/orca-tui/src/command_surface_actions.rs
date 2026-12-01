@@ -20,7 +20,7 @@ pub(crate) fn handle_command_surface_key(
 ) -> Option<String> {
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let mut surface = state.command_surface.take()?;
-    let width = state.viewport.stack_area().map_or(0, |area| area.width);
+    let width = surface.input_width(state);
     let previous_query = surface.query.clone();
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
@@ -68,6 +68,8 @@ pub(crate) fn handle_command_surface_key(
             }
         } else {
             let _ = state.toggle_console();
+            surface.painted_width = 0;
+            surface.painted_external_detail = false;
         }
         state.command_surface = Some(surface);
         state.surface_geometry = None;
@@ -311,7 +313,7 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
         } else {
             surface.insert_query(&pasted);
             surfaces::sessions::reload(&mut surface);
-            let width = state.viewport.stack_area().map_or(0, |area| area.width);
+            let width = surface.input_width(state);
             navigate(state, &mut surface, width, 0);
         }
         state.command_surface = Some(surface);
@@ -321,9 +323,11 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
 
 pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
     if let Some(mut surface) = state.command_surface.take() {
-        let width = state.viewport.stack_area().map_or(0, |area| area.width);
+        let width = surface.input_width(state);
         let view = surfaces::view(state, &surface, width);
-        if surface.form.is_none() && !preview_replaces_list(width, &view, &surface) {
+        if surface.form.is_none()
+            && (surface.painted_external_detail || !preview_replaces_list(width, &view, &surface))
+        {
             let previous_id = scrolled_item_id(state, &surface, width);
             navigate(state, &mut surface, width, step);
             reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
@@ -336,6 +340,27 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
         state.command_surface = Some(surface);
         surfaces::rewind::request_preview(state);
     }
+}
+
+pub(crate) fn scroll_external_detail(
+    state: &mut AppState,
+    position: ratatui::layout::Position,
+    lines: i32,
+) -> bool {
+    let Some(geometry) = state
+        .surface_geometry
+        .as_ref()
+        .filter(|geometry| geometry.external_detail_contains(position))
+    else {
+        return false;
+    };
+    if let Some(surface) = state.command_surface.as_mut() {
+        surface.detail_scroll = surface
+            .detail_scroll
+            .saturating_add_signed(lines.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+            .min(geometry.detail_max_scroll());
+    }
+    true
 }
 
 pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16) -> bool {
@@ -357,11 +382,7 @@ pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16)
     if let Some((geometry, index)) = geometry_id
         && let Some(surface) = state.command_surface.as_ref()
     {
-        let view = surfaces::view(
-            state,
-            surface,
-            state.viewport.stack_area().map_or(0, |area| area.width),
-        );
+        let view = surfaces::view(state, surface, surface.input_width(state));
         if crate::surface_view::surface_item_id(geometry, index)
             != view.items.get(index).map(|item| item.id.as_str())
         {

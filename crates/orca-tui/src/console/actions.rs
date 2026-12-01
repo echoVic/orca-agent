@@ -39,6 +39,13 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
     true
 }
 
+pub(crate) fn focus_usage(state: &mut AppState) {
+    let console = state.console.as_mut().expect("console is open");
+    console.focus = ConsoleFocus::Details;
+    console.details_tab = DetailsTab::Usage;
+    preview::sync_preview(state);
+}
+
 pub(crate) fn set_threads_query(state: &mut AppState, query: String) {
     let threads = &mut state.console.as_mut().unwrap().threads;
     threads.query_cursor = query.len();
@@ -243,8 +250,7 @@ pub(crate) fn handle_console_key(
             ConsoleEntry::Mcp => "/mcp",
             ConsoleEntry::Settings => "/model",
             ConsoleEntry::Usage => {
-                console.focus = ConsoleFocus::Details;
-                console.details_tab = super::DetailsTab::Usage;
+                focus_usage(state);
                 return true;
             }
         };

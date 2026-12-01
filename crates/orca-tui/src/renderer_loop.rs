@@ -453,24 +453,23 @@ mod tests {
         use crossterm::event::{MouseEvent, MouseEventKind};
 
         let mut fixture = Fixture::new();
-        for number in 0..80 {
-            fixture
-                .state
-                .push_message(ChatMessage::User(format!("Message {number}")));
-        }
         fixture.state.console = Some(Default::default());
         crate::command_surface::open_surface(
             &mut fixture.state,
             SurfaceKind::Sessions,
             0,
             "",
-            SurfaceData::Fixture(vec![SurfaceItem {
-                id: "saved".into(),
-                title: "Saved thread".into(),
-                meta: vec![],
-                marker: None,
-                group: None,
-            }]),
+            SurfaceData::Fixture(
+                (0..3)
+                    .map(|index| SurfaceItem {
+                        id: format!("saved-{index}"),
+                        title: format!("Saved thread {index}"),
+                        meta: vec![],
+                        marker: None,
+                        group: None,
+                    })
+                    .collect(),
+            ),
         );
         let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
         terminal
@@ -478,14 +477,13 @@ mod tests {
                 crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
             })
             .unwrap();
-        let bottom = fixture.state.viewport.scroll_offset;
         terminal.backend_mut().resize(150, 40);
         fixture.input_tx.send(Event::Resize(150, 40)).unwrap();
         fixture.queue_key(KeyCode::Char(' '), KeyModifiers::NONE);
         fixture
             .input_tx
             .send(Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollUp,
+                kind: MouseEventKind::ScrollDown,
                 column: 34,
                 row: 2,
                 modifiers: KeyModifiers::NONE,
@@ -500,7 +498,7 @@ mod tests {
             130
         );
         assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
-        assert!(fixture.state.viewport.scroll_offset < bottom);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 1);
     }
 
     #[test]
@@ -531,19 +529,13 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.vim = VimState::new(true);
         fixture.textarea.insert_str("draft");
-        fixture.state.command_surface = Some(crate::command_surface::CommandSurface {
-            kind: crate::command_surface::SurfaceKind::Sessions,
-            tab: 0,
-            query: String::new(),
-            query_cursor: 0,
-            selected: 0,
-            scroll: 0,
-            detail_open: false,
-            detail_scroll: 0,
-            form: None,
-            notice: None,
-            data: crate::command_surface::SurfaceData::Fixture(vec![]),
-        });
+        crate::command_surface::open_surface(
+            &mut fixture.state,
+            crate::command_surface::SurfaceKind::Sessions,
+            0,
+            "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
+        );
         fixture.queue_key(KeyCode::Char('j'), KeyModifiers::NONE);
         fixture.state.last_ctrl_c = Some(Instant::now());
         let input_tx = fixture.input_tx.clone();
