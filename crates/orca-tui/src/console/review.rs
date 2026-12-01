@@ -1,6 +1,7 @@
 mod git;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
@@ -31,8 +32,9 @@ pub(crate) struct ReviewFile {
     pub insertions: usize,
     pub deletions: usize,
     pub binary: bool,
+    unreadable: bool,
     valid_path: bool,
-    workspace_identity: Option<orca_platform::fs::FileIdentity>,
+    workspace_root: Option<Arc<git::WorkspaceRoot>>,
     previous_path: Option<String>,
 }
 
@@ -427,7 +429,9 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
             .skip(review.list_scroll)
             .take(page)
             .map(|(index, file)| {
-                let suffix = if file.binary {
+                let suffix = if file.unreadable {
+                    "unreadable".into()
+                } else if file.binary {
                     "binary".into()
                 } else {
                     format!("+{} −{}", file.insertions, file.deletions)
@@ -543,8 +547,9 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
                 insertions,
                 deletions,
                 binary: false,
+                unreadable: false,
                 valid_path: true,
-                workspace_identity: None,
+                workspace_root: None,
                 previous_path: None,
             }],
             more_files: 0,
@@ -562,6 +567,39 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_labels_a_file_that_disappears_after_listing_unreadable() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        if !init_test_repository(&workspace) {
+            return;
+        }
+        let file = workspace.join("todo.md");
+        std::fs::write(&file, "Write the review\n").unwrap();
+        let snapshot = read_snapshot(&workspace, |path, args| {
+            let output = git(path, args)?;
+            if args.first() == Some(&"status") {
+                std::fs::remove_file(&file)?;
+            }
+            Ok(output)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(snapshot.partial_stats);
+        let mut review = Review {
+            state: ReviewState::Ready(snapshot),
+            ..Review::default()
+        };
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10)).unwrap();
+        terminal
+            .draw(|frame| render_review(frame, frame.area(), &mut review, &theme))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("? todo.md · unreadable"), "{screen}");
+    }
 
     #[test]
     fn review_renders_all_retained_lines_and_the_byte_limit_notice() {

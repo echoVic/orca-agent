@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path};
+use std::sync::Arc;
 use std::time::Duration;
 
-use orca_platform::fs::VerifiedDirectory;
+use orca_platform::fs::{FileIdentity, VerifiedDirectory};
 use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
 
 use super::{ReviewFile, ReviewSnapshot, ReviewStatus};
@@ -15,6 +17,37 @@ const MAX_DIFF_BYTES: usize = 256 * 1024;
 const GIT_LIMIT: usize = 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 const TRUNCATED: &str = "\n… diff truncated";
+
+pub(super) struct WorkspaceRoot {
+    directory: VerifiedDirectory,
+    identity: FileIdentity,
+}
+
+impl WorkspaceRoot {
+    fn open(workspace: &Path) -> io::Result<Self> {
+        let directory = open_workspace_root(&workspace.canonicalize()?)?;
+        let identity = directory.identity()?;
+        Ok(Self {
+            directory,
+            identity,
+        })
+    }
+
+    fn verify(&self, workspace: &Path) -> io::Result<()> {
+        if Self::open(workspace)?.identity != self.identity {
+            return Err(io::Error::other("the workspace directory changed."));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for WorkspaceRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceRoot")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
 
 pub(super) fn git(workspace: &Path, args: &[&str]) -> io::Result<GitCommandResult> {
     run_git(workspace, args, "tui:review", GIT_TIMEOUT, GIT_LIMIT)
@@ -72,8 +105,7 @@ pub(super) fn read_snapshot(
     workspace: &Path,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Result<Option<ReviewSnapshot>, String> {
-    let root = open_workspace_root(workspace).ok();
-    let root_identity = root.as_ref().and_then(|root| root.identity().ok());
+    let root = WorkspaceRoot::open(workspace).ok().map(Arc::new);
     let inside = checked(
         run(workspace, &["rev-parse", "--is-inside-work-tree"]),
         "find the working tree",
@@ -158,18 +190,12 @@ pub(super) fn read_snapshot(
         snapshot.insertions = snapshot.insertions.saturating_add(insertions);
         snapshot.deletions = snapshot.deletions.saturating_add(deletions);
     }
-    let root_unchanged = root_identity.is_some()
-        && open_workspace_root(workspace)
-            .and_then(|directory| directory.identity())
-            .ok()
-            == root_identity;
+    let verified_root = root.as_ref().filter(|root| root.verify(workspace).is_ok());
     for file in &mut snapshot.files {
         if file.status == ReviewStatus::Untracked {
-            file.workspace_identity = root_identity;
-            if let Some(contents) = root
-                .as_ref()
-                .filter(|_| root_unchanged)
-                .and_then(|root| read_untracked(root, file).ok())
+            file.workspace_root = root.clone();
+            if let Some(contents) =
+                verified_root.and_then(|root| read_untracked(&root.directory, file).ok())
             {
                 file.binary = contents.binary();
                 if !file.binary {
@@ -178,6 +204,7 @@ pub(super) fn read_snapshot(
                     snapshot.insertions = snapshot.insertions.saturating_add(file.insertions);
                 }
             } else {
+                file.unreadable = true;
                 snapshot.partial_stats = true;
             }
         } else if let Some(&(insertions, deletions, binary)) = stats.get(file.path.as_bytes()) {
@@ -230,7 +257,8 @@ fn status_files<'a>(bytes: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = R
                 insertions: 0,
                 deletions: 0,
                 binary: false,
-                workspace_identity: None,
+                unreadable: false,
+                workspace_root: None,
             });
         }
     })
@@ -333,11 +361,12 @@ pub(super) fn read_diff(
     }
     if file.status == ReviewStatus::Untracked {
         let unreadable = |error| format!("Could not read the file: {error}");
-        let root = open_workspace_root(workspace).map_err(unreadable)?;
-        if root.identity().map(Some).map_err(unreadable)? != file.workspace_identity {
-            return Err("Could not read the file: the workspace directory changed.".into());
-        }
-        let contents = read_untracked(&root, file).map_err(unreadable)?;
+        let root = file
+            .workspace_root
+            .as_ref()
+            .ok_or("Could not read the file: the workspace directory could not be opened.")?;
+        root.verify(workspace).map_err(unreadable)?;
+        let contents = read_untracked(&root.directory, file).map_err(unreadable)?;
         if contents.binary() {
             return Ok("Binary file".into());
         }
@@ -461,6 +490,33 @@ mod tests {
                 .unwrap()
                 .contains("+second")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_shows_untracked_changes_in_a_symlinked_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().canonicalize().unwrap();
+        let repository = parent.join("repo");
+        let workspace = parent.join("workspace");
+        std::fs::create_dir(&repository).unwrap();
+        std::os::unix::fs::symlink(&repository, &workspace).unwrap();
+        if !git_available(&workspace) {
+            return;
+        }
+        repo_git(&workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("todo.md"), "Write the review\n").unwrap();
+
+        let snapshot = ready(&workspace);
+        let [file] = snapshot.files.as_slice() else {
+            panic!("expected one file, got {:?}", snapshot.files);
+        };
+        assert_eq!(file.path, "todo.md");
+        assert_eq!((file.insertions, file.deletions), (1, 0));
+        assert_eq!((snapshot.insertions, snapshot.deletions), (1, 0));
+        assert!(!snapshot.partial_stats);
+        let diff = read_diff(&workspace, file, git).unwrap();
+        assert!(diff.contains("+Write the review"), "{diff}");
     }
 
     #[test]
@@ -600,6 +656,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(listed.files[0].path, "notes.txt");
+        assert!(listed.files[0].unreadable);
         assert_eq!(
             listed.files[0].insertions, 0,
             "the original workspace was moved"
