@@ -837,7 +837,12 @@ pub(crate) fn handle_mouse_event(
                 }
                 return MouseFlow::Handled;
             }
-            if state.panel_mode == PanelMode::Conversation {
+            if state.panel_mode == PanelMode::Conversation
+                && let Some(mut selection) = state
+                    .viewport
+                    .selection
+                    .filter(|selection| selection.dragging)
+            {
                 // Dragging onto (or past) the first/last transcript row
                 // scrolls, so the selection can grow beyond the visible
                 // screen. The top edge must trigger on the row itself: the
@@ -854,12 +859,7 @@ pub(crate) fn handle_mouse_event(
                         state.viewport.drag_edge_scroll = None;
                     }
                 }
-                let pos = state.transcript_pos_at_clamped(mouse.column, mouse.row);
-                let dragging = state
-                    .viewport
-                    .selection
-                    .filter(|selection| selection.dragging);
-                if let (Some(mut selection), Some(pos)) = (dragging, pos) {
+                if let Some(pos) = state.transcript_pos_at_clamped(mouse.column, mouse.row) {
                     match selection.granularity {
                         SelectionGranularity::Cell => selection.head = pos,
                         SelectionGranularity::Word => {
@@ -1489,6 +1489,43 @@ mod tests {
 
         assert_eq!(state.viewport.selection, None);
         assert_eq!(state.viewport.pending_clipboard_copy, None);
+    }
+
+    #[test]
+    fn dragging_from_the_threads_search_does_not_scroll_the_transcript() {
+        let mut state = test_state();
+        for index in 0..60 {
+            state.push_message(ChatMessage::User(format!("Message {index}")));
+        }
+        state.console = Some(Default::default());
+        render_once(&mut state, 160, 40);
+        let transcript = state.viewport.transcript_area.unwrap();
+        let threads = state.console.as_ref().unwrap().threads_area.unwrap();
+        let scroll_offset = state.viewport.scroll_offset;
+        assert!(scroll_offset > 0);
+        let Event::Mouse(press) = mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            threads.x + 1,
+            threads.y + 3,
+        ) else {
+            unreachable!();
+        };
+        assert!(crate::console::actions::handle_column_click(
+            &mut state, press
+        ));
+        assert!(state.viewport.selection.is_none());
+
+        handle_mouse_event(
+            &mouse_at(
+                MouseEventKind::Drag(MouseButton::Left),
+                press.column,
+                transcript.y,
+            ),
+            &mut state,
+            Instant::now(),
+        );
+        assert_eq!(state.viewport.scroll_offset, scroll_offset);
+        assert!(state.viewport.drag_edge_scroll.is_none());
     }
 
     #[test]
