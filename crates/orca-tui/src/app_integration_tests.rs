@@ -3618,6 +3618,56 @@ fn hosted_tui_provider_failure_surfaces_diagnostic_before_terminal() {
 }
 
 #[test]
+fn foreground_usage_excludes_background_spend_and_keeps_the_queued_turn() {
+    with_orca_home(|_| {
+        let mut harness = AttachedHostedTuiHarness::start(test_config(HistoryMode::Record));
+        harness.send(UserAction::Submit("mock_stream_usage_delay_ms 300".into()));
+        harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
+        harness.send(UserAction::QueuePrompt {
+            prompt: "mock_usage".into(),
+            bindings: orca_runtime::mentions::MentionBindings::new("mock_usage"),
+            images: Vec::new(),
+        });
+        let mut completed = 0;
+        while completed < 2 {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let Ok(Some(event)) = accept_attached_tui_event(&mut harness.state, event) else {
+                continue;
+            };
+            if let TuiEvent::SessionCompleted { status } = &event {
+                assert_eq!(status, "success");
+                if completed == 0 {
+                    // A background completion can update the thread total between
+                    // the last foreground projection and its terminal delivery.
+                    let mut usage = harness.state.usage().clone();
+                    usage.input_tokens += 500;
+                    harness.state.update(TuiEvent::AcpMetricsUpdated(
+                        crate::protocol::AcpMetricsSnapshot {
+                            usage,
+                            context_used_tokens: 0,
+                            context_limit_tokens: 0,
+                        },
+                    ));
+                }
+                completed += 1;
+            }
+            harness.state.update(event);
+        }
+        let turns: Vec<_> = harness
+            .state
+            .surface_metrics
+            .turns()
+            .iter()
+            .map(|turn| turn.input_tokens)
+            .collect();
+        assert_eq!(turns, [120, 120]);
+    });
+}
+
+#[test]
 fn hosted_tui_runtime_queue_continues_after_busy_submission() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
@@ -6106,6 +6156,26 @@ fn resumed_legacy_usage_projects_context_before_next_turn() {
         assert_eq!(resumed_state.usage(), &expected_usage);
         assert_eq!(resumed_state.context_used_tokens(), 41_483);
         assert_eq!(resumed_state.context_limit_tokens(), 768_928);
+
+        harness.send(UserAction::Submit("mock_usage".into()));
+        loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let finished =
+                matches!(event, TuiEvent::SessionCompleted { ref status } if status == "success");
+            resumed_state.update(event);
+            if finished {
+                break;
+            }
+        }
+        assert_eq!(resumed_state.surface_metrics.turns().len(), 1);
+        assert_eq!(resumed_state.surface_metrics.turns()[0].input_tokens, 120);
+        assert_eq!(
+            resumed_state.usage().input_tokens,
+            expected_usage.input_tokens + 120
+        );
 
         harness.shutdown();
     });

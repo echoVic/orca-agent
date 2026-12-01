@@ -89,6 +89,17 @@ impl AppState {
                     AppStatus::WaitingApproval | AppStatus::WaitingUserInput
                 ),
             );
+            if matches!(event, TuiEvent::OperationUsageFinalized(_)) {
+                return self
+                    .lifecycle_cursor
+                    .as_ref()
+                    .is_some_and(|delivery| {
+                        delivery.live
+                            && delivery.owner == owner
+                            && delivery.cursor.next_seq <= cursor.next_seq
+                    })
+                    .then_some(event);
+            }
             if let TuiEvent::Diagnostic(diagnostic) = event {
                 if accepted {
                     return Some(TuiEvent::Diagnostic(diagnostic));
@@ -1334,6 +1345,11 @@ impl AppState {
                 self.push_message(ChatMessage::User(prompt));
                 self.enter_running();
                 self.scroll_to_bottom();
+            }
+            TuiEvent::OperationUsageFinalized(usage) => {
+                if self.main_usage_visible() {
+                    self.surface_metrics.set_terminal_usage(usage);
+                }
             }
             TuiEvent::SessionCompleted { status } => {
                 if self.main_usage_visible() {

@@ -326,7 +326,10 @@ impl TuiEvent {
     ) -> Self {
         if routed
             && (self.owns_operation_status()
-                || matches!(self, Self::Diagnostic(_) | Self::Compacted { .. }))
+                || matches!(
+                    self,
+                    Self::Diagnostic(_) | Self::Compacted { .. } | Self::OperationUsageFinalized(_)
+                ))
         {
             Self::SurfaceDelivery(Box::new((cursor.clone(), self, Some(operation.clone()))))
         } else {
@@ -674,6 +677,7 @@ pub enum TuiEvent {
         signal: orca_runtime::termination_signals::TerminationSignal,
     },
     CompactionStarted,
+    OperationUsageFinalized(orca_core::cost_types::UsageTotals),
     SessionCompleted {
         status: String,
     },

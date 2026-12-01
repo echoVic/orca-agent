@@ -2983,16 +2983,25 @@ mod tests {
     }
 
     #[test]
-    fn turn_usage_records_each_completed_turn_as_a_delta() {
+    fn turn_usage_records_each_completed_operation() {
         let mut fixture = console_conversation_fixture();
         set_usage_totals(&mut fixture, 100, 0.5);
-        for (tokens, cost) in [(200, 0.5123), (400, 0.5369)] {
+        for (tokens, cost) in [(100, 0.0123), (200, 0.0246)] {
             begin_usage_turn(&mut fixture);
-            set_usage_totals(&mut fixture, tokens, cost);
+            fixture.state.update(TuiEvent::OperationUsageFinalized(
+                orca_core::cost_types::UsageTotals {
+                    input_tokens: tokens,
+                    output_tokens: tokens / 10,
+                    cache_tokens: tokens * 9 / 10,
+                    estimated_cost_usd: cost,
+                    ..Default::default()
+                },
+            ));
             fixture.state.update(TuiEvent::SessionCompleted {
                 status: "success".into(),
             });
         }
+        set_usage_totals(&mut fixture, 400, 0.5369);
         let turns = fixture.state.surface_metrics.turns();
         assert_eq!(turns.len(), 2);
         assert_eq!(
@@ -3050,6 +3059,12 @@ mod tests {
             .update(TuiEvent::SessionProjectionReset(Box::new(main.clone())));
         begin_usage_turn(&mut fixture);
         set_usage_totals(&mut fixture, 100, 1.0);
+        fixture.state.update(TuiEvent::OperationUsageFinalized(
+            orca_core::cost_types::UsageTotals {
+                input_tokens: 100,
+                ..Default::default()
+            },
+        ));
         fixture.state.update(TuiEvent::SessionCompleted {
             status: "success".into(),
         });
