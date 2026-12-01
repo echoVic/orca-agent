@@ -54,14 +54,15 @@ impl RendererFrameOwner {
         use crate::command_surface::SurfaceKind;
         let pricing_visible = state.status != AppStatus::Setup
             && (state.console_layout() != crate::console::ConsoleLayout::Off
-                || state
-                    .command_surface
-                    .as_ref()
-                    .is_some_and(|surface| match surface.kind {
-                        SurfaceKind::ModelMode => true,
-                        SurfaceKind::UsageStatus => surface.tab == 0,
-                        _ => false,
-                    }));
+                || ui::command_surface_visible(state)
+                    && state
+                        .command_surface
+                        .as_ref()
+                        .is_some_and(|surface| match surface.kind {
+                            SurfaceKind::ModelMode => true,
+                            SurfaceKind::UsageStatus => surface.tab == 0,
+                            _ => false,
+                        }));
         let mut pricing_wait = Duration::MAX;
         if pricing_visible {
             if self
@@ -280,7 +281,56 @@ mod tests {
                 &mut state,
                 &mut presentation,
             );
-            assert!(frame.should_draw_for_test(boundary), "{surface:?}");
+            let outcome = frame
+                .run_iteration(
+                    [],
+                    [],
+                    usize::MAX,
+                    256,
+                    || boundary,
+                    |_: crate::frame_scheduler::IterationEvent<(), ()>| Ok::<_, ()>(None),
+                )
+                .unwrap();
+            assert_eq!(outcome.draw_at, Some(boundary), "{surface:?}");
+            assert_eq!((outcome.input_events, outcome.runtime_events), (0, 0));
+        }
+    }
+
+    #[test]
+    fn hidden_and_closed_pricing_panels_do_not_arm_a_boundary_redraw() {
+        for hidden in [true, false] {
+            let mut state = state();
+            crate::surfaces::usage_status::open(
+                &mut state,
+                &crate::test_support::test_run_config(),
+                0,
+            );
+            let mut presentation = presentation();
+            let now = Instant::now();
+            let mut frame =
+                RendererFrameOwner::new(now, Duration::from_millis(16), Duration::from_millis(80));
+            let before = "2026-10-19T00:59:59Z".parse().unwrap();
+            frame.prepare_iteration_at(now, before, &mut state, &mut presentation);
+            assert!(frame.pricing_boundary.is_some());
+            if hidden {
+                state.full_access_confirmation = Some(crate::types::FullAccessConfirmation {
+                    reply_id: None,
+                    selected: 0,
+                    model: None,
+                    reasoning_effort: None,
+                });
+            } else {
+                state.clear_command_surface();
+            }
+            let boundary = now + Duration::from_secs(1);
+            frame.prepare_iteration_at(
+                boundary,
+                "2026-10-19T01:00:00Z".parse().unwrap(),
+                &mut state,
+                &mut presentation,
+            );
+            assert!(frame.pricing_boundary.is_none());
+            assert!(!frame.should_draw_for_test(boundary));
         }
     }
 
