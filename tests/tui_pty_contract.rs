@@ -1314,11 +1314,18 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             "agents panel did not open",
         );
         process.write(b"s").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| frame.contains("Tasks Workspace") && frame.contains("history stopped by user"),
+            "Tasks Workspace did not show the stopped agent",
+        );
+        process.write(b"\x1b").unwrap();
         assert_screen_has_text(
             &process,
             &mut output,
             "Agent stopped: mock_stream_release_marker",
-            "agent did not stop",
+            "closing Tasks Workspace did not reveal the stop in the transcript",
         );
         let notice = format!(
             "Messages queued for mock_stream_release_marker {} came back to the composer.",
