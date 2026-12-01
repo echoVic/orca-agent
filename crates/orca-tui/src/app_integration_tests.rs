@@ -9098,6 +9098,33 @@ fn rewind_surface_preserves_indentation_and_diff_flags() {
 }
 
 #[test]
+fn a_small_console_notice_preserves_the_pending_restore_notice() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    for key in [KeyCode::Enter, KeyCode::Enter] {
+        crate::test_support::press_in_rewind_dialog(&mut state, key);
+    }
+    crate::test_support::frame_string(&mut state, 90, 30);
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    let frame = crate::test_support::frame_string(&mut state, 90, 30);
+    assert!(
+        frame.contains(
+            "Preparing the restore preview… · The console needs at least 100 columns and 24 rows."
+        ),
+        "{frame}"
+    );
+}
+
+#[test]
 fn pending_rewind_confirmation_keeps_the_submitted_choice_when_expanding_console() {
     use crossterm::event::{KeyEvent, KeyModifiers};
 
@@ -9258,6 +9285,7 @@ fn golden_rewind_restore_flow() {
         outcome.report.previews = rewind_surface_preview().report.previews;
         state.update(TuiEvent::RewindPreviewed(outcome));
         let confirm = crate::test_support::frame_string(&mut state, width, height);
+        assert!(!confirm.contains("Ctrl+O to expand"), "{confirm}");
         for (step, frame) in [
             ("list", list),
             ("form", form),

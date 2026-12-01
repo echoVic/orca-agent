@@ -57,7 +57,15 @@ pub(crate) fn handle_command_surface_key(
         None
     } else if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
         if state.available_console_layout() == crate::console::ConsoleLayout::Off {
-            surface.notice = Some(crate::console::CONSOLE_TOO_SMALL.into());
+            let size = crate::console::CONSOLE_TOO_SMALL;
+            match surface.notice.as_mut() {
+                Some(notice) if !notice.ends_with(size) => {
+                    notice.push_str(crate::chrome::HINT_SEPARATOR);
+                    notice.push_str(size);
+                }
+                None => surface.notice = Some(size.into()),
+                Some(_) => {}
+            }
         } else {
             let _ = state.toggle_console();
         }

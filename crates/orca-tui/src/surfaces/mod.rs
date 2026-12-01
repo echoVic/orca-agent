@@ -91,7 +91,12 @@ pub(crate) fn view_with_theme(
         );
     }
     view.hints.push("Esc to close".into());
-    if state.available_console_layout() != crate::console::ConsoleLayout::Off {
+    if state.available_console_layout() != crate::console::ConsoleLayout::Off
+        && matches!(
+            state.blocking_layer(),
+            None | Some(crate::types::BlockingLayer::CommandSurface)
+        )
+    {
         let hint = if state.console.is_some() {
             "Ctrl+O to shrink"
         } else {
