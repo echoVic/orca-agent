@@ -96,7 +96,7 @@ fn choice(label: &str, options: Vec<String>, current: &str, inline: bool) -> For
     }
 }
 
-fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> String {
+pub(crate) fn next_pricing_boundary(now: DateTime<Utc>) -> DateTime<Utc> {
     let peak = is_peak(now);
     let next_hour = now
         .with_minute(0)
@@ -106,11 +106,15 @@ fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> String {
         .with_nanosecond(0)
         .unwrap()
         + chrono::TimeDelta::hours(1);
-    let boundary = std::iter::successors(Some(next_hour), |hour| {
+    std::iter::successors(Some(next_hour), |hour| {
         hour.checked_add_signed(chrono::TimeDelta::hours(1))
     })
     .find(|hour| is_peak(*hour) != peak)
-    .expect("pricing changes on a working day");
+    .expect("pricing changes on a working day")
+}
+
+fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> String {
+    let boundary = next_pricing_boundary(now);
     fn boundary_time<Tz: chrono::TimeZone>(now: DateTime<Tz>, boundary: DateTime<Tz>) -> String
     where
         Tz::Offset: std::fmt::Display,
@@ -126,7 +130,7 @@ fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> String {
         || boundary_time(now.with_timezone(&Local), boundary.with_timezone(&Local)),
         |offset| boundary_time(now.with_timezone(&offset), boundary.with_timezone(&offset)),
     );
-    let label = if peak {
+    let label = if is_peak(now) {
         "Peak · prices are doubled"
     } else {
         "Off-peak · half price"

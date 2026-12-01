@@ -1,6 +1,7 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui_textarea::TextArea;
@@ -16,6 +17,7 @@ use crate::ui;
 
 pub(crate) struct RendererFrameOwner {
     scheduler: FrameScheduler,
+    pricing_boundary: Option<DateTime<Utc>>,
 }
 
 impl RendererFrameOwner {
@@ -27,7 +29,10 @@ impl RendererFrameOwner {
         let mut scheduler =
             FrameScheduler::new(initial_draw_at, frame_interval, animation_interval);
         scheduler.did_draw(initial_draw_at);
-        Self { scheduler }
+        Self {
+            scheduler,
+            pricing_boundary: None,
+        }
     }
 
     pub(crate) fn prepare_iteration(
@@ -36,6 +41,43 @@ impl RendererFrameOwner {
         state: &mut AppState,
         presentation: &mut TerminalPresentation,
     ) -> Duration {
+        self.prepare_iteration_at(now, Utc::now(), state, presentation)
+    }
+
+    fn prepare_iteration_at(
+        &mut self,
+        now: Instant,
+        wall_time: DateTime<Utc>,
+        state: &mut AppState,
+        presentation: &mut TerminalPresentation,
+    ) -> Duration {
+        use crate::command_surface::SurfaceKind;
+        let pricing_visible = state.status != AppStatus::Setup
+            && (state.console_layout() != crate::console::ConsoleLayout::Off
+                || state
+                    .command_surface
+                    .as_ref()
+                    .is_some_and(|surface| match surface.kind {
+                        SurfaceKind::ModelMode => true,
+                        SurfaceKind::UsageStatus => surface.tab == 0,
+                        _ => false,
+                    }));
+        let mut pricing_wait = Duration::MAX;
+        if pricing_visible {
+            if self
+                .pricing_boundary
+                .is_some_and(|boundary| wall_time >= boundary)
+            {
+                self.scheduler.mark_dirty();
+                self.pricing_boundary = None;
+            }
+            let boundary = *self.pricing_boundary.get_or_insert_with(|| {
+                crate::surfaces::model_mode::next_pricing_boundary(wall_time)
+            });
+            pricing_wait = (boundary - wall_time).to_std().unwrap_or_default();
+        } else {
+            self.pricing_boundary = None;
+        }
         if state.finish_response_copy() | state.poll_edit_highlight_results() {
             self.scheduler.mark_dirty();
         }
@@ -70,7 +112,9 @@ impl RendererFrameOwner {
             self.scheduler.did_animate(now);
         }
 
-        self.scheduler.poll_timeout(now, animation_active)
+        self.scheduler
+            .poll_timeout(now, animation_active)
+            .min(pricing_wait)
     }
 
     pub(crate) fn mark_dirty(&mut self) {
@@ -192,6 +236,52 @@ mod tests {
                 tmux_passthrough: false,
             },
         )
+    }
+
+    #[test]
+    fn idle_pricing_views_redraw_at_the_boundary() {
+        use crate::command_surface::SurfaceKind;
+
+        for surface in [
+            None,
+            Some(SurfaceKind::ModelMode),
+            Some(SurfaceKind::UsageStatus),
+        ] {
+            let mut state = state();
+            if let Some(kind) = surface {
+                match kind {
+                    SurfaceKind::ModelMode => crate::surfaces::model_mode::open(&mut state, 0),
+                    SurfaceKind::UsageStatus => crate::surfaces::usage_status::open(
+                        &mut state,
+                        &crate::test_support::test_run_config(),
+                        0,
+                    ),
+                    _ => unreachable!(),
+                }
+            } else {
+                state.console = Some(Default::default());
+            }
+            state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, 160, 40));
+            let mut presentation = presentation();
+            let now = Instant::now();
+            let mut frame =
+                RendererFrameOwner::new(now, Duration::from_millis(16), Duration::from_millis(80));
+            frame.prepare_iteration_at(
+                now,
+                "2026-10-19T00:59:59Z".parse().unwrap(),
+                &mut state,
+                &mut presentation,
+            );
+            assert!(!frame.should_draw_for_test(now + Duration::from_millis(500)));
+            let boundary = now + Duration::from_secs(1);
+            frame.prepare_iteration_at(
+                boundary,
+                "2026-10-19T01:00:00Z".parse().unwrap(),
+                &mut state,
+                &mut presentation,
+            );
+            assert!(frame.should_draw_for_test(boundary), "{surface:?}");
+        }
     }
 
     fn inserted_source_line<'a>(
