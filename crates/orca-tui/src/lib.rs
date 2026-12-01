@@ -27,6 +27,7 @@ mod composer_image_actions;
 mod composer_images;
 mod composer_input_actions;
 mod composer_textarea;
+mod console;
 mod diagnostics;
 pub mod diff;
 mod diff_highlight;
@@ -36,6 +37,7 @@ mod edit_highlight_worker;
 mod exit_policy;
 mod frame_scheduler;
 mod full_access_confirmation_actions;
+mod git_command;
 mod global_actions;
 mod goal_materialization;
 mod hosted_child;
@@ -95,6 +97,8 @@ mod script_prompt;
 mod script_run;
 mod scrollback;
 mod selection;
+mod session_catalog;
+
 mod session_picker_actions;
 mod setup_actions;
 pub mod shortcuts;
@@ -388,7 +392,6 @@ pub(crate) mod test_support {
         let action_tx = state.event_tx.clone();
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (code, modifiers) = match code {
-            KeyCode::Char('o') => (KeyCode::Char('x'), KeyModifiers::CONTROL),
             KeyCode::Char(_) => (code, KeyModifiers::CONTROL),
             _ => (code, KeyModifiers::NONE),
         };

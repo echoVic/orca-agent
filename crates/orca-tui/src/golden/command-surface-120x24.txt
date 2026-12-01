@@ -20,5 +20,5 @@ Workspace                                                         Preview for 0
   ● Session 02
   Today
 
-Enter to select · Esc to close
+Enter to select · Esc to close · Ctrl+O to expand
  auto-edit                        /Users/dev/Documents/GitHub/blade-deepseek                        deepseek-flash · max

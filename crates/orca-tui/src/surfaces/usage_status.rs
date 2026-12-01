@@ -83,7 +83,7 @@ fn item(group: &str, label: &str, value: impl Into<String>) -> SurfaceItem {
     }
 }
 
-fn count(value: u64) -> String {
+pub(crate) fn count(value: u64) -> String {
     let digits = value.to_string();
     let mut formatted = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -95,7 +95,7 @@ fn count(value: u64) -> String {
     formatted
 }
 
-fn money(amount: f64) -> String {
+pub(crate) fn money(amount: f64) -> String {
     if amount == 0.0 {
         return "$0".into();
     }
@@ -110,7 +110,7 @@ fn money(amount: f64) -> String {
     format!("${}", format!("{amount:.precision$}").trim_end_matches('0'))
 }
 
-fn remaining_context(state: &AppState) -> String {
+pub(crate) fn remaining_context(state: &AppState) -> String {
     let limit = state.context_limit_tokens();
     if limit == 0 {
         return "Unknown".into();

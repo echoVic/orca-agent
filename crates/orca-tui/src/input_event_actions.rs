@@ -17,8 +17,13 @@ use crate::types::{AppState, AppStatus, BlockingLayer, PanelMode};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum BatchedInputEvent {
+    #[cfg(test)]
     ScrollLines(i32),
-    ScrollAt { lines: i32, column: u16, row: u16 },
+    ScrollAt {
+        lines: i32,
+        column: u16,
+        row: u16,
+    },
     Event(Event),
 }
 
@@ -225,64 +230,77 @@ mod running_paste_tests {
     }
 }
 
-/// A terminal resize re-wraps every transcript line, so content positions
-/// captured under the old width no longer describe the same text. Drop the
-/// selection rather than let it highlight (and copy) unrelated rows.
 pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
     let Event::Resize(width, height) = *ev else {
         return false;
     };
-    state.invalidate_selection();
-    if state.command_surface.is_some() {
-        state.surface_geometry = None;
-        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, height));
-    }
+    state.clear_painted_hit_targets();
+    state.set_frame_area(ratatui::layout::Rect::new(0, 0, width, height));
     true
 }
 
-pub(crate) fn coalesce_input_events(
+#[cfg(test)]
+pub(crate) fn coalesce_input_events<Region: Eq>(
     events: impl IntoIterator<Item = Event>,
     wheel_step: i32,
+    region_at: impl Fn(u16, u16) -> Region,
 ) -> Vec<BatchedInputEvent> {
+    coalesce_input_events_with_offsets(events, wheel_step, region_at)
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect()
+}
+
+pub(crate) fn coalesce_input_events_with_offsets<Region: Eq>(
+    events: impl IntoIterator<Item = Event>,
+    wheel_step: i32,
+    region_at: impl Fn(u16, u16) -> Region,
+) -> Vec<(usize, BatchedInputEvent)> {
     let mut batched = Vec::new();
     let mut pending_scroll = 0i32;
-    let mut pending_position = None;
+    let mut pending_position = None::<(usize, u16, u16)>;
 
-    let flush_scroll = |batched: &mut Vec<BatchedInputEvent>,
-                        pending: &mut i32,
-                        position: &mut Option<(u16, u16)>| {
-        if *pending != 0 {
-            batched.push(match position.take() {
-                Some((column, row)) => BatchedInputEvent::ScrollAt {
+    let flush_scroll = |batched: &mut Vec<_>, pending: &mut i32, position: &mut Option<_>| {
+        if let Some((offset, column, row)) = position.take() {
+            batched.push((
+                offset,
+                BatchedInputEvent::ScrollAt {
                     lines: *pending,
                     column,
                     row,
                 },
-                None => BatchedInputEvent::ScrollLines(*pending),
-            });
+            ));
             *pending = 0;
         }
     };
 
-    for event in events {
+    for (index, event) in events.into_iter().enumerate() {
+        let offset = index + 1;
         match event {
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-                if pending_scroll > 0 {
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                    -wheel_step
+                } else {
+                    wheel_step
+                };
+                if pending_scroll.signum() != delta.signum()
+                    || pending_position.is_some_and(|(_, x, y)| {
+                        region_at(x, y) != region_at(mouse.column, mouse.row)
+                    })
+                {
                     flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 }
-                pending_scroll = pending_scroll.saturating_sub(wheel_step);
-                pending_position = Some((mouse.column, mouse.row));
-            }
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-                if pending_scroll < 0 {
-                    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
-                }
-                pending_scroll = pending_scroll.saturating_add(wheel_step);
-                pending_position = Some((mouse.column, mouse.row));
+                pending_scroll = pending_scroll.saturating_add(delta);
+                pending_position = Some((offset, mouse.column, mouse.row));
             }
             event => {
                 flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
-                batched.push(BatchedInputEvent::Event(event));
+                batched.push((offset, BatchedInputEvent::Event(event)));
             }
         }
     }
@@ -617,6 +635,16 @@ pub(crate) fn handle_mouse_event(
                 return MouseFlow::Handled;
             }
 
+            if layer.is_none()
+                && state.console_layout() != crate::console::ConsoleLayout::Off
+                && state.viewport.option_row_area.is_some_and(|area| {
+                    area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                })
+            {
+                crate::surfaces::model_mode::open(state, 0);
+                return MouseFlow::Handled;
+            }
+
             // A click on the recap strip opens the full text.
             if matches!(
                 state.visible_recap(),
@@ -809,7 +837,12 @@ pub(crate) fn handle_mouse_event(
                 }
                 return MouseFlow::Handled;
             }
-            if state.panel_mode == PanelMode::Conversation {
+            if state.panel_mode == PanelMode::Conversation
+                && let Some(mut selection) = state
+                    .viewport
+                    .selection
+                    .filter(|selection| selection.dragging)
+            {
                 // Dragging onto (or past) the first/last transcript row
                 // scrolls, so the selection can grow beyond the visible
                 // screen. The top edge must trigger on the row itself: the
@@ -826,12 +859,7 @@ pub(crate) fn handle_mouse_event(
                         state.viewport.drag_edge_scroll = None;
                     }
                 }
-                let pos = state.transcript_pos_at_clamped(mouse.column, mouse.row);
-                let dragging = state
-                    .viewport
-                    .selection
-                    .filter(|selection| selection.dragging);
-                if let (Some(mut selection), Some(pos)) = (dragging, pos) {
+                if let Some(pos) = state.transcript_pos_at_clamped(mouse.column, mouse.row) {
                     match selection.granularity {
                         SelectionGranularity::Cell => selection.head = pos,
                         SelectionGranularity::Word => {
@@ -1464,6 +1492,43 @@ mod tests {
     }
 
     #[test]
+    fn dragging_from_the_threads_search_does_not_scroll_the_transcript() {
+        let mut state = test_state();
+        for index in 0..60 {
+            state.push_message(ChatMessage::User(format!("Message {index}")));
+        }
+        state.console = Some(Default::default());
+        render_once(&mut state, 160, 40);
+        let transcript = state.viewport.transcript_area.unwrap();
+        let threads = state.console.as_ref().unwrap().threads_area.unwrap();
+        let scroll_offset = state.viewport.scroll_offset;
+        assert!(scroll_offset > 0);
+        let Event::Mouse(press) = mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            threads.x + 1,
+            threads.y + 3,
+        ) else {
+            unreachable!();
+        };
+        assert!(crate::console::actions::handle_column_click(
+            &mut state, press
+        ));
+        assert!(state.viewport.selection.is_none());
+
+        handle_mouse_event(
+            &mouse_at(
+                MouseEventKind::Drag(MouseButton::Left),
+                press.column,
+                transcript.y,
+            ),
+            &mut state,
+            Instant::now(),
+        );
+        assert_eq!(state.viewport.scroll_offset, scroll_offset);
+        assert!(state.viewport.drag_edge_scroll.is_none());
+    }
+
+    #[test]
     fn dragging_past_the_edges_scrolls_the_transcript() {
         let mut state = state_with_transcript();
         // Pretend the transcript overflows the area so scrolling is possible.
@@ -1662,7 +1727,7 @@ mod tests {
         ];
 
         assert_eq!(
-            coalesce_input_events(events, 3),
+            coalesce_input_events(events, 3, |x, y| (x, y)),
             vec![
                 BatchedInputEvent::ScrollAt {
                     lines: -6,
@@ -1690,7 +1755,7 @@ mod tests {
         ];
 
         assert_eq!(
-            coalesce_input_events(events, 3),
+            coalesce_input_events(events, 3, |x, y| (x, y)),
             vec![
                 BatchedInputEvent::ScrollAt {
                     lines: -3,

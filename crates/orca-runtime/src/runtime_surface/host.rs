@@ -67,6 +67,18 @@ impl RuntimeSurfaceHostHandle {
         crate::history::list_session_page(offset, limit, false, search_term)
     }
 
+    pub fn list_saved_session_page_with_parent_context(
+        offset: usize,
+        limit: usize,
+        search_term: Option<&str>,
+    ) -> std::io::Result<crate::history::SessionSummaryPage> {
+        crate::thread_store::session_index::list_page_with_parent_context(
+            offset,
+            limit,
+            search_term,
+        )
+    }
+
     pub fn list_saved_session_page_with_archived(
         offset: usize,
         limit: usize,
@@ -89,6 +101,15 @@ impl RuntimeSurfaceHostHandle {
         selector: &str,
     ) -> std::io::Result<crate::history::SessionTranscript> {
         crate::history::load_session(selector)
+    }
+
+    /// Reads a saved conversation for display. `None` means its decoded
+    /// history exceeds the byte budget.
+    pub fn load_saved_session_preview(
+        selector: &str,
+        max_decoded_bytes: u64,
+    ) -> std::io::Result<Option<crate::history::SessionTranscript>> {
+        crate::thread_store::load_session_preview(selector, max_decoded_bytes)
     }
 
     pub fn rename_saved_session(selector: &str, title: &str) -> std::io::Result<PathBuf> {

@@ -696,7 +696,15 @@ pub(super) fn on_command(
     }
     match command {
         SurfaceCommand::Primary => {
-            surface.detail_open = !surface.detail_open;
+            let width = surface.input_width(state);
+            if crate::surface_view::can_open_narrow_detail(
+                width,
+                state.external_surface_detail(),
+                &view(state, surface, data),
+                surface,
+            ) {
+                surface.detail_open = !surface.detail_open;
+            }
             SurfaceOutcome::Stay
         }
         SurfaceCommand::Shortcut('r' | 'l' | 'x') => {

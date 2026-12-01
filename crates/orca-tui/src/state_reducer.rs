@@ -89,6 +89,17 @@ impl AppState {
                     AppStatus::WaitingApproval | AppStatus::WaitingUserInput
                 ),
             );
+            if matches!(event, TuiEvent::OperationUsageFinalized(_)) {
+                return self
+                    .lifecycle_cursor
+                    .as_ref()
+                    .is_some_and(|delivery| {
+                        delivery.live
+                            && delivery.owner == owner
+                            && delivery.cursor.next_seq <= cursor.next_seq
+                    })
+                    .then_some(event);
+            }
             if let TuiEvent::Diagnostic(diagnostic) = event {
                 if accepted {
                     return Some(TuiEvent::Diagnostic(diagnostic));
@@ -222,6 +233,26 @@ impl AppState {
     pub fn update(&mut self, event: TuiEvent) {
         self.reconcile_message_tracking();
         match event {
+            TuiEvent::ThreadsCatalogLoaded(completion) => {
+                crate::console::catalog_loading::apply(self, *completion);
+            }
+            TuiEvent::ConversationPreviewLoaded {
+                session_id,
+                token,
+                result,
+            } => {
+                crate::console::preview::apply_loaded(self, &session_id, token, result);
+            }
+            TuiEvent::ReviewLoaded { token, result } => {
+                crate::console::review::apply_snapshot(self, token, result);
+            }
+            TuiEvent::ReviewDiffLoaded {
+                token,
+                path,
+                result,
+            } => {
+                crate::console::review::apply_diff(self, token, &path, result);
+            }
             TuiEvent::ToolImagesLoaded { call_id, result } => {
                 if self.pending_tool_image_call_id.as_deref() != Some(call_id.as_str()) {
                     return;
@@ -276,6 +307,9 @@ impl AppState {
                 } else {
                     self.side_conversation = None;
                 }
+                if active {
+                    self.surface_metrics.discard_turn();
+                }
                 self.side_conversation_visible = active;
             }
             TuiEvent::SideParentStatusChanged(status) => {
@@ -289,6 +323,11 @@ impl AppState {
             TuiEvent::ChildFocusChanged { task_id } => {
                 if task_id.is_none() {
                     self.main_behind_child = None;
+                    // The parent projection can already be on screen when this
+                    // arrives. Keep any panel the user opened in that frame.
+                    if self.conversation_target.task_id().is_none() {
+                        return;
+                    }
                 }
                 self.pending_tool_image_call_id = None;
                 self.invalidate_recap();
@@ -336,6 +375,7 @@ impl AppState {
                 self.announced_subagent_batches.clear();
                 self.announced_subagent_terminals.clear();
                 self.push_action_receipt("Started a new conversation.");
+                crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::SessionProjectionReset(projection) => {
                 let seed = projection.foreground_operation_id.clone().map(|owner| {
@@ -346,10 +386,11 @@ impl AppState {
                         live: true,
                     }
                 });
-                self.reset_main_projection(*projection, seed);
+                self.reset_main_projection(*projection, seed, true);
+                crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::ReturnedMainProjection(projection, seed) => {
-                self.reset_main_projection(*projection, seed);
+                self.reset_main_projection(*projection, seed, false);
             }
             TuiEvent::ChildProjectionReset {
                 task_id,
@@ -408,6 +449,7 @@ impl AppState {
                     backfill_complete,
                     notice,
                 );
+                crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::SavedSessionActionFailed(message) => {
                 crate::surfaces::sessions::report(self, message);
@@ -459,6 +501,7 @@ impl AppState {
                 self.transcript.finalized_count = self.transcript.messages.len();
             }
             TuiEvent::TurnStarted { started_at_ms, .. } => {
+                self.begin_main_turn_usage(started_at_ms);
                 self.invalidate_recap();
                 self.suppress_background_main_session_output = false;
                 self.enter_running_at(started_at_ms);
@@ -467,6 +510,7 @@ impl AppState {
                 self.runtime_turn_id = Some(turn_id.to_string());
             }
             TuiEvent::RuntimeTurnStarted { turn_id } => {
+                self.begin_main_turn_usage(None);
                 self.invalidate_recap();
                 self.suppress_background_main_session_output = false;
                 self.enter_running();
@@ -1097,6 +1141,7 @@ impl AppState {
                 });
             }
             TuiEvent::OperationRejected(message) => {
+                self.surface_metrics.discard_turn();
                 self.cancel_latest_queued_edit();
                 self.user_input_dialog = None;
                 self.reset_assistant_stream();
@@ -1395,7 +1440,18 @@ impl AppState {
                 self.enter_running();
                 self.scroll_to_bottom();
             }
+            TuiEvent::OperationUsageFinalized(usage) => {
+                if self.tracks_main_turn_usage() {
+                    self.surface_metrics.set_terminal_usage(usage);
+                }
+            }
             TuiEvent::SessionCompleted { status } => {
+                if self.tracks_main_turn_usage() {
+                    self.surface_metrics.finish_turn();
+                } else {
+                    self.surface_metrics.discard_turn();
+                }
+                crate::console::review::refresh(self);
                 self.provider_retry = None;
                 self.denied_approval_stops_turn = false;
                 self.invalidate_recap();
@@ -1688,6 +1744,17 @@ impl AppState {
         }
     }
 
+    fn begin_main_turn_usage(&mut self, started_at_ms: Option<u64>) {
+        if self.tracks_main_turn_usage() {
+            let at = started_at_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .unwrap_or_else(chrono::Utc::now);
+            self.surface_metrics
+                .begin_turn(orca_runtime::pricing::rates::is_peak(at));
+        }
+    }
+
     fn reset_child_view(
         &mut self,
         task_id: String,
@@ -1702,7 +1769,7 @@ impl AppState {
         };
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
         self.clear_command_surface();
-        self.reset_session_projection();
+        self.reset_view_projection();
         if let Some(status) = main_status {
             self.main_behind_child = Some(status);
         }
@@ -1719,6 +1786,7 @@ impl AppState {
         &mut self,
         projection: SurfaceProjectionState,
         lifecycle: Option<crate::protocol::LifecycleDelivery>,
+        replace_session: bool,
     ) {
         if !SurfaceSessionProjectionState::accepts_reset(&projection)
             || !SurfaceOperationProjectionState::accepts_reset(&projection)
@@ -1732,7 +1800,11 @@ impl AppState {
         {
             self.returned_queue_notices.clear();
         }
-        self.reset_session_projection();
+        if replace_session {
+            self.reset_session_projection();
+        } else {
+            self.reset_view_projection();
+        }
         self.invalidate_recap();
         self.task_transcript = None;
         self.lifecycle_cursor = lifecycle;
@@ -1822,6 +1894,7 @@ impl AppState {
             SurfaceSessionProjectionApply::Accepted(Some(
                 SurfaceSessionProjectionEffect::Renamed { title },
             )) => {
+                crate::console::catalog_loading::refresh(self);
                 self.push_action_receipt(&format!("Renamed conversation to {title}."));
                 self.set_status(AppStatus::Idle);
             }

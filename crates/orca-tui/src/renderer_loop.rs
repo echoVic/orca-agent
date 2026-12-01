@@ -1,9 +1,11 @@
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel as mpsc;
+use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui_textarea::TextArea;
@@ -12,7 +14,9 @@ use orca_core::config::RunConfig;
 use orca_runtime::history::SessionTranscript;
 
 use crate::bridge;
-use crate::input_event_actions::coalesce_input_events;
+use crate::console::{ConsoleLayout, DetailsTab};
+use crate::frame_scheduler::IterationEvent;
+use crate::input_event_actions::{BatchedInputEvent, coalesce_input_events_with_offsets};
 use crate::insert_escape::flush_expired_insert_escape;
 use crate::protocol::UserAction;
 use crate::renderer_event_router::RendererIterationEventRouter;
@@ -23,7 +27,7 @@ use crate::renderer_runtime::RendererRuntimeEventOwner;
 use crate::renderer_runtime_inbox::RendererRuntimeInboxOwner;
 use crate::terminal_presentation::TerminalPresentation;
 use crate::theme::Theme;
-use crate::types::{AppState, AppStatus};
+use crate::types::{AppState, AppStatus, BlockingLayer};
 use crate::vim::VimState;
 
 pub(crate) struct RendererLoopOwner<'a, 'text> {
@@ -128,6 +132,7 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
             workspace_root,
         } = self;
 
+        let mut deferred_input = Vec::new();
         loop {
             let now = Instant::now();
             if state.command_surface.is_none()
@@ -146,21 +151,61 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
             }
             let poll_timeout = frame.prepare_iteration(now, state, presentation);
 
-            let input_events =
-                input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))?;
+            let mut raw_input = if deferred_input.is_empty() {
+                input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))?
+            } else {
+                std::mem::take(&mut deferred_input)
+            };
 
             if interaction_acks.drain(state, textarea, vim_state, theme) {
                 frame.mark_dirty();
             }
 
+            let input_events =
+                coalesce_input_events_with_offsets(raw_input.iter().cloned(), 3, |x, y| {
+                    let position = ratatui::layout::Position::new(x, y);
+                    [
+                        state.viewport.stack_area,
+                        state.viewport.transcript_area,
+                        state.painted_surface_area,
+                        state
+                            .console
+                            .as_ref()
+                            .and_then(|console| console.preview.area),
+                        state
+                            .console
+                            .as_ref()
+                            .and_then(|console| console.threads_area),
+                        state
+                            .console
+                            .as_ref()
+                            .and_then(|console| console.details_area),
+                    ]
+                    .map(|area| area.is_some_and(|area| area.contains(position)))
+                });
+            let layer_before_input = state.blocking_layer();
+            let barrier = Cell::new(None);
             let iteration = frame.run_iteration(
-                coalesce_input_events(input_events, 3),
+                input_events
+                    .into_iter()
+                    .take_while(|_| barrier.get().is_none()),
                 runtime_inbox.pending(),
                 usize::MAX,
                 max_runtime_events,
                 Instant::now,
                 |event| {
-                    RendererIterationEventRouter::new(
+                    let (event, offset, resize) = match event {
+                        IterationEvent::Input((offset, input)) => {
+                            let resize =
+                                matches!(input, BatchedInputEvent::Event(Event::Resize(..)));
+                            (IterationEvent::Input(input), Some(offset), resize)
+                        }
+                        IterationEvent::Runtime(event) => {
+                            (IterationEvent::Runtime(event), None, false)
+                        }
+                    };
+                    let before = offset.map(|_| input_placement(state));
+                    let exit = RendererIterationEventRouter::new(
                         runtime,
                         state,
                         config,
@@ -174,9 +219,33 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         presentation,
                         initial_prompt,
                     )
-                    .route(event, Instant::now(), || clear_terminal(terminal))
+                    .route(event, Instant::now(), || clear_terminal(terminal))?;
+                    if let Some(offset) = offset
+                        && (resize || before != Some(input_placement(state)))
+                    {
+                        barrier.set(Some(offset));
+                    }
+                    Ok::<_, io::Error>(exit)
                 },
             )?;
+            if let Some(offset) = barrier.get() {
+                deferred_input = raw_input.split_off(offset);
+                let layer = state.blocking_layer();
+                if layer != layer_before_input
+                    && matches!(
+                        layer,
+                        Some(BlockingLayer::Confirm | BlockingLayer::FullAccess)
+                    )
+                {
+                    // A new confirmation only accepts input read after its first frame.
+                    deferred_input.retain(|event| {
+                        matches!(
+                            event,
+                            Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                        )
+                    });
+                }
+            }
             runtime.sync_composer(config, workspace_root, state, textarea, Instant::now());
             if let Some(code) = iteration.exit_code {
                 return Ok(code);
@@ -187,13 +256,44 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                 state,
                 textarea,
                 theme,
-                iteration.draw_at,
+                if barrier.get().is_some() {
+                    Some(Instant::now())
+                } else {
+                    iteration.draw_at
+                },
                 |text| copy_clipboard(text),
                 |terminal, presentation, status| {
                     write_pending(terminal, presentation, status);
                 },
             )?;
         }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct InputPlacement {
+    layout: ConsoleLayout,
+    layer: Option<crate::types::BlockingLayer>,
+    painted_surface: bool,
+    details_overlay: bool,
+    details_tab: Option<DetailsTab>,
+    preview: Option<u64>,
+}
+
+fn input_placement(state: &AppState) -> InputPlacement {
+    let layout = state.console_layout();
+    let console = state.console.as_ref();
+    InputPlacement {
+        layout,
+        layer: state.blocking_layer(),
+        painted_surface: state.surface_geometry.is_some(),
+        details_overlay: state.details_overlay_visible(),
+        details_tab: console
+            .filter(|console| {
+                console.details_area.is_some() && !crate::ui::command_surface_visible(state)
+            })
+            .map(|console| console.details_tab),
+        preview: console.and_then(|console| console.preview.identity()),
     }
 }
 
@@ -372,6 +472,457 @@ mod tests {
     }
 
     #[test]
+    fn wheel_batch_keeps_the_center_delta_when_threads_follow() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let mut fixture = Fixture::new();
+        for number in 0..80 {
+            fixture
+                .state
+                .push_message(ChatMessage::User(format!("Message {number}")));
+        }
+        fixture.state.console = Some(Default::default());
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let bottom = fixture.state.viewport.scroll_offset;
+        for column in [40, 41, 10] {
+            fixture
+                .input_tx
+                .send(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column,
+                    row: 10,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        }
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert_eq!(fixture.state.viewport.scroll_offset, bottom - 6);
+    }
+
+    #[test]
+    fn wheel_batches_keep_both_the_center_and_external_detail_targets() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        let home = crate::test_support::isolate_orca_home();
+        let skill = home.path().join("skills/long-preview");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            format!(
+                "---\nname: long-preview\ndescription: Read the preview\n---\n{}",
+                "A preview line that wraps within the Details column and then continues.\n"
+                    .repeat(100)
+            ),
+        )
+        .unwrap();
+        for columns in [[45, 120], [120, 45]] {
+            let mut fixture = Fixture::new();
+            fixture.state.console = Some(Default::default());
+            crate::surfaces::skills::open(&mut fixture.state, &fixture.config);
+            let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+                })
+                .unwrap();
+            for column in columns {
+                fixture
+                    .input_tx
+                    .send(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::ScrollDown,
+                        column,
+                        row: 10,
+                        modifiers: KeyModifiers::NONE,
+                    }))
+                    .unwrap();
+            }
+            fixture.state.last_ctrl_c = Some(Instant::now());
+            fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert_eq!(
+                fixture
+                    .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                    .unwrap(),
+                130
+            );
+            assert_eq!(
+                fixture
+                    .state
+                    .command_surface
+                    .as_ref()
+                    .unwrap()
+                    .detail_scroll,
+                3,
+                "{columns:?}"
+            );
+            assert!(fixture.state.surface_geometry.is_some());
+        }
+    }
+
+    #[test]
+    fn selecting_a_skill_by_wheel_paints_its_preview_before_scrolling_it() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let home = crate::test_support::isolate_orca_home();
+        for (name, rows) in [("a-short-preview", 1), ("b-long-preview", 100)] {
+            let skill = home.path().join("skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: Read the preview\n---\n{}",
+                    "A preview line that wraps within the Details column and then continues.\n"
+                        .repeat(rows)
+                ),
+            )
+            .unwrap();
+        }
+        let mut fixture = Fixture::new();
+        fixture.state.console = Some(Default::default());
+        crate::surfaces::skills::open(&mut fixture.state, &fixture.config);
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let list = fixture.state.painted_surface_area.unwrap();
+        let details = fixture
+            .state
+            .console
+            .as_ref()
+            .unwrap()
+            .details_area
+            .unwrap();
+        assert_eq!(
+            fixture
+                .state
+                .surface_geometry
+                .as_ref()
+                .unwrap()
+                .detail_max_scroll(),
+            0
+        );
+        for (column, row) in [
+            (list.x + 1, list.y + 2),
+            (details.x + 1, details.y + 2),
+            (details.x + 1, details.y + 2),
+        ] {
+            fixture
+                .input_tx
+                .send(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        }
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(surface.selected, 1);
+        assert_eq!(surface.detail_scroll, 6);
+    }
+
+    #[test]
+    fn toggling_the_console_draws_before_routing_the_next_positioned_wheel() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        let mut fixture = Fixture::new();
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        fixture.queue_key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        fixture
+            .input_tx
+            .send(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert_eq!(fixture.state.console.as_ref().unwrap().threads.scroll, 2);
+    }
+
+    #[test]
+    fn switching_to_plan_paints_it_before_scrolling_it() {
+        use crate::console::{ConsoleFocus, ConsoleState, DetailsTab};
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        use orca_core::plan_types::{PlanItem, PlanStatus};
+
+        let mut fixture = Fixture::new();
+        fixture.state.console = Some(ConsoleState {
+            focus: ConsoleFocus::Details,
+            ..Default::default()
+        });
+        fixture.state.push_message(ChatMessage::PlanUpdate {
+            explanation: None,
+            plan: (0..80)
+                .map(|step| PlanItem {
+                    step: format!("Plan step {step:02}"),
+                    status: PlanStatus::Pending,
+                })
+                .collect(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.details_tab, DetailsTab::Review);
+        let details = console.details_area.unwrap();
+        fixture.queue_key(KeyCode::Right, KeyModifiers::NONE);
+        fixture
+            .input_tx
+            .send(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: details.x + 1,
+                row: details.y + 2,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        let input = fixture.input_tx.clone();
+        let mut exit = Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(
+            fixture
+                .run(
+                    &mut terminal,
+                    |_| Ok(()),
+                    |_| {},
+                    |_, _, _| {
+                        if let Some(exit) = exit.take() {
+                            input.send(exit).unwrap();
+                        }
+                    }
+                )
+                .unwrap(),
+            130
+        );
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().details_tab,
+            DetailsTab::Plan
+        );
+        let first_step: String = (details.x..details.right())
+            .map(|x| terminal.backend().buffer()[(x, details.y + 1)].symbol())
+            .collect();
+        assert!(first_step.contains("Plan step 03"), "{first_step:?}");
+    }
+
+    #[test]
+    fn clicking_a_different_preview_draws_before_the_next_wheel() {
+        use crate::console::threads::RowIdentity;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let mut fixture = Fixture::new();
+        for number in 0..80 {
+            fixture
+                .state
+                .push_message(ChatMessage::User(format!("Message {number}")));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let bottom = fixture.state.viewport.scroll_offset;
+        fixture.state.toggle_console().unwrap();
+        let cwd = &fixture.state.workspace_path;
+        let sessions = ["saved-a", "saved-b"].into_iter().map(|id| serde_json::from_value(serde_json::json!({
+            "session_id": id, "title": id, "cwd": cwd, "provider": "mock",
+            "created_at": "2026-11-29T00:00:00Z", "updated_at": "2026-11-29T00:00:00Z", "path": format!("{id}.jsonl"),
+            "archived": false, "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+            "additional_working_directories": [], "network_domain_permissions": {},
+        })).unwrap()).collect();
+        let console = fixture.state.console.as_mut().unwrap();
+        console.focus = crate::console::ConsoleFocus::Threads;
+        console.threads.catalog = Some(crate::session_catalog::SessionCatalog::from_page(
+            cwd,
+            orca_runtime::history::SessionSummaryPage {
+                sessions,
+                next_offset: None,
+                backfill_complete: true,
+            },
+        ));
+        console.threads.selected_id = Some(RowIdentity::Saved("saved-a".into()));
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let console = fixture.state.console.as_ref().unwrap();
+        let preview = console.preview.area.expect("preview A is painted");
+        let (row, _) = console
+            .threads
+            .hits
+            .iter()
+            .find(|(_, id)| *id == RowIdentity::Saved("saved-b".into()))
+            .unwrap();
+        for (kind, column, row) in [
+            (MouseEventKind::Down(MouseButton::Left), row.x, row.y),
+            (MouseEventKind::ScrollUp, preview.x, preview.y + 2),
+        ] {
+            fixture
+                .input_tx
+                .send(Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        }
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert_eq!(fixture.state.viewport.scroll_offset, bottom);
+    }
+
+    #[test]
+    fn resize_draws_before_space_and_wheel_in_the_same_batch() {
+        use crate::command_surface::{SurfaceData, SurfaceItem, SurfaceKind};
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let mut fixture = Fixture::new();
+        fixture.state.console = Some(Default::default());
+        crate::command_surface::open_surface(
+            &mut fixture.state,
+            SurfaceKind::Sessions,
+            0,
+            "",
+            SurfaceData::Fixture(
+                (0..3)
+                    .map(|index| SurfaceItem {
+                        id: format!("saved-{index}"),
+                        title: format!("Saved thread {index}"),
+                        meta: vec![],
+                        marker: None,
+                        group: None,
+                    })
+                    .collect(),
+            ),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        terminal.backend_mut().resize(120, 34);
+        fixture.input_tx.send(Event::Resize(120, 34)).unwrap();
+        fixture.queue_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        fixture
+            .input_tx
+            .send(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 34,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn deleting_a_saved_conversation_requires_enter_after_the_prompt_is_painted() {
+        let mut fixture = Fixture::new();
+        let session = serde_json::from_value(serde_json::json!({
+            "session_id": "saved", "storage_identity": "saved", "title": "Saved conversation",
+            "cwd": fixture.workspace_root, "provider": "deepseek", "created_at": "2026-11-29T00:00:00Z",
+            "updated_at": "2026-11-29T00:00:00Z", "path": "saved.jsonl", "archived": false,
+            "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+            "additional_working_directories": [], "network_domain_permissions": {},
+        }))
+        .unwrap();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            orca_runtime::history::SessionSummaryPage {
+                sessions: vec![session],
+                next_offset: None,
+                backfill_complete: true,
+            },
+        );
+        fixture.queue_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        fixture.queue_key(KeyCode::Enter, KeyModifiers::NONE);
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        let actions = fixture.action_rx.clone();
+        let input = fixture.input_tx.clone();
+        let mut iteration = 0;
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let exit = fixture
+            .run(&mut terminal, |_| Ok(()), |_| {}, |terminal, _, _| {
+                iteration += 1;
+                let send = |code, modifiers| {
+                    input.send(Event::Key(KeyEvent::new(code, modifiers))).unwrap();
+                };
+                match iteration {
+                    1 => send(KeyCode::F(12), KeyModifiers::NONE),
+                    2 => {
+                        let painted = terminal.backend().to_string();
+                        assert!(painted.contains("Delete saved conversation?"), "{painted}");
+                        assert!(actions.is_empty(), "the first Enter preceded the prompt");
+                        send(KeyCode::Enter, KeyModifiers::NONE);
+                    }
+                    3 => {
+                        assert!(matches!(actions.try_recv(), Ok(UserAction::DeleteSavedSession { session_id }) if session_id == "saved"));
+                        send(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                    }
+                    _ => panic!("unexpected iteration"),
+                }
+            })
+            .unwrap();
+        assert_eq!(exit, 130);
+    }
+
+    #[test]
     fn input_exit_syncs_then_skips_presentation() {
         let mut fixture = Fixture::new();
         fixture.state.last_ctrl_c = Some(Instant::now());
@@ -399,19 +950,13 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.vim = VimState::new(true);
         fixture.textarea.insert_str("draft");
-        fixture.state.command_surface = Some(crate::command_surface::CommandSurface {
-            kind: crate::command_surface::SurfaceKind::Sessions,
-            tab: 0,
-            query: String::new(),
-            query_cursor: 0,
-            selected: 0,
-            scroll: 0,
-            detail_open: false,
-            detail_scroll: 0,
-            form: None,
-            notice: None,
-            data: crate::command_surface::SurfaceData::Fixture(vec![]),
-        });
+        crate::command_surface::open_surface(
+            &mut fixture.state,
+            crate::command_surface::SurfaceKind::Sessions,
+            0,
+            "",
+            crate::command_surface::SurfaceData::Fixture(vec![]),
+        );
         fixture.queue_key(KeyCode::Char('j'), KeyModifiers::NONE);
         fixture.state.last_ctrl_c = Some(Instant::now());
         let input_tx = fixture.input_tx.clone();

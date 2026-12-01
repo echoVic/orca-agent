@@ -218,7 +218,7 @@ mod tests {
         state.update(TuiEvent::McpActionFinished {
             server: "linear".to_string(),
         });
-        press_in_mcp_panel(&mut state, KeyCode::Char('o'));
+        press_in_mcp_panel(&mut state, KeyCode::Char('x'));
         assert!(matches!(
             action_rx.try_recv(),
             Ok(UserAction::McpLogout { server }) if server == "linear"
@@ -373,7 +373,7 @@ mod tests {
         state.update(TuiEvent::McpActionFinished {
             server: "my_server".to_string(),
         });
-        press_in_mcp_panel(&mut state, KeyCode::Char('o'));
+        press_in_mcp_panel(&mut state, KeyCode::Char('x'));
         assert!(matches!(
             action_rx.try_recv(),
             Ok(UserAction::McpLogout { server }) if server == "My-Server"

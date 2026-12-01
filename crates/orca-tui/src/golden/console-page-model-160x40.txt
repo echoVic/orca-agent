@@ -1,0 +1,40 @@
+demo-app                                                                             Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
+Threads                           │Model & mode                            Off-peak · half price until Mon 09:00│› auto
+  + New thread                    │                                                                             │  deepseek-flash for the main conversation
+⌕ Search threads                  │                                                                             │  deepseek-flash
+  ▾ /work/demo-app                │                                                                             │  $0.15/M in · $0.003/M cached · $0.6/M out
+  ● Release triage                │                                                                             │  deepseek-v4-pro
+  auto                            │                                                                             │  $0.66/M in · $0.022/M cached · $1.98/M out
+  Goals & workflows               │                                                                             │  effort  ○ low  ○ high  ● max
+  Skills                          │                                                                             │  mode
+  MCP                             │                                                                             │    ○ suggest
+  Settings                        │                                                                             │    ● auto-edit
+  Usage                           │                                                                             │    ○ full-auto
+                                  │                                                                             │    ○ plan
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │↑↓ to choose model · ←→ to change effort or mode · Tab to move between fields│
+                                  │Enter to apply · Esc to close · Ctrl+O to shrink                             │

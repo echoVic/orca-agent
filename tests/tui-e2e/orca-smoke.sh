@@ -123,10 +123,13 @@ check "Esc closes status"             tt expect text "Usage & status" --not
 check "composer returns after status" tt expect text "Message Orca"
 
 # 6. resize down and back
+tt key press Ctrl+t >/dev/null 2>&1
+check "Threads before resize"         tt expect text "Threads"
 tt resize 60 20 >/dev/null 2>&1
+check "narrow layout hides Threads"   tt expect text "Threads" --not
 check "narrow layout renders"         tt expect text "Message Orca"
 tt resize 100 30 >/dev/null 2>&1
-check "restored layout renders"       tt expect text "Message Orca"
+check "restored layout shows Threads" tt expect text "Threads"
 
 # 7. quit: orca needs two Ctrl+C presses
 tt key press Ctrl+c >/dev/null 2>&1

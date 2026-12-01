@@ -579,9 +579,22 @@ impl SurfaceWorkflowTaskProjectionState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TurnUsage {
+    pub index: usize,
+    pub cost_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_tokens: u64,
+    pub peak: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SurfaceMetricsState {
     usage: UsageTotals,
+    turn_peak: Option<bool>,
+    terminal_usage: Option<UsageTotals>,
+    turns: std::collections::VecDeque<TurnUsage>,
     usage_revision: Option<u64>,
     context_revision: Option<u64>,
     context_used_tokens: usize,
@@ -589,8 +602,53 @@ pub(crate) struct SurfaceMetricsState {
 }
 
 impl SurfaceMetricsState {
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+    pub(crate) fn reset_view(&mut self) {
+        *self = Self {
+            turns: std::mem::take(&mut self.turns),
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn begin_turn(&mut self, peak: bool) {
+        self.turn_peak.get_or_insert(peak);
+    }
+
+    pub(crate) fn discard_turn(&mut self) {
+        self.turn_peak = None;
+        self.terminal_usage = None;
+    }
+
+    pub(crate) fn reset_turns(&mut self) {
+        self.discard_turn();
+        self.turns = Default::default();
+    }
+
+    pub(crate) fn set_terminal_usage(&mut self, usage: UsageTotals) {
+        if self.turn_peak.is_some() {
+            self.terminal_usage = Some(usage);
+        }
+    }
+
+    pub(crate) fn finish_turn(&mut self) {
+        let (Some(peak), Some(usage)) = (self.turn_peak.take(), self.terminal_usage.take()) else {
+            return;
+        };
+        let index = self.turns.back().map_or(1, |previous| previous.index + 1);
+        if self.turns.len() == 100 {
+            self.turns.pop_front();
+        }
+        self.turns.push_back(TurnUsage {
+            index,
+            cost_usd: usage.estimated_cost_usd,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_tokens: usage.cache_tokens,
+            peak,
+        });
+    }
+
+    pub(crate) fn turns(&self) -> &std::collections::VecDeque<TurnUsage> {
+        &self.turns
     }
 
     pub(crate) fn rejects_usage_revision(&self, revision: u64) -> bool {
@@ -1733,6 +1791,9 @@ impl TuiSurfaceProjection {
                 SurfaceEvent::Operation(OperationPatch::Terminal { record })
                     if focused_operation.as_ref() == Some(&record.operation_id) =>
                 {
+                    if operation_terminal_status(&record.terminal).is_some() {
+                        projected.push(operation_usage_event(&record.usage));
+                    }
                     projected.extend(operation_terminal_events(&record.terminal));
                     focused_operation = None;
                 }
@@ -2428,6 +2489,10 @@ fn tool_result_status(kind: SurfaceToolResultKind) -> &'static str {
         | SurfaceToolResultKind::CleanupAmbiguous => "indeterminate",
         SurfaceToolResultKind::Failed => "failed",
     }
+}
+
+pub(crate) fn operation_usage_event(usage: &orca_runtime::surface::UsageTotals) -> TuiEvent {
+    TuiEvent::OperationUsageFinalized(core_usage_totals(usage))
 }
 
 pub(crate) fn operation_terminal_events(terminal: &OperationTerminal) -> Vec<TuiEvent> {
@@ -5129,7 +5194,7 @@ mod tests {
 
         assert!(matches!(
             events.as_slice(),
-            [TuiEvent::Diagnostic(diagnostic), TuiEvent::SessionCompleted { status }]
+            [TuiEvent::OperationUsageFinalized(_), TuiEvent::Diagnostic(diagnostic), TuiEvent::SessionCompleted { status }]
                 if diagnostic.code() == "provider.failed"
                     && diagnostic.detail() == "DeepSeek provider error: 503 Service Unavailable"
                     && status == "failed"

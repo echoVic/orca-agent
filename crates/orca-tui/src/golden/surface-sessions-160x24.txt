@@ -12,13 +12,13 @@ Sessions · all projects
 ⌕ Search saved conversations
 /work/demo-app                                                                          Review the release checklist
 › Review the release checklist                                                          /work/demo-app
-  just now · deepseek-flash                                                             Session ID second
+  2 d ago · deepseek-flash                                                              Session ID second
                                                                                         Provider deepseek
   Fix auth refresh                                                                      Model deepseek-flash
-  just now · deepseek-flash                                                             Updated just now
+  2 d ago · deepseek-flash                                                              Updated 2 d ago
                                                                                         Mode Default
   Other thread                                                                          Permission rules 0
-  just now · deepseek-flash                                                             History Healthy
+  2 d ago · deepseek-flash                                                              History Healthy
 Enter to resume · Ctrl+F to fork · Ctrl+R to rename · Ctrl+E to archive · Ctrl+D to delete · Ctrl+Y to copy the ID · Ctrl+A to show this project only
-Ctrl+T to show test sessions · Ctrl+G to show archived conversations · Esc to close
+Ctrl+T to show test sessions · Ctrl+G to show archived conversations · Esc to close · Ctrl+O to expand
  auto-edit                                                                    /tmp                                                                    mock · max

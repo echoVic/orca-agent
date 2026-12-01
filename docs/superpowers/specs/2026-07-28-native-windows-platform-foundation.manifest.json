@@ -172,6 +172,13 @@
       "windows-test-portability"
     ],
     [
+      "console-review-link-fixture",
+      "crates/orca-tui/src/console/review/git.rs",
+      "unix_std_api",
+      4,
+      "windows-test-portability"
+    ],
+    [
       "fork-history-owner-only-mode-fixture",
       "crates/orca-runtime/src/agent_continuation.rs",
       "unix_std_api",
@@ -721,7 +728,7 @@
       "tui-pty-contract-signal-libc",
       "tests/tui_pty_contract.rs",
       "unix_libc_process",
-      10,
+      11,
       "windows-test-portability"
     ],
     [

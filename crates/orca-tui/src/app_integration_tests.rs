@@ -3666,6 +3666,60 @@ fn hosted_tui_provider_failure_surfaces_diagnostic_before_terminal() {
 }
 
 #[test]
+fn foreground_usage_excludes_background_spend_and_keeps_the_queued_turn() {
+    with_orca_home(|_| {
+        let mut harness = AttachedHostedTuiHarness::start(test_config(HistoryMode::Record));
+        harness.send(UserAction::Submit(
+            "mock_stream_usage_delay_ms 300".into(),
+            Default::default(),
+        ));
+        harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
+        harness.send(UserAction::QueuePrompt {
+            target: Default::default(),
+            prompt: "mock_usage".into(),
+            bindings: orca_runtime::mentions::MentionBindings::new("mock_usage"),
+            images: Vec::new(),
+        });
+        let mut completed = 0;
+        while completed < 2 {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let Ok(Some(event)) = accept_attached_tui_event(&mut harness.state, event) else {
+                continue;
+            };
+            if let TuiEvent::SessionCompleted { status } = &event {
+                assert_eq!(status, "success");
+                if completed == 0 {
+                    // A background completion can update the thread total between
+                    // the last foreground projection and its terminal delivery.
+                    let mut usage = *harness.state.usage();
+                    usage.input_tokens += 500;
+                    harness.state.update(TuiEvent::AcpMetricsUpdated(
+                        crate::protocol::AcpMetricsSnapshot {
+                            usage,
+                            context_used_tokens: 0,
+                            context_limit_tokens: 0,
+                        },
+                    ));
+                }
+                completed += 1;
+            }
+            harness.state.update(event);
+        }
+        let turns: Vec<_> = harness
+            .state
+            .surface_metrics
+            .turns()
+            .iter()
+            .map(|turn| turn.input_tokens)
+            .collect();
+        assert_eq!(turns, [120, 120]);
+    });
+}
+
+#[test]
 fn hosted_tui_runtime_queue_continues_after_busy_submission() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
@@ -6249,7 +6303,60 @@ fn resumed_legacy_usage_projects_context_before_next_turn() {
         assert_eq!(resumed_state.context_used_tokens(), 41_483);
         assert_eq!(resumed_state.context_limit_tokens(), 768_928);
 
+        harness.send(UserAction::Submit("mock_usage".into(), Default::default()));
+        loop {
+            let event = harness
+                .event_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let finished =
+                matches!(event, TuiEvent::SessionCompleted { ref status } if status == "success");
+            resumed_state.update(event);
+            if finished {
+                break;
+            }
+        }
+        assert_eq!(resumed_state.surface_metrics.turns().len(), 1);
+        assert_eq!(resumed_state.surface_metrics.turns()[0].input_tokens, 120);
+        assert_eq!(
+            resumed_state.usage().input_tokens,
+            expected_usage.input_tokens + 120
+        );
+
         harness.shutdown();
+    });
+}
+
+#[test]
+fn automatic_compaction_keeps_one_usage_row_for_each_foreground_operation() {
+    with_orca_home(|_| {
+        let mut config = test_config(HistoryMode::Record);
+        config.model_runtime.auto_compact_token_limit = Some(30_000);
+        let mut harness = AttachedHostedTuiHarness::start(config);
+        for prompt in [
+            "prior request detail ".repeat(4_000),
+            "previous request detail ".repeat(4_000),
+            "mock_usage".into(),
+        ] {
+            harness.send(UserAction::Submit(prompt, Default::default()));
+            harness.recv_until(|event| match event {
+                TuiEvent::SessionCompleted { status } => {
+                    assert_eq!(status, "success");
+                    true
+                }
+                TuiEvent::Error(error) | TuiEvent::OperationRejected(error) => panic!("{error}"),
+                _ => false,
+            });
+        }
+        let saved = history::load_session("latest").unwrap();
+        let transcript = std::fs::read_to_string(saved.path).unwrap();
+        assert!(
+            transcript.contains("context.manual_compaction_snapshot"),
+            "automatic compaction persists its snapshot before the turn ends"
+        );
+        let turns = harness.state.surface_metrics.turns();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[2].input_tokens, 120);
     });
 }
 
@@ -9260,7 +9367,39 @@ fn rewind_surface_preserves_indentation_and_diff_flags() {
 }
 
 #[test]
-fn pending_rewind_confirmation_keeps_the_submitted_choice() {
+fn a_small_console_notice_preserves_the_pending_restore_notice() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    let (mut state, _) = test_state();
+    state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
+        0, true,
+    )]));
+    for key in [KeyCode::Enter, KeyCode::Enter] {
+        crate::test_support::press_in_rewind_dialog(&mut state, key);
+    }
+    crate::test_support::frame_string(&mut state, 90, 30);
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    let frame = crate::test_support::frame_string(&mut state, 90, 30);
+    assert!(
+        frame.contains(
+            "Preparing the restore preview… · The console needs at least 100 columns and 24 rows."
+        ),
+        "{frame}"
+    );
+    let frame = crate::test_support::frame_string(&mut state, 80, 30);
+    assert!(frame.contains("Preparing the restore preview…"), "{frame}");
+    assert!(frame.contains(crate::console::CONSOLE_TOO_SMALL), "{frame}");
+}
+
+#[test]
+fn pending_rewind_confirmation_keeps_the_submitted_choice_when_expanding_console() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
     let (mut state, actions) = test_state();
     state.update(TuiEvent::RewindCheckpoints(vec![rewind_checkpoint_view(
         0, true,
@@ -9277,6 +9416,16 @@ fn pending_rewind_confirmation_keeps_the_submitted_choice() {
             ..
         })
     ));
+    let frame = crate::test_support::frame_string(&mut state, 120, 34);
+    assert!(frame.contains("Preparing the restore preview…"));
+    assert!(frame.contains("Ctrl+O to expand"));
+    let tx = state.event_tx.clone();
+    crate::command_surface_actions::handle_command_surface_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.console.is_some());
     let form = state
         .command_surface
         .as_ref()
@@ -9408,6 +9557,7 @@ fn golden_rewind_restore_flow() {
         outcome.report.previews = rewind_surface_preview().report.previews;
         state.update(TuiEvent::RewindPreviewed(outcome));
         let confirm = crate::test_support::frame_string(&mut state, width, height);
+        assert!(!confirm.contains("Ctrl+O to expand"), "{confirm}");
         for (step, frame) in [
             ("list", list),
             ("form", form),
@@ -9429,10 +9579,10 @@ fn golden_rewind_surface() {
             let (mut state, _) = test_state();
             let mut single_file = rewind_checkpoint_view(1, false);
             single_file.files_changed = 1;
-            state.update(TuiEvent::RewindCheckpoints(vec![
-                rewind_checkpoint_view(0, true),
-                single_file,
-            ]));
+            single_file.recorded_at = Some(chrono::Utc::now() - chrono::TimeDelta::hours(3));
+            let mut latest = rewind_checkpoint_view(0, true);
+            latest.recorded_at = Some(chrono::Utc::now() - chrono::TimeDelta::minutes(25));
+            state.update(TuiEvent::RewindCheckpoints(vec![latest, single_file]));
             state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
             crate::test_support::assert_golden(
                 &format!("surface-rewind-{width}x{height}"),

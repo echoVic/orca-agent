@@ -7,9 +7,7 @@ use crate::command_surface::{
     single_line,
 };
 use crate::protocol::UserAction;
-use crate::surface_view::{
-    DETAIL_MIN_WIDTH, has_selected_detail, preview_replaces_list, surface_hit_index,
-};
+use crate::surface_view::{can_open_narrow_detail, preview_replaces_list, surface_hit_index};
 use crate::surfaces::{self, SurfaceCommand};
 use crate::types::AppState;
 
@@ -20,7 +18,18 @@ pub(crate) fn handle_command_surface_key(
 ) -> Option<String> {
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let mut surface = state.command_surface.take()?;
-    let width = state.viewport.frame_area.map_or(0, |area| area.width);
+    if key.code == KeyCode::Char('t')
+        && key.modifiers == KeyModifiers::CONTROL
+        && state.console.is_some()
+        && !surfaces::shortcuts(surface.kind)
+            .iter()
+            .any(|(key, _)| *key == 't')
+    {
+        state.command_surface = Some(surface);
+        let _ = state.toggle_console();
+        return None;
+    }
+    let width = surface.input_width(state);
     let previous_query = surface.query.clone();
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
@@ -32,10 +41,12 @@ pub(crate) fn handle_command_surface_key(
         } else if !surface.query.is_empty() {
             surface.clear_query();
             None
-        } else if width < DETAIL_MIN_WIDTH
-            && surface.detail_open
-            && has_selected_detail(&surfaces::view(state, &surface, width), &surface)
-        {
+        } else if preview_replaces_list(
+            width,
+            state.external_surface_detail(),
+            &surfaces::view(state, &surface, width),
+            &surface,
+        ) {
             surface.detail_open = false;
             None
         } else {
@@ -55,6 +66,29 @@ pub(crate) fn handle_command_surface_key(
             _ => surface.detail_scroll,
         };
         None
+    } else if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
+        if state.available_console_layout() == crate::console::ConsoleLayout::Off {
+            let size = crate::console::CONSOLE_TOO_SMALL;
+            match surface.notice.as_mut() {
+                Some(notice) if !notice.ends_with(size) => {
+                    notice.push_str(crate::chrome::HINT_SEPARATOR);
+                    notice.push_str(size);
+                }
+                None => surface.notice = Some(size.into()),
+                Some(_) => {}
+            }
+        } else {
+            let was_narrow = state.narrow_surface_detail();
+            let _ = state.toggle_console();
+            if !was_narrow && state.narrow_surface_detail() {
+                surface.detail_open = false;
+                surface.detail_scroll = 0;
+            }
+            surface.painted_width = 0;
+        }
+        state.command_surface = Some(surface);
+        state.surface_geometry = None;
+        return None;
     } else if surfaces::rewind::confirmation_pending(&surface) {
         None
     } else if let Some(form) = &mut surface.form {
@@ -64,7 +98,7 @@ pub(crate) fn handle_command_surface_key(
     };
     if previous_query != surface.query {
         surfaces::sessions::reload(&mut surface);
-        navigate(state, &mut surface, width, 0);
+        let _ = navigate(state, &mut surface, width, 0);
     }
     if command.is_none() {
         surfaces::mcp::sync_add_form(&mut surface);
@@ -125,12 +159,11 @@ fn handle_list_key(
         _ => None,
     };
     if let Some(step) = step {
-        navigate(state, surface, width, step);
+        let _ = navigate(state, surface, width, step);
         return None;
     }
     match (key.code, ctrl) {
         (KeyCode::Enter, false) => return Some(SurfaceCommand::Primary),
-        (KeyCode::Char('o'), true) => {}
         (KeyCode::Char('u'), true) => surface.clear_query(),
         (KeyCode::Char(key), true) if key.is_ascii_alphabetic() => {
             return Some(SurfaceCommand::Shortcut(key.to_ascii_lowercase()));
@@ -146,8 +179,12 @@ fn handle_list_key(
         (KeyCode::Char(' '), false)
             if printable(key)
                 && surface.query.is_empty()
-                && width < DETAIL_MIN_WIDTH
-                && has_selected_detail(&surfaces::view(state, surface, width), surface) =>
+                && can_open_narrow_detail(
+                    width,
+                    state.external_surface_detail(),
+                    &surfaces::view(state, surface, width),
+                    surface,
+                ) =>
         {
             surface.detail_open = !surface.detail_open;
         }
@@ -270,7 +307,12 @@ fn reset_detail_if_selection_changed(
     }
 }
 
-fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: isize) {
+fn navigate(
+    state: &AppState,
+    surface: &mut CommandSurface,
+    width: u16,
+    step: isize,
+) -> Option<String> {
     surfaces::sessions::ensure_matches(state, surface, step);
     let view = surfaces::view(state, surface, width);
     surface.selected = surface
@@ -280,6 +322,10 @@ fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: is
     if view.items.is_empty() {
         surface.detail_open = false;
     }
+    view.items
+        .into_iter()
+        .nth(surface.selected)
+        .map(|item| item.id)
 }
 
 pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
@@ -295,8 +341,8 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
         } else {
             surface.insert_query(&pasted);
             surfaces::sessions::reload(&mut surface);
-            let width = state.viewport.frame_area.map_or(0, |area| area.width);
-            navigate(state, &mut surface, width, 0);
+            let width = surface.input_width(state);
+            let _ = navigate(state, &mut surface, width, 0);
         }
         state.command_surface = Some(surface);
         surfaces::rewind::request_preview(state);
@@ -305,21 +351,49 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
 
 pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
     if let Some(mut surface) = state.command_surface.take() {
-        let width = state.viewport.frame_area.map_or(0, |area| area.width);
+        let width = surface.input_width(state);
         let view = surfaces::view(state, &surface, width);
-        if surface.form.is_none() && !preview_replaces_list(width, &view, &surface) {
-            let previous_id = scrolled_item_id(state, &surface, width);
-            navigate(state, &mut surface, width, step);
-            reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
+        if surface.form.is_none()
+            && !preview_replaces_list(width, state.external_surface_detail(), &view, &surface)
+        {
+            let previous_id = view
+                .items
+                .get(surface.selected)
+                .map(|item| item.id.as_str());
+            let selected_id = navigate(state, &mut surface, width, step);
+            if selected_id.as_deref() != previous_id {
+                surface.detail_scroll = 0;
+                state.surface_geometry = None;
+            }
             surface.scroll = surface
                 .scroll
                 .saturating_add_signed(step)
                 .min(surface.selected);
-            state.surface_geometry = None;
         }
         state.command_surface = Some(surface);
         surfaces::rewind::request_preview(state);
     }
+}
+
+pub(crate) fn scroll_external_detail(
+    state: &mut AppState,
+    position: ratatui::layout::Position,
+    lines: i32,
+) -> bool {
+    let Some(geometry) = state
+        .surface_geometry
+        .as_ref()
+        .filter(|geometry| geometry.external_detail_contains(position))
+    else {
+        return false;
+    };
+    if let Some(surface) = state.command_surface.as_mut() {
+        surface.detail_scroll = surface
+            .detail_scroll
+            .saturating_add_signed(lines.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+            .min(geometry.detail_max_scroll());
+    }
+    true
 }
 
 pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16) -> bool {
@@ -341,11 +415,7 @@ pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16)
     if let Some((geometry, index)) = geometry_id
         && let Some(surface) = state.command_surface.as_ref()
     {
-        let view = surfaces::view(
-            state,
-            surface,
-            state.viewport.frame_area.map_or(0, |area| area.width),
-        );
+        let view = surfaces::view(state, surface, surface.input_width(state));
         if crate::surface_view::surface_item_id(geometry, index)
             != view.items.get(index).map(|item| item.id.as_str())
         {
@@ -403,4 +473,61 @@ pub(crate) fn handle_confirm_key(
 
 fn dispatch_surface_action(action_tx: &Sender<UserAction>, action: UserAction) {
     let _ = action_tx.send(action);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_surface::SurfaceKind;
+    use crate::console::ConsoleLayout;
+    use crossterm::event::KeyEvent;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn ctrl_t_closes_the_console_and_keeps_help_open() {
+        let (tx, _) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.set_frame_area(Rect::new(0, 0, 160, 40));
+        state.toggle_console().unwrap();
+        crate::surfaces::help::open(&mut state);
+
+        handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &tx,
+        );
+
+        assert_eq!(state.console_layout(), ConsoleLayout::Off);
+        assert_eq!(state.command_surface.unwrap().kind, SurfaceKind::Help);
+    }
+
+    #[test]
+    fn ctrl_t_keeps_the_show_test_sessions_shortcut() {
+        let (tx, _) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.set_frame_area(Rect::new(0, 0, 160, 40));
+        state.toggle_console().unwrap();
+        crate::surfaces::sessions::show_session_page(
+            &mut state,
+            orca_runtime::history::SessionSummaryPage {
+                sessions: Vec::new(),
+                next_offset: None,
+                backfill_complete: true,
+            },
+        );
+
+        handle_command_surface_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &tx,
+        );
+
+        assert!(state.console.is_some());
+        let view = surfaces::view(&state, state.command_surface.as_ref().unwrap(), 80);
+        assert!(
+            view.hints
+                .iter()
+                .any(|hint| hint == "Ctrl+T to hide test sessions")
+        );
+    }
 }

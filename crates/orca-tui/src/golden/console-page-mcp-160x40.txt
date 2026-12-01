@@ -1,0 +1,40 @@
+demo-app                                                                                                                Idle · mock · $0 · Off-peak · half price
+Threads                           │MCP  servers  tools  prompts                                                 │docs
+  + New thread                    │⌕ Search MCP                                                                 │/mcp__docs__summarize
+⌕ Search threads                  │› ● docs                                                                     │
+  ▾ /work/demo-app                │  not attached · saved: enabled · stdio · 0 tools · all tools                │
+  ● Current conversation          │                                                                             │
+  mock                            │  + Add a server                                                             │
+  Goals & workflows               │                                                                             │
+  Skills                          │                                                                             │
+  MCP                             │                                                                             │
+  Settings                        │                                                                             │
+  Usage                           │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │Tab to switch tabs · Esc to close · Ctrl+O to shrink                         │

@@ -553,6 +553,19 @@ pub fn load_session(selector: &str) -> io::Result<SessionTranscript> {
     read_transcript(&path)
 }
 
+pub(crate) fn load_session_preview(
+    selector: &str,
+    max_decoded_bytes: u64,
+) -> io::Result<Option<SessionTranscript>> {
+    let path = resolve_session_path(selector, true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no saved session matches '{selector}'"),
+        )
+    })?;
+    super::writer::read_transcript_preview(&path, max_decoded_bytes)
+}
+
 /// Like [`load_session`], but restores only the message log up to the
 /// persisted conversation item id `boundary_message_id` (inclusive).
 pub fn load_session_until(

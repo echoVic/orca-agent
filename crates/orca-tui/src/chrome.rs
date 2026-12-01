@@ -30,7 +30,19 @@ fn renderer_cell_width(text: &str) -> usize {
         .sum()
 }
 
-fn truncate_renderer_width(text: &str, max_width: usize) -> String {
+pub(crate) fn relative_time(
+    at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    match (now - at).num_seconds() {
+        ..60 => "just now".into(),
+        seconds @ 60..3600 => format!("{} min ago", seconds / 60),
+        seconds @ 3600..86_400 => format!("{} h ago", seconds / 3600),
+        seconds => format!("{} d ago", seconds / 86_400),
+    }
+}
+
+pub(crate) fn truncate_renderer_width(text: &str, max_width: usize) -> String {
     if renderer_cell_width(text) <= max_width {
         return text.to_owned();
     }
@@ -83,6 +95,160 @@ pub(crate) fn panel_block(theme: &Theme, title: &str, accent: Color) -> Block<'s
     }
     let _ = theme;
     block
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ColumnSide {
+    Left,
+    Right,
+}
+
+pub(crate) fn column_block(theme: &Theme, side: ColumnSide, focused: bool) -> Block<'static> {
+    let border = match side {
+        ColumnSide::Left => Borders::LEFT,
+        ColumnSide::Right => Borders::RIGHT,
+    };
+    let style = if focused {
+        theme.accent_style()
+    } else {
+        theme.dim_style()
+    };
+    Block::default().borders(border).border_style(style)
+}
+
+/// Joins fields within each side and aligns the right side to the edge.
+/// Optional right fields are dropped in increasing priority order.
+/// Required fields that exceed the width are clipped with an ellipsis.
+pub(crate) fn top_bar_line(
+    theme: &Theme,
+    left: Vec<Span<'static>>,
+    mut right: Vec<(Span<'static>, Option<u8>)>,
+    width: u16,
+) -> Line<'static> {
+    let width = usize::from(width);
+    let left_width = top_bar_fields_width(left.iter());
+    let gap = if left.is_empty() || right.is_empty() {
+        0
+    } else {
+        2
+    };
+    while left_width + gap + top_bar_fields_width(right.iter().map(|(span, _)| span)) > width {
+        let Some((index, _)) = right
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, priority))| priority.map(|priority| (index, priority)))
+            .min_by_key(|(_, priority)| *priority)
+        else {
+            break;
+        };
+        right.remove(index);
+    }
+
+    let right = fit_top_bar_fields(
+        theme,
+        right.into_iter().map(|(span, _)| span).collect(),
+        width,
+    );
+    let right_width = right
+        .iter()
+        .map(|span| renderer_cell_width(&span.content))
+        .sum::<usize>();
+    let mut spans = fit_top_bar_fields(theme, left, width.saturating_sub(right_width + gap));
+    let painted_left = spans
+        .iter()
+        .map(|span| renderer_cell_width(&span.content))
+        .sum::<usize>();
+    if !right.is_empty() {
+        spans.push(Span::raw(" ".repeat(width - painted_left - right_width)));
+        spans.extend(right);
+    }
+    Line::from(spans)
+}
+
+fn top_bar_fields_width<'a, 'text: 'a>(
+    fields: impl ExactSizeIterator<Item = &'a Span<'text>>,
+) -> usize {
+    let separators = fields.len().saturating_sub(1) * UnicodeWidthStr::width(HINT_SEPARATOR);
+    separators
+        + fields
+            .map(|span| renderer_cell_width(&span.content))
+            .sum::<usize>()
+}
+
+fn fit_top_bar_fields(
+    theme: &Theme,
+    fields: Vec<Span<'static>>,
+    mut budget: usize,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let separator_width = UnicodeWidthStr::width(HINT_SEPARATOR);
+    let mut fields = fields.into_iter().peekable();
+    while let Some(field) = fields.next() {
+        if budget == 0 {
+            break;
+        }
+        if !spans.is_empty() {
+            if budget <= separator_width {
+                break;
+            }
+            spans.push(Span::styled(HINT_SEPARATOR, theme.muted_style()));
+            budget -= separator_width;
+        }
+        let text = truncate_renderer_width(&field.content, budget);
+        budget -= renderer_cell_width(&text);
+        if fields.peek().is_some() && budget <= separator_width && !text.ends_with('…') {
+            let text =
+                truncate_renderer_width(&format!("{text}…"), renderer_cell_width(&text) + budget);
+            spans.push(Span::styled(text, field.style));
+            break;
+        }
+        spans.push(Span::styled(text, field.style));
+    }
+    spans
+}
+
+#[allow(dead_code)] // Used when Threads can preview another conversation.
+pub(crate) fn preview_banner(theme: &Theme, text: &str, width: u16) -> Line<'static> {
+    Line::styled(
+        truncate_renderer_width(text, usize::from(width)),
+        theme.accent_style(),
+    )
+}
+
+#[allow(dead_code)] // Used by the console Usage tab.
+pub(crate) fn usage_bar(theme: &Theme, fraction: f64, width: u16) -> Span<'static> {
+    const BLOCKS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let eighths = (fraction.clamp(0.0, 1.0) * f64::from(width) * 8.0).round() as usize;
+    let mut bar = "█".repeat(eighths / 8);
+    bar.push_str(BLOCKS[eighths % 8]);
+    Span::styled(bar, theme.accent_style())
+}
+
+#[allow(dead_code)] // Used by the Details column.
+pub(crate) fn tab_strip(
+    theme: &Theme,
+    tabs: &[&str],
+    active: usize,
+    focused: bool,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, tab) in tabs.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let style = if index == active {
+            let active_style = if focused {
+                theme.accent_style()
+            } else {
+                Style::default().fg(theme.text)
+            };
+            active_style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.muted_style()
+        };
+        spans.push(Span::styled((*tab).to_owned(), style));
+    }
+    Line::from(spans)
 }
 
 /// `↑↓ move · Enter confirm · Esc cancel`: keys in accent, verbs muted. Items
@@ -445,6 +611,18 @@ pub(crate) fn hint_sentences(theme: &Theme, width: u16, sentences: &[&str]) -> V
         .collect()
 }
 
+pub(crate) fn final_hint_fits(width: u16, hints: &[String], hint: &str) -> bool {
+    let sentences: Vec<_> = hints.iter().map(String::as_str).collect();
+    wrap_hint_sentences(width, &sentences)
+        .last()
+        .is_some_and(|last| {
+            UnicodeWidthStr::width(last.as_str())
+                + UnicodeWidthStr::width(HINT_SEPARATOR)
+                + UnicodeWidthStr::width(hint)
+                <= usize::from(width)
+        })
+}
+
 pub(crate) fn wrap_hint_sentences(width: u16, sentences: &[&str]) -> Vec<String> {
     let width = usize::from(width);
     let mut lines = Vec::new();
@@ -515,6 +693,114 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn usage_bar_uses_eighth_blocks() {
+        for (fraction, width, expected) in [
+            (0.5, 8, "████"),
+            (0.06, 8, "▌"),
+            (0.0, 8, ""),
+            (1.5, 2, "██"),
+            (1.0, 0, ""),
+        ] {
+            assert_eq!(usage_bar(&theme(), fraction, width).content, expected);
+        }
+    }
+
+    #[test]
+    fn column_block_is_accented_only_when_focused() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+
+        for (side, column) in [(ColumnSide::Left, 0), (ColumnSide::Right, 3)] {
+            let area = Rect::new(0, 0, 4, 2);
+            for (focused, style) in [(false, theme().dim_style()), (true, theme().accent_style())] {
+                let mut buffer = Buffer::empty(area);
+                column_block(&theme(), side, focused).render(area, &mut buffer);
+                let border = &buffer[(column, 0)];
+                assert_eq!(border.symbol(), "│");
+                assert_eq!(border.style().fg, style.fg);
+                assert_eq!(border.style().add_modifier, style.add_modifier);
+                assert_eq!(buffer[(3 - column, 0)].symbol(), " ");
+            }
+        }
+    }
+
+    #[test]
+    fn top_bar_fits_when_a_truncated_field_leaves_no_room_for_the_next_separator() {
+        let line = top_bar_line(
+            &theme(),
+            vec![
+                Span::raw("a".repeat(24)),
+                Span::raw(format!("{}…", "b".repeat(23))),
+                Span::raw("third"),
+            ],
+            vec![],
+            52,
+        );
+        assert_eq!(
+            text(&line),
+            format!("{}{HINT_SEPARATOR}{}…", "a".repeat(24), "b".repeat(23))
+        );
+    }
+
+    #[test]
+    fn top_bar_drops_right_fields_before_overflowing() {
+        let render = |width| {
+            top_bar_line(
+                &theme(),
+                vec![Span::raw("项目"), Span::raw("main")],
+                [
+                    ("Idle", None),
+                    ("flash", Some(1)),
+                    ("cache 81%", Some(2)),
+                    ("Off-peak · half price", None),
+                ]
+                .into_iter()
+                .map(|(text, priority)| (Span::raw(text), priority))
+                .collect(),
+                width,
+            )
+        };
+        let wide = render(64);
+        assert_eq!(wide.width(), 64);
+        assert!(text(&wide).starts_with("项目 · main"));
+        assert!(text(&wide).ends_with("Idle · flash · cache 81% · Off-peak · half price"));
+        let narrow = render(54);
+        assert_eq!(narrow.width(), 54);
+        assert!(text(&narrow).ends_with("Idle · cache 81% · Off-peak · half price"));
+        let tight = render(28);
+        assert_eq!(text(&tight), "Idle · Off-peak · half price");
+        assert!(text(&render(20)).ends_with('…'));
+        assert_eq!(text(&render(5)), "Idle…");
+    }
+
+    #[test]
+    fn tab_strip_marks_the_active_tab() {
+        let focused = tab_strip(&theme(), &["Review", "Plan", "Usage"], 1, true);
+        let inactive = tab_strip(&theme(), &["Review", "Plan", "Usage"], 1, false);
+        assert_eq!(text(&focused), "Review  Plan  Usage");
+        for line in [&focused, &inactive] {
+            for span in line
+                .spans
+                .iter()
+                .filter(|span| !span.content.trim().is_empty())
+            {
+                assert_eq!(
+                    span.style.add_modifier.contains(Modifier::UNDERLINED),
+                    span.content == "Plan"
+                );
+            }
+        }
+        assert_eq!(focused.spans[2].style.fg, Some(theme().border));
+        assert_eq!(inactive.spans[2].style.fg, Some(theme().text));
+    }
+
+    #[test]
+    fn preview_banner_truncates_by_display_width() {
+        let line = preview_banner(&theme(), "Preview · 打开会话", 13);
+        assert!(line.width() <= 13);
+        assert!(text(&line).ends_with('…'));
     }
 
     #[test]
