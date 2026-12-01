@@ -161,11 +161,7 @@ pub(crate) fn handle_console_key(
                         _ => !expanded,
                     };
                     if *current {
-                        if expand {
-                            threads.collapsed.remove(&project);
-                        } else {
-                            threads.collapsed.insert(project);
-                        }
+                        threads.current_project_collapsed = !expand;
                     } else if expand {
                         threads.expanded.insert(project);
                     } else {

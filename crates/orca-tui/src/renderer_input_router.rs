@@ -1731,6 +1731,49 @@ mod tests {
     }
 
     #[test]
+    fn threads_keeps_the_current_project_header_selected_and_collapsed_after_loading() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = workspace.path().display().to_string();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+        let page = paged_sessions(&[("saved", &fixture.state.workspace_path)], None, true);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("› ▸") && !frame.contains("Current conversation"),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn threads_selects_the_nearest_surviving_row_above_a_removed_selection() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        select_saved_preview(&mut fixture, "");
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› Saved parser tests"));
+        let page = paged_sessions(
+            &[
+                ("inserted", "/work/demo-app"),
+                ("current", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("› ● current"), "{frame}");
+    }
+
+    #[test]
     fn threads_selection_survives_an_agent_inserted_above_it() {
         let mut fixture = console_threads_fixture();
         fixture.state.replace_workflow_tasks_for_test(vec![]);

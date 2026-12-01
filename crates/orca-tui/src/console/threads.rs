@@ -24,7 +24,8 @@ pub(crate) struct ThreadsState {
     pub selected: usize,
     pub selected_id: Option<RowIdentity>,
     pub scroll: usize,
-    pub collapsed: HashSet<ProjectKey>,
+    pub current_project_collapsed: bool,
+    previous_rows: Vec<RowIdentity>,
     pub expanded: HashSet<ProjectKey>,
     pub reveal_selection: bool,
     pub hits: Vec<(Rect, RowIdentity)>,
@@ -65,6 +66,7 @@ impl ConsoleEntry {
 pub(crate) enum RowIdentity {
     NewThread,
     Project(ProjectKey),
+    CurrentProject,
     Current,
     Saved(String),
     Agent(String),
@@ -99,6 +101,7 @@ impl ThreadRow<'_> {
     pub(crate) fn identity(&self) -> RowIdentity {
         match self {
             Self::NewThread => RowIdentity::NewThread,
+            Self::Project { current: true, .. } => RowIdentity::CurrentProject,
             Self::Project { key, .. } => RowIdentity::Project(key.as_ref().clone()),
             Self::Current | Self::Session { current: true, .. } => RowIdentity::Current,
             Self::Session { summary, .. } | Self::SavedChild { summary } => RowIdentity::Saved(
@@ -124,8 +127,20 @@ impl ThreadRow<'_> {
 
 impl ThreadsState {
     pub(crate) fn selected_index(&self, rows: &[ThreadRow<'_>]) -> Option<usize> {
+        let locate = |id: &RowIdentity| rows.iter().position(|row| row.identity() == *id);
         if let Some(id) = &self.selected_id {
-            rows.iter().position(|row| row.identity() == *id)
+            locate(id).or_else(|| {
+                let previous = self
+                    .previous_rows
+                    .iter()
+                    .position(|row| row == id)
+                    .unwrap_or(self.selected);
+                self.previous_rows[..previous.min(self.previous_rows.len())]
+                    .iter()
+                    .rev()
+                    .find_map(locate)
+                    .or(Some(0))
+            })
         } else {
             Some(self.selected.min(rows.len().saturating_sub(1)))
         }
@@ -150,7 +165,7 @@ pub(crate) fn thread_rows<'a>(
     let has_current = projects.iter().any(|project| project.current);
     if !has_current && matches(current_title) {
         let key = ProjectKey::Saved(state.workspace_path.clone());
-        let expanded = !needle.is_empty() || !threads.collapsed.contains(&key);
+        let expanded = !needle.is_empty() || !threads.current_project_collapsed;
         rows.push(ThreadRow::Project {
             key: Cow::Owned(key),
             label: &state.workspace_path,
@@ -190,7 +205,7 @@ pub(crate) fn thread_rows<'a>(
         }
         let expanded = !needle.is_empty()
             || if project.current {
-                !threads.collapsed.contains(project.key.as_ref())
+                !threads.current_project_collapsed
             } else {
                 threads.expanded.contains(project.key.as_ref())
             };
@@ -434,10 +449,13 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             Rect::new(area.x, content_bottom + offset as u16, area.width, 1),
         );
     }
-    if let Some((selected, id)) = selected.map(|index| (index, rows[index].identity())) {
+    let previous_rows: Vec<_> = rows.iter().map(ThreadRow::identity).collect();
+    if let Some(selected) = selected {
+        let id = previous_rows[selected].clone();
         threads.selected = selected;
         threads.selected_id = Some(id);
     }
+    threads.previous_rows = previous_rows;
     threads.scroll = scroll;
     threads.reveal_selection = false;
     threads.hits = hits;
