@@ -3217,6 +3217,18 @@ mod tests {
     #[test]
     fn turn_usage_ignores_agent_views_and_resets_on_switch() {
         let mut fixture = Fixture::new();
+        let activate = |state: &mut AppState, id| {
+            let event = crate::protocol::AttachedTuiEvent {
+                attachment: Some(crate::protocol::SessionAttachmentId::new(id)),
+                event: TuiEvent::SessionAttachmentActivated,
+            };
+            crate::attachment_routing::accept_attached_tui_event(
+                state,
+                TuiEvent::Attached(Box::new(event)),
+            )
+            .unwrap();
+        };
+        activate(&mut fixture.state, 1);
         let main = crate::surface_projection::SurfaceProjectionState {
             cursor: crate::surface_projection::test_surface_cursor(2),
             session_id: Some("main".into()),
@@ -3250,6 +3262,7 @@ mod tests {
         });
         assert_eq!(fixture.state.surface_metrics.turns().len(), 1);
         begin_usage_turn(&mut fixture);
+        activate(&mut fixture.state, 2);
         fixture.state.update(TuiEvent::FinishedChildProjection {
             task_id: "reviewer".into(),
             main_status: crate::types::SideParentStatus::Idle,
@@ -3269,9 +3282,11 @@ mod tests {
         fixture.state.update(TuiEvent::SessionCompleted {
             status: "success".into(),
         });
-        fixture
-            .state
-            .update(TuiEvent::ReturnedMainProjection(Box::new(main), None));
+        activate(&mut fixture.state, 1);
+        fixture.state.update(TuiEvent::ReturnedMainProjection(
+            Box::new(main.clone()),
+            None,
+        ));
         assert!(fixture.state.conversation_target().task_id().is_none());
         fixture.state.update(TuiEvent::SessionCompleted {
             status: "success".into(),
@@ -3279,15 +3294,14 @@ mod tests {
         let turns = fixture.state.surface_metrics.turns();
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].input_tokens, 100);
-        let event = crate::protocol::AttachedTuiEvent {
-            attachment: Some(crate::protocol::SessionAttachmentId::new(1)),
-            event: TuiEvent::SessionAttachmentActivated,
+        activate(&mut fixture.state, 3);
+        let replacement = crate::surface_projection::SurfaceProjectionState {
+            session_id: Some("replacement".into()),
+            ..main
         };
-        crate::attachment_routing::accept_attached_tui_event(
-            &mut fixture.state,
-            TuiEvent::Attached(Box::new(event)),
-        )
-        .unwrap();
+        fixture
+            .state
+            .update(TuiEvent::SessionProjectionReset(Box::new(replacement)));
         assert!(fixture.state.surface_metrics.turns().is_empty());
     }
 
