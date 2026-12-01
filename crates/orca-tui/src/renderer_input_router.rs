@@ -2589,6 +2589,33 @@ mod tests {
     }
 
     #[test]
+    fn mcp_enter_keeps_the_filtered_server_in_panel_and_pages() {
+        for (width, height) in [(90, 30), (120, 34), (160, 40)] {
+            let mut fixture = mcp_surface_fixture();
+            draw_surface_fixture(&mut fixture, width, height);
+            if width >= 100 {
+                console_key(&mut fixture, 'o');
+            }
+            route_surface_event(&mut fixture, Event::Paste("docs".into()));
+            let before = draw_surface_fixture(&mut fixture, width, height);
+            assert_eq!(
+                before.contains("/mcp__docs__summarize"),
+                width == 160,
+                "{before}"
+            );
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            let after = draw_surface_fixture(&mut fixture, width, height);
+            assert!(after.contains("/mcp__docs__summarize"), "{after}");
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            let view =
+                crate::surfaces::view(&fixture.state, surface, surface.input_width(&fixture.state));
+            assert_eq!(surface.query, "docs");
+            assert_eq!(view.items[surface.selected].id, "docs");
+            assert_eq!(surface.detail_open, width < 160);
+        }
+    }
+
+    #[test]
     fn a_page_in_the_console_draws_its_detail_in_the_details_column() {
         let mut fixture = mcp_surface_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);

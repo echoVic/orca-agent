@@ -7,7 +7,7 @@ use crate::command_surface::{
     single_line,
 };
 use crate::protocol::UserAction;
-use crate::surface_view::{can_toggle_preview, preview_replaces_list, surface_hit_index};
+use crate::surface_view::{can_open_narrow_detail, preview_replaces_list, surface_hit_index};
 use crate::surfaces::{self, SurfaceCommand};
 use crate::types::AppState;
 
@@ -179,7 +179,8 @@ fn handle_list_key(
         }
         (KeyCode::Char(' '), false)
             if printable(key)
-                && can_toggle_preview(
+                && surface.query.is_empty()
+                && can_open_narrow_detail(
                     width,
                     state.external_surface_detail(),
                     &surfaces::view(state, surface, width),

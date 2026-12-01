@@ -697,7 +697,7 @@ pub(super) fn on_command(
     match command {
         SurfaceCommand::Primary => {
             let width = surface.input_width(state);
-            if crate::surface_view::can_toggle_preview(
+            if crate::surface_view::can_open_narrow_detail(
                 width,
                 state.external_surface_detail(),
                 &view(state, surface, data),

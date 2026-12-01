@@ -141,7 +141,7 @@ pub(crate) fn narrow_detail_placement(width: u16, external: bool) -> bool {
     width < DETAIL_MIN_WIDTH && !external
 }
 
-pub(crate) fn can_toggle_preview(
+pub(crate) fn can_open_narrow_detail(
     width: u16,
     external: bool,
     view: &SurfaceView,
@@ -149,7 +149,6 @@ pub(crate) fn can_toggle_preview(
 ) -> bool {
     narrow_detail_placement(width, external)
         && surface.form.is_none()
-        && surface.query.is_empty()
         && has_selected_detail(view, surface)
 }
 
@@ -159,7 +158,9 @@ pub(crate) fn preview_replaces_list(
     view: &SurfaceView,
     surface: &CommandSurface,
 ) -> bool {
-    surface.detail_open && can_toggle_preview(width, external, view, surface)
+    surface.detail_open
+        && (surface.query.is_empty() || surface.kind == crate::command_surface::SurfaceKind::Mcp)
+        && can_open_narrow_detail(width, external, view, surface)
 }
 
 fn minimum_body_rows(
