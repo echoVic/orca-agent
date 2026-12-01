@@ -4,7 +4,8 @@
 - Status: every section approved in conversation with the owner on
   2026-12-01, and the written document approved the same day. Amended the
   same day after the stage 1 research: see "Amendments after the stage 1
-  research", which wins over the earlier text where they differ
+  research", which wins over the earlier text where they differ. A13 was
+  added on 2026-12-02 after the console merged
 - Baseline: `main` at `38cfcd2e` (v0.5.30)
 - Depends on: PR #208 (the console) for stage 3's edit form only
 - Evidence: two read-only readings of the code at the baseline (what exists
@@ -546,6 +547,30 @@ code already does.
 shows no line of its own unless the probe of A2 passes for that case; a
 finished agent's result behaves the same way today. After `/compact`, a kept
 notice shows as a plain system row.
+
+**A13. After the console (PR #208, merged 2026-12-01).** A second reading,
+of the TUI at `76948295`, changed these points of "What the person sees"
+and "Interface" for stage 1:
+
+- `/schedule` is a command surface like the others: a panel with the
+  console off, a page of the centre column with it on, the selected alarm's
+  full note in Details. Typing filters the list. Cancel is `Ctrl+D` with
+  the standard confirmation, not a letter key: command surfaces type plain
+  letters into their search.
+- The dock row is drawn in the main conversation's view only, and with the
+  console on it is not on screen while a page, a preview of another
+  conversation or the Details overlay has the centre. Stage 1 accepts that.
+  It adds no entry for Schedule to the Threads column and no mark on
+  conversations there.
+- The dock's glyph is `◷`, one cell wide like the dock's other glyphs, not
+  the emoji of the sketch above: terminals disagree about an emoji's width.
+- An agent's view and a side conversation show no alarms. A side
+  conversation detaches the main one, so due alarms wait until the person
+  returns, as finished agents' results do today.
+- Leaving a conversation includes `/fork` and opening another conversation
+  from Threads. Every such switch shuts the conversation down. A preview in
+  Threads resumes nothing and fires nothing; it shows an earlier alarm wake
+  as the line `Alarm due`.
 
 ## Facts the plan must confirm first
 

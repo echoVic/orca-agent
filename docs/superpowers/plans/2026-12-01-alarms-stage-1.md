@@ -10,15 +10,15 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-01-alarms-and-recurring-tasks-design.md`. Stage 1 is item 1 of its "Stages". Its section "Amendments after the stage 1 research" (A1–A12) wins over the earlier text and is cited here as "spec A3" and so on.
 
-**Research this plan argues from:** `.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/research.md` (read at `38cfcd2e`, nothing run), cited as "research A6". Line numbers below are from `38cfcd2e` and are a place to start reading. The ledger is `.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/progress.md`.
+**Research this plan argues from:** `.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/research.md` (the runtime, read at `38cfcd2e`, nothing run), cited as "research A6", and `research-2.md` beside it (the TUI after the console, read at `76948295`), cited as "research-2 B2". Line numbers are a place to start reading. The ledger is `.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/progress.md`.
 
 ## Global Constraints
 
-- **Branch** `feat/alarms`, from `origin/main`. The ledger records the SHA.
+- **Branch** `feat/alarms`, from `origin/main` at `76948295` (the merge of PR #208, the console). The ledger records the SHA.
   - One commit per task, with the message the task gives. A fix after review is a new commit; nothing is amended.
   - Implementers do not push; the controller does.
   - The first commit adds the spec and this plan (cherry-picked from `docs/alarms-and-recurring-tasks`).
-- **PR #208** (the console, 127 files, the owner's) is open against main and rewrites much of `crates/orca-tui`. Tasks 1–4 touch no TUI file and start now. Before Task 5 the controller checks #208: if it has merged, main is merged into this branch first and Tasks 5–7 are read again against the new TUI; if it has not, the controller asks the owner which goes first.
+- **Line numbers.** Tasks 2–4 cite lines read at `38cfcd2e`; every runtime, core and tools file they name is byte-identical at `76948295` except `crates/orca-runtime/src/thread_store/writer.rs`, where everything after line 737 moved down by 16 (the two exhaustive matches are at `1558–1564` and `1717–1723`). Tasks 5–7 cite lines read at `76948295` (`research-2.md` in the ledger's directory, cited as "research-2 B2").
 - **Other hosts stay as they are.** `orca exec`, the app server, ACP, a daemon and a TUI attached to a daemon offer no `alarm` tool, create no store, wake for nothing and deliver nothing (spec A7). A conversation with saved alarms opened there keeps them saved. `tests/subagent_contract.rs` and the frozen JSONL request and event counts pass unchanged.
 - **What the model sees changes in three places only:** the `alarm` tool's definition (TUI main conversation only), the alarm notice (Task 4), and the alarm wake prompt (Task 4). The system prompt does not change: it has 17 characters of budget left and four pinned digests (research A6).
 - **Strings a person or the model reads** are used exactly as written in the task that introduces them.
@@ -44,6 +44,14 @@
 5. **Delivered means removed.** An alarm leaves the store once its notice is in the conversation and saved. If the append fails it stays due.
 6. **What holds due alarms and is shown:** the limit on unattended wakes, and a queue paused by the person's interrupt (spec A4). Other gates are short and are not labelled.
 7. **The note a person sees** is decided after Task 1's probe 1 (spec A2). Tasks 4 and 5 are written for the outcome "the item can be added"; the amendment after Task 1 rewrites their display steps if it cannot.
+8. **After the console** (research-2's open questions; spec A13):
+   - `/schedule` uses the keys every command surface uses: typing filters, `Ctrl+D` cancels through the standard confirmation, Enter continues under a hold. A surface with letter keys of its own would be the only one.
+   - With the console on, the dock row is not on screen while a page, a preview or the Details overlay has the centre. Accepted for stage 1; no mark in the console's top bar, no entry for Schedule at the bottom of Threads and no mark on conversations in Threads (each changes most console goldens; the entry comes with stage 3's form).
+   - An agent's view and a side conversation show no alarm row, and `/schedule` there says alarms are for the main conversation.
+   - A side conversation detaches main, so due alarms wait until the person returns, as finished agents' results do. Documented, no line on screen.
+   - The console's preview stops showing a wake's prompt as the person's message (Task 5; it fixes today's child-results wake there too). `/rewind` keeps listing a wake as a checkpoint titled with its prompt, as it does today.
+   - The dock's glyph is `◷`, one cell wide like the dock's other glyphs, not the two-cell emoji of the spec's sketch.
+   - The line on leaving is the same whether the alarms left were held, read-only or neither.
 
 ## File Structure
 
@@ -84,6 +92,8 @@ No product commit. Throwaway tests are written in the checkout, run, and removed
   With each old binary, run a command that loads the session without calling a model (find one: the session list, an export, or resume with the mock provider if the release build has it). Report for each version: the command, whether the session opens, and its reported health. Then prove the negative control: the same line without `"ignorable":true` is reported as from a newer version.
 
 - [ ] **Step 4: Probe 3 — `/resume` inside the TUI (spec A10).** With today's wake for finished agents: a PTY test (in `tests/tui_pty_contract.rs`, thrown away) that leaves a conversation with one owed background result, opens another conversation, and comes back with `/resume`. Report the order on screen of the history and the wake's note (`Background agents finished…`), over 10 runs. Then swap `announce_runtime_ready` and `emit_typed_history_snapshot` in `crates/orca-tui/src/hosted_session_lifecycle.rs:562–566`, rerun 10 times, and run the whole PTY suite once with the swap. Report whether the swap is safe.
+
+- [ ] **Step 4b: Probe 3b — how the wake's start reaches the TUI (research-2 question 11).** For today's child-results wake in the TUI: does its `RuntimeTurnStarted` reach the reducer through the surface follow (`crates/orca-tui/src/surface_client.rs:3277–3297`) or through the raw observer (`runtime_event_to_tui`, `crates/orca-tui/src/hosted_session.rs:284–300`), or either, and when each? If the raw path can deliver it, say what the `TurnStarted` payload holds and whether a key for the wake's reason can be added to it without a new `EventType` variant and without changing a frozen JSONL count. Also, with probe 1's item in place: the order in which the live note item and the wake's `RuntimeTurnStarted` reach the reducer, over 10 runs.
 
 - [ ] **Step 5: Probe 4 — the store and an in-band agent.** In a kept-agent host test, insert a marker value into the parent thread's extension store and read it from the child's tool router (`extension_stores.thread_store()`, as the `TaskStop` arm does, `crates/orca-runtime/src/tool_router.rs:362–386`) and from the child's turn loop. Report whether the child sees the parent's value. Tasks 3 and 4 guard on depth and on `turn_context.task_id.is_none()` either way; this tells us whether the guard is the only thing between a child and its parent's alarms.
 
@@ -314,72 +324,116 @@ Behaviour:
 
 ### Task 5: The TUI knows the alarms
 
-Read again after PR #208 (see Global Constraints).
+References are at `76948295` (research-2 B3–B5, B8).
 
 **Files:**
-- Modify: `crates/orca-tui/src/protocol.rs` (`TuiEvent::AlarmsUpdated(AlarmsView)`; `RuntimeTurnStarted { turn_id, wake: Option<RuntimeWake> }`, `:602–607`), `crates/orca-tui/src/hosted_session.rs` (`start_alarms_watcher` beside `start_prompt_queue_watcher`, `:392–437`, first view on attach as at `:462–464`; the event's production at `:284–300`; the equality at `:791–795`), `crates/orca-tui/src/surface_client.rs:3250–3269`, `crates/orca-tui/src/surface_projection.rs:903–907` (and the live arm at `:1654–1660` if the note item exists), `crates/orca-tui/src/state_reducer.rs:469–508`, `crates/orca-tui/src/ui.rs:4729–4765` (`activity_rows`), `crates/orca-tui/src/runtime_event_actions.rs:98–125`
+- Modify: `crates/orca-tui/src/protocol.rs` — `TuiEvent::AlarmsUpdated(Option<AlarmsView>)` beside `PromptQueueUpdated` (`:461`); `RuntimeTurnStarted { turn_id, wake: Option<RuntimeWake> }` (`:624–629`).
+- Modify: `crates/orca-tui/src/hosted_session.rs` — `start_alarms_watcher` beside `start_prompt_queue_watcher` (`:392–437`); in `announce_runtime_ready` (`:439–512`) the first view beside `:462–464` and the watcher beside `:465–477`, under the same stop flag and sink; `runtime_event_to_tui` (`:284–300`; see "Amendments after Task 1" for where its `wake` comes from); the equality in `attach_history_images` (`:791–795`); the `Message::User` arm of `chat_messages_from_history` (`:875–892`).
+- Modify: `crates/orca-tui/src/surface_client.rs:3277–3297` (the follow's rewrap takes `wake` from the `QueueSurfaceFollow`).
+- Modify: `crates/orca-tui/src/surface_projection.rs:961–965` (the wake check), and, if the note item exists, `:977–982` (rebuilt) and a new arm beside `:1712–1718` (live).
+- Modify: `crates/orca-tui/src/state_reducer.rs` — the `RuntimeTurnStarted` arm (`:512–532`), a new `AlarmsUpdated` arm beside `PromptQueueUpdated` (`:537–552`), `ALARM_WAKE_NOTE` beside `CHILD_RESULTS_WAKE_NOTE` (`:60–61`).
+- Modify: `crates/orca-tui/src/types.rs` — the field on `AppState`; its reset in `reset_view_projection` beside the queue (`:1575–1577`), by assignment.
+- Modify: `crates/orca-tui/src/hosted_child.rs:1519–1522` (`project_returned_main_with_label`: send the alarm view again beside the queue).
+- Modify: `crates/orca-tui/src/ui.rs` — a pure row function beside `background_task_activity_rows` (`:5083–5286`), called in `activity_rows` (`:4856–4892`) between `:4875` and `:4877`.
+- Modify: `crates/orca-tui/src/runtime_event_actions.rs:98–125`.
+- Modify, tests only: every struct-literal `RuntimeTurnStarted` (research-2 B4 lists them).
+- Modify only if a call of a listed method name is added: `scripts/validate-runtime-surface-contract.mjs` (`BASELINE_HARMLESS_SAME_NAME_METHOD_SITES`, `:1247–1498`). Prefer resetting state by assignment so that no row is needed.
 
 **Interfaces:**
 - Consumes: `subscribe_alarms`, `RuntimeWake`, `runtime_wake_for_prompt`, `AlarmsView`, `AlarmHold`.
-- Produces: `AppState::alarms: AlarmsView`; `pub(crate) const ALARM_WAKE_NOTE: &str = "Alarm due";`.
+- Produces: `AppState::alarms: Option<AlarmsView>` (`None` when the conversation on screen has no store: an agent's view, a side conversation, an attached daemon session); `pub(crate) const ALARM_WAKE_NOTE: &str = "Alarm due";`.
 
 What a person sees:
 
-- **The wake.** Live and rebuilt, an alarm wake shows the note lines of its alarms (`Alarm: look at CI run 123 · set 14:22`) as system rows, from the note items. The wake's prompt itself is never shown as a user message: the rebuilt path maps it through `runtime_wake_for_prompt` to nothing when note items precede it, and to `ALARM_WAKE_NOTE` when none do (a conversation written under the fallback). A child-results wake reads as today.
-- **The dock.** One row when any alarm is pending, above the background-task rows:
-  - `⏰ 14:32 · look at CI run 123` for one; `⏰ 14:32 · look at CI run 123 · 2 more` for three;
+- **The wake.** Live and rebuilt, an alarm wake shows the note lines of its alarms (`Alarm: look at CI run 123 · set 14:22`) as system rows, from the note items. The wake's prompt itself is never shown as a message from the person: the rebuilt path maps it through `runtime_wake_for_prompt` to nothing when note items precede it, and to `ALARM_WAKE_NOTE` when none do. A child-results wake reads as today.
+- **The third path.** The transcript replay (`chat_messages_from_history`), used by the console's preview of another conversation and by a resume whose snapshot has no items, shows an alarm wake as the line `Alarm due` and a child-results wake as today's `CHILD_RESULTS_WAKE_NOTE` line. Neither is shown as a message from the person (today the child-results wake is: this fixes it). It does not show the note lines.
+- **The dock.** One row when any alarm is pending in the main conversation, in the activity area above the background-task rows:
+  - `◷ 14:32 · look at CI run 123` for one; `◷ 14:32 · look at CI run 123 · 2 more` for three;
   - the time is `HH:MM` when due within 24 hours of now, else `Dec 3 09:00`;
-  - with `hold == Some(Limit)`: `⏰ 3 alarms held after 20 wakes without you · /schedule to continue`;
-  - with `hold == Some(Interrupted)`: `⏰ 1 alarm waiting for your next message`;
-  - the note is cut to fit the width with `…`.
-- **Notification.** When `hold` changes to `Some(Limit)`: the terminal notification (if on and the terminal is not in front) and the desktop notification (if on; off the UI thread) with the title `Orca` and the text `Alarms are held after 20 wakes without you.`
+  - with `hold == Some(Limit)`: `◷ 3 alarms held after 20 wakes without you · /schedule to continue`;
+  - with `hold == Some(Interrupted)`: `◷ 1 alarm waiting for your next message`;
+  - the row function cuts the note itself to the width it is given, with `…` (nothing after it truncates). With the console on that width is the centre column: 68 at 140 columns, 72 at 100.
+  - The row is drawn only in the main conversation's view. It is not drawn in an agent's or a side conversation, nor, with the console on, while a page is open in the centre, while another conversation is previewed from Threads, or while Details covers the centre. What is on screen does not change when alarms fire, except that a side conversation detaches main, so due alarms wait until the person returns.
+- **Notification.** When `hold` changes to `Some(Limit)`: the terminal notification (if on and the terminal is not in front; raised only when the change reaches the view on screen) and the desktop notification (if on; sent from the watcher thread, whatever the view) with the title `Orca` and the text `Alarms are held after 20 wakes without you.`
 
 - [ ] **Step 1: Write the failing tests.**
-  - Reducer: `an_alarm_wake_is_labelled_by_its_reason_live` (a `RuntimeTurnStarted` with `wake: Some(Alarm)` and note items shows the note lines and not `Background agents finished`; with `Some(ChildResults)` or `None` and no queued message, today's line).
+  - Reducer: `an_alarm_wake_is_labelled_by_its_reason_live` (a `RuntimeTurnStarted` with `wake: Some(Alarm)` and note items shows the note lines and not `Background agents finished`; with `Some(ChildResults)`, or `None` and no queued message, today's line).
   - Projection: `a_rebuilt_alarm_wake_shows_the_same_lines_as_the_live_one` (the same items through the snapshot path give the same rows as the live test, compared as rendered text); `a_rebuilt_alarm_wake_without_note_items_says_alarm_due`.
-  - `alarms_updated_replaces_the_alarm_state`; `the_first_alarm_view_arrives_on_attach` (hosted session test beside the queue watcher's).
-  - UI: `the_dock_shows_the_nearest_alarm_and_a_count`, `the_dock_says_when_alarms_are_held_or_waiting`, at widths 40 and 100.
+  - Replay: `a_previewed_conversation_does_not_show_a_wake_as_the_persons_message` (through `HistoryReplay`, for both wake prompts).
+  - State: `alarms_updated_replaces_the_alarm_state`; `the_first_alarm_view_arrives_on_attach` (beside the queue watcher's test); `the_alarm_view_is_sent_again_on_return_to_main`; `a_conversation_without_a_store_clears_the_alarm_state`.
+  - UI: `the_dock_shows_the_nearest_alarm_and_a_count`, `the_dock_says_when_alarms_are_held_or_waiting`, at widths 40 and 100; `the_dock_row_fits_the_console_centre` (widths 68 and 72); `an_agents_view_shows_no_alarm_row`.
   - `a_hold_at_the_limit_notifies_once`.
 - [ ] **Step 2: Run them and see them fail.**
-- [ ] **Step 3: Implement.** Replace the two equality checks on `CHILD_RESULTS_WAKE_PROMPT` with `runtime_wake_for_prompt`.
-- [ ] **Step 4: Run** the TUI lib, the PTY suite, validators, fmt, clippy.
+- [ ] **Step 3: Implement.** Replace the equality checks on `CHILD_RESULTS_WAKE_PROMPT` with `runtime_wake_for_prompt`.
+- [ ] **Step 4: Run** the TUI lib, the PTY suite, validators, fmt, clippy. A golden that changes is listed in the report with the reason; none is expected to (no alarm exists in any golden's state).
 - [ ] **Step 5: Commit** — `feat(tui): alarms in the dock and in the conversation`
 
 ---
 
 ### Task 6: `/schedule`
 
-Read again after PR #208.
+References are at `76948295` (research-2 B1, B2, B7).
 
 **Files:**
-- Create: `crates/orca-tui/src/surfaces/schedule.rs` (copy the shape of `surfaces/skills.rs`, 143 lines; the confirm of `surfaces/goals_workflows.rs:356–361`)
-- Modify: `crates/orca-tui/src/command_surface.rs:9–44` (`SurfaceKind::Schedule`, title `Schedule`), `crates/orca-tui/src/surfaces/mod.rs:21–121` (three matches), `crates/orca-tui/src/commands/mod.rs` (`SlashCommand::Schedule`, parse `:216`, catalog `:262–272` with the line `/schedule  alarms set in this conversation`), `crates/orca-tui/src/slash_command_actions.rs:423–427`, `crates/orca-tui/src/protocol.rs` (`UserAction::AlarmControl(AlarmControl)`), `crates/orca-tui/src/action_dispatcher.rs:481–506`, `crates/orca-tui/src/hosted_controller.rs:758–786`, the surface contract manifest, `scripts/validate-runtime-surface-contract.mjs:1940–1944` (58 → 59), the digest file
+- Create: `crates/orca-tui/src/surfaces/schedule.rs` (the shape of `surfaces/skills.rs`; live state read in `view` as `goals_workflows::goal_view` does, `:155–207`; the confirm as `goals_workflows.rs:356–361`).
+- Modify: `crates/orca-tui/src/command_surface.rs` — `SurfaceKind::Schedule` (`:9–18`), `ALL: [Self; 9]` (`:22–31`), title `Schedule` (`:33–44`), `SurfaceData::Schedule` (`:93–104`).
+- Modify: `crates/orca-tui/src/surfaces/mod.rs` — the `mod` line (`:1–8`) and the three matches (`:21–32`, `:44–62`, `:138–149`).
+- Modify: `crates/orca-tui/src/commands/mod.rs` — `SlashCommand::Schedule` (`:2–49`), `parse_static` (`:164–243`, beside `"tasks"` at `:218`), `all_commands()` (`:245–276`) with `("/schedule", "Show alarms set in this conversation")`, `command_group` (`:293`, group `Tasks`).
+- Modify: `crates/orca-tui/src/slash_command_actions.rs` — an arm in `dispatch_slash_command` beside `SkillList` (`:430`).
+- Modify: `crates/orca-tui/src/protocol.rs` — `UserAction::AlarmControl(AlarmControl)` in `pub enum UserAction` (`:959–1151`).
+- Modify: `crates/orca-tui/src/action_dispatcher.rs` — the fast path beside `:481–520`, and `reject_action`'s list (`:965–985`).
+- Modify: `crates/orca-tui/src/hosted_controller.rs` — the controller-loop arm beside `:758–786`, and `restricted_command` (`:1276–1319`): in a side conversation the controller's thread is the side thread, which has no store, so `AlarmControl` is refused there.
+- Modify: `crates/orca-tui/src/state_reducer.rs` — in the `AlarmsUpdated` arm, clamp the open Schedule surface's selection.
+- Modify: `docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json` — `current_tui_user_actions` (`:229` on), a `tui_actions` row (copy `PromptQueueControl`'s, `:4393–4414`), the sentence at `:7982`.
+- Modify: `scripts/validate-runtime-surface-contract.mjs:1953–1957` (58 → 59).
+- Modify: `docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.digest.json` (the manifest's SHA-256; the other two rows do not change).
+- Create: goldens `crates/orca-tui/src/golden/surface-schedule-{80,120,160}x{24,34}.txt` and `console-page-schedule-160x40.txt` (`ORCA_UPDATE_GOLDEN=1 cargo test -p orca-tui --lib -j 4 golden_ -- --test-threads=1`).
+- Test: appended to the tests of `tests/tui_pty_contract.rs` (the file ends with helpers; the console's own PTY tests are near `:3776–3980`).
 
-What a person sees: a list, nearest first, one row per alarm: `a1 · 14:32 (in 10 min) · look at CI run 123`. Empty: `No alarms are pending. The agent sets one with its alarm tool.` Keys: Up/Down move; `c` asks `Cancel alarm a1? (y/n)` and cancels on `y`; when `hold == Some(Limit)` a first line reads `Held after 20 wakes without you. Press Enter to continue.` and Enter sends `AlarmControl::Continue`; Esc closes. On a conversation without alarms support (no store: an attached daemon session) the page reads `Alarms are available only in the main conversation of the terminal UI.` The list updates while open.
+New TUI code is checked against two baseline tables in the surface validator: `.send(UserAction…)` sites per function, and calls of methods named `clear`, `insert`, `stop`, `pause`, `resume`, `complete` and others. Send only through `SurfaceOutcome::Dispatch` and `ConfirmRequest`, and reset state by assignment, so that no new row is needed; if one is, the report names it.
 
-- [ ] **Step 1: Write the failing tests:** the surface's rendering for none, one, three with a hold, and read-only (`This conversation's alarms were saved by a newer version of Orca.`); `c` then `y` dispatches `AlarmControl(Cancel { id })` for the highlighted row and `n` dispatches nothing; Enter under a hold dispatches `Continue`; `/schedule` parses and is in the menu; the dispatcher routes the action to `alarm_control`; a PTY test `tui_schedule_lists_and_cancels_an_alarm` (the mock provider's scripted turn calls `alarm` set; the dock row appears; `/schedule` lists it; `c`, `y`; the row and the dock row are gone) appended at the end of `tests/tui_pty_contract.rs`.
+What a person sees:
+
+`/schedule` opens "Schedule". With the console off it is a panel at the bottom of the conversation, with the dock still above it. With the console on it is a page that takes the centre column, and the selected alarm's full note is shown in Details (at 100–139 columns, Space shows it). It can be opened while a turn runs.
+
+A list, nearest first, one row per alarm: `a1 · 14:32 (in 10 min) · look at CI run 123`. Typing filters the list by note or id. Empty: `No alarms are pending. The agent sets one with its alarm tool.`
+
+Keys: Up/Down move. `Ctrl+D` opens the confirmation `Cancel alarm a1?` with the note under it and the button `Cancel alarm`; Enter confirms, Esc keeps the alarm. When `hold == Some(Limit)` the title line also reads `Held after 20 wakes without you` and the hints include `Enter to continue`; Enter sends `AlarmControl::Continue`. With no hold, Enter does nothing. Esc closes. `Ctrl+O` moves the panel into the console and back.
+
+Where the conversation on screen has no alarms support (`AppState::alarms` is `None`) the list is empty and reads `Alarms are available only in the main conversation of the terminal UI.` With a record from a newer version it reads `This conversation's alarms were saved by a newer version of Orca.` The list updates while open; if the selected alarm fires or is cancelled, the selection moves to the last row.
+
+- [ ] **Step 1: Write the failing tests:**
+  - the surface's view for none, one, three with a hold, no store, and read-only (goldens for the panel and the console page);
+  - `Ctrl+D` then Enter dispatches `AlarmControl(Cancel { id })` for the highlighted row; `Ctrl+D` then Esc dispatches nothing; a plain `d` is typed into the search and dispatches nothing;
+  - Enter under a hold dispatches `Continue`; Enter with no hold dispatches nothing;
+  - `/schedule` parses and is in the menu under `Tasks`; `surface_shortcuts_avoid_reserved_keys_and_each_other` passes with the new kind in `ALL`;
+  - the dispatcher routes the action to `alarm_control`, and a side conversation refuses it;
+  - a PTY test `tui_schedule_lists_and_cancels_an_alarm` (the mock provider's scripted turn calls `alarm` set; the dock row appears; `/schedule` lists it; `Ctrl+D`, Enter; the row and the dock row are gone), and the same list as a console page at a console size (the helper `resize_console_wide`, near `:3779`).
 - [ ] **Step 2: Run them and see them fail.**
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** the TUI lib, the PTY suite, all validators (the count and the digests updated as research A10 lists), fmt, clippy.
+- [ ] **Step 4: Run** the TUI lib, the PTY suite, all validators (count, manifest row and digest updated), fmt, clippy. Existing goldens do not change; if `surface-help-commands.txt` or a menu test (`app_integration_tests.rs:8657`, `:8714`) changes because a command joined the catalog, the report shows the difference.
 - [ ] **Step 5: Commit** — `feat(tui): /schedule lists and cancels alarms`
 
 ---
 
 ### Task 7: Resume and leaving
 
-Read again after PR #208.
+References are at `76948295` (research-2 B6).
 
 **Files:**
-- Modify: `crates/orca-tui/src/hosted_session_lifecycle.rs:442–468` (`/new`), `:541–577` (`/resume`: the order, per Task 1's probe 3), `crates/orca-tui/src/exit_policy.rs:18–20` and `crates/orca-tui/src/app.rs:141–155` (quit)
-- Test: `tests/tui_pty_contract.rs` (appended), unit tests beside `exit_resume_hint`
+- Modify: `crates/orca-tui/src/hosted_session_lifecycle.rs` — `handle_hosted_session_action` (`:428` on): read the old conversation's pending count before `start_new_hosted_session` (`:442`), `start_forked_hosted_session` (`:469`) and `switch_saved_hosted_session` (`:542`, `:579`), because every switch shuts the old thread down (`install_hosted_session`, `:277`, `:288–290`); send the line with `TuiEvent::Notice` after `NewSessionStarted` (`:463`) and after `emit_typed_history_snapshot` (`:491–497`, `:564–566`, `:600–604`), because `HistoryLoaded` replaces the rows. The order of `announce_runtime_ready` and `emit_typed_history_snapshot` at `:562–566` (and `:486–497`, `:599–604`) per Task 1's probe 3.
+- Modify: `crates/orca-tui/src/exit_policy.rs` — a count on `TuiExit` (`:8–15`) and the line's text beside `exit_resume_hint` (`:18–20`).
+- Modify: `crates/orca-tui/src/app.rs` — fill the count where `TuiExit` is built (`:403–411`), print the line after the hint (`:149–153`).
+- Test: `tests/tui_pty_contract.rs` (appended to the tests), unit tests beside `exit_resume_hint`.
 
 What a person sees:
 
-- **Quit** with alarms pending: after the resume hint, `1 alarm pauses until this conversation is resumed.` (`2 alarms pause …`).
-- **`/new`, or `/resume` to another conversation**, with alarms pending in the one being left: a system row in the new view, `1 alarm of the previous conversation pauses until it is resumed.`
-- **Coming back** (launch with the conversation, or `/resume`): the history first, then the wake for what is overdue, each note line once.
+- **Quit** with alarms pending: after the resume hint, `1 alarm pauses until this conversation is resumed.` (`2 alarms pause …`). Held and read-only alarms are counted like the others.
+- **Leaving a conversation for another** — `/new`, `/fork`, `/resume`, and with the console on Enter on `+ New thread` or on a saved conversation in Threads (the same actions) — with alarms pending in the one being left: one system row in the new view, `1 alarm of the previous conversation pauses until it is resumed.` After `/new` it is under `Started a new conversation.`; after a resume or a fork it is under the loaded history and its `Resumed saved conversation.` line. The conversation left is shut down, so nothing of it fires until it is resumed. Pending alarms do not block leaving.
+- **Coming back** (launch with the conversation, `/resume`, or Enter on it in Threads): the history first, then the wake for what is overdue, each note line once. Previewing a conversation in Threads does not resume it and fires nothing.
+- **Side conversation.** While one is open, main is detached and its due alarms wait; they fire on return. No line is shown for this.
 
-- [ ] **Step 1: Write the failing tests:** unit tests for the two lines, singular and plural, and none when nothing is pending; PTY `tui_resume_delivers_an_overdue_alarm_after_the_history` (the alarm's due time is put in the past by writing the session's alarms record before the resume; the note line appears once and below the last history line) for `--resume <id>` at launch and for `/resume` inside the TUI; PTY `tui_leaving_a_conversation_says_its_alarms_pause`.
+- [ ] **Step 1: Write the failing tests:** unit tests for the two lines, singular and plural, and none when nothing is pending; PTY `tui_resume_delivers_an_overdue_alarm_after_the_history` (the alarm's due time is put in the past by writing the session's alarms record before the resume; the note line appears once and below the last history line) for `--resume <id>` at launch and for `/resume` inside the TUI; PTY `tui_leaving_a_conversation_says_its_alarms_pause` for `/new`, for `/fork`, and through Threads at a console size (`Ctrl+T`, select, Enter).
 - [ ] **Step 2: Run them and see them fail.**
 - [ ] **Step 3: Implement.** Change the order in `/resume` only if probe 3 showed the swap is safe; otherwise follow the amendment.
 - [ ] **Step 4: Run** the TUI lib, the PTY suite, validators, fmt, clippy.
