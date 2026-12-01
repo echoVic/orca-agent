@@ -3379,6 +3379,151 @@ fn surface_terminal(
 }
 
 #[test]
+fn tui_console_ctrl_t_opens_and_closes() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.resize(160, 40).unwrap();
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "Ctrl+T opens the console");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Review  Plan  Usage",
+        "details column",
+    );
+    process.write(b"\x14").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("Message Orca"),
+        "Ctrl+T returns to the conversation",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_ctrl_o_expands_mcp_and_back() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.resize(160, 40).unwrap();
+    process.write(b"/mcp\r").unwrap();
+    assert_screen_shows(&process, &mut output, "Ctrl+O to expand", "MCP panel");
+    process.write(b"\x0f").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Threads",
+        "Ctrl+O expands MCP into the console",
+    );
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Ctrl+O to shrink",
+        "MCP console page",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("Ctrl+O to expand"),
+        "Ctrl+O returns MCP to the panel",
+    );
+    process.write(b"\x1b").unwrap();
+    assert_screen_shows(&process, &mut output, "Message Orca", "composer restored");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_falls_back_below_100_columns_and_returns() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    process.resize(160, 40).unwrap();
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "wide console");
+    process.resize(90, 30).unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("Message Orca"),
+        "narrow conversation fallback",
+    );
+    process.resize(120, 34).unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Threads",
+        "console returns as the terminal grows",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_console_preview_then_enter_resumes_that_session() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    process.resize(160, 40).unwrap();
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let mut selected = None;
+    let workspace = cwd.path().canonicalize().unwrap();
+    for title in ["Parser checkpoint", "Release checklist"] {
+        let meta = orca_runtime::history::create_meta(&workspace, "mock", None, title);
+        let id = meta.session_id.clone();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        std::fs::write(catalog.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+        if title == "Parser checkpoint" {
+            selected = Some(id);
+        }
+    }
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"/resume parser\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Preview · Enter to switch") && screen.contains("Parser checkpoint")
+        },
+        "the search previews the matching conversation",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Resumed saved conversation.",
+        "Enter switches to the previewed conversation",
+    );
+    process.write(b"/status\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        &selected.unwrap(),
+        "the matching conversation ID was resumed",
+    );
+    process.write(b"\x1b").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface closed",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
 fn tui_resume_surface_searches_and_esc_restores_the_draft() {
     let (mut process, mut output, home, cwd) = surface_terminal(None);
     let catalog = home.path().join("sessions");
@@ -4006,6 +4151,20 @@ impl PtyProcess {
             0,
             "send signal {signal} to the TUI"
         );
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        let master = self.writer.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
