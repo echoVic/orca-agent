@@ -364,11 +364,11 @@ impl AppState {
                         live: true,
                     }
                 });
-                self.reset_main_projection(*projection, seed);
+                self.reset_main_projection(*projection, seed, true);
                 crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::ReturnedMainProjection(projection, seed) => {
-                self.reset_main_projection(*projection, seed);
+                self.reset_main_projection(*projection, seed, false);
             }
             TuiEvent::ChildProjectionReset {
                 task_id,
@@ -1658,7 +1658,7 @@ impl AppState {
         };
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
         self.clear_command_surface();
-        self.reset_session_projection();
+        self.reset_view_projection();
         if let Some(status) = main_status {
             self.main_behind_child = Some(status);
         }
@@ -1675,13 +1675,18 @@ impl AppState {
         &mut self,
         projection: SurfaceProjectionState,
         lifecycle: Option<crate::protocol::LifecycleDelivery>,
+        replace_session: bool,
     ) {
         if !SurfaceSessionProjectionState::accepts_reset(&projection)
             || !SurfaceOperationProjectionState::accepts_reset(&projection)
         {
             return;
         }
-        self.reset_session_projection();
+        if replace_session {
+            self.reset_session_projection();
+        } else {
+            self.reset_view_projection();
+        }
         self.invalidate_recap();
         self.task_transcript = None;
         self.lifecycle_cursor = lifecycle;

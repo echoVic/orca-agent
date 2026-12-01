@@ -1550,6 +1550,11 @@ impl AppState {
     }
 
     pub(crate) fn reset_session_projection(&mut self) {
+        self.surface_metrics.reset_turns();
+        self.reset_view_projection();
+    }
+
+    pub(crate) fn reset_view_projection(&mut self) {
         self.clear_command_surface();
         self.settings_receipts.clear();
         self.pending_tool_image_call_id = None;
@@ -1570,7 +1575,7 @@ impl AppState {
         self.focused_workflow_tasks.clear();
         self.recovery_prompt_visible = false;
         self.recovery_prompt_selected = 0;
-        self.surface_metrics.reset();
+        self.surface_metrics.reset_view();
         self.approval_dialog = None;
         self.interaction.pending_input = None;
         self.interaction.pending_mcp_elicitation_mode = None;

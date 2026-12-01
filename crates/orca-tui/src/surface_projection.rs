@@ -595,8 +595,11 @@ pub(crate) struct SurfaceMetricsState {
 }
 
 impl SurfaceMetricsState {
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+    pub(crate) fn reset_view(&mut self) {
+        *self = Self {
+            turns: std::mem::take(&mut self.turns),
+            ..Self::default()
+        };
     }
 
     pub(crate) fn begin_turn(&mut self, peak: bool) {

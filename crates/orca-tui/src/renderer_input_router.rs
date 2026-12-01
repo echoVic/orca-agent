@@ -3027,8 +3027,27 @@ mod tests {
 
     #[test]
     fn turn_usage_ignores_agent_views_and_resets_on_switch() {
-        use orca_core::conversation::ConversationTarget;
         let mut fixture = Fixture::new();
+        let main = crate::surface_projection::SurfaceProjectionState {
+            cursor: crate::surface_projection::test_surface_cursor(2),
+            session_id: Some("main".into()),
+            title: "Main session".into(),
+            usage_revision: 1,
+            usage: Default::default(),
+            context_revision: 1,
+            context_used_tokens: 0,
+            context_limit_tokens: 128_000,
+            workflow_tasks: vec![],
+            current_goal: None,
+            foreground_operation_id: None,
+            recoverable_operation_id: None,
+            goal_presentation: None,
+            session_presentation: None,
+            mcp_catalog: Default::default(),
+        };
+        fixture
+            .state
+            .update(TuiEvent::SessionProjectionReset(Box::new(main.clone())));
         begin_usage_turn(&mut fixture);
         set_usage_totals(&mut fixture, 100, 1.0);
         fixture.state.update(TuiEvent::SessionCompleted {
@@ -3036,21 +3055,34 @@ mod tests {
         });
         assert_eq!(fixture.state.surface_metrics.turns().len(), 1);
         begin_usage_turn(&mut fixture);
-        fixture
-            .state
-            .set_conversation_target(ConversationTarget::subagent("reviewer"));
+        fixture.state.update(TuiEvent::FinishedChildProjection {
+            task_id: "reviewer".into(),
+            main_status: crate::types::SideParentStatus::Idle,
+            projection: None,
+        });
+        assert_eq!(
+            fixture.state.conversation_target().task_id(),
+            Some("reviewer")
+        );
+        assert_eq!(
+            fixture.state.surface_metrics.turns().len(),
+            1,
+            "entry keeps completed turns"
+        );
         set_usage_totals(&mut fixture, 200, 2.0);
         fixture.state.update(TuiEvent::SessionCompleted {
             status: "success".into(),
         });
-        begin_usage_turn(&mut fixture);
         fixture
             .state
-            .set_conversation_target(ConversationTarget::Main);
+            .update(TuiEvent::ReturnedMainProjection(Box::new(main), None));
+        assert!(fixture.state.conversation_target().task_id().is_none());
         fixture.state.update(TuiEvent::SessionCompleted {
             status: "success".into(),
         });
-        assert_eq!(fixture.state.surface_metrics.turns().len(), 1);
+        let turns = fixture.state.surface_metrics.turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].input_tokens, 100);
         let event = crate::protocol::AttachedTuiEvent {
             attachment: Some(crate::protocol::SessionAttachmentId::new(1)),
             event: TuiEvent::SessionAttachmentActivated,
