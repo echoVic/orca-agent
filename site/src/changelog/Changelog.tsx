@@ -78,6 +78,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.29":
+        "Terminal commands open searchable panels above the composer. Sessions starts in the current project, Ctrl+A shows all projects, and Ctrl+G opens the archive, where Ctrl+E restores a conversation. Model & mode shows DeepSeek pricing, and Usage & status shows spending and context use. Changes saved in /mcp apply to the next conversation. Rewind loads checkpoints when the current turn ends, and Goals & workflows can find nested runs.",
       "v0.5.28":
         "Read tools stay inside the workspace even if a folder is replaced during a call. grep searches inside Orca on every platform, returns results in path order, and continues from the first match it could not show. A model-supplied Workflow scriptPath must resolve inside the workspace or a workflows directory, and a path you type yourself still works. In the TUI and app server, subagent calls with context: \"fork\" inherit completed parent turns, even after a restart while queued. If one child's saved history is damaged, the session still opens and other tasks can run.",
       "v0.5.27":
@@ -730,6 +732,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.29":
+        "终端命令现在会在输入框上方打开可搜索的面板。Sessions 默认显示当前项目，按 Ctrl+A 查看所有项目，按 Ctrl+G 查看归档，再按 Ctrl+E 取消归档。Model & mode 显示 DeepSeek 价格，Usage & status 显示费用和上下文用量。在 /mcp 保存的改动从下一次打开会话时生效。Rewind 会在当前轮次结束后自动加载检查点，Goals & workflows 可以搜索嵌套的工作流运行记录。",
       "v0.5.28":
         "即使目录在调用期间被替换，读取工具也会把读取范围限定在工作区内。grep 在各平台都直接在 Orca 进程内搜索，按路径返回结果，下一页从上一页未能显示的第一条匹配继续。模型为 Workflow 传入的 scriptPath 必须指向工作区或工作流目录内的文件，你仍可在命令行直接指定脚本路径。在终端界面和应用服务端，subagent 使用 context: \"fork\" 时会继承父代理已完成的对话，排队任务在重启后恢复也一样。单个子代理的历史损坏时，会话仍能打开，其他任务可以继续运行。",
       "v0.5.27":

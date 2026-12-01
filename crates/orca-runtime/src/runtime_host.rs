@@ -15386,6 +15386,8 @@ struct ActiveOperation {
     /// `finish_generation_inner` keeps the flag only when the generation
     /// itself returned an execution failure, so a failure the actor meets
     /// after the generation returned keeps its error.
+    /// At the ordinary close site (`!ended_before_close`), a generation error
+    /// from another cause in that window is also treated as shutdown cancellation.
     mailbox_closed_under_generation: bool,
 }
 

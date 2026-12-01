@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://orcaagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.5.28";
+export const releaseVersion = "v0.5.29";
 
 export const releases = [
+  {
+    version: "v0.5.29",
+    date: "2026-11-30",
+    title: "Search terminal commands above the composer",
+    body: "Search saved conversations, change model and approval mode, manage MCP servers, and check usage without leaving the transcript. Sessions starts in the current project. Ctrl+A shows all projects, and Ctrl+G opens the archive. Rewind previews file changes, and Goals & workflows lets you search nested runs.",
+    url: "https://github.com/echoVic/orca-agent/releases/tag/v0.5.29",
+  },
   {
     version: "v0.5.28",
     date: "2026-11-29",

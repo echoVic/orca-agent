@@ -328,7 +328,7 @@ impl MentionCatalog {
 
 fn skill_discovery_dirs_from_env() -> (Option<PathBuf>, Option<PathBuf>) {
     let orca_home = orca_core::home::orca_home();
-    let agents_home = dirs::home_dir().map(|home| home.join(".agents"));
+    let agents_home = orca_core::home::user_agents_home();
     (orca_home, agents_home)
 }
 

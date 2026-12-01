@@ -175,11 +175,11 @@ The runtime primitives for draft persistence, preview data, edit/save/cancel, na
 
 - Natural-language orchestration requests are routed through `WorkflowDraft` before launch by the runtime system prompt.
 - `WorkflowDraft` results render as a compact TUI preview with phases, estimated agents, concurrency, mutation risk, and expandable raw JavaScript; `WorkflowDraftAction` remains the durable run/edit/save/cancel authority.
-- `/tasks` is the unified workspace for workflow runs, ordinary subagents, shell tasks, and monitors. Conversation keeps a bounded activity dock, while `/workflows` stays focused on workflow phases, agents, transcripts, failures, and stop control.
+- `/tasks` is the unified workspace for workflow runs, ordinary subagents, shell tasks, and monitors. `/workflows` opens the `workflows` tab of **Goals & workflows** for browsing saved workflows and inspecting runs, phases, agents, transcripts, and failures. It also offers stop control.
 - Child stop, resume, retry, and follow-up use typed, revision-fenced task control. Continuations expose explicit ownership, attempt, checkpoint, resumable, and indeterminate state instead of presenting speculative buttons.
 - Keep final reports grounded in durable workflow state and evidence rather than agent-authored claims.
 
-Remaining extensions are saved-workflow catalog browsing, argument editing before rerun, and pause/resume integration with actor-owned workflow ingress receipts. They should extend the existing run manager rather than introduce another task surface.
+Remaining extensions are argument editing before rerun and pause/resume integration with actor-owned workflow ingress receipts.
 
 ### Completion Evidence
 

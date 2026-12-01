@@ -2552,6 +2552,22 @@ pub(crate) mod live_child_for_test {
             .path;
         let baseline = follow.baseline.cursor.clone();
         overflow_delayed_reader(&thread, 32);
+        let deadline = std::time::Instant::now() + timeout;
+        while !super::read_parent_snapshot(&thread)
+            .unwrap()
+            .assistant_streams
+            .iter()
+            .any(|stream| {
+                stream.fence.operation_id == operation
+                    && stream.text.as_str() == "Mock release-marker stream started."
+            })
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mock stream start never committed"
+            );
+            std::thread::yield_now();
+        }
         let held = path.with_extension("held");
         std::fs::rename(&path, &held).unwrap();
         std::fs::create_dir(&path).unwrap();

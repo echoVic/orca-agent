@@ -79,6 +79,20 @@ fn user_default_home() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".orca"))
 }
 
+/// Resolve the user-level `.agents` directory for skill discovery. Test runs use
+/// their scoped Orca home or a process-private fallback instead of the account home.
+pub fn user_agents_home() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-utils"))]
+    if cfg!(test) || std::env::var_os(CARGO_MANIFEST_DIR_ENV).is_some() {
+        return Some(
+            current_orca_home_override()
+                .unwrap_or_else(|| process_temp_home().to_path_buf())
+                .join(".agents"),
+        );
+    }
+    dirs::home_dir().map(|home| home.join(".agents"))
+}
+
 #[cfg(not(any(test, feature = "test-utils")))]
 fn default_orca_home() -> Option<PathBuf> {
     user_default_home()

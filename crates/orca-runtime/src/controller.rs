@@ -2792,7 +2792,12 @@ mod tests {
     #[test]
     fn the_skill_catalog_lists_each_skill_sorted() {
         with_skill_session(|home, config, session| {
-            write_test_skill(home, "000-orca-test-zeta", "Last description", "Last body");
+            write_test_skill(
+                &home.join(".agents"),
+                "000-orca-test-zeta",
+                "Last description",
+                "Last body",
+            );
             write_test_skill(
                 home,
                 "000-orca-test-alpha",
@@ -2852,6 +2857,7 @@ mod tests {
             let total = orca_tools::skills::discover_from_env(config.cwd.as_deref().unwrap())
                 .unwrap()
                 .len();
+            assert_eq!(total, 80);
             let text = skill_catalog_content(session);
             assert!(DefaultTokenCounter.count_text(text) <= 4096);
             let shown = text.lines().filter(|line| line.starts_with('`')).count();
