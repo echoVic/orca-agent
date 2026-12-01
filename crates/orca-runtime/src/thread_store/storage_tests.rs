@@ -496,6 +496,34 @@ fn image_message(size: usize) -> Message {
 }
 
 #[test]
+fn previews_keep_user_image_placeholders_without_reading_assets() {
+    crate::history::with_redirected_orca_home("preview-image-placeholder", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "image").unwrap();
+        writer.enter_turn(TurnId::new());
+        writer.append_message(&image_message(4096)).unwrap();
+        fs::remove_dir_all(assets::directory(writer.path())).unwrap();
+
+        let preview = super::writer::read_transcript_preview(writer.path(), 64 * 1024 * 1024)
+            .unwrap()
+            .expect("the transcript fits in the preview budget");
+        let [
+            Message::User {
+                content, images, ..
+            },
+        ] = preview.messages.as_slice()
+        else {
+            panic!("expected the original user message");
+        };
+        assert_eq!(content, "inspect image");
+        assert!(matches!(
+            images.as_slice(),
+            [ImageInput { source: ImageSource::Base64 { media_type, data }, .. }]
+                if media_type == "image/png" && data.is_empty()
+        ));
+    });
+}
+
+#[test]
 fn large_image_is_stored_once_and_round_trips_through_resume() {
     crate::history::with_redirected_orca_home("asset-round-trip", |home| {
         let mut writer = SessionWriter::start(home, "mock", None, "image").unwrap();

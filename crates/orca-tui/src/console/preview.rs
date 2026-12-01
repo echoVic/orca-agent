@@ -36,7 +36,14 @@ pub struct PreviewHistory {
 impl FromIterator<ChatMessage> for PreviewHistory {
     fn from_iter<T: IntoIterator<Item = ChatMessage>>(iter: T) -> Self {
         let mut history = Self::default();
-        for mut message in iter {
+        for message in iter {
+            let mut message = match message {
+                ChatMessage::Image(image) => ChatMessage::System {
+                    text: image.label,
+                    expanded: false,
+                },
+                message => message,
+            };
             let size = message_text_bytes(&message);
             let text = match &message {
                 ChatMessage::Assistant(text)
@@ -583,6 +590,24 @@ pub(crate) fn with_loader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_keeps_only_the_placeholder_for_an_inline_image() {
+        let history: PreviewHistory = [ChatMessage::Image(crate::composer_images::TuiImage {
+            label: "[Image #1]".into(),
+            media_type: "image/png".into(),
+            encoded: Some(vec![1, 2, 3].into()),
+            width: 1,
+            height: 1,
+            source_name: None,
+        })]
+        .into_iter()
+        .collect();
+        assert!(matches!(
+            history.messages.front(),
+            Some(ChatMessage::System { text, .. }) if text == "[Image #1]"
+        ));
+    }
 
     #[test]
     fn preview_cache_evicts_through_apply_loaded_by_recency_and_text_bytes() {

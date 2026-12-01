@@ -743,7 +743,7 @@ pub(crate) fn read_transcript_preview(
         bytes: max_decoded_bytes,
         records: usize::MAX,
     };
-    let mut records = SessionRecords::open(path, Some(budget), HydrateImages::NotToolMessages)?;
+    let mut records = SessionRecords::open(path, Some(budget), HydrateImages::None)?;
     let transcript = transcript_from_records(path, records.by_ref());
     if records.health == StoredSessionHealth::InspectionLimited {
         return Ok(None);
