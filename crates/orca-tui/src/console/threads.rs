@@ -82,7 +82,9 @@ pub(crate) enum ThreadRow<'a> {
         expanded: bool,
         current: bool,
     },
-    Current,
+    Current {
+        session_id: Option<&'a str>,
+    },
     Session {
         summary: &'a SessionSummary,
         current: bool,
@@ -103,10 +105,13 @@ impl ThreadRow<'_> {
             Self::NewThread => RowIdentity::NewThread,
             Self::Project { current: true, .. } => RowIdentity::CurrentProject,
             Self::Project { key, .. } => RowIdentity::Project(key.as_ref().clone()),
-            Self::Current | Self::Session { current: true, .. } => RowIdentity::Current,
-            Self::Session { summary, .. } | Self::SavedChild { summary } => RowIdentity::Saved(
-                crate::session_picker_actions::session_catalog_identity(summary).into(),
-            ),
+            Self::Current {
+                session_id: Some(id),
+            } => RowIdentity::Saved((*id).into()),
+            Self::Current { session_id: None } => RowIdentity::Current,
+            Self::Session { summary, .. } | Self::SavedChild { summary } => {
+                RowIdentity::Saved(crate::session_picker_actions::session_selector(summary))
+            }
             Self::Agent { task } => match task.identity() {
                 crate::agent_workspace::AgentWorkspaceIdentity::Task(id) => RowIdentity::Agent(id),
                 crate::agent_workspace::AgentWorkspaceIdentity::WorkflowAgent {
@@ -119,7 +124,7 @@ impl ThreadRow<'_> {
 
     pub fn height(&self) -> u16 {
         match self {
-            Self::Session { .. } | Self::Current => 2,
+            Self::Session { .. } | Self::Current { .. } => 2,
             _ => 1,
         }
     }
@@ -174,7 +179,9 @@ pub(crate) fn thread_rows<'a>(
             current: true,
         });
         if expanded {
-            rows.push(ThreadRow::Current);
+            rows.push(ThreadRow::Current {
+                session_id: current_id,
+            });
             push_agents(state, &mut rows);
         }
     }
@@ -220,7 +227,9 @@ pub(crate) fn thread_rows<'a>(
             continue;
         }
         if show_live {
-            rows.push(ThreadRow::Current);
+            rows.push(ThreadRow::Current {
+                session_id: current_id,
+            });
             push_agents(state, &mut rows);
         }
         for (summary, context, children) in sessions {
@@ -298,7 +307,7 @@ fn row_lines(
             );
             single(&format!("{tree}{label}{suffix}"))
         }
-        ThreadRow::Current => chrome::item_lines(
+        ThreadRow::Current { .. } => chrome::item_lines(
             theme,
             selected,
             Some(current_marker()),

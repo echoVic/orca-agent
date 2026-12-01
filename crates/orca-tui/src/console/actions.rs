@@ -195,7 +195,7 @@ pub(crate) fn handle_console_key(
                     }
                 }
                 Some(ThreadRow::NewThread) if key.code == KeyCode::Enter => new_thread = true,
-                Some(ThreadRow::Current | ThreadRow::Session { current: true, .. })
+                Some(ThreadRow::Current { .. } | ThreadRow::Session { current: true, .. })
                     if key.code == KeyCode::Enter =>
                 {
                     console.focus = ConsoleFocus::Center;

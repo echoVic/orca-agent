@@ -2223,6 +2223,23 @@ mod tests {
     }
 
     #[test]
+    fn threads_keeps_a_selected_conversation_when_it_becomes_current_and_saved_again() {
+        let mut fixture = console_threads_fixture();
+        select_saved_preview(&mut fixture, "saved parser");
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› Saved parser tests"));
+        fixture.state.replace_session_identity_for_test(
+            Some("saved".into()),
+            Some("Saved parser tests".into()),
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› ● Saved parser tests"));
+        fixture.state.replace_session_identity_for_test(
+            Some("next".into()),
+            Some("Next conversation".into()),
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› Saved parser tests"));
+    }
+
+    #[test]
     fn threads_refreshes_the_preview_after_resuming_and_leaving_a_saved_session() {
         use crate::console::ConsoleFocus;
         let (mut fixture, results) = preview_fixture();
