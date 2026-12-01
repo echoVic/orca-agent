@@ -22,6 +22,7 @@ pub(crate) struct ThreadsState {
     pub query: String,
     pub query_cursor: usize,
     pub selected: usize,
+    pub selection_moved: bool,
     pub selected_id: Option<RowIdentity>,
     pub scroll: usize,
     pub current_project_collapsed: bool,

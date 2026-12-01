@@ -2688,6 +2688,45 @@ mod tests {
     }
 
     #[test]
+    fn resume_query_waits_then_selects_a_matching_conversation() {
+        for navigate in [false, true] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+            let (events, results) = mpsc::unbounded();
+            fixture.state.console_event_tx = Some(events);
+            let (release, proceed) = mpsc::bounded(1);
+            let timeout = Duration::from_secs(2);
+            crate::console::catalog_loading::with_catalog_loader(
+                move |workspace, _, query| {
+                    assert_eq!(query, Some("parser"));
+                    proceed.recv_timeout(timeout).unwrap();
+                    Ok(paged_sessions(&[("parser", workspace)], None, true))
+                },
+                || {
+                    submit_slash(&mut fixture, "/resume parser");
+                    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+                    assert!(fixture.action_rx.is_empty(), "Enter must wait for search");
+                    if navigate {
+                        surface_key(&mut fixture, KeyCode::Home, KeyModifiers::NONE);
+                    }
+                    release.send(()).unwrap();
+                    fixture.state.update(results.recv_timeout(timeout).unwrap());
+                    draw_surface_fixture(&mut fixture, 160, 40);
+                    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+                    let action = fixture.action_rx.try_recv().unwrap();
+                    if navigate {
+                        assert!(matches!(action, UserAction::NewSession));
+                    } else {
+                        assert!(
+                            matches!(action, UserAction::ResumeSavedSession { session_id } if session_id == "parser")
+                        );
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
     fn cost_in_the_console_shows_the_usage_tab() {
         let mut fixture = console_threads_fixture();
         fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;

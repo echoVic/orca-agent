@@ -33,6 +33,10 @@ fn failure_notice() -> String {
     format!("{LOAD_FAILED} Ctrl+{} to {verb}.", key.to_ascii_uppercase())
 }
 
+pub(crate) fn search_pending(threads: &super::threads::ThreadsState) -> bool {
+    !threads.query.is_empty() && threads.loading.pending.is_some()
+}
+
 pub(crate) fn refresh(state: &mut AppState) {
     if let Some(console) = state.console.as_mut() {
         console.threads.loading.requested_query = None;
@@ -161,7 +165,29 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
             match completion.result {
                 Ok(catalog) => {
                     threads.catalog = Some(catalog);
+                    let new_query =
+                        threads.loading.loaded_query.as_ref() != Some(&completion.query);
                     threads.loading.loaded_query = Some(completion.query);
+                    if new_query && !threads.query.is_empty() && !threads.selection_moved {
+                        use super::threads::{ThreadRow, thread_rows};
+                        if let Some((index, id)) = thread_rows(state, threads)
+                            .iter()
+                            .enumerate()
+                            .find(|(_, row)| {
+                                matches!(
+                                    row,
+                                    ThreadRow::Session { context: false, .. }
+                                        | ThreadRow::Current { .. }
+                                        | ThreadRow::SavedChild { .. }
+                                )
+                            })
+                            .map(|(index, row)| (index, row.identity()))
+                        {
+                            threads.selected = index;
+                            threads.selected_id = Some(id);
+                            threads.reveal_selection = true;
+                        }
+                    }
                     threads.notice = None;
                 }
                 Err(_) => threads.notice = Some(failure_notice()),

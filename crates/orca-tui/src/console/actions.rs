@@ -54,6 +54,7 @@ pub(crate) fn set_threads_query(state: &mut AppState, query: String) {
     threads.query_cursor = query.len();
     threads.query = query;
     threads.selected = 0;
+    threads.selection_moved = false;
     threads.selected_id = None;
     threads.scroll = 0;
     catalog_loading::request(state, false);
@@ -134,6 +135,10 @@ pub(crate) fn handle_console_key(
 
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let threads = &mut console.threads;
+    if key.code == KeyCode::Enter && catalog_loading::search_pending(threads) {
+        state.console = Some(console);
+        return true;
+    }
     let rows = thread_rows(state, threads);
     let selected = threads.selected_index(&rows);
     let page = threads.page_height as isize / 2;
@@ -167,6 +172,7 @@ pub(crate) fn handle_console_key(
         });
         fetch = near_catalog_end(&rows, selected.unwrap_or(next), next);
         let id = rows[next].identity();
+        threads.selection_moved = true;
         threads.selected = next;
         threads.selected_id = Some(id);
         threads.reveal_selection = true;
@@ -194,7 +200,11 @@ pub(crate) fn handle_console_key(
                         threads.expanded.remove(&project);
                     }
                 }
-                Some(ThreadRow::NewThread) if key.code == KeyCode::Enter => new_thread = true,
+                Some(ThreadRow::NewThread)
+                    if key.code == KeyCode::Enter && threads.selection_moved =>
+                {
+                    new_thread = true;
+                }
                 Some(ThreadRow::Current { .. } | ThreadRow::Session { current: true, .. })
                     if key.code == KeyCode::Enter =>
                 {
@@ -346,6 +356,7 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
             .find(|(area, _)| area.contains(position))
             .map(|(_, id)| id.clone());
         if let Some(id) = id {
+            console.threads.selection_moved = true;
             console.threads.selected_id = Some(id);
             let threads = &state.console.as_ref().unwrap().threads;
             let rows = thread_rows(state, threads);
