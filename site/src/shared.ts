@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://orcaagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.5.29";
+export const releaseVersion = "v0.5.30";
 
 export const releases = [
+  {
+    version: "v0.5.30",
+    date: "2026-12-01",
+    title: "Message and stop a running subagent",
+    body: "Open a running subagent's conversation and type. Enter queues a message for the agent, Ctrl+Enter sends it into the current turn, and /stop stops that agent only. Messages still waiting when an agent ends come back to the composer. A finished agent's conversation is read-only and shows saved write diffs after a resume.",
+    url: "https://github.com/echoVic/orca-agent/releases/tag/v0.5.30",
+  },
   {
     version: "v0.5.29",
     date: "2026-11-30",
