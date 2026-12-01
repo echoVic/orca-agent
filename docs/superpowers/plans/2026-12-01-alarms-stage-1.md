@@ -139,6 +139,8 @@ Task 1 ran at `c0d9db6e` (sources of `76948295`). Its report with every patch an
 
 **T12. The saved history is the guarantee, not the send (ruled 2026-12-02, on Task 4's first implementation).** An alarm is acknowledged when its notice has been appended to the conversation's saved history at one of the two drains of T10, exactly as an agent's result is. From then the history carries the notice to the next model request, whichever turn makes it. A turn that ends between the drain and its request (a pre-model hook, a budget, an interrupt, a continuation) owes nothing more: the notice is read with the next request, and the alarm is not delivered or woken for again. The first implementation (`12baa703`) instead held the acknowledgement until the provider admitted the request, and for that added a commit hook to the provider's retry budget, a replacement of the whole transcript file on every delivery (with edits to compaction snapshots), and a second path for shell completions on every thread with a store. None of that is wanted: the transcript stays append-only, `orca-provider` learns nothing about notices, and shell completions are delivered where and when they were at `36153af0`. Delivery is Task 4's Behaviour 2 as written: a parameter `alarms: Option<&AlarmStore>` of `deliver_boundary_notices`, after children and before shell completions.
 
+**T13. The hold's notification lives as long as the alarms watcher (ruled 2026-12-02, on Task 5's stop).** The alarms watcher shares the prompt-queue watcher's stop flag and sink, so it ends when a side conversation binds and starts again on return. There is no second observer. A watcher announces a change to `Limit` that it sees after its own first view; the first view after any bind is its baseline and is never announced. So a hold that begins while a side conversation is open is not announced, in the terminal or on the desktop: main fires nothing at all while it is detached, whatever the count, and the dock row states the hold when the person returns. An agent's view leaves main bound, so there the desktop notification is sent and the terminal one is not raised (Task 5).
+
 ---
 
 ### Task 2: The alarm store and its saved record
@@ -398,7 +400,7 @@ What a person sees:
   - with `hold == Some(Interrupted)`: `◷ 1 alarm waiting for your next message`;
   - the row function cuts the note itself to the width it is given, with `…` (nothing after it truncates). With the console on that width is the centre column: 68 at 140 columns, 72 at 100.
   - The row is drawn only in the main conversation's view. It is not drawn in an agent's or a side conversation, nor, with the console on, while a page is open in the centre, while another conversation is previewed from Threads, or while Details covers the centre. What is on screen does not change when alarms fire, except that a side conversation detaches main, so due alarms wait until the person returns.
-- **Notification.** When `hold` changes to `Some(Limit)`: the terminal notification (if on and the terminal is not in front; raised only when the change reaches the view on screen) and the desktop notification (if on; sent from the watcher thread, whatever the view) with the title `Orca` and the text `Alarms are held after 20 wakes without you.`
+- **Notification.** When `hold` changes to `Some(Limit)`: the terminal notification (if on and the terminal is not in front; raised only when the change reaches the view on screen) and the desktop notification (if on; sent from the watcher thread while it lives, amendment T13: in main's view and in an agent's, not during a side conversation) with the title `Orca` and the text `Alarms are held after 20 wakes without you.`
 
 - [ ] **Step 1: Write the failing tests.**
   - Reducer: `an_alarm_wake_is_labelled_by_its_reason_live` (a `RuntimeTurnStarted` with `wake: Some(Alarm)` shows `Alarm due` and not `Background agents finished`; with `Some(ChildResults)`, or `None` and no queued message, today's line; with a queued message for the turn, that message whatever `wake` is).
@@ -407,7 +409,8 @@ What a person sees:
   - Replay: `a_previewed_conversation_does_not_show_a_wake_as_the_persons_message` (through `HistoryReplay`, for both wake prompts).
   - State: `alarms_updated_replaces_the_alarm_state`; `the_first_alarm_view_arrives_on_attach` (beside the queue watcher's test); `the_alarm_view_is_sent_again_on_return_to_main`; `a_conversation_without_a_store_clears_the_alarm_state`.
   - UI: `the_dock_shows_the_nearest_alarm_and_a_count`, `the_dock_says_when_alarms_are_held_or_waiting`, at widths 40 and 100; `the_dock_row_fits_the_console_centre` (widths 68 and 72); `an_agents_view_shows_no_alarm_row`.
-  - `a_hold_at_the_limit_notifies_once`.
+  - `a_hold_at_the_limit_notifies_once` (a change to `Limit` after the watcher's first view notifies once; a second view with the same hold does not).
+  - `a_hold_already_set_when_the_watcher_starts_is_not_announced` (T13: the first view is the baseline).
 - [ ] **Step 2: Run them and see them fail.**
 - [ ] **Step 3: Implement.** Replace the equality checks on `CHILD_RESULTS_WAKE_PROMPT` with `runtime_wake_for_prompt`.
 - [ ] **Step 4: Run** the TUI lib, the PTY suite, validators, fmt, clippy. A golden that changes is listed in the report with the reason; none is expected to (no alarm exists in any golden's state).
