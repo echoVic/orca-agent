@@ -15,6 +15,7 @@ static NEXT_CATALOG_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 pub(crate) struct CatalogLoading {
     requested_query: Option<String>,
+    loaded_query: Option<String>,
     pending: Option<u64>,
 }
 
@@ -66,6 +67,14 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     } else {
         None
     };
+    let pages_to_refresh = if threads.loading.loaded_query.as_ref() == Some(&threads.query) {
+        threads
+            .catalog
+            .as_ref()
+            .map_or(1, SessionCatalog::loaded_pages)
+    } else {
+        1
+    };
     #[cfg(test)]
     let Some(loader) = TEST_LOADER.with_borrow(Clone::clone) else {
         return;
@@ -99,8 +108,18 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
                     .is_ok()
             };
             let read_first = || {
-                loader(&workspace, 0, filter)
-                    .map(|page| SessionCatalog::from_page(&workspace, page))
+                let mut catalog =
+                    SessionCatalog::from_page(&workspace, loader(&workspace, 0, filter)?);
+                if catalog.backfill_complete() {
+                    for _ in 1..pages_to_refresh {
+                        if !catalog
+                            .load_more_with(|offset, _, _| loader(&workspace, offset, filter))?
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(catalog)
             };
             let result = if let Some(mut catalog) = page {
                 catalog
@@ -142,6 +161,7 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
             match completion.result {
                 Ok(catalog) => {
                     threads.catalog = Some(catalog);
+                    threads.loading.loaded_query = Some(completion.query);
                     threads.notice = None;
                 }
                 Err(_) => threads.notice = Some(failure_notice()),

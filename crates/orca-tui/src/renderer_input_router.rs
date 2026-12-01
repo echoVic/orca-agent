@@ -1751,6 +1751,41 @@ mod tests {
     }
 
     #[test]
+    fn threads_refresh_preserves_the_selection_on_an_already_loaded_later_page() {
+        let mut fixture = console_threads_fixture();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(2);
+        crate::console::catalog_loading::with_catalog_loader(
+            |workspace, offset, _| match offset {
+                0 => Ok(paged_sessions(&[("first page", workspace)], Some(1), true)),
+                1 => Ok(paged_sessions(&[("second page", workspace)], None, true)),
+                _ => panic!("unexpected offset {offset}"),
+            },
+            || {
+                draw_surface_fixture(&mut fixture, 160, 40);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                draw_surface_fixture(&mut fixture, 160, 40);
+                surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                fixture.state.console.as_mut().unwrap().threads.selected_id = Some(
+                    crate::console::threads::RowIdentity::Saved("second page".into()),
+                );
+                assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("› second page"));
+                fixture.state.update(TuiEvent::SavedSessionsUpdated {
+                    sessions: vec![],
+                    next_offset: None,
+                    backfill_complete: true,
+                    notice: "Saved catalog changed".into(),
+                });
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let refreshed = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(refreshed.contains("› second page"), "{refreshed}");
+            },
+        );
+    }
+
+    #[test]
     fn threads_keeps_the_current_project_header_selected_and_collapsed_after_loading() {
         let workspace = tempfile::tempdir().unwrap();
         let mut fixture = Fixture::new();

@@ -28,6 +28,7 @@ pub(crate) struct SessionCatalog {
     query: Option<String>,
     archived: bool,
     page: SessionSummaryPage,
+    loaded_pages: usize,
     seen: HashSet<String>,
     project_keys: HashMap<String, ProjectKey>,
 }
@@ -37,6 +38,7 @@ impl SessionCatalog {
         let mut catalog = Self {
             workspace_path: workspace_path.into(),
             query: None,
+            loaded_pages: 0,
             archived,
             page: SessionSummaryPage {
                 sessions: vec![],
@@ -82,6 +84,7 @@ impl SessionCatalog {
             cache_project_key(&mut self.project_keys, &session.cwd);
         }
         self.page = page;
+        self.loaded_pages = 1;
     }
 
     pub(crate) fn has_more(&self) -> bool {
@@ -110,7 +113,12 @@ impl SessionCatalog {
         }
         self.page.next_offset = page.next_offset.filter(|next| *next > offset);
         self.page.backfill_complete = page.backfill_complete;
+        self.loaded_pages += 1;
         Ok(true)
+    }
+
+    pub(crate) fn loaded_pages(&self) -> usize {
+        self.loaded_pages
     }
 
     pub(crate) fn sessions(&self) -> &[SessionSummary] {
