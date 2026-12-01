@@ -168,6 +168,24 @@ fn detail_row_count(view: &SurfaceView, surface: &CommandSurface, width: u16) ->
     }
 }
 
+fn notice_lines(surface: &CommandSurface, width: u16) -> Vec<String> {
+    let Some(notice) = surface.notice.as_deref() else {
+        return Vec::new();
+    };
+    let width = usize::from(width);
+    let size = crate::console::CONSOLE_TOO_SMALL;
+    if notice.width() > width
+        && let Some(operation) = notice.strip_suffix(size)
+        && let Some(operation) = operation.strip_suffix(chrome::HINT_SEPARATOR)
+    {
+        return [format!("{operation} ·"), size.to_owned()]
+            .into_iter()
+            .map(|line| truncate_to_display_width(&line, width))
+            .collect();
+    }
+    vec![truncate_to_display_width(notice, width)]
+}
+
 pub(crate) fn surface_height(
     frame_height: u16,
     view: &SurfaceView,
@@ -211,7 +229,7 @@ pub(crate) fn surface_height(
         list_height
     };
     let desired =
-        usize::from(HEADER_ROWS) + body_height + usize::from(surface.notice.is_some()) + hints;
+        usize::from(HEADER_ROWS) + body_height + notice_lines(surface, width).len() + hints;
     let minimum = HEADER_ROWS + minimum_body_rows(width, view, surface);
     let maximum = ((u32::from(frame_height) * 3 / 5) as u16)
         .max(minimum)
@@ -229,7 +247,7 @@ pub(crate) fn surface_geometry(
     let footer_budget = area
         .height
         .saturating_sub(header_rows + minimum_body_rows(area.width, view, surface));
-    let notice_count = u16::from(surface.notice.is_some() && footer_budget > 0);
+    let notice_count = (notice_lines(surface, area.width).len() as u16).min(footer_budget);
     let hint_count = chrome::wrap_hint_sentences(area.width, &hint_texts(view))
         .len()
         .min(usize::from(footer_budget.saturating_sub(notice_count))) as u16;
@@ -436,9 +454,12 @@ pub(crate) fn render_command_surface(
             );
         }
     }
-    if let Some(notice) = &surface.notice {
-        let notice = truncate_to_display_width(notice, usize::from(area.width));
-        frame.render_widget(Line::styled(notice, theme.muted_style()), geometry.notice);
+    if !geometry.notice.is_empty() {
+        let lines = notice_lines(surface, area.width)
+            .into_iter()
+            .map(|text| Line::styled(text, theme.muted_style()))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines), geometry.notice);
     }
     frame.render_widget(
         Paragraph::new(chrome::hint_sentences(theme, area.width, &hint_texts(view))),

@@ -32,9 +32,8 @@ pub(crate) fn handle_command_surface_key(
         } else if !surface.query.is_empty() {
             surface.clear_query();
             None
-        } else if width < DETAIL_MIN_WIDTH
-            && surface.detail_open
-            && has_selected_detail(&surfaces::view(state, &surface, width), &surface)
+        } else if !surface.painted_external_detail
+            && preview_replaces_list(width, &surfaces::view(state, &surface, width), &surface)
         {
             surface.detail_open = false;
             None

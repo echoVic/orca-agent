@@ -1986,6 +1986,19 @@ mod tests {
     }
 
     #[test]
+    fn escape_closes_a_page_with_external_details_after_growing_the_terminal() {
+        let mut fixture = saved_sessions_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        console_key(&mut fixture, 'o');
+        draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none());
+    }
+
+    #[test]
     fn surface_width_decisions_follow_the_painted_width() {
         let mut fixture = saved_sessions_fixture();
         draw_surface_fixture(&mut fixture, 120, 34);

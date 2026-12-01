@@ -9122,6 +9122,9 @@ fn a_small_console_notice_preserves_the_pending_restore_notice() {
         ),
         "{frame}"
     );
+    let frame = crate::test_support::frame_string(&mut state, 80, 30);
+    assert!(frame.contains("Preparing the restore preview…"), "{frame}");
+    assert!(frame.contains(crate::console::CONSOLE_TOO_SMALL), "{frame}");
 }
 
 #[test]
