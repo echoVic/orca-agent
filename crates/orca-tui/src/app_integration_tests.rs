@@ -3694,7 +3694,7 @@ fn foreground_usage_excludes_background_spend_and_keeps_the_queued_turn() {
                 if completed == 0 {
                     // A background completion can update the thread total between
                     // the last foreground projection and its terminal delivery.
-                    let mut usage = harness.state.usage().clone();
+                    let mut usage = *harness.state.usage();
                     usage.input_tokens += 500;
                     harness.state.update(TuiEvent::AcpMetricsUpdated(
                         crate::protocol::AcpMetricsSnapshot {
@@ -6324,6 +6324,39 @@ fn resumed_legacy_usage_projects_context_before_next_turn() {
         );
 
         harness.shutdown();
+    });
+}
+
+#[test]
+fn automatic_compaction_keeps_one_usage_row_for_each_foreground_operation() {
+    with_orca_home(|_| {
+        let mut config = test_config(HistoryMode::Record);
+        config.model_runtime.auto_compact_token_limit = Some(30_000);
+        let mut harness = AttachedHostedTuiHarness::start(config);
+        for prompt in [
+            "prior request detail ".repeat(4_000),
+            "previous request detail ".repeat(4_000),
+            "mock_usage".into(),
+        ] {
+            harness.send(UserAction::Submit(prompt, Default::default()));
+            harness.recv_until(|event| match event {
+                TuiEvent::SessionCompleted { status } => {
+                    assert_eq!(status, "success");
+                    true
+                }
+                TuiEvent::Error(error) | TuiEvent::OperationRejected(error) => panic!("{error}"),
+                _ => false,
+            });
+        }
+        let saved = history::load_session("latest").unwrap();
+        let transcript = std::fs::read_to_string(saved.path).unwrap();
+        assert!(
+            transcript.contains("context.manual_compaction_snapshot"),
+            "automatic compaction persists its snapshot before the turn ends"
+        );
+        let turns = harness.state.surface_metrics.turns();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[2].input_tokens, 120);
     });
 }
 
