@@ -296,6 +296,9 @@ impl AppState {
                 } else {
                     self.side_conversation = None;
                 }
+                if active {
+                    self.surface_metrics.discard_turn();
+                }
                 self.side_conversation_visible = active;
             }
             TuiEvent::SideParentStatusChanged(status) => {
@@ -451,6 +454,7 @@ impl AppState {
                 self.transcript.finalized_count = self.transcript.messages.len();
             }
             TuiEvent::TurnStarted { started_at_ms, .. } => {
+                self.begin_main_turn_usage(started_at_ms);
                 self.invalidate_recap();
                 self.suppress_background_main_session_output = false;
                 self.enter_running_at(started_at_ms);
@@ -459,6 +463,7 @@ impl AppState {
                 self.runtime_turn_id = Some(turn_id.to_string());
             }
             TuiEvent::RuntimeTurnStarted { turn_id } => {
+                self.begin_main_turn_usage(None);
                 self.invalidate_recap();
                 self.suppress_background_main_session_output = false;
                 self.enter_running();
@@ -1038,6 +1043,7 @@ impl AppState {
                 });
             }
             TuiEvent::OperationRejected(message) => {
+                self.surface_metrics.discard_turn();
                 self.cancel_latest_queued_edit();
                 self.user_input_dialog = None;
                 self.reset_assistant_stream();
@@ -1330,6 +1336,11 @@ impl AppState {
                 self.scroll_to_bottom();
             }
             TuiEvent::SessionCompleted { status } => {
+                if self.main_usage_visible() {
+                    self.surface_metrics.finish_turn();
+                } else {
+                    self.surface_metrics.discard_turn();
+                }
                 crate::console::review::refresh(self);
                 self.provider_retry = None;
                 self.denied_approval_stops_turn = false;
@@ -1620,6 +1631,17 @@ impl AppState {
                     expanded: false,
                 });
             }
+        }
+    }
+
+    fn begin_main_turn_usage(&mut self, started_at_ms: Option<u64>) {
+        if self.main_usage_visible() {
+            let at = started_at_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .unwrap_or_else(chrono::Utc::now);
+            self.surface_metrics
+                .begin_turn(orca_runtime::pricing::rates::is_peak(at));
         }
     }
 

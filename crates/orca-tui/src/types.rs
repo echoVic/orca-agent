@@ -789,7 +789,16 @@ impl AppState {
         self.task_transcript.as_ref()
     }
 
+    pub(crate) fn main_usage_visible(&self) -> bool {
+        self.conversation_target.task_id().is_none()
+            && !self.side_conversation_visible
+            && !(self.panel_mode == PanelMode::Agents && self.task_transcript.is_some())
+    }
+
     pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
+        if self.conversation_target != target {
+            self.surface_metrics.discard_turn();
+        }
         self.finished_child = false;
         self.conversation_target = target;
     }
@@ -935,6 +944,7 @@ impl AppState {
     }
 
     pub(crate) fn begin_task_transcript_request(&mut self, request: TaskTranscriptRequest) {
+        self.surface_metrics.discard_turn();
         self.task_transcript = Some(TaskTranscriptViewState {
             request,
             result: None,

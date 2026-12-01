@@ -3302,8 +3302,6 @@ fn plan_panel_height(state: &AppState) -> u16 {
 }
 
 fn render_plan_panel(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    use orca_core::plan_types::PlanStatus;
-
     let Some((_, plan)) = state.current_plan() else {
         return;
     };
@@ -3318,8 +3316,36 @@ fn render_plan_panel(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    frame.render_widget(
+        Paragraph::new(plan_lines(None, plan, false, theme, inner.width)),
+        inner,
+    );
+}
+
+pub(crate) fn plan_lines(
+    explanation: Option<&str>,
+    plan: &[orca_core::plan_types::PlanItem],
+    failed: bool,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Line<'static>> {
+    use orca_core::plan_types::PlanStatus;
+
     let mut lines = Vec::new();
-    let step_width = (inner.width as usize).saturating_sub(3);
+    let step_width = usize::from(width).saturating_sub(3);
+    if failed {
+        lines.push(Line::styled(
+            "Last plan update failed",
+            Style::default().fg(theme.warning),
+        ));
+    }
+    if let Some(explanation) = explanation {
+        lines.extend(
+            crate::display_text::wrap_to_display_width(explanation, usize::from(width))
+                .into_iter()
+                .map(|line| Line::styled(line, theme.muted_style())),
+        );
+    }
     for item in plan {
         let (icon, color) = match item.status {
             PlanStatus::Completed => ("✓", theme.success),
@@ -3335,8 +3361,7 @@ fn render_plan_panel(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         ]));
     }
 
-    let paragraph = Paragraph::new(lines);
-    frame.render_widget(paragraph, inner);
+    lines
 }
 
 /// Render a finished plan as an inline checklist in the scrollback. Completed steps are dimmed and
@@ -16599,6 +16624,7 @@ mod tests {
             ("console/threads.rs", include_str!("console/threads.rs")),
             ("console/preview.rs", include_str!("console/preview.rs")),
             ("console/review.rs", include_str!("console/review.rs")),
+            ("console/details.rs", include_str!("console/details.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),

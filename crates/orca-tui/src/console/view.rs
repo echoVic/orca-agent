@@ -78,18 +78,20 @@ pub(crate) fn render_console(
             ),
             tabs,
         );
+        let body = Rect {
+            y: details.y + 1,
+            height: details.height.saturating_sub(1),
+            ..details
+        };
         if tab == super::DetailsTab::Review {
-            let body = Rect {
-                y: details.y + 1,
-                height: details.height.saturating_sub(1),
-                ..details
-            };
             super::review::render_review(
                 frame,
                 body,
                 &mut state.console.as_mut().unwrap().review,
                 theme,
             );
+        } else {
+            super::details::render_details(frame, body, state, theme, now, tab);
         }
     }
     if details != Some(center) {

@@ -113,7 +113,7 @@ pub(crate) fn next_pricing_boundary(now: DateTime<Utc>) -> DateTime<Utc> {
     .expect("pricing changes on a working day")
 }
 
-fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> String {
+pub(crate) fn peak_label(now: DateTime<Utc>, local: Option<FixedOffset>) -> String {
     let boundary = next_pricing_boundary(now);
     fn boundary_time<Tz: chrono::TimeZone>(now: DateTime<Tz>, boundary: DateTime<Tz>) -> String
     where

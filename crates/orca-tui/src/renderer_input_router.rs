@@ -2773,6 +2773,148 @@ mod tests {
         });
     }
 
+    fn begin_usage_turn(fixture: &mut Fixture) {
+        fixture.state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+    }
+
+    fn set_usage_totals(fixture: &mut Fixture, tokens: u64, cost: f64) {
+        fixture.state.update(TuiEvent::AcpMetricsUpdated(
+            crate::protocol::AcpMetricsSnapshot {
+                usage: orca_core::cost_types::UsageTotals {
+                    input_tokens: tokens,
+                    output_tokens: tokens / 10,
+                    cache_tokens: tokens * 9 / 10,
+                    estimated_cost_usd: cost,
+                    ..Default::default()
+                },
+                context_used_tokens: 1_500,
+                context_limit_tokens: 10_000,
+            },
+        ));
+    }
+
+    #[test]
+    fn turn_usage_records_each_completed_turn_as_a_delta() {
+        let mut fixture = console_conversation_fixture();
+        set_usage_totals(&mut fixture, 100, 0.5);
+        for (tokens, cost) in [(200, 0.5123), (400, 0.5369)] {
+            begin_usage_turn(&mut fixture);
+            set_usage_totals(&mut fixture, tokens, cost);
+            fixture.state.update(TuiEvent::SessionCompleted {
+                status: "success".into(),
+            });
+        }
+        let turns = fixture.state.surface_metrics.turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            (
+                turns[0].index,
+                turns[0].input_tokens,
+                turns[0].output_tokens,
+                turns[0].cache_tokens
+            ),
+            (1, 100, 10, 90)
+        );
+        assert_eq!(
+            (
+                turns[1].index,
+                turns[1].input_tokens,
+                turns[1].output_tokens,
+                turns[1].cache_tokens
+            ),
+            (2, 200, 20, 180)
+        );
+        assert!((turns[1].cost_usd - 0.0246).abs() < 1e-9);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::actions::focus_usage(&mut fixture.state);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("#2") && frame.contains("$0.0123") && frame.contains("90% cached"),
+            "{frame}"
+        );
+        crate::test_support::assert_golden("console-usage-160x40", &frame);
+    }
+
+    #[test]
+    fn turn_usage_ignores_agent_views_and_resets_on_switch() {
+        use orca_core::conversation::ConversationTarget;
+        let mut fixture = Fixture::new();
+        begin_usage_turn(&mut fixture);
+        set_usage_totals(&mut fixture, 100, 1.0);
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        assert_eq!(fixture.state.surface_metrics.turns().len(), 1);
+        begin_usage_turn(&mut fixture);
+        fixture
+            .state
+            .set_conversation_target(ConversationTarget::subagent("reviewer"));
+        set_usage_totals(&mut fixture, 200, 2.0);
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        begin_usage_turn(&mut fixture);
+        fixture
+            .state
+            .set_conversation_target(ConversationTarget::Main);
+        fixture.state.update(TuiEvent::SessionCompleted {
+            status: "success".into(),
+        });
+        assert_eq!(fixture.state.surface_metrics.turns().len(), 1);
+        let event = crate::protocol::AttachedTuiEvent {
+            attachment: Some(crate::protocol::SessionAttachmentId::new(1)),
+            event: TuiEvent::SessionAttachmentActivated,
+        };
+        crate::attachment_routing::accept_attached_tui_event(
+            &mut fixture.state,
+            TuiEvent::Attached(Box::new(event)),
+        )
+        .unwrap();
+        assert!(fixture.state.surface_metrics.turns().is_empty());
+    }
+
+    #[test]
+    fn plan_tab_falls_back_to_the_last_archived_plan() {
+        use orca_core::plan_types::{PlanItem, PlanStatus};
+        let mut fixture = console_conversation_fixture();
+        fixture.state.clear_plan_panel();
+        for step in ["Old plan contents", "Latest archived task"] {
+            fixture
+                .state
+                .push_message(crate::transcript_state::ChatMessage::PlanUpdate {
+                    explanation: Some("Check the todo parser".into()),
+                    plan: vec![PlanItem {
+                        step: step.into(),
+                        status: PlanStatus::Completed,
+                    }],
+                });
+        }
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let details = (1..40)
+            .map(|row| {
+                (113..160)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            details.contains("Latest archived task") && !details.contains("Old plan contents"),
+            "{details}"
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::assert_golden("console-plan-160x40", &frame);
+    }
+
     #[test]
     fn golden_console_threads() {
         let mut fixture = console_threads_fixture();

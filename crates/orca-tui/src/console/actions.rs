@@ -114,6 +114,20 @@ pub(crate) fn handle_console_key(
             review::refresh(state);
         } else if review {
             review::handle_key(state, key);
+        } else if consumed && key.modifiers.is_empty() {
+            let console = state.console.as_mut().unwrap();
+            let scroll = if console.details_tab == DetailsTab::Plan {
+                &mut console.plan_scroll
+            } else {
+                &mut console.usage_scroll
+            };
+            match key.code {
+                KeyCode::Up => scroll.scroll(-1),
+                KeyCode::Down => scroll.scroll(1),
+                KeyCode::PageUp => scroll.page(true),
+                KeyCode::PageDown => scroll.page(false),
+                _ => {}
+            }
         }
         return consumed;
     }
@@ -380,6 +394,19 @@ pub(crate) fn scroll_column(state: &mut AppState, position: Position, lines: i32
         return false;
     }
     if review::scroll(state, position, lines) {
+        return true;
+    }
+    let console = state.console.as_mut().unwrap();
+    if console
+        .details_area
+        .is_some_and(|area| area.contains(position))
+    {
+        let scroll = match console.details_tab {
+            DetailsTab::Review => return false,
+            DetailsTab::Plan => &mut console.plan_scroll,
+            DetailsTab::Usage => &mut console.usage_scroll,
+        };
+        scroll.scroll(lines as isize);
         return true;
     }
     let console = state.console.as_ref().unwrap();

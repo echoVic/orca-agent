@@ -110,7 +110,7 @@ pub(crate) fn money(amount: f64) -> String {
     format!("${}", format!("{amount:.precision$}").trim_end_matches('0'))
 }
 
-fn remaining_context(state: &AppState) -> String {
+pub(crate) fn remaining_context(state: &AppState) -> String {
     let limit = state.context_limit_tokens();
     if limit == 0 {
         return "Unknown".into();

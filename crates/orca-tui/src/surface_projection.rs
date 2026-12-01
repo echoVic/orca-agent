@@ -573,9 +573,21 @@ impl SurfaceWorkflowTaskProjectionState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TurnUsage {
+    pub index: usize,
+    pub cost_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_tokens: u64,
+    pub peak: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SurfaceMetricsState {
     usage: UsageTotals,
+    turn_start: Option<(UsageTotals, bool)>,
+    turns: std::collections::VecDeque<TurnUsage>,
     usage_revision: Option<u64>,
     context_revision: Option<u64>,
     context_used_tokens: usize,
@@ -585,6 +597,42 @@ pub(crate) struct SurfaceMetricsState {
 impl SurfaceMetricsState {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn begin_turn(&mut self, peak: bool) {
+        self.turn_start.get_or_insert((self.usage, peak));
+    }
+
+    pub(crate) fn discard_turn(&mut self) {
+        self.turn_start = None;
+    }
+
+    pub(crate) fn reset_turns(&mut self) {
+        self.discard_turn();
+        self.turns = Default::default();
+    }
+
+    pub(crate) fn finish_turn(&mut self) {
+        let Some((start, peak)) = self.turn_start.take() else {
+            return;
+        };
+        let index = self.turns.back().map_or(1, |previous| previous.index + 1);
+        if self.turns.len() == 100 {
+            self.turns.pop_front();
+        }
+        let current = self.usage;
+        self.turns.push_back(TurnUsage {
+            index,
+            cost_usd: (current.estimated_cost_usd - start.estimated_cost_usd).max(0.0),
+            input_tokens: current.input_tokens.saturating_sub(start.input_tokens),
+            output_tokens: current.output_tokens.saturating_sub(start.output_tokens),
+            cache_tokens: current.cache_tokens.saturating_sub(start.cache_tokens),
+            peak,
+        });
+    }
+
+    pub(crate) fn turns(&self) -> &std::collections::VecDeque<TurnUsage> {
+        &self.turns
     }
 
     pub(crate) fn rejects_usage_revision(&self, revision: u64) -> bool {

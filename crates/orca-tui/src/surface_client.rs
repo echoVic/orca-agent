@@ -3234,6 +3234,7 @@ pub(crate) fn follow_queue_operation_with_read(
                 _ => None,
             });
         let terminal = batch.events.as_slice().iter().any(|envelope| matches!(&envelope.event, SurfaceEvent::Operation(OperationPatch::Terminal { record }) if record.operation_id == follow.operation));
+        let mut completed = None;
         for event in events {
             let event = match (&event, start) {
                 (TuiEvent::TurnStarted { .. }, Some(id)) => TuiEvent::RuntimeTurnStarted {
@@ -3241,9 +3242,16 @@ pub(crate) fn follow_queue_operation_with_read(
                 },
                 _ => event,
             };
-            if !delivery.send(event, &batch.cursor_after) {
+            if matches!(event, TuiEvent::SessionCompleted { .. }) {
+                completed = Some(event);
+            } else if !delivery.send(event, &batch.cursor_after) {
                 return Ok(());
             }
+        }
+        if let Some(event) = completed
+            && !delivery.send(event, &batch.cursor_after)
+        {
+            return Ok(());
         }
         controller.remember_surface_delivery_watermark(
             follow.operation.clone(),

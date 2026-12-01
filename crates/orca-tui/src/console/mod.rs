@@ -1,5 +1,6 @@
 pub(crate) mod actions;
 pub(crate) mod catalog_loading;
+pub(crate) mod details;
 pub(crate) mod preview;
 pub(crate) mod review;
 pub(crate) mod threads;
@@ -60,6 +61,8 @@ pub(crate) struct ConsoleState {
     pub focus: ConsoleFocus,
     pub details_tab: DetailsTab,
     pub review: review::Review,
+    pub plan_scroll: details::DetailsScroll,
+    pub usage_scroll: details::DetailsScroll,
     pub details_search: String,
     pub threads: threads::ThreadsState,
     pub preview: preview::PreviewState,
