@@ -1299,11 +1299,12 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             },
             "Esc did not return to main with the draft",
         );
-        let row = main
-            .lines()
-            .position(|line| line.contains("Agents 1 active"))
-            .unwrap()
-            + 1;
+        let row = main.lines().count()
+            - main
+                .lines()
+                .rev()
+                .position(|line| line.contains("Agents 1 active"))
+                .unwrap();
         process
             .write(format!("\x1b[<0;6;{row}M\x1b[<0;6;{row}m").as_bytes())
             .unwrap();
@@ -1314,6 +1315,24 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             "agents panel did not open",
         );
         process.write(b"s").unwrap();
+        let stopped = wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                frame.contains("Agent stopped: mock_stream_release_marker")
+                    || (frame.contains("Tasks Workspace") && frame.contains("stopped · sub"))
+            },
+            "agent did not stop",
+        );
+        if stopped.contains("Tasks Workspace") {
+            process.write(b"\x1b").unwrap();
+            wait_for_screen(
+                &process,
+                &mut output,
+                |frame| !frame.contains("Tasks Workspace"),
+                "agents panel did not close",
+            );
+        }
         assert_screen_has_text(
             &process,
             &mut output,
