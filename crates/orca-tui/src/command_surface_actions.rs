@@ -98,7 +98,7 @@ pub(crate) fn handle_command_surface_key(
     };
     if previous_query != surface.query {
         surfaces::sessions::reload(&mut surface);
-        navigate(state, &mut surface, width, 0);
+        let _ = navigate(state, &mut surface, width, 0);
     }
     if command.is_none() {
         surfaces::mcp::sync_add_form(&mut surface);
@@ -159,7 +159,7 @@ fn handle_list_key(
         _ => None,
     };
     if let Some(step) = step {
-        navigate(state, surface, width, step);
+        let _ = navigate(state, surface, width, step);
         return None;
     }
     match (key.code, ctrl) {
@@ -307,7 +307,12 @@ fn reset_detail_if_selection_changed(
     }
 }
 
-fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: isize) {
+fn navigate(
+    state: &AppState,
+    surface: &mut CommandSurface,
+    width: u16,
+    step: isize,
+) -> Option<String> {
     surfaces::sessions::ensure_matches(state, surface, step);
     let view = surfaces::view(state, surface, width);
     surface.selected = surface
@@ -317,6 +322,10 @@ fn navigate(state: &AppState, surface: &mut CommandSurface, width: u16, step: is
     if view.items.is_empty() {
         surface.detail_open = false;
     }
+    view.items
+        .into_iter()
+        .nth(surface.selected)
+        .map(|item| item.id)
 }
 
 pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
@@ -333,7 +342,7 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
             surface.insert_query(&pasted);
             surfaces::sessions::reload(&mut surface);
             let width = surface.input_width(state);
-            navigate(state, &mut surface, width, 0);
+            let _ = navigate(state, &mut surface, width, 0);
         }
         state.command_surface = Some(surface);
         surfaces::rewind::request_preview(state);
@@ -347,9 +356,15 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
         if surface.form.is_none()
             && !preview_replaces_list(width, state.external_surface_detail(), &view, &surface)
         {
-            let previous_id = scrolled_item_id(state, &surface, width);
-            navigate(state, &mut surface, width, step);
-            reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
+            let previous_id = view
+                .items
+                .get(surface.selected)
+                .map(|item| item.id.as_str());
+            let selected_id = navigate(state, &mut surface, width, step);
+            if selected_id.as_deref() != previous_id {
+                surface.detail_scroll = 0;
+                state.surface_geometry = None;
+            }
             surface.scroll = surface
                 .scroll
                 .saturating_add_signed(step)

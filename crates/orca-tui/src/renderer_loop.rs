@@ -197,9 +197,7 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         IterationEvent::Input((offset, input)) => {
                             let resize =
                                 matches!(input, BatchedInputEvent::Event(Event::Resize(..)));
-                            let offset =
-                                matches!(input, BatchedInputEvent::Event(_)).then_some(offset);
-                            (IterationEvent::Input(input), offset, resize)
+                            (IterationEvent::Input(input), Some(offset), resize)
                         }
                         IterationEvent::Runtime(event) => {
                             (IterationEvent::Runtime(event), None, false)
@@ -562,6 +560,78 @@ mod tests {
             );
             assert!(fixture.state.surface_geometry.is_some());
         }
+    }
+
+    #[test]
+    fn selecting_a_skill_by_wheel_paints_its_preview_before_scrolling_it() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let home = crate::test_support::isolate_orca_home();
+        for (name, rows) in [("a-short-preview", 1), ("b-long-preview", 100)] {
+            let skill = home.path().join("skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: Read the preview\n---\n{}",
+                    "A preview line that wraps within the Details column and then continues.\n"
+                        .repeat(rows)
+                ),
+            )
+            .unwrap();
+        }
+        let mut fixture = Fixture::new();
+        fixture.state.console = Some(Default::default());
+        crate::surfaces::skills::open(&mut fixture.state, &fixture.config);
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let list = fixture.state.painted_surface_area.unwrap();
+        let details = fixture
+            .state
+            .console
+            .as_ref()
+            .unwrap()
+            .details_area
+            .unwrap();
+        assert_eq!(
+            fixture
+                .state
+                .surface_geometry
+                .as_ref()
+                .unwrap()
+                .detail_max_scroll(),
+            0
+        );
+        for (column, row) in [
+            (list.x + 1, list.y + 2),
+            (details.x + 1, details.y + 2),
+            (details.x + 1, details.y + 2),
+        ] {
+            fixture
+                .input_tx
+                .send(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        }
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        let surface = fixture.state.command_surface.as_ref().unwrap();
+        assert_eq!(surface.selected, 1);
+        assert_eq!(surface.detail_scroll, 6);
     }
 
     #[test]
