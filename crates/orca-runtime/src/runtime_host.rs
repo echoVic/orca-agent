@@ -38834,9 +38834,15 @@ mod tests {
             SURFACE_TEST_TIMEOUT,
         );
         assert_eq!(record.status, TaskStatus::Failed);
+        let not_found = test
+            .home
+            .path()
+            .join("missing.txt")
+            .canonicalize()
+            .unwrap_err();
         assert_eq!(
             record.error.as_deref(),
-            Some("failed to resolve bound @missing.txt: No such file or directory (os error 2)")
+            Some(format!("failed to resolve bound @missing.txt: {not_found}").as_str())
         );
         test.assert_child_inputs(&["hold"]);
         test.host.shutdown().unwrap();
