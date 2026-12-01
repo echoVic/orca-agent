@@ -14,10 +14,10 @@
 Rewind
 ⌕ Search checkpoints
 › prompt 0                                                                              Diff preview
-  2 files changed                                                                       src/main.rs  +1 −1
+  25 min ago · 2 files changed                                                          src/main.rs  +1 −1
                                                                                             --- a/src/main.rs
   prompt 1                                                                                  +++ b/src/main.rs
-  1 file changed                                                                        ⋮ ⋮
+  3 h ago · 1 file changed                                                              ⋮ ⋮
                                                                                         1   - old();
                                                                                           1 + new();
 Enter to choose a restore action · Esc to close · Ctrl+O to expand

@@ -82,6 +82,11 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
             );
         }
         self.vim_state.cancel_pending_command();
+        if position.is_some_and(|position| {
+            crate::console::actions::scroll_column(self.state, position, lines)
+        }) {
+            return;
+        }
         if self.state.console_layout() != crate::console::ConsoleLayout::Off
             && matches!(layer, None | Some(BlockingLayer::CommandSurface))
             && position.is_some_and(|position| {
@@ -196,6 +201,12 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                         self.state,
                         self.config,
                     );
+                }
+                if let Event::Mouse(mouse) = event
+                    && crate::console::actions::handle_column_click(self.state, mouse)
+                {
+                    self.vim_state.cancel_pending_command();
+                    return Ok(None);
                 }
                 match handle_mouse_event(&event, self.state, self.textarea, now) {
                     MouseFlow::NotMouse => {}
@@ -1446,6 +1457,244 @@ mod tests {
         }
     }
 
+    fn console_threads_fixture() -> Fixture {
+        use crate::session_catalog::SessionCatalog;
+        let mut fixture = console_conversation_fixture();
+        fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.replace_session_identity_for_test(
+            Some("current".into()),
+            Some("Current conversation".into()),
+        );
+        let mut page = paged_sessions(
+            &[
+                ("other", "/work/tools"),
+                ("current", "/work/demo-app"),
+                ("saved", "/work/demo-app"),
+                ("saved-child", "/work/demo-app"),
+            ],
+            None,
+            true,
+        );
+        let now = chrono::Utc::now();
+        for (session, title) in page.sessions.iter_mut().zip([
+            "Other project task",
+            "Current conversation",
+            "Saved parser tests",
+            "Saved helper",
+        ]) {
+            session.title = title.into();
+            session.updated_at = now - chrono::TimeDelta::minutes(5);
+            session.model = Some("deepseek-flash".into());
+        }
+        page.sessions[3].parent_id = Some("saved".into());
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(SessionCatalog::from_page(
+            &fixture.state.workspace_path,
+            page,
+        ));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        fixture
+    }
+
+    #[test]
+    fn threads_lists_new_thread_current_project_first_and_entries_last() {
+        let mut fixture = console_threads_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let mut previous = 0;
+        for text in [
+            "+ New thread",
+            "Search threads",
+            "/work/demo-app",
+            "Current conversation",
+            "Saved parser tests",
+            "Saved helper",
+            "/work/tools · 1",
+            "Goals & workflows",
+            "Skills",
+            "MCP",
+            "Settings",
+            "Usage",
+        ] {
+            let position = frame[previous..]
+                .find(text)
+                .unwrap_or_else(|| panic!("missing {text} in {frame}"));
+            previous += position + text.len();
+        }
+        assert!(!frame.contains("Other project task"));
+    }
+
+    #[test]
+    fn threads_search_filters_titles_across_projects() {
+        let mut fixture = console_threads_fixture();
+        for character in "other".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Other project task"), "{frame}");
+        assert!(!frame.contains("Saved parser tests"), "{frame}");
+    }
+
+    #[test]
+    fn enter_on_new_thread_starts_one_when_idle_and_refuses_while_running() {
+        for status in [AppStatus::Idle, AppStatus::Running] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.status = status;
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            if status == AppStatus::Idle {
+                assert!(matches!(
+                    fixture.action_rx.try_recv(),
+                    Ok(UserAction::NewSession)
+                ));
+            } else {
+                assert!(fixture.action_rx.is_empty());
+                assert_eq!(
+                    crate::test_support::last_notice(&fixture.state),
+                    Some("Finish or stop the current turn first.")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enter_on_an_agent_row_opens_its_conversation() {
+        let mut fixture = console_threads_fixture();
+        for _ in 0..3 {
+            surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        }
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::FocusChildThread { task_id, expected_revision: 7 }) if task_id == "reviewer")
+        );
+    }
+
+    #[test]
+    fn enter_on_an_entry_opens_its_page_in_the_center() {
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        for _ in 0..2 {
+            surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        }
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::Mcp
+        );
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+    }
+
+    #[test]
+    fn tab_cycles_focus_and_yields_to_the_slash_menu_and_completion() {
+        use crate::console::ConsoleFocus::{Center, Details, Threads};
+        let mut fixture = console_threads_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        for focus in [Threads, Center, Details, Threads, Center] {
+            assert_eq!(fixture.state.console.as_ref().unwrap().focus, focus);
+            if focus == Details {
+                let frame = draw_surface_fixture(&mut fixture, 120, 34);
+                assert!(frame.contains("Review  Plan  Usage"));
+            }
+            surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        }
+        fixture.state.console.as_mut().unwrap().focus = Center;
+        fixture.textarea = TextArea::default();
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+        assert!(fixture.state.slash_menu.is_some());
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+        fixture.state.slash_menu = None;
+        fixture.state.mention.phase = Some(orca_file_search::SearchPhase::Searching);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+    }
+
+    #[test]
+    fn esc_in_threads_clears_search_then_focuses_the_center() {
+        use crate::console::ConsoleFocus::{Center, Threads};
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::Char('t'), KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        let console = fixture.state.console.as_ref().unwrap();
+        assert!(console.threads.query.is_empty());
+        assert_eq!(console.focus, Threads);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+        assert!(!textarea_text(&fixture.textarea).is_empty());
+    }
+
+    #[test]
+    fn threads_rows_fit_cjk_titles_at_minimum_width() {
+        let mut fixture = console_threads_fixture();
+        let mut page = paged_sessions(
+            &[
+                ("cjk", "/work/demo-app"),
+                ("other", "/项目/非常长的目录名非常长的目录名非常长的目录名"),
+            ],
+            None,
+            true,
+        );
+        page.sessions[0].title = "这个测试检查窗口宽度变化后是否正确显示中文标题".into();
+        page.sessions[0].model = Some("an-extremely-long-model-name".into());
+        page.sessions[0].updated_at = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let buffer = draw_fixture_buffer(&mut fixture, 100, 24);
+        let left = (1..24)
+            .map(|y| (0..27).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        let title = left
+            .iter()
+            .position(|row| row.replace(' ', "").starts_with("这个测试"))
+            .unwrap();
+        assert!(left[title].trim_end().ends_with('…'));
+        assert_eq!(left[title + 1].trim(), "5 min ago");
+        assert!(
+            left.iter()
+                .any(|row| row.contains('项') && row.trim_end().ends_with("· 1"))
+        );
+    }
+
+    #[test]
+    fn an_approval_arriving_while_threads_has_focus_moves_focus_to_the_center() {
+        use crate::console::ConsoleFocus::{Center, Details, Threads};
+        for focus in [Threads, Details] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.console.as_mut().unwrap().focus = focus;
+            fixture.state.update(TuiEvent::ApprovalNeeded {
+                key: TuiInteractionKey::new(
+                    orca_core::cancel::OperationIdAllocator::new().allocate(),
+                    "approval",
+                    TuiInteractionKind::Approval,
+                ),
+                tool: "read_file".into(),
+                target: None,
+                preview: None,
+            });
+            assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
+            surface_key(&mut fixture, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert!(matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::RespondToInteraction { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn golden_console_threads() {
+        let mut fixture = console_threads_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::assert_golden("console-threads-agents-160x40", &frame);
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::assert_golden("console-threads-160x40", &frame);
+    }
+
     #[test]
     fn centered_dialogs_stay_centered_on_the_frame_in_the_console() {
         let mut fixture = console_conversation_fixture();
@@ -2493,6 +2742,11 @@ mod tests {
     }
 
     fn saved_sessions_fixture() -> Fixture {
+        saved_sessions_fixture_with_age(chrono::TimeDelta::zero())
+    }
+
+    fn saved_sessions_fixture_with_age(age: chrono::TimeDelta) -> Fixture {
+        let now = chrono::Utc::now() - age;
         let mut fixture = Fixture::new();
         fixture.state.workspace_path = "/work/demo-app".into();
         let sessions = [
@@ -2500,17 +2754,19 @@ mod tests {
             ("first", "Fix auth refresh", "/work/demo-app"),
             ("second", "Review the release checklist", "/work/demo-app"),
         ]
-        .map(|(id, title, cwd)| {
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, title, cwd))| {
             serde_json::from_value(serde_json::json!({
                 "session_id": id, "storage_identity": id, "title": title, "cwd": cwd,
-                "provider": "deepseek", "model": "deepseek-flash", "created_at": chrono::Utc::now(),
-                "updated_at": chrono::Utc::now(), "path": format!("{id}.jsonl"), "archived": false,
+                "provider": "deepseek", "model": "deepseek-flash", "created_at": now,
+                "updated_at": now + chrono::TimeDelta::seconds(index as i64), "path": format!("{id}.jsonl"), "archived": false,
                 "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
                 "additional_working_directories": [], "network_domain_permissions": {},
             }))
             .unwrap()
         })
-        .to_vec();
+        .collect();
         crate::surfaces::sessions::show_session_page(
             &mut fixture.state,
             orca_runtime::history::SessionSummaryPage {
@@ -2940,7 +3196,9 @@ mod tests {
 
     #[test]
     fn golden_sessions_surface() {
-        let mut fixture = saved_sessions_fixture();
+        let mut fixture = saved_sessions_fixture_with_age(
+            chrono::TimeDelta::days(2) + chrono::TimeDelta::minutes(1),
+        );
         surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
         assert_surface_goldens(&mut fixture, "sessions");
     }

@@ -9307,10 +9307,10 @@ fn golden_rewind_surface() {
             let (mut state, _) = test_state();
             let mut single_file = rewind_checkpoint_view(1, false);
             single_file.files_changed = 1;
-            state.update(TuiEvent::RewindCheckpoints(vec![
-                rewind_checkpoint_view(0, true),
-                single_file,
-            ]));
+            single_file.recorded_at = Some(chrono::Utc::now() - chrono::TimeDelta::hours(3));
+            let mut latest = rewind_checkpoint_view(0, true);
+            latest.recorded_at = Some(chrono::Utc::now() - chrono::TimeDelta::minutes(25));
+            state.update(TuiEvent::RewindCheckpoints(vec![latest, single_file]));
             state.update(TuiEvent::RewindPreviewed(rewind_surface_preview()));
             crate::test_support::assert_golden(
                 &format!("surface-rewind-{width}x{height}"),

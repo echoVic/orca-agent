@@ -1788,6 +1788,13 @@ impl AppState {
             self.running_started_at = None;
             self.turn_diagnostic_seen = false;
         }
+        if matches!(
+            status,
+            AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) && let Some(console) = self.console.as_mut()
+        {
+            console.focus = crate::console::ConsoleFocus::Center;
+        }
         if became_idle {
             crate::surfaces::rewind::request_list_when_idle(self);
         }

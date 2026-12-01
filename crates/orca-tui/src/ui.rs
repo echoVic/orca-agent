@@ -16543,6 +16543,7 @@ mod tests {
             ("ui.rs", include_str!("ui.rs")),
             ("chrome.rs", include_str!("chrome.rs")),
             ("console/view.rs", include_str!("console/view.rs")),
+            ("console/threads.rs", include_str!("console/threads.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),

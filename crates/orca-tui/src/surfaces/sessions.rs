@@ -1,29 +1,10 @@
-/// Human-friendly age of `updated_at` relative to `now`: `just now` under a
-/// minute, minutes and hours out to a day, `yesterday` for the next day, and
-/// whole days after that. `now` is a parameter so the mapping stays
-/// deterministic under test; the renderer always passes `Utc::now()`.
-fn relative_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let seconds = (now - updated_at).num_seconds();
-    if seconds < 60 {
-        "just now".to_string()
-    } else if seconds < 60 * 60 {
-        format!("{} min ago", seconds / 60)
-    } else if seconds < 24 * 60 * 60 {
-        format!("{} h ago", seconds / 3600)
-    } else if seconds < 48 * 60 * 60 {
-        "yesterday".to_string()
-    } else {
-        format!("{} d ago", seconds / 86_400)
-    }
-}
-
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use orca_runtime::history::{SessionSummary, SessionSummaryPage, StoredSessionHealth};
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
 use ratatui::text::Line;
 
 use super::SurfaceCommand;
-use crate::chrome::MetaField;
+use crate::chrome::{MetaField, relative_time};
 use crate::command_surface::{
     CommandSurface, ConfirmRequest, FormField, FormFieldKind, SurfaceData, SurfaceForm,
     SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,

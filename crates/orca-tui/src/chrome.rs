@@ -30,6 +30,18 @@ fn renderer_cell_width(text: &str) -> usize {
         .sum()
 }
 
+pub(crate) fn relative_time(
+    at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    match (now - at).num_seconds() {
+        ..60 => "just now".into(),
+        seconds @ 60..3600 => format!("{} min ago", seconds / 60),
+        seconds @ 3600..86_400 => format!("{} h ago", seconds / 3600),
+        seconds => format!("{} d ago", seconds / 86_400),
+    }
+}
+
 pub(crate) fn truncate_renderer_width(text: &str, max_width: usize) -> String {
     if renderer_cell_width(text) <= max_width {
         return text.to_owned();

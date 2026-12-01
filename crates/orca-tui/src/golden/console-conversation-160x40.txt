@@ -1,16 +1,16 @@
 demo-app · git:main                                                                  Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
-                                  │ ›  Read the todo tests and suggest a regression case.                       │
-                                  │                                                                             │
-                                  │    ✓ read  tests/test_todo.py                                               │
-                                  │    │ def test_complete():                                                   │
-                                  │    │     assert complete(todo).done                                         │
-                                  │                                                                             │
-                                  │ ●  Completing a finished todo should keep it done.                          │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
+Threads                           │ ›  Read the todo tests and suggest a regression case.                       │Review  Plan  Usage
+  + New thread                    │                                                                             │
+⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │
+  ▾ /work/demo-app                │    │ def test_complete():                                                   │
+  ● Release triage                │    │     assert complete(todo).done                                         │
+  auto                            │                                                                             │
+    Review the test case · running│ ●  Completing a finished todo should keep it done.                          │
+  Goals & workflows               │                                                                             │
+  Skills                          │                                                                             │
+  MCP                             │                                                                             │
+  Settings                        │                                                                             │
+  Usage                           │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │

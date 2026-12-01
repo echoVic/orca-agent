@@ -170,6 +170,14 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     state.viewport.stack_area,
                     state.viewport.transcript_area,
                     state.painted_surface_area,
+                    state
+                        .console
+                        .as_ref()
+                        .and_then(|console| console.threads_area),
+                    state
+                        .console
+                        .as_ref()
+                        .and_then(|console| console.details_area),
                 ]
                 .map(|area| area.is_some_and(|area| area.contains(position)))
             });

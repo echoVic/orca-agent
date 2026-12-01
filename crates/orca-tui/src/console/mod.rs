@@ -1,4 +1,8 @@
+pub(crate) mod actions;
+pub(crate) mod threads;
 pub(crate) mod view;
+
+use ratatui::layout::Rect;
 
 use crate::types::AppState;
 
@@ -27,8 +31,6 @@ impl ConsoleLayout {
     }
 }
 
-// The Threads and Details columns gain interaction in later tasks.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ConsoleFocus {
     Threads,
@@ -37,7 +39,6 @@ pub(crate) enum ConsoleFocus {
     Details,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum DetailsTab {
     #[default]
@@ -46,11 +47,19 @@ pub(crate) enum DetailsTab {
     Usage,
 }
 
+impl DetailsTab {
+    pub(crate) const LABELS: [&str; 3] = ["Review", "Plan", "Usage"];
+    pub(crate) const ALL: [Self; 3] = [Self::Review, Self::Plan, Self::Usage];
+}
+
 #[derive(Default)]
 pub(crate) struct ConsoleState {
     pub focus: ConsoleFocus,
-    #[allow(dead_code)]
     pub details_tab: DetailsTab,
+    pub details_search: String,
+    pub threads: threads::ThreadsState,
+    pub threads_area: Option<Rect>,
+    pub details_area: Option<Rect>,
     #[cfg(test)]
     pub(crate) clock: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -84,6 +93,11 @@ impl AppState {
         self.viewport.search_area = None;
         self.viewport.recap_strip_area = None;
         self.agent_hit_areas.clear();
+        if let Some(console) = &mut self.console {
+            console.threads_area = None;
+            console.details_area = None;
+            console.threads.hits.clear();
+        }
     }
 
     fn effective_transcript_width(&self) -> Option<u16> {

@@ -1817,6 +1817,7 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
 ///    WaitingUserInput.
 /// 7. Return from a focused child unless the status layer owns Escape.
+/// In the console, with focus on Threads or Details, clear that column's search, else move focus to the center.
 ///
 /// Status, when preflight yields the key:
 ///
@@ -1882,6 +1883,10 @@ where
             let _ = action_tx.send(UserAction::ReturnToParentThread);
             return Ok(KeyEventFlow::Continue);
         }
+        if layer.is_none() && crate::console::actions::escape_column(state) {
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
         return Ok(KeyEventFlow::Unhandled);
     }
 
@@ -1935,6 +1940,13 @@ where
             GlobalShortcutFlow::Continue => Ok(KeyEventFlow::Continue),
             GlobalShortcutFlow::Exit(code) => Ok(KeyEventFlow::Exit(code)),
         };
+    }
+
+    if layer.is_none()
+        && crate::console::actions::side_has_focus(state)
+        && key.code != KeyCode::BackTab
+    {
+        return Ok(KeyEventFlow::Unhandled);
     }
 
     if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled {

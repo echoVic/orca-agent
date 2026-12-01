@@ -326,20 +326,7 @@ pub(crate) fn relative_time(view: &RewindCheckpointView) -> String {
     let Some(at) = view.recorded_at else {
         return String::new();
     };
-    let now = chrono::Utc::now();
-    if at > now {
-        return "just now".to_string();
-    }
-    let seconds = (now - at).num_seconds();
-    if seconds < 60 {
-        "just now".to_string()
-    } else if seconds < 3600 {
-        format!("{}m ago", seconds / 60)
-    } else if seconds < 86_400 {
-        format!("{}h ago", seconds / 3600)
-    } else {
-        format!("{}d ago", seconds / 86_400)
-    }
+    crate::chrome::relative_time(at, chrono::Utc::now())
 }
 
 #[cfg(test)]
@@ -465,11 +452,11 @@ mod tests {
         let mut view = checkpoint(0, true);
         assert_eq!(relative_time(&view), "");
         view.recorded_at = Some(chrono::Utc::now() - chrono::Duration::minutes(5));
-        assert_eq!(relative_time(&view), "5m ago");
+        assert_eq!(relative_time(&view), "5 min ago");
         view.recorded_at = Some(chrono::Utc::now() - chrono::Duration::hours(3));
-        assert_eq!(relative_time(&view), "3h ago");
+        assert_eq!(relative_time(&view), "3 h ago");
         view.recorded_at = Some(chrono::Utc::now() - chrono::Duration::days(2));
-        assert_eq!(relative_time(&view), "2d ago");
+        assert_eq!(relative_time(&view), "2 d ago");
     }
 
     #[test]

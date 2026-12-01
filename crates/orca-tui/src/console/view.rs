@@ -24,23 +24,62 @@ pub(crate) fn render_console(
     theme: &Theme,
 ) {
     let console = state.console.as_ref().expect("console is open");
-    let [top, center] = render_console_columns(frame, layout, console.focus, theme);
+    let focus = console.focus;
+    let tab = console.details_tab;
+    let [top, threads, center, details] = render_console_columns(frame, layout, focus, theme);
     #[cfg(test)]
     let now = console.clock.unwrap_or_else(rates::off_peak_instant);
     #[cfg(not(test))]
     let now = Utc::now();
     frame.render_widget(Paragraph::new(top_bar(state, theme, top.width, now)), top);
-    render_conversation_stack(
-        frame,
-        center,
-        state,
-        textarea,
-        theme,
-        StackOptions {
-            status_line: false,
-            option_row: true,
-        },
-    );
+    let threads = Rect {
+        width: threads.width.saturating_sub(1),
+        ..threads
+    };
+    super::threads::render(frame, threads, state, theme);
+    let console = state.console.as_mut().unwrap();
+    console.threads_area = Some(threads);
+    let details = if details.width > 0 {
+        Some(Rect::new(
+            details.x + 1,
+            details.y,
+            details.width - 1,
+            details.height,
+        ))
+    } else if focus == ConsoleFocus::Details {
+        Some(center)
+    } else {
+        None
+    };
+    console.details_area = details;
+    if let Some(details) = details {
+        let tabs = Rect {
+            height: 1,
+            ..details
+        };
+        frame.render_widget(
+            chrome::tab_strip(
+                theme,
+                &super::DetailsTab::LABELS,
+                tab as usize,
+                focus == ConsoleFocus::Details,
+            ),
+            tabs,
+        );
+    }
+    if details != Some(center) {
+        render_conversation_stack(
+            frame,
+            center,
+            state,
+            textarea,
+            theme,
+            StackOptions {
+                status_line: false,
+                option_row: true,
+            },
+        );
+    }
 }
 
 fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> Line<'static> {
@@ -135,13 +174,20 @@ fn render_console_columns(
     layout: ConsoleLayout,
     focus: ConsoleFocus,
     theme: &Theme,
-) -> [Rect; 2] {
+) -> [Rect; 4] {
     use crate::chrome::{ColumnSide, column_block};
 
     let (threads, details) = match layout {
         ConsoleLayout::Three { threads, details } => (threads, details),
         ConsoleLayout::Two { threads } => (threads, 0),
-        ConsoleLayout::Off => return [Rect::default(), frame.area()],
+        ConsoleLayout::Off => {
+            return [
+                Rect::default(),
+                Rect::default(),
+                frame.area(),
+                Rect::default(),
+            ];
+        }
     };
     let [top, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
@@ -152,16 +198,16 @@ fn render_console_columns(
     ])
     .areas(body);
     frame.render_widget(
-        column_block(theme, ColumnSide::Right, focus != ConsoleFocus::Details),
+        column_block(theme, ColumnSide::Right, focus == ConsoleFocus::Threads),
         threads,
     );
     if details.width > 0 {
         frame.render_widget(
-            column_block(theme, ColumnSide::Left, focus != ConsoleFocus::Threads),
+            column_block(theme, ColumnSide::Left, focus == ConsoleFocus::Details),
             details,
         );
     }
-    [top, center]
+    [top, threads, center, details]
 }
 
 #[cfg(test)]

@@ -32,7 +32,6 @@ pub(crate) struct SessionCatalog {
 }
 
 impl SessionCatalog {
-    #[allow(dead_code)] // Opens the catalog for the Threads column.
     pub(crate) fn open(
         workspace_path: &str,
         query: Option<&str>,
@@ -127,7 +126,7 @@ impl SessionCatalog {
         )
     }
 
-    #[allow(dead_code)] // Used by the console.
+    #[cfg(test)]
     pub(crate) fn is_current_project(&self, session: &SessionSummary) -> bool {
         self.is_project(session, &self.workspace_path)
     }
@@ -136,7 +135,6 @@ impl SessionCatalog {
         self.key(&session.cwd) == self.key(workspace_path)
     }
 
-    #[allow(dead_code)] // Unfiltered projection for Threads.
     pub(crate) fn projects(&self) -> Vec<CatalogProject<'_>> {
         self.projects_matching(&self.workspace_path, |_| true)
     }
@@ -187,7 +185,6 @@ impl SessionCatalog {
         projects
     }
 
-    #[allow(dead_code)] // Saved child rows in Threads.
     pub(crate) fn children_of(&self, parent_id: &str) -> Vec<&SessionSummary> {
         let mut children = self
             .sessions()
@@ -245,6 +242,11 @@ pub(crate) fn read_page(
 #[cfg(test)]
 thread_local! {
     static TEST_PAGES: std::cell::RefCell<Option<std::collections::VecDeque<(usize, SessionSummaryPage)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn has_test_pages() -> bool {
+    TEST_PAGES.with_borrow(|pages| pages.as_ref().is_some_and(|pages| !pages.is_empty()))
 }
 
 #[cfg(test)]
