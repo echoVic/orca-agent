@@ -1,13 +1,13 @@
 use std::io;
 #[cfg(test)]
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use orca_approval::ApprovalPolicy;
 use orca_core::cancel::CancelToken;
 use orca_core::config::{ProviderKind, RunConfig};
-use orca_core::conversation::{Conversation, CutShort, Message, assistant_message_has_payload};
+use orca_core::conversation::{Conversation, CutShort, assistant_message_has_payload};
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::event_sink::EventSink;
 use orca_core::model::{ImageRouteDecision, VISION_MODEL};
@@ -54,7 +54,6 @@ use crate::step_context::{
     RuntimeStepSnapshot,
 };
 use crate::tasks::TaskRegistry;
-use crate::terminal_service::TerminalService;
 use crate::thread_store::SessionWriter;
 use crate::tool_invocation::{AgentToolPolicyContext, tool_requests_from_provider_steps};
 use crate::tool_turn::{
@@ -71,11 +70,7 @@ pub(crate) struct RuntimeProviderErrorStep {
 pub(crate) struct RuntimeProviderTurnResultStep;
 pub(crate) struct RuntimeProviderTurnResultResultStep;
 
-#[derive(Default)]
-pub(crate) struct RuntimeProviderTurnStep {
-    alarms: Option<Arc<crate::AlarmStore>>,
-    terminal: Option<Arc<TerminalService>>,
-}
+pub(crate) struct RuntimeProviderTurnStep;
 pub(crate) struct RuntimeProviderResponseStep;
 pub(crate) struct RuntimeProviderResponseResultStep;
 pub(crate) struct RuntimeTurnProviderCycleStep {
@@ -452,36 +447,9 @@ impl RuntimeProviderTurnResultResultStep {
     }
 }
 
-fn opening_notice_position(conversation: &Conversation, prompt: &str) -> Option<usize> {
-    let position = conversation.provider_turn_start(&conversation.messages)?;
-    if matches!(&conversation.messages[position], Message::User { content, .. } if content == prompt)
-        && !conversation.messages[position + 1..]
-            .iter()
-            .any(|message| matches!(message, Message::Assistant { .. } | Message::Tool { .. }))
-    {
-        Some(position)
-    } else {
-        None
-    }
-}
-
-fn insert_request_notices(
-    conversation: &mut Conversation,
-    notices: &[String],
-    prompt: Option<&str>,
-) {
-    let position = prompt
-        .and_then(|prompt| opening_notice_position(conversation, prompt))
-        .unwrap_or(conversation.messages.len());
-    conversation.messages.splice(
-        position..position,
-        notices.iter().cloned().map(Message::system),
-    );
-}
-
 impl RuntimeProviderTurnStep {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self
     }
 
     pub(crate) fn run<W: io::Write>(
@@ -641,38 +609,7 @@ impl RuntimeProviderTurnStep {
         }
         // The persisted messages this request is built from; the usage
         // anchor measures against them.
-        let mut request_message_count = conversation.messages.len();
-
-        let mut request_notices = None;
-        if let Some(store) = &self.alarms
-            && !crate::agent_continuation::conversation_has_open_tool_calls(conversation)
-        {
-            let alarms = store.deliverable();
-            let now = store.now_ms();
-            let mut notices: Vec<_> = alarms
-                .iter()
-                .map(|alarm| crate::alarm_notice(alarm, now, &chrono::Local))
-                .collect();
-            let completions = self
-                .terminal
-                .as_ref()
-                .map_or_else(Vec::new, |service| service.pending_completions());
-            notices.extend(
-                completions
-                    .iter()
-                    .map(|completion| completion.model_notification()),
-            );
-            if !notices.is_empty() {
-                let prompt = input.turn_context.prompt;
-                let opening = opening_notice_position(conversation, prompt).is_some();
-                insert_request_notices(
-                    &mut prepared_images.conversation,
-                    &notices,
-                    opening.then_some(prompt),
-                );
-                request_notices = Some((alarms, notices, completions, opening));
-            }
-        }
+        let request_message_count = conversation.messages.len();
 
         let model_conversation =
             conversation_with_hook_context(&prepared_images.conversation, &pre_model_outcome);
@@ -681,20 +618,7 @@ impl RuntimeProviderTurnStep {
             input.runtime_system_messages,
         );
         if input.provider == ProviderKind::DeepSeek {
-            if let Some((_, notices, _, opening)) = &request_notices {
-                let mut source = conversation.clone_for_provider_request();
-                insert_request_notices(
-                    &mut source,
-                    notices,
-                    opening.then_some(input.turn_context.prompt),
-                );
-                orca_provider::deepseek_http::bind_replay_source(&mut model_conversation, &source);
-            } else {
-                orca_provider::deepseek_http::bind_replay_source(
-                    &mut model_conversation,
-                    conversation,
-                );
-            }
+            orca_provider::deepseek_http::bind_replay_source(&mut model_conversation, conversation);
         }
         let measurement = context::measure_prompt(&model_conversation, input.provider_config);
         let request_config = context::with_request_reply_budget(
@@ -702,7 +626,6 @@ impl RuntimeProviderTurnStep {
             input.context_config,
             measurement.tokens,
         );
-        let mut request_checkpoint = None;
         if input.provider == ProviderKind::DeepSeek
             && let Some(writer) = history_writer.as_deref_mut()
         {
@@ -717,12 +640,10 @@ impl RuntimeProviderTurnStep {
                 )
             })?;
             if let Some(checkpoint) = checkpoint {
-                let turn_id = input.turn_context.turn_id.clone();
-                if request_notices.is_some() {
-                    request_checkpoint = Some((turn_id, checkpoint));
-                } else {
-                    writer.append_prompt_cache_checkpoint(turn_id, checkpoint)?;
-                }
+                writer.append_prompt_cache_checkpoint(
+                    input.turn_context.turn_id.clone(),
+                    checkpoint,
+                )?;
             }
         }
         let retry_policy = ProviderRetryPolicy::default();
@@ -745,29 +666,6 @@ impl RuntimeProviderTurnStep {
             Duration::from_secs(120),
             retry_deadline,
         );
-        if let Some((alarms, notices, _, opening)) = &request_notices {
-            let store = self
-                .alarms
-                .clone()
-                .expect("request notices need an alarm store");
-            let alarms = alarms.clone();
-            let notices = notices.clone();
-            let prompt = opening.then(|| input.turn_context.prompt.to_owned());
-            let writer = history_writer.as_deref().cloned();
-            retry_budget.before_first_send(move || {
-                store.deliver_request(&alarms, |record| {
-                    if let Some(writer) = writer {
-                        writer.commit_request_notices(
-                            &notices,
-                            prompt.as_deref(),
-                            record,
-                            request_checkpoint,
-                        )?;
-                    }
-                    Ok(())
-                })
-            });
-        }
         let request_started = Instant::now();
         let mut first_delta = None;
         let mut completed_attempts = 0_u32;
@@ -804,26 +702,7 @@ impl RuntimeProviderTurnStep {
                 input.cancel,
             );
             let response = loop {
-                let event = stream.recv_timeout(Duration::from_millis(10));
-                if retry_budget.attempts() > 0
-                    && let Some((_, notices, completions, opening)) = request_notices.take()
-                {
-                    insert_request_notices(
-                        conversation,
-                        &notices,
-                        opening.then_some(input.turn_context.prompt),
-                    );
-                    request_message_count = conversation.messages.len();
-                    if let Some(service) = &self.terminal {
-                        service.observe_completions(
-                            completions
-                                .into_iter()
-                                .map(|completion| completion.task_id)
-                                .collect(),
-                        );
-                    }
-                }
-                match event {
+                match stream.recv_timeout(Duration::from_millis(10)) {
                     Ok(ProviderStreamEvent::Step(delivery)) => {
                         if retry_report_error.is_some() {
                             continue;
@@ -891,7 +770,6 @@ impl RuntimeProviderTurnStep {
                     }
                 }
                 if retry_report_error.is_none()
-                    && request_notices.is_none()
                     && input
                         .turn_context
                         .provider_suspension_control
@@ -1364,16 +1242,8 @@ impl RuntimeTurnProviderCycleStep {
             continuation.response
         } else {
             let provider_turn = {
-                let store = input.extensions.stores().thread_store();
-                let mut step = RuntimeProviderTurnStep::new();
-                if turn_context.task_id.is_none() && input.conversation.can_deliver_notices() {
-                    step.alarms = store.get::<Arc<crate::AlarmStore>>().as_deref().cloned();
-                    if step.alarms.is_some() {
-                        step.terminal = store.get::<TerminalService>();
-                    }
-                }
                 let (conversation, history_writer) = input.conversation.parts_mut();
-                step.run(RuntimeProviderTurnInput {
+                RuntimeProviderTurnStep::new().run(RuntimeProviderTurnInput {
                     actor: input.actor,
                     operation: &mut *input.operation,
                     provider: input.provider,

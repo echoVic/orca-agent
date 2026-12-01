@@ -226,7 +226,7 @@ impl AlarmStore {
         self.select_due(false)
     }
 
-    /// Due alarms that can enter a model request while the store is unheld.
+    /// Due alarms that can be delivered while the store is unheld.
     pub fn deliverable(&self) -> Vec<Alarm> {
         self.select_due(true)
     }
@@ -248,38 +248,6 @@ impl AlarmStore {
     /// Remove an alarm whose notice is in the conversation.
     pub fn delivered(&self, id: &str) -> Result<(), AlarmError> {
         self.cancel(id).map(|_| ())
-    }
-
-    /// A prepared request may become stale while it waits for transport.
-    pub(crate) fn deliver_request(
-        &self,
-        alarms: &[Alarm],
-        append: impl FnOnce(Option<&AlarmsRecord>) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        if alarms.is_empty() {
-            return append(None);
-        }
-        let mut state = self.state.lock().expect("alarm state lock");
-        if state.read_only
-            || state.hold.is_some()
-            || alarms.iter().any(|alarm| !state.alarms.contains(alarm))
-        {
-            return Err(std::io::Error::other(
-                "alarm delivery changed before the model request",
-            ));
-        }
-        let mut next = state.clone();
-        next.alarms.retain(|alarm| !alarms.contains(alarm));
-        let record = AlarmsRecord {
-            ignorable: true,
-            version: ALARMS_RECORD_VERSION,
-            next_id: next.next_id,
-            alarms: next.alarms.clone(),
-        };
-        append(Some(&record))?;
-        *state = next;
-        self.updates.send_replace(state.view());
-        Ok(())
     }
 
     pub fn set_hold(&self, hold: Option<AlarmHold>) {

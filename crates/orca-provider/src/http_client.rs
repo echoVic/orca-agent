@@ -45,16 +45,6 @@ struct RetryBudgetState {
     waited: Duration,
     reserved_wait: Duration,
     retry_quota_key: Option<[u8; 32]>,
-    first_send: Option<FirstSend>,
-    first_send_error: Option<String>,
-}
-
-struct FirstSend(Box<dyn FnOnce() -> std::io::Result<()> + Send>);
-
-impl std::fmt::Debug for FirstSend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FirstSend")
-    }
 }
 
 impl Default for RetryBudget {
@@ -78,25 +68,6 @@ impl RetryBudget {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .attempts
-    }
-
-    /// Commit request input after transport admission and before the first send.
-    pub fn before_first_send(&self, commit: impl FnOnce() -> std::io::Result<()> + Send + 'static) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .first_send = Some(FirstSend(Box::new(commit)));
-    }
-
-    pub(crate) fn charge_fixture_send(&self) -> Result<(), String> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let has_commit = state.first_send.is_some() || state.first_send_error.is_some();
-        drop(state);
-        if has_commit {
-            self.charge_send()
-        } else {
-            Ok(())
-        }
     }
 
     pub fn max_attempts(&self) -> u32 {
@@ -125,10 +96,7 @@ impl RetryBudget {
     }
 
     pub fn can_retry(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.first_send_error.is_none()
-            && state.attempts < self.max_attempts
-            && self.remaining_time().is_ok()
+        self.attempts() < self.max_attempts && self.remaining_time().is_ok()
     }
 
     fn remaining_time(&self) -> Result<Option<Duration>, String> {
@@ -148,18 +116,8 @@ impl RetryBudget {
     pub(crate) fn charge_send(&self) -> Result<(), String> {
         self.remaining_time()?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(error) = &state.first_send_error {
-            return Err(error.clone());
-        }
         if state.attempts >= self.max_attempts {
             return Err("provider logical retry send budget exhausted".into());
-        }
-        if let Some(FirstSend(commit)) = state.first_send.take()
-            && let Err(error) = commit()
-        {
-            let message = error.to_string();
-            state.first_send_error = Some(message.clone());
-            return Err(message);
         }
         state.attempts += 1;
         Ok(())

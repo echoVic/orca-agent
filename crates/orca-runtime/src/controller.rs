@@ -2387,15 +2387,15 @@ fn drain_turn_start_notices(
     {
         return Ok(());
     }
-    let service = thread_extensions
-        .filter(|extensions| extensions.get::<Arc<crate::AlarmStore>>().is_none())
-        .and_then(ExtensionData::get::<TerminalService>);
+    let alarms = thread_extensions.and_then(ExtensionData::get::<Arc<crate::AlarmStore>>);
+    let service = thread_extensions.and_then(ExtensionData::get::<TerminalService>);
     let parts = session.runtime_parts();
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,
         parts.writer,
         parts.task_registry,
         None,
+        alarms.as_deref().map(Arc::as_ref),
         service.as_deref(),
         |_| Ok(()),
     )?;
@@ -5327,6 +5327,90 @@ while IFS= read -r line; do
         assert!(notices[0].contains(&tasks[0]));
         assert!(notices[0].contains("first-output"));
         assert_eq!(result.unwrap(), RunStatus::Success);
+    }
+
+    #[test]
+    fn an_alarm_and_shell_completion_follow_the_saved_tool_result_in_one_request() {
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().into());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = HistoryMode::Record;
+        config.alarms.interactive = true;
+        let provider = serve_scripted_provider(
+            &mut config,
+            [
+                scripted_tool_call(
+                    "bash",
+                    serde_json::json!({
+                        "command": command_after_release("release-first", "first-output"),
+                        "yield_time_ms": 10
+                    }),
+                ),
+                scripted_reply(),
+            ],
+        );
+        let mut thread = RuntimeThread::start(&config, "alarm and shell notices").unwrap();
+        let path = thread
+            .session_mut()
+            .writer_mut()
+            .unwrap()
+            .path()
+            .to_path_buf();
+        let store = crate::AlarmStore::restore(Some(&path));
+        thread.thread_extensions_handle().insert(Arc::clone(&store));
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        let before_boundary = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&before_boundary);
+        let session_path = path.clone();
+        let due = alarm.due_at_ms;
+        let (result, tasks) =
+            run_turn_with_shell_completions(&mut thread, &config, cwd.path(), false, move || {
+                *captured.lock().unwrap() = std::fs::read(&session_path)?;
+                *now.lock().unwrap() = due;
+                Ok(())
+            });
+        assert_eq!(result.unwrap(), RunStatus::Success);
+        assert!(store.list().is_empty());
+        let received = provider.join().unwrap();
+        let notice = crate::alarm_notice(&alarm, due, &chrono::Local);
+        assert!(
+            !received[0]["messages"].as_array().unwrap().iter().any(|m| {
+                m["content"] == notice
+                    || m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("<task-notification>"))
+            })
+        );
+        let messages = received[1]["messages"].as_array().unwrap();
+        let tool = messages.iter().position(|m| m["role"] == "tool").unwrap();
+        assert_eq!(messages[tool + 1]["role"], "system");
+        assert_eq!(messages[tool + 1]["content"], notice);
+        assert_eq!(messages[tool + 2]["role"], "system");
+        let shell = messages[tool + 2]["content"].as_str().unwrap();
+        assert!(shell.starts_with("<task-notification>") && shell.contains(&tasks[0]));
+
+        let before = before_boundary.lock().unwrap();
+        assert!(!before.is_empty());
+        let after = std::fs::read(&path).unwrap();
+        let appended = after
+            .strip_prefix(before.as_slice())
+            .expect("transcript prefix changed");
+        let records = std::str::from_utf8(appended)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["type"] == "conversation.message")
+            .collect::<Vec<_>>();
+        assert_eq!(records[0]["message"]["role"], "tool");
+        assert_eq!(records[1]["message"]["role"], "system");
+        assert_eq!(records[1]["message"]["content"], notice);
+        assert_eq!(records[2]["message"]["role"], "system");
+        assert_eq!(records[2]["message"]["content"], shell);
     }
 
     #[test]

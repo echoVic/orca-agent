@@ -794,11 +794,6 @@ async fn call_streaming_async_with_output_budget(
             response
         }
         ProviderKind::DeepSeekFixture => {
-            if let Some(budget) = retry_budget
-                && let Err(error) = budget.charge_fixture_send()
-            {
-                return provider_worker_error(error);
-            }
             let response = call(kind, conversation, config);
             for step in &response.steps {
                 on_step(step);

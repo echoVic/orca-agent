@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 
 use orca_approval::ApprovalPolicy;
 use orca_core::config::{ProviderKind, RunConfig};
@@ -10,6 +11,7 @@ use orca_provider::{ProviderConfig, context};
 
 use crate::agent_child::ChildAgentExecutor;
 use crate::agent_continuation::{conversation_has_open_tool_calls, try_last_settled_tool_boundary};
+use crate::alarms::{AlarmStore, alarm_notice};
 use crate::child_agent_types::ChildAgentCheckpointObservation;
 use crate::lifecycle::{
     AgentLoopOutcome, RuntimeTaskActor, RuntimeTurnContext, RuntimeTurnDeps, RuntimeTurnLoopState,
@@ -515,10 +517,10 @@ fn deliver_loop_notices<W: io::Write>(
         .extension_context()
         .stores()
         .thread_store();
-    // An alarm-enabled request orders its shell completions at the send boundary.
-    let service = (include_shell && store.get::<std::sync::Arc<crate::AlarmStore>>().is_none())
-        .then(|| terminal_service(input))
+    let alarms = (include_shell && input.request.turn_context.task_id.is_none())
+        .then(|| store.get::<Arc<AlarmStore>>())
         .flatten();
+    let service = include_shell.then(|| terminal_service(input)).flatten();
     let usage = input.operation.controller.usage();
     let (conversation, writer, observer) = input
         .prepared_conversation
@@ -528,6 +530,7 @@ fn deliver_loop_notices<W: io::Write>(
         writer,
         registry,
         parent,
+        alarms.as_deref().map(Arc::as_ref),
         service.as_deref(),
         |conversation| checkpoint_child(conversation, observer, usage),
     )
@@ -539,6 +542,7 @@ pub(crate) fn deliver_boundary_notices(
     mut writer: Option<&mut crate::thread_store::SessionWriter>,
     registry: &crate::tasks::TaskRegistry,
     parent: Option<&str>,
+    alarms: Option<&AlarmStore>,
     terminal: Option<&TerminalService>,
     mut checkpoint: impl FnMut(&Conversation) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -571,6 +575,14 @@ pub(crate) fn deliver_boundary_notices(
             return Err(error);
         }
         registry.ack_subagent_result(&ack);
+    }
+    if let Some(store) = alarms {
+        for alarm in store.deliverable() {
+            append(alarm_notice(&alarm, store.now_ms(), &chrono::Local))?;
+            store
+                .delivered(&alarm.id)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        }
     }
     if let Some(service) = terminal {
         for completion in service.pending_completions() {
@@ -942,17 +954,42 @@ mod tests {
 
     #[test]
     fn a_failed_append_leaves_the_alarm_due() {
-        let store = crate::AlarmStore::restore(None);
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let mut writer = crate::thread_store::SessionWriter::start(
+            cwd.path(),
+            "mock",
+            None,
+            "fail an alarm notice append",
+        )
+        .unwrap();
+        let path = writer.path().to_path_buf();
+        let store = AlarmStore::restore(Some(&path));
         let now = std::sync::Arc::new(std::sync::Mutex::new(0));
         let clock = now.clone();
-        store.set_clock(std::sync::Arc::new(move || *clock.lock().unwrap()));
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
         let alarm = store.set(60_000, "check CI").unwrap();
-        *now.lock().unwrap() = alarm.due_at_ms;
-        let error = store.deliver_request(&store.deliverable(), |_| {
-            Err(io::Error::other("write failed"))
-        });
-        assert_eq!(error.unwrap_err().to_string(), "write failed");
-        assert_eq!(store.due(), [alarm]);
+        let later = store.set(120_000, "check the release").unwrap();
+        *now.lock().unwrap() = later.due_at_ms;
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let mut conversation = Conversation::new();
+        let registry = TaskRegistry::new("failed-alarm-append".into());
+        let result = deliver_boundary_notices(
+            &mut conversation,
+            Some(&mut writer),
+            &registry,
+            None,
+            Some(&store),
+            None,
+            |_| Ok(()),
+        );
+
+        assert!(result.is_err());
+        assert!(conversation.messages.is_empty());
+        assert_eq!(store.due(), [alarm, later]);
     }
 
     #[test]

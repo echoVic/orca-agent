@@ -2457,11 +2457,14 @@ mod alarm_firing {
         attach_interactive_surface(&thread);
         let (store, now, alarm) = arm(&thread);
         provider.quiet_for(6);
+        let path = transcript(&thread).path;
+        let before_wake = fs::read(&path).unwrap();
         *now.lock().unwrap() = alarm.due_at_ms;
         let request = provider.next();
         assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
         request.finish();
         idle(&thread);
+        assert!(fs::read(&path).unwrap().starts_with(&before_wake));
         assert!(store.list().is_empty());
         assert_eq!(
             saved_alarms(&transcript(&thread)).last().unwrap()["alarms"],
@@ -3229,26 +3232,127 @@ mod alarm_firing {
     }
 
     #[test]
-    fn a_budget_stop_before_a_request_leaves_the_alarm_due() {
+    fn a_turn_that_stops_before_its_request_keeps_the_notice_for_the_next_one() {
+        use orca_platform::shell::{ShellKind, ShellResolver};
+
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
-        config.budget.max_turns = Some(1);
+        let shell = ShellResolver::for_current_host()
+            .resolve_from_environment()
+            .unwrap();
+        config.hooks.push(HookConfig {
+            event: HookEvent::PreModelCall,
+            command: match shell.kind() {
+                ShellKind::Posix | ShellKind::GitBash => {
+                    "if [ ! -f allow-model ]; then echo stopped > wake-hook-ran; exit 1; fi"
+                }
+                ShellKind::PowerShell(_) => {
+                    "if (-not (Test-Path allow-model)) { 'stopped' > wake-hook-ran; exit 1 }"
+                }
+                ShellKind::Cmd => {
+                    "if not exist allow-model (echo stopped > wake-hook-ran & exit /b 1)"
+                }
+            }
+            .into(),
+            tool: None,
+        });
         let provider = Provider::new(&mut config);
         let host = RuntimeHost::start().unwrap();
-        let thread = host.start_thread(config, "budget stop").unwrap();
+        let thread = host.start_thread(config, "stop the alarm wake").unwrap();
         let (store, now, alarm) = arm(&thread);
+        let (follows, received) = mpsc::channel();
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let mut follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::Alarm));
+        let deadline = Instant::now() + LIVENESS;
+        let terminal = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let item = follow
+                .subscription
+                .recv_timeout(remaining)
+                .expect("wake terminal");
+            if let SurfaceSubscriptionItem::Batch { batch } = item
+                && let Some(terminal) =
+                    batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .find_map(|event| match &event.event {
+                            SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                                if record.operation_id == follow.operation =>
+                            {
+                                Some(record.terminal.clone())
+                            }
+                            _ => None,
+                        })
+            {
+                break terminal;
+            }
+        };
+        assert!(
+            matches!(terminal, SurfaceOperationTerminal::Failed { .. }),
+            "{terminal:?}"
+        );
+        assert!(cwd.path().join("wake-hook-ran").is_file());
+        idle(&thread);
+        provider.quiet_for(1);
+        assert!(store.list().is_empty(), "drained alarm is still pending");
+        let saved = transcript(&thread);
+        let notice = alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local);
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, Message::System { content, .. } if content == &notice)
+                })
+                .count(),
+            1
+        );
+        assert_eq!(saved_alarms(&saved).last().unwrap()["alarms"], json!([]));
+
+        // Observe an actual idle pass after the two-second wake backoff.
+        let after_backoff = Instant::now() + Duration::from_secs(2);
+        let (observed, passes) = mpsc::channel();
+        store.set_clock(Arc::new(move || {
+            if Instant::now() >= after_backoff {
+                let _ = observed.send(());
+            }
+            alarm.due_at_ms
+        }));
+        passes
+            .recv_timeout(LIVENESS)
+            .expect("actor pass after backoff");
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        assert!(
+            matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "alarm woke again"
+        );
+
+        fs::write(cwd.path().join("allow-model"), "").unwrap();
         let turn = thread
-            .start_turn(HostedTurnRequest::new("one request only"), io::sink())
+            .start_turn(HostedTurnRequest::new("what happened?"), io::sink())
             .unwrap();
         let request = provider.next();
-        *now.lock().unwrap() = alarm.due_at_ms;
-        request.call("budget-stop", "alarm", json!({"action": "list"}));
-        turn.wait_timeout(LIVENESS).unwrap();
-        provider.quiet_for(1);
-        assert_eq!(store.due(), [alarm]);
-        assert!(!thread.snapshot().unwrap().messages().iter().any(
-            |m| matches!(m, Message::System { content, .. } if content.starts_with("<alarm id=\""))
-        ));
+        assert_eq!(request.last_user(), "what happened?");
+        assert_eq!(request.alarm_notices(), [notice.as_str()]);
+        let messages = request.messages();
+        let notice_index = messages
+            .iter()
+            .position(|m| m["content"] == notice)
+            .unwrap();
+        let wake_index = messages
+            .iter()
+            .position(|m| m["content"] == ALARM_WAKE_PROMPT)
+            .unwrap();
+        assert!(notice_index < wake_index);
+        request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
         host.shutdown().unwrap();
     }
 }
