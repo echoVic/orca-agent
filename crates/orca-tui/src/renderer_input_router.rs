@@ -627,7 +627,7 @@ mod tests {
             row: 0,
             modifiers: KeyModifiers::NONE,
         });
-        for event in crate::input_event_actions::coalesce_input_events([wheel], 3) {
+        for event in crate::input_event_actions::coalesce_input_events([wheel], 3, |x, y| (x, y)) {
             fixture
                 .route(event, now, || Ok(()))
                 .expect("scroll routing");
@@ -1714,7 +1714,7 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        let batch = crate::input_event_actions::coalesce_input_events([event], 3);
+        let batch = crate::input_event_actions::coalesce_input_events([event], 3, |x, y| (x, y));
         for input in batch {
             fixture.route(input, Instant::now(), || Ok(())).unwrap();
         }
@@ -1756,6 +1756,7 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             })],
             3,
+            |x, y| (x, y),
         );
 
         for input in batch {
@@ -2277,7 +2278,11 @@ mod tests {
                 let text = textarea_text(&fixture.textarea);
                 let before_question = format!("{:?}", fixture.state.user_input_dialog);
                 let mut exit = None;
-                for event in crate::input_event_actions::coalesce_input_events([event.clone()], 3) {
+                for event in
+                    crate::input_event_actions::coalesce_input_events([event.clone()], 3, |x, y| {
+                        (x, y)
+                    })
+                {
                     exit = fixture.route(event, Instant::now(), || Ok(())).unwrap();
                 }
                 let state = &fixture.state;

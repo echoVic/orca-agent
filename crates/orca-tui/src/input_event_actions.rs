@@ -234,9 +234,10 @@ pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
     true
 }
 
-pub(crate) fn coalesce_input_events(
+pub(crate) fn coalesce_input_events<Region: Eq>(
     events: impl IntoIterator<Item = Event>,
     wheel_step: i32,
+    region_at: impl Fn(u16, u16) -> Region,
 ) -> Vec<BatchedInputEvent> {
     let mut batched = Vec::new();
     let mut pending_scroll = 0i32;
@@ -260,18 +261,24 @@ pub(crate) fn coalesce_input_events(
 
     for event in events {
         match event {
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-                if pending_scroll > 0 {
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                    -wheel_step
+                } else {
+                    wheel_step
+                };
+                if pending_scroll.signum() != delta.signum()
+                    || pending_position
+                        .is_some_and(|(x, y)| region_at(x, y) != region_at(mouse.column, mouse.row))
+                {
                     flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 }
-                pending_scroll = pending_scroll.saturating_sub(wheel_step);
-                pending_position = Some((mouse.column, mouse.row));
-            }
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-                if pending_scroll < 0 {
-                    flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
-                }
-                pending_scroll = pending_scroll.saturating_add(wheel_step);
+                pending_scroll = pending_scroll.saturating_add(delta);
                 pending_position = Some((mouse.column, mouse.row));
             }
             event => {
@@ -1666,7 +1673,7 @@ mod tests {
         ];
 
         assert_eq!(
-            coalesce_input_events(events, 3),
+            coalesce_input_events(events, 3, |x, y| (x, y)),
             vec![
                 BatchedInputEvent::ScrollAt {
                     lines: -6,
@@ -1694,7 +1701,7 @@ mod tests {
         ];
 
         assert_eq!(
-            coalesce_input_events(events, 3),
+            coalesce_input_events(events, 3, |x, y| (x, y)),
             vec![
                 BatchedInputEvent::ScrollAt {
                     lines: -3,

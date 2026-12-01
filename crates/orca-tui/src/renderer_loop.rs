@@ -164,8 +164,17 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                 frame.mark_dirty();
             }
 
+            let input_events = coalesce_input_events(input_events, 3, |x, y| {
+                let position = ratatui::layout::Position::new(x, y);
+                [
+                    state.viewport.stack_area,
+                    state.viewport.transcript_area,
+                    state.painted_surface_area,
+                ]
+                .map(|area| area.is_some_and(|area| area.contains(position)))
+            });
             let iteration = frame.run_iteration(
-                coalesce_input_events(input_events, 3),
+                input_events,
                 runtime_inbox.pending(),
                 usize::MAX,
                 max_runtime_events,
@@ -384,6 +393,46 @@ mod tests {
 
     fn terminal() -> Terminal<TestBackend> {
         Terminal::new(TestBackend::new(80, 24)).expect("test terminal")
+    }
+
+    #[test]
+    fn wheel_batch_keeps_the_center_delta_when_threads_follow() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let mut fixture = Fixture::new();
+        for number in 0..80 {
+            fixture
+                .state
+                .push_message(ChatMessage::User(format!("Message {number}")));
+        }
+        fixture.state.console = Some(Default::default());
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let bottom = fixture.state.viewport.scroll_offset;
+        for column in [40, 41, 10] {
+            fixture
+                .input_tx
+                .send(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column,
+                    row: 10,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        }
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert_eq!(fixture.state.viewport.scroll_offset, bottom - 6);
     }
 
     #[test]
