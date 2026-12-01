@@ -75,9 +75,10 @@ impl SessionCatalog {
     }
 
     pub(crate) fn reload(&mut self, query: Option<&str>, archived: bool) -> io::Result<()> {
+        let page = read_page(0, query, archived)?;
         self.query = query.map(str::to_owned);
         self.archived = archived;
-        self.replace_page(read_page(0, query, archived)?);
+        self.replace_page(page);
         Ok(())
     }
 
@@ -262,7 +263,7 @@ pub(crate) fn read_page(
         TEST_PAGES.with_borrow_mut(|pages| pages.as_mut().and_then(|pages| pages.pop_front()))
     {
         assert_eq!(page.0, offset);
-        return Ok(page.1);
+        return page.1;
     }
     if archived {
         RuntimeSurfaceHostHandle::list_saved_session_page_with_archived(
@@ -276,13 +277,27 @@ pub(crate) fn read_page(
 }
 
 #[cfg(test)]
+type TestPages = std::collections::VecDeque<(usize, io::Result<SessionSummaryPage>)>;
+
+#[cfg(test)]
 thread_local! {
-    static TEST_PAGES: std::cell::RefCell<Option<std::collections::VecDeque<(usize, SessionSummaryPage)>>> = const { std::cell::RefCell::new(None) };
+    static TEST_PAGES: std::cell::RefCell<Option<TestPages>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn with_pages(
     pages: impl IntoIterator<Item = (usize, SessionSummaryPage)>,
+    run: impl FnOnce(),
+) {
+    with_page_results(
+        pages.into_iter().map(|(offset, page)| (offset, Ok(page))),
+        run,
+    );
+}
+
+#[cfg(test)]
+fn with_page_results(
+    pages: impl IntoIterator<Item = (usize, io::Result<SessionSummaryPage>)>,
     run: impl FnOnce(),
 ) {
     struct ClearPages;
@@ -321,6 +336,54 @@ mod tests {
                 backfill_complete: true,
             },
         )
+    }
+
+    #[test]
+    fn failed_reload_keeps_loading_the_previous_sessions_query() {
+        let mut first = summary("first", "/work/current");
+        first.archived = true;
+        let mut second = summary("second", "/work/current");
+        second.archived = true;
+        let mut catalog = SessionCatalog::empty("/work/current", false);
+
+        with_page_results(
+            [
+                (
+                    0,
+                    Ok(SessionSummaryPage {
+                        sessions: vec![first],
+                        next_offset: Some(1),
+                        backfill_complete: true,
+                    }),
+                ),
+                (0, Err(io::Error::other("saved conversations unavailable"))),
+            ],
+            || {
+                catalog.reload(Some("previous"), true).unwrap();
+                assert!(catalog.reload(Some("different"), false).is_err());
+            },
+        );
+
+        assert!(
+            catalog
+                .load_more_with(|offset, query, archived| {
+                    assert_eq!((offset, query, archived), (1, Some("previous"), true));
+                    Ok(SessionSummaryPage {
+                        sessions: vec![second],
+                        next_offset: None,
+                        backfill_complete: true,
+                    })
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .sessions()
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
     }
 
     #[test]
