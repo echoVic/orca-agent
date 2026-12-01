@@ -30,13 +30,8 @@ pub(crate) fn run_git(
     orca_tools::process::prepare_non_interactive_command(&mut command);
     let (child, process_job, _receipt) =
         orca_tools::process::spawn_user_trusted(command, label, workspace)?;
-    let output = orca_tools::process::wait_for_child_output_with_timeout_or_cancel_and_limit(
-        child,
-        process_job,
-        timeout,
-        || false,
-        limit,
-    )?;
+    let output =
+        orca_tools::process::wait_for_background_child_output(child, process_job, timeout, limit)?;
     let stdout_omitted = output.stdout_omitted_bytes > 0;
     let output_omitted = output.output_was_omitted();
     let mut stdout = output.stdout;

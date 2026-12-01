@@ -3129,6 +3129,77 @@ mod tests {
         assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_stops_the_foreground_command_after_review_loads() {
+        use std::process::{Command, Stdio};
+
+        let directory = tempfile::tempdir().unwrap();
+        if !crate::console::review::init_test_repository(directory.path()) {
+            return;
+        }
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        orca_tools::process::prepare_non_interactive_command(&mut command);
+        let (child, job, _) = orca_tools::process::spawn_user_trusted(
+            command,
+            "foreground command",
+            directory.path(),
+        )
+        .unwrap();
+        let pid = child.id();
+        let foreground = std::thread::spawn(move || {
+            orca_tools::process::wait_for_child_output_with_timeout(
+                child,
+                job,
+                Duration::from_secs(3),
+            )
+            .unwrap()
+        });
+        let interrupt = orca_tools::process::global_process_interrupt_handle();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while interrupt.current() != Some(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(interrupt.current(), Some(pid));
+
+        let mut fixture = Fixture::new();
+        fixture.state.workspace_path = directory.path().display().to_string();
+        fixture.state.console = Some(Default::default());
+        fixture.state.enter_running();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        crate::console::review::with_worker(|| crate::console::review::refresh(&mut fixture.state));
+        assert!(matches!(
+            results.recv_timeout(Duration::from_secs(2)).unwrap(),
+            TuiEvent::ReviewLoaded {
+                result: Ok(Some(_)),
+                ..
+            }
+        ));
+        crate::workspace_status::snapshot(directory.path());
+
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let (_dispatcher, _commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            fixture.action_rx.clone(),
+            event_tx,
+            crate::operation_controller::TuiSurfaceTaskControl::new(),
+            1,
+            1,
+        )
+        .unwrap();
+        surface_key(&mut fixture, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let output = foreground.join().unwrap();
+        assert!(
+            !output.timed_out,
+            "Ctrl+C should have stopped the foreground command"
+        );
+        assert!(!output.status.success());
+    }
+
     #[test]
     fn review_refreshes_after_a_turn_completes() {
         let directory = tempfile::tempdir().unwrap();
