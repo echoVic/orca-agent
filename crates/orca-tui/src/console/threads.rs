@@ -481,6 +481,8 @@ fn row_lines(
                 "running"
             } else if *status == TaskStatus::Completed {
                 "done"
+            } else if *status == TaskStatus::Cancelled {
+                "cancelled"
             } else {
                 "failed"
             };
@@ -597,6 +599,30 @@ mod tests {
     use super::*;
     use orca_runtime::history::SessionSummaryPage;
     use serde_json::{from_value, json};
+
+    #[test]
+    fn cancelled_agents_show_as_cancelled_in_threads() {
+        let state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "model".into(),
+            "/work".into(),
+        );
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let now = Utc::now();
+        for (status, label) in [
+            (TaskStatus::Cancelled, "cancelled"),
+            (TaskStatus::Failed, "failed"),
+        ] {
+            let row = ThreadRow::Agent {
+                id: "helper".into(),
+                description: "Build cache".into(),
+                status,
+            };
+            let lines = row_lines(&row, &state, &theme, false, 80, now);
+            assert!(lines[0].to_string().ends_with(label), "{lines:?}");
+        }
+    }
 
     #[test]
     fn threads_search_shows_saved_agents_under_the_current_conversation() {
