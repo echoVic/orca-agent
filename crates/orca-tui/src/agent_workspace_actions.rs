@@ -1247,6 +1247,29 @@ mod tests {
     }
 
     #[test]
+    fn the_agents_dock_stays_open_after_main_focus_is_confirmed() {
+        let (mut state, actions) = conversation_with(vec![task("worker", 1_000)]);
+        state.enter_running();
+        render_once(&mut state);
+        let heading = clicks_on(&state, &AgentHitTarget::Workspace)[0];
+        assert_eq!(click(&mut state, heading), MouseFlow::Handled);
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+
+        state.update(crate::protocol::TuiEvent::ChildFocusChanged { task_id: None });
+
+        let action_tx = state.event_tx.clone();
+        assert!(handle_agent_workspace_key(
+            KeyCode::Char('s'),
+            &mut state,
+            &action_tx,
+        ));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(UserAction::StopTask { task_id, .. }) if task_id == "worker"
+        ));
+    }
+
+    #[test]
     fn a_panel_row_is_selected_by_one_click_and_opened_by_the_next() {
         let (mut state, _rx) = state(vec![task("first", 1_000), task("second", 2_000)]);
         render_once(&mut state);

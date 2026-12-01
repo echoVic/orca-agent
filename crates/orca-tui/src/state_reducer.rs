@@ -323,6 +323,11 @@ impl AppState {
             TuiEvent::ChildFocusChanged { task_id } => {
                 if task_id.is_none() {
                     self.main_behind_child = None;
+                    // The parent projection can already be on screen when this
+                    // arrives. Keep any panel the user opened in that frame.
+                    if self.conversation_target.task_id().is_none() {
+                        return;
+                    }
                 }
                 self.pending_tool_image_call_id = None;
                 self.invalidate_recap();
