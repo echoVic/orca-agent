@@ -2623,6 +2623,44 @@ mod tests {
     }
 
     #[test]
+    fn threads_and_preview_display_readable_windows_project_paths() {
+        for (raw, display) in [
+            (r"\\?\C:\work\tools", r"C:\work\tools"),
+            (r"\\?\UNC\server\share\tools", r"\\server\share\tools"),
+        ] {
+            let mut fixture = console_threads_fixture();
+            let page = paged_sessions(&[("saved project", raw)], None, true);
+            fixture.state.console.as_mut().unwrap().threads.catalog =
+                Some(crate::session_catalog::SessionCatalog::from_page(
+                    &fixture.state.workspace_path,
+                    page,
+                ));
+            let threads = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(
+                threads.contains(display) && !threads.contains(raw),
+                "{threads}"
+            );
+            select_saved_preview(&mut fixture, "saved project");
+            let preview = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(
+                preview.contains(&format!("Preview · Open Orca in {display}")),
+                "{preview}"
+            );
+            assert!(!preview.contains(raw), "{preview}");
+            let catalog = fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .catalog
+                .as_ref()
+                .unwrap();
+            assert_eq!(catalog.sessions()[0].cwd, raw);
+        }
+    }
+
+    #[test]
     fn another_projects_preview_refuses_to_switch_and_names_its_path() {
         let (mut fixture, results) = preview_fixture();
         load_preview(&mut fixture, &results, "other project");

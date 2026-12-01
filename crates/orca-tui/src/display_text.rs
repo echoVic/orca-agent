@@ -10,11 +10,7 @@ use unicode_width::UnicodeWidthStr;
 /// to a reader the prefix means nothing.
 pub(crate) fn path_for_display(path: &Path) -> String {
     let text = path.display().to_string();
-    if cfg!(windows) {
-        without_extended_length_prefix(&text).into_owned()
-    } else {
-        text
-    }
+    without_extended_length_prefix(&text).into_owned()
 }
 
 fn without_extended_length_prefix(path: &str) -> Cow<'_, str> {

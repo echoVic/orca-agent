@@ -373,8 +373,9 @@ fn row_lines(
                 format!("{HINT_SEPARATOR}{count}")
             };
             let budget = usize::from(width).saturating_sub(2 + tree.width() + suffix.width());
+            let display = crate::display_text::path_for_display(std::path::Path::new(label));
             let label = chrome::truncate_renderer_width(
-                &crate::command_surface::single_line(label),
+                &crate::command_surface::single_line(&display),
                 budget,
             );
             single(&format!("{tree}{label}{suffix}"))
