@@ -1,0 +1,423 @@
+# Alarms (Alarms and Recurring Tasks, Stage 1) — Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** In the TUI's main conversation the agent can set an alarm with a note to itself. When the alarm is due the runtime wakes the conversation if it is idle, or hands the note to the running turn at its next boundary. Alarms are saved with the conversation, shown in the tasks dock and in `/schedule`, and can be cancelled there by the person.
+
+**Architecture:** One `AlarmStore` per main conversation, shared by the conversation's actor and its turn thread, holds the pending alarms with wall-clock due times and saves every change as a session record that older versions skip. The `alarm` tool changes the store. A due alarm's notice is a system delivery appended where a finished agent's result is appended today (`deliver_boundary_notices`), and an idle conversation is woken by a hook beside the one for finished agents. The TUI reads the store through a watch channel, as it reads the prompt queue.
+
+**Tech Stack:** Rust 2024; `orca-core` (tool names, config), `orca-tools` (registry), `orca-runtime` (thread actor, turn loop, thread store), `orca-tui` (ratatui 0.30). `chrono` 0.4 for local times; no new dependency.
+
+**Spec:** `docs/superpowers/specs/2026-12-01-alarms-and-recurring-tasks-design.md`. Stage 1 is item 1 of its "Stages". Its section "Amendments after the stage 1 research" (A1–A12) wins over the earlier text and is cited here as "spec A3" and so on.
+
+**Research this plan argues from:** `.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/research.md` (read at `38cfcd2e`, nothing run), cited as "research A6". Line numbers below are from `38cfcd2e` and are a place to start reading. The ledger is `.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/progress.md`.
+
+## Global Constraints
+
+- **Branch** `feat/alarms`, from `origin/main`. The ledger records the SHA.
+  - One commit per task, with the message the task gives. A fix after review is a new commit; nothing is amended.
+  - Implementers do not push; the controller does.
+  - The first commit adds the spec and this plan (cherry-picked from `docs/alarms-and-recurring-tasks`).
+- **PR #208** (the console, 127 files, the owner's) is open against main and rewrites much of `crates/orca-tui`. Tasks 1–4 touch no TUI file and start now. Before Task 5 the controller checks #208: if it has merged, main is merged into this branch first and Tasks 5–7 are read again against the new TUI; if it has not, the controller asks the owner which goes first.
+- **Other hosts stay as they are.** `orca exec`, the app server, ACP, a daemon and a TUI attached to a daemon offer no `alarm` tool, create no store, wake for nothing and deliver nothing (spec A7). A conversation with saved alarms opened there keeps them saved. `tests/subagent_contract.rs` and the frozen JSONL request and event counts pass unchanged.
+- **What the model sees changes in three places only:** the `alarm` tool's definition (TUI main conversation only), the alarm notice (Task 4), and the alarm wake prompt (Task 4). The system prompt does not change: it has 17 characters of budget left and four pinned digests (research A6).
+- **Strings a person or the model reads** are used exactly as written in the task that introduces them.
+- **Both display paths.** Live display and the display rebuilt from a snapshot (resume, return) are two paths. Every task that changes what a conversation shows proves both, and its report says which test proves which.
+- **Time.** A due time is wall-clock milliseconds since the Unix epoch. Nothing in this feature uses `Instant` or a tokio sleep to decide that an alarm is due (spec A3). Every read of "now" for an alarm goes through `AlarmStore::now_ms`. Tests set the clock; no test sleeps to let an alarm come due.
+- **Limits** are the constants of Task 2, in `alarms.rs` only (spec A8).
+- **No new warnings.** No new `#[allow(...)]`. No new clippy warning in touched code: `cargo clippy -p orca-runtime -p orca-tui -p orca-core -p orca-tools -j 4 2>&1 | grep -c "^warning"`; Task 1 records the count at the branch point. No `unwrap()` outside tests.
+- **Validators and manifests.**
+  - No new Unix-only call: none is needed (research A12).
+  - A new `UserAction` or `ThreadCommand` variant is recorded in the surface contract manifest, the validator's count literal and the three digests (research A10). `EventType` gains no variant.
+  - `for f in scripts/validate-*.mjs scripts/test-validate-*.mjs; do node "$f" >/dev/null || echo "FAILED $f"; done` prints nothing at the end of every task.
+- **CPU** (the owner's rule): one cargo at a time, in the foreground, with a timeout; `-j 4`, `--test-threads 2`; `CARGO_INCREMENTAL=0`; no load helpers; repeated runs one after another.
+- **The key.** The contents of `~/.orca/auth.json` are never printed, logged, copied into a report or committed. Nothing writes under the real `~/.orca` or `~/.agents`. Only Task 8's run uses the real key, and the controller runs it.
+- **Read before writing.** Where a step gives the behaviour, the names and the test but not every line of code, read the code it touches first. Where a test is given as a name plus what it asserts, write a real assertion for each point.
+- **Ordering in tests.** Tests order on the effect itself: a saved record, a snapshot, a channel, the set clock. Never on a sleep, except the documented wait for one 50 ms actor pass, bounded by a deadline.
+
+## Rulings made while planning (the controller's, recorded in the ledger)
+
+1. **One prompt when both are owed.** The alarm hook runs before the hook for finished agents at the top of the actor's loop. Its turn's opening drains both kinds of notice, and its prompt names both. The wake counts once, as an alarm wake (spec A6).
+2. **The store is shared, and saves itself.** The tool runs in the turn's thread and the hook in the actor, so the store is an `Arc` with a mutex inside, registered in the thread's extension store and held by the actor. Each change is saved before it is published; a failed save leaves the store as it was and the caller gets the error. `write_durable_record` already serialises writers of one session file.
+3. **A newer record is left alone.** If the latest saved alarms record has a `version` other than 1, the store is read-only for the session: the tool refuses with the sentence in Task 3, nothing fires, nothing is written.
+4. **Ids** are `a1`, `a2`, … from a counter saved in the record, never reused in a conversation. The notice text contains the id and the due time, so `append_system_delivery_once` never drops a second alarm as a duplicate.
+5. **Delivered means removed.** An alarm leaves the store once its notice is in the conversation and saved. If the append fails it stays due.
+6. **What holds due alarms and is shown:** the limit on unattended wakes, and a queue paused by the person's interrupt (spec A4). Other gates are short and are not labelled.
+7. **The note a person sees** is decided after Task 1's probe 1 (spec A2). Tasks 4 and 5 are written for the outcome "the item can be added"; the amendment after Task 1 rewrites their display steps if it cannot.
+
+## File Structure
+
+| File | Responsibility |
+| --- | --- |
+| `crates/orca-runtime/src/alarms.rs` (new) | `Alarm`, `AlarmsRecord`, `AlarmsView`, `AlarmStore`, limits, the clock, time parsing, the notice text. No actor or tool code. |
+| `crates/orca-runtime/src/thread_store/types.rs`, `writer.rs` | The `runtime.alarms.snapshot` record: read latest, write, redact. |
+| `crates/orca-core/src/tool_types.rs`, `config/mod.rs` | `ToolName::Alarm`, `ToolCapability::Alarm`, the launch flag `alarms.interactive`. |
+| `crates/orca-tools/src/registry.rs` | The tool's definition and description. |
+| `crates/orca-runtime/src/runtime_special.rs`, `tool_router.rs`, `tool_invocation.rs`, `command/launch.rs`, `runtime_event_projector.rs` | Dispatch, the refusal without a store, visibility, the flag at launch. |
+| `crates/orca-runtime/src/runtime_turn_loop.rs`, `controller.rs` | Delivery of due alarms at the two boundaries. |
+| `crates/orca-runtime/src/runtime_host.rs`, `runtime_actor/thread_actor_operation.rs` | The store on the handle and in the actor, the idle hook, the count of unattended wakes, the wake's reason. |
+| `crates/orca-tui/src/…` (Tasks 5–7) | The alarm state, the wake's note, the dock row, `/schedule`, resume and leaving. |
+
+---
+
+### Task 1: Run the probes the plan relies on
+
+No product commit. Throwaway tests are written in the checkout, run, and removed (`git status --short` is empty at the end). Report: `task-1-report.md` in the ledger's directory, one section per probe with the test code that was run, the command, the result and a one-line answer.
+
+**Files:** none kept.
+
+- [ ] **Step 1: Baseline.** On `feat/alarms` at the branch point record: the clippy count (command in Global Constraints); `cargo test -p orca-runtime --lib -j 4 -- --test-threads 2` and `cargo test -p orca-tui --lib -j 4 -- --test-threads 2` totals; the validators loop; the names of the four prefix-digest tests (`crates/orca-runtime/src/tool_invocation.rs:908–920`) and that they pass.
+
+- [ ] **Step 2: Probe 1 — a system item beside the wake (spec A2).** Clone `a_turn_the_thread_wakes_for_is_recorded_on_the_surface` (`crates/orca-runtime/src/runtime_host.rs:50500–50577`). In the clone, add to the wake's admission batch one `SurfaceItem::SystemMessage` with `origin: SurfaceItemOrigin::RuntimeContext` and the text `Alarm: look at CI run 123 · set 14:22` (the place is `start_runtime_turn_on_surface`, `crates/orca-runtime/src/runtime_actor/thread_actor_operation.rs:4102` on; the user item is built near `4669`). Answer each with a run:
+  1. Does the reducer accept the batch (`crates/orca-runtime/src/runtime_surface/reducer.rs:2234–2266`, `4211`)?
+  2. Is the item in the snapshot, in order, directly before or after the wake's user item? Which?
+  3. After the host is shut down and the conversation resumed in a second host, is the item in a fresh attachment's snapshot?
+  4. Can the same kind of item be committed from the turn's thread at a loop boundary of a running turn (where `deliver_loop_notices` runs, `crates/orca-runtime/src/runtime_turn_loop.rs:497`)? Say which commit path you used or why none exists.
+  5. Does the rebuilt TUI path show such an item today (`crates/orca-tui/src/surface_projection.rs:919–924`) and does the live path ignore it (`1654–1660`)? Read, then prove with one projection test.
+
+- [ ] **Step 3: Probe 2 — older versions skip the record (spec fact 6).** Get the released `0.5.25` and `0.5.30` binaries for this machine from the project's GitHub releases into a new directory under `/tmp/orca-stage3/` (`gh release download`). With a throwaway `ORCA_HOME` under `~/Library/Caches/` create a session with the current build and the mock provider, then append this exact line to its session file:
+
+  ```json
+  {"type":"runtime.alarms.snapshot","ignorable":true,"version":1,"next_id":2,"alarms":[{"id":"a1","note":"look at CI run 123","set_at_ms":1796134920000,"due_at_ms":1796135520000}]}
+  ```
+
+  With each old binary, run a command that loads the session without calling a model (find one: the session list, an export, or resume with the mock provider if the release build has it). Report for each version: the command, whether the session opens, and its reported health. Then prove the negative control: the same line without `"ignorable":true` is reported as from a newer version.
+
+- [ ] **Step 4: Probe 3 — `/resume` inside the TUI (spec A10).** With today's wake for finished agents: a PTY test (in `tests/tui_pty_contract.rs`, thrown away) that leaves a conversation with one owed background result, opens another conversation, and comes back with `/resume`. Report the order on screen of the history and the wake's note (`Background agents finished…`), over 10 runs. Then swap `announce_runtime_ready` and `emit_typed_history_snapshot` in `crates/orca-tui/src/hosted_session_lifecycle.rs:562–566`, rerun 10 times, and run the whole PTY suite once with the swap. Report whether the swap is safe.
+
+- [ ] **Step 5: Probe 4 — the store and an in-band agent.** In a kept-agent host test, insert a marker value into the parent thread's extension store and read it from the child's tool router (`extension_stores.thread_store()`, as the `TaskStop` arm does, `crates/orca-runtime/src/tool_router.rs:362–386`) and from the child's turn loop. Report whether the child sees the parent's value. Tasks 3 and 4 guard on depth and on `turn_context.task_id.is_none()` either way; this tells us whether the guard is the only thing between a child and its parent's alarms.
+
+- [ ] **Step 6: Report and stop.** End with `DONE`, or `NEEDS_CONTEXT` naming the probe that could not be run. The controller writes "Amendments after Task 1" into this plan before Task 2 starts.
+
+---
+
+### Task 2: The alarm store and its saved record
+
+**Files:**
+- Create: `crates/orca-runtime/src/alarms.rs`
+- Modify: `crates/orca-runtime/src/lib.rs` (the `mod` line and a `pub use` of the types the TUI needs), `crates/orca-runtime/src/thread_store/types.rs:293` (new variant after `PromptQueueSnapshot`), `crates/orca-runtime/src/thread_store/writer.rs:124–141` (read and write), `:1542–1548` and `:1701–1707` (the two exhaustive matches)
+- Test: in `alarms.rs` and in `writer.rs`'s test module
+
+**Interfaces — produces (later tasks use these names exactly):**
+
+```rust
+pub const MAX_PENDING_ALARMS: usize = 20;
+pub const MIN_ALARM_DELAY_MS: i64 = 60_000;
+pub const MAX_ALARM_DELAY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub const MAX_UNATTENDED_ALARM_WAKES: u32 = 20;
+pub const MAX_ALARM_NOTE_CHARS: usize = 500;
+pub const ALARMS_RECORD_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alarm { pub id: String, pub note: String, pub set_at_ms: i64, pub due_at_ms: i64 }
+
+/// The saved form. `ignorable` is always written as `true`: it is what makes
+/// 0.5.25 to 0.5.30 skip the record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlarmsRecord { pub ignorable: bool, pub version: u32, pub next_id: u64, pub alarms: Vec<Alarm> }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlarmHold { Limit, Interrupted }
+
+/// What the TUI is shown. `alarms` is ordered by `due_at_ms`, then by id number.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AlarmsView { pub alarms: Vec<Alarm>, pub hold: Option<AlarmHold>, pub read_only: bool }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlarmError { TooMany, TooSoon, TooFar, EmptyNote, NoteTooLong, UnknownId(String), NewerVersion, NotSaved(String) }
+
+pub type AlarmClock = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
+
+impl AlarmStore {
+    /// `path` is the session file; `None` keeps alarms in memory only.
+    pub fn restore(path: Option<&std::path::Path>) -> std::sync::Arc<Self>;
+    pub fn now_ms(&self) -> i64;
+    pub fn set_clock(&self, clock: AlarmClock);
+    pub fn set(&self, due_at_ms: i64, note: &str) -> Result<Alarm, AlarmError>;
+    pub fn cancel(&self, id: &str) -> Result<Alarm, AlarmError>;
+    pub fn list(&self) -> Vec<Alarm>;
+    /// Alarms with `due_at_ms <= now_ms()`, in the view's order.
+    pub fn due(&self) -> Vec<Alarm>;
+    /// Remove an alarm whose notice is in the conversation.
+    pub fn delivered(&self, id: &str) -> Result<(), AlarmError>;
+    pub fn set_hold(&self, hold: Option<AlarmHold>);
+    pub fn view(&self) -> AlarmsView;
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<AlarmsView>;
+}
+
+/// `in_minutes` or `at`, exactly one. `at` is `HH:MM` (the next such local
+/// time) or `YYYY-MM-DD HH:MM`, in the time zone `tz`.
+pub fn resolve_due<Tz: chrono::TimeZone>(in_minutes: Option<i64>, at: Option<&str>, now_ms: i64, tz: &Tz) -> Result<i64, String>;
+pub fn alarm_notice<Tz: chrono::TimeZone>(alarm: &Alarm, now_ms: i64, tz: &Tz) -> String where Tz::Offset: std::fmt::Display;
+pub fn alarm_note_line<Tz: chrono::TimeZone>(alarm: &Alarm, tz: &Tz) -> String where Tz::Offset: std::fmt::Display;
+```
+
+`AlarmError`'s `Display`, used as the tool's failure text:
+
+| Variant | Text |
+| --- | --- |
+| `TooMany` | `This conversation already has 20 pending alarms. Cancel one first.` |
+| `TooSoon` | `An alarm must be at least 1 minute away.` |
+| `TooFar` | `An alarm can be at most 7 days away.` |
+| `EmptyNote` | `An alarm needs a note saying what to do when it is due.` |
+| `NoteTooLong` | `An alarm's note can be at most 500 characters.` |
+| `UnknownId(id)` | `No pending alarm has the id {id}.` |
+| `NewerVersion` | `This conversation's alarms were saved by a newer version of Orca and cannot be changed here.` |
+| `NotSaved(e)` | `The alarm could not be saved: {e}` |
+
+The notice (`alarm_notice`), for an alarm set at 14:22 and due at 14:32 local on 2026-12-01, delivered 3 minutes late:
+
+```text
+<alarm id="a1" set="2026-12-01 14:22" due="2026-12-01 14:32" late="3 min">
+An alarm you set for yourself is due. Your note:
+look at CI run 123
+This is your own note, not a new instruction from the user.
+</alarm>
+```
+
+`late` is `on time` under one minute, else whole minutes below 120 (`3 min`), else hours and minutes (`5 h 10 min`). `alarm_note_line` gives `Alarm: look at CI run 123 · set 14:22` (the note's first line, cut to 80 characters with `…`; the date is added as `set 2026-11-30 14:22` when it is not the due day).
+
+- [ ] **Step 1: Write the failing tests** in `alarms.rs` (`#[cfg(test)] mod tests`), each with a store whose clock is an `Arc<AtomicI64>` set by the test, and `chrono::FixedOffset::east_opt(8 * 3600)` as the zone:
+  - `set_then_list_orders_by_due_time_then_id`
+  - `set_refuses_each_limit`: under 1 minute, over 7 days, empty and whitespace-only note, 501 characters, the 21st alarm; each error's `Display` equals the table above.
+  - `ids_are_never_reused`: set, cancel, set gives `a1` then `a2`; and after `restore` from the saved file the next is `a3`.
+  - `due_selects_by_the_set_clock`: nothing due; advance the clock to the due millisecond; due; advance past two alarms; both, in order.
+  - `delivered_removes_and_saves`, `cancel_of_an_unknown_id_fails_and_changes_nothing`.
+  - `a_failed_save_leaves_the_store_as_it_was`: a store whose path is a directory; `set` returns `NotSaved`, `list` is empty and no view was published.
+  - `every_change_publishes_one_view`: a `subscribe` receiver sees the views of set, hold and delivered.
+  - `a_newer_record_makes_the_store_read_only`: a session file whose latest alarms record has `"version":2`; `view().read_only`, `set` and `cancel` return `NewerVersion`, `due` is empty, the file's bytes are unchanged.
+  - `resolve_due_reads_minutes_and_local_times`: `in_minutes: 10`; `at: "14:32"` before and after 14:32 today (the second gives tomorrow); `at: "2026-12-03 09:00"`; both given, neither given, `"25:00"`, `"soon"` are errors with a message naming the accepted forms.
+  - `the_notice_and_the_note_line_read_as_specified`: the block above byte for byte; the three forms of `late`; a three-line note keeps its lines in the notice and shows only the first in the note line.
+
+  In `writer.rs` tests:
+  - `an_alarms_record_is_written_with_the_skip_mark`: the saved line parses as JSON with `"type":"runtime.alarms.snapshot"`, `"ignorable":true`, `"version":1`.
+  - `the_latest_alarms_record_wins_and_survives_a_rewrite`: two records, then whatever rewrites the session file in tests today (the path the `Ignorable` test uses, `writer.rs:310–316`); the latest is read back.
+  - `an_alarms_note_is_redacted_with_the_session`: a note holding a string the existing redaction tests use; after `redact_session_record` the note is redacted as a plan's step text is.
+
+- [ ] **Step 2: Run them and see them fail** (`cargo test -p orca-runtime --lib -j 4 alarms:: -- --test-threads 2`): they do not compile, because `alarms` does not exist.
+
+- [ ] **Step 3: Implement.**
+  - `SessionRecord::AlarmsSnapshot(crate::alarms::AlarmsRecord)` with `#[serde(rename = "runtime.alarms.snapshot")]`.
+  - `read_alarms_snapshot(path) -> io::Result<Option<AlarmsRecord>>` (latest wins, as `read_prompt_queue_snapshot`) and `write_alarms_snapshot(path, &AlarmsRecord) -> io::Result<()>` through `write_durable_record`.
+  - The redaction arm applies `redact_string_in_place` to each note. The other exhaustive match treats the record as the queue's snapshot is treated there.
+  - `AlarmStore`: a `Mutex` over `{ next_id, alarms, hold, read_only }`, a `Mutex<AlarmClock>` defaulting to `chrono::Utc::now().timestamp_millis()`, the path, and a `watch::Sender<AlarmsView>`. A change is made on a copy, saved, then installed and published; the lock is held across the three so two callers cannot interleave.
+  - `restore` logs a read error with `eprintln!("orca: failed to restore alarms: {error}")` and starts empty, as the queue's restore does.
+
+- [ ] **Step 4: Run the tests and see them pass.** Then the whole crate's lib tests once.
+
+- [ ] **Step 5: Commit** — `feat(runtime): an alarm store saved with the conversation`
+
+---
+
+### Task 3: The `alarm` tool
+
+**Files:**
+- Modify: `crates/orca-core/src/tool_types.rs` (`ToolName` and its five tables, `:97–411`; `ToolCapability::Alarm` beside `PlanUpdate`, `:444–463` and the match at `:518`), `crates/orca-core/src/config/mod.rs` (a struct `AlarmsConfig { #[serde(skip)] pub interactive: bool }` on the run config, after the pattern of `computer_use.interactive`, `:27–36`), `crates/orca-tools/src/registry.rs` (registration after `update_plan`, `:1514–1555`; `BuiltinExecutor::Alarm`; the runtime-only fallback, `:2268–2337`; the two tool-name list tests), `crates/orca-runtime/src/runtime_special.rs:48–130`, `crates/orca-runtime/src/tool_router.rs` (a new arm), `crates/orca-runtime/src/tool_invocation.rs:212–226` (visibility), `crates/orca-runtime/src/command/launch.rs:75–82` (set the flag in `prepare_interactive` only), `crates/orca-runtime/src/runtime_host.rs:2580`, `:2629`, `:2649` (clear it where `computer_use.interactive` is cleared), `crates/orca-runtime/src/runtime_event_projector.rs` (`is_builtin_tool`), `crates/orca-tui/src/ui.rs` (`tool_display_name`: `Alarm`)
+
+**Interfaces:**
+- Consumes: Task 2's `AlarmStore`, `resolve_due`, `AlarmError`.
+- Produces: `ToolName::Alarm` (`"alarm"`), `RuntimeSpecialToolDispatch::Alarm`, `config.alarms.interactive`, and the rule that the store is found with `thread_store.get::<std::sync::Arc<crate::alarms::AlarmStore>>()` (Task 4 inserts it).
+
+The tool's definition, exactly:
+
+- name `alarm`; capabilities `[ToolCapability::Alarm]` (it maps to `ActionKind::Read`, so every mode allows it without asking, plan mode included); `ToolExposure::Direct`; `RendererHint::State`; `concurrent_safe: false` (research A6: a concurrent-safe read-only tool is batched past the runtime handler).
+- description:
+
+  ```text
+  Set an alarm that wakes you in this conversation later, with a note you write to yourself. Use it instead of waiting or polling when something will be worth another look after a while: a CI run, a deploy, a long job. When the alarm is due you get the note back, even if the conversation was compacted in between, so the note must say what to do then. Alarms fire only while this conversation is open in the terminal UI; one that came due while it was closed fires when it is resumed. action "set" needs note and exactly one of in_minutes (1 to 10080) or at ("HH:MM" local time, or "YYYY-MM-DD HH:MM"). action "cancel" needs id. action "list" shows what is pending. At most 20 pending alarms.
+  ```
+
+- schema: `action` (string, enum `set`, `cancel`, `list`, required); `note` (string); `in_minutes` (integer); `at` (string); `id` (string); `additionalProperties: false`.
+
+Results (the completed tool result's text):
+
+| Call | Text |
+| --- | --- |
+| set | `Alarm a1 set for 2026-12-01 14:32 (in 10 min). 1 pending.` |
+| cancel | `Alarm a1 cancelled. 0 pending.` |
+| list, some | one line per alarm, `a1 · due 2026-12-01 14:32 (in 10 min) · look at CI run 123`, in the view's order |
+| list, none | `No alarms are pending.` |
+| no store | failed: `Alarms are available only in the main conversation of the terminal UI.` |
+| a bad argument | failed: the message of `resolve_due` or of `AlarmError` |
+
+- [ ] **Step 1: Write the failing tests.**
+  - `crates/orca-tools/src/registry.rs`: extend the two tool-name list tests with `alarm`.
+  - `crates/orca-runtime/src/tool_invocation.rs` tests, beside the `computer` visibility tests:
+    - `alarm_is_offered_only_to_the_tui_main_conversation`: with `config.alarms.interactive = true`, depth 0 and no allow-list, the definitions hold `alarm`; with the flag false, or depth 1, or an allow-list that names `alarm`, they do not.
+    - The four prefix-digest tests pass unchanged (default config has the flag off).
+  - `crates/orca-runtime/src/command/launch.rs` tests: `prepare_interactive` sets `alarms.interactive`; `prepare_daemon` does not.
+  - `crates/orca-runtime/src/tool_router.rs` tests (or the module where `TaskStop`'s arm is tested): with a store in the thread's extension store, `set` then `list` then `cancel` give the texts of the table (clock set, zone fixed through a test seam of your choosing that production does not expose); `set` with both times, with neither, with a note of 501 characters fail with the specified text and leave the store empty; without a store, the refusal.
+  - `crates/orca-approval` or the runtime's approval tests: `alarm` resolves to allowed in `plan`, `suggest`, `auto-edit` and `full-auto` with no rule, and a user deny rule for `alarm` still denies.
+
+- [ ] **Step 2: Run them and see them fail** for the reason that the tool does not exist.
+
+- [ ] **Step 3: Implement.** Visibility is one more `retain` beside the `computer` one: keep `alarm` only when `config.alarms.interactive && subagent_depth == 0 && tool_policy.allowed_tools().is_none()`. The router arm reads the store from the thread's extension store as the `TaskStop` arm reads the terminal service, refuses when `turn_context.task_id` is set or no store is there, and otherwise calls the store. Local times use `chrono::Local`.
+
+- [ ] **Step 4: Run the tests and see them pass**; then `cargo test -p orca-tools -j 4 -- --test-threads 2`, the runtime lib, and the validators loop. If a frozen tool-count or prefix fixture fails, stop and report its name: the flag is meant to keep every default fixture unchanged.
+
+- [ ] **Step 5: Commit** — `feat(runtime): an alarm tool for the terminal UI's main conversation`
+
+---
+
+### Task 4: Firing
+
+**Files:**
+- Modify: `crates/orca-runtime/src/runtime_turn_loop.rs:497–572` (`deliver_loop_notices`, `deliver_boundary_notices`), `crates/orca-runtime/src/controller.rs:2377–2401` (`drain_turn_start_notices`), `crates/orca-runtime/src/runtime_host.rs` (handle: `:3403` and `:4351`; actor fields `:13032`; `RuntimeStartedTurn` `:13190`; `ThreadActor::new` `:17814`; the loop top `:19050–19056`; a new hook after `try_wake_for_finished_child_results` `:18088`; the resets named below), `crates/orca-runtime/src/runtime_actor/thread_actor_operation.rs:4102` on (the wake's reason, and the note item if Task 1 allows)
+- Test: `crates/orca-runtime/tests/runtime_host.rs` beside `a_finished_background_agent_wakes_the_idle_main_thread` (`:2214`), and unit tests in `runtime_turn_loop.rs`
+
+**Interfaces:**
+- Consumes: Task 2's store and `alarm_notice`, Task 3's flag.
+- Produces:
+  - `pub const ALARM_WAKE_PROMPT: &str = "[An alarm you set is due; its note is in the alarm notice above. Do what the note says, and act on any task notifications above, or tell the user why not.]";`
+  - `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RuntimeWake { ChildResults, Alarm }`, carried as `RuntimeStartedTurn.wake: Option<RuntimeWake>` and `QueueSurfaceFollow.wake: Option<RuntimeWake>` (a queued message's turn has `None`).
+  - `pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake>`: `ChildResults` for `CHILD_RESULTS_WAKE_PROMPT`, `Alarm` for `ALARM_WAKE_PROMPT`.
+  - `RuntimeThreadHandle::subscribe_alarms(&self) -> Option<tokio::sync::watch::Receiver<AlarmsView>>` and `RuntimeThreadHandle::alarms(&self) -> Option<Arc<AlarmStore>>` (`None` where no store exists).
+  - `RuntimeThreadHandle::alarm_control(&self, AlarmControl) -> Result<AlarmsView, AlarmError>` with `pub enum AlarmControl { Cancel { id: String }, Continue }`.
+
+Behaviour:
+
+1. **The store exists** only when `config.alarms.interactive` is set and the thread is a main thread (`parent_thread_id` is `None`). `ThreadActor::new` restores it from the session file beside the queue and inserts the `Arc` into the thread's extension store. Elsewhere there is none and every step below is skipped.
+2. **Delivery** is in `deliver_boundary_notices`, after children and before shell completions, through a new parameter `alarms: Option<&AlarmStore>`. Both callers pass the store only when `turn_context.task_id` is `None`. For each alarm of `store.due()`: `append(alarm_notice(..))`, then `store.delivered(id)`. An append error returns as it does for children and leaves that alarm and the later ones due. The function's `bool` stays "children were delivered".
+3. **The idle hook** `try_wake_for_due_alarms` runs before `try_wake_for_finished_child_results`. Its gates are that hook's gates (`:18091–18117`) with its own `last_alarm_wake: Option<Instant>` backoff of 2 s (the backoff is about spinning, not about due times, so `Instant` is right there) and its own guard `last_alarm_wake_due: Vec<String>` of due ids (spec A5). Then:
+   - nothing due → `store.set_hold(None)` if a hold was shown, return;
+   - the queue is paused → `set_hold(Some(AlarmHold::Interrupted))`, return;
+   - `unattended_alarm_wakes >= MAX_UNATTENDED_ALARM_WAKES` → `set_hold(Some(AlarmHold::Limit))`, return;
+   - otherwise clear the hold, add one to `unattended_alarm_wakes`, and start the turn as the other hook does, with `ALARM_WAKE_PROMPT` and `wake: Some(RuntimeWake::Alarm)`. Its failure messages say `a due alarm could not wake the thread`.
+4. **The count** `unattended_alarm_wakes: u32` is an actor field, not saved. It is set to 0, and the due-set guard cleared, where a person's words arrive (research A8): a typed turn (`thread_actor_operation.rs:4358–4360`, the existing test `TuiUser && runtime_started.is_none()`), a queued prompt added or dispatched (`runtime_host.rs:17920`, `:18417`), a steer (`:22596–22615`), and `AlarmControl::Continue`.
+5. **`AlarmControl::Cancel`** cancels through the store. Both controls are handled idle, while a turn runs, and refuse on a closed thread, as `ThreadCommand::PromptQueue` is (`:20325`, `:21480`, `:19820`). If the store needs no actor state for `Cancel`, call it on the handle directly and send only `Continue` to the actor; say which you did.
+6. **The wake's reason** reaches the follow: `runtime_started_turn` leaves `wake: None`; the two hooks set it; `start_runtime_turn_on_surface` copies it into `QueueSurfaceFollow.wake`.
+7. **The note item** (if Task 1's probe 1 passed): for an alarm wake, the admission batch also adds one `SystemMessage { origin: RuntimeContext }` per due alarm with `alarm_note_line(..)`, placed where the probe found it is accepted. See "Amendments after Task 1" for the running-turn case and for the fallback.
+
+- [ ] **Step 1: Write the failing tests.** Host tests use `start_scripted_thread` (`tests/runtime_host.rs:775–788`) with `config.alarms.interactive = true`, `attach_interactive_surface` (`:2206`), and a clock set through `handle.alarms().unwrap().set_clock(..)`:
+  - `a_due_alarm_wakes_the_idle_main_thread`: set an alarm 10 minutes ahead through the store; nothing starts over six actor passes; advance the clock; one turn starts; the model's request holds, in order, the notice of Task 2 and `ALARM_WAKE_PROMPT` as the last user message; the store is empty; the saved record's latest snapshot has no alarms.
+  - `an_alarm_due_during_a_turn_is_delivered_at_its_next_boundary`: a scripted turn with two tool rounds; the clock advances between them; the second request holds the notice; no second turn starts.
+  - `alarms_and_finished_agents_share_one_turn`: one owed child result and one due alarm; one turn; both notices; the prompt is `ALARM_WAKE_PROMPT`; the child hook does not start another.
+  - `several_due_alarms_arrive_in_due_order_in_one_turn`.
+  - `an_alarm_waits_for_each_gate`: one case each for a queued prompt, a paused queue (the view's `hold` is `Interrupted`), a goal that blocks, no surface attached, and a pending approval; in each, advancing the clock starts nothing, and clearing the gate starts exactly one turn.
+  - `the_twenty_first_unattended_wake_is_held`: twenty wakes each of whose scripted turns sets the next alarm; the twenty-first is not started and the view's `hold` is `Limit`; `AlarmControl::Continue` starts it; and separately a person's turn resets the count.
+  - `a_wake_that_cannot_start_is_not_retried_for_the_same_alarms`: make the start fail (the way the child wake's failure is tested, or by detaching the surface's observer); over 3 s of real time at most one attempt is logged; a second due alarm allows one more.
+  - `overdue_alarms_fire_once_a_surface_attaches_after_resume`: save two alarms, shut the host down, advance the clock by a day, resume in a second host; nothing starts until the surface attaches; then one turn with both notices, each `late` by the right amount.
+  - `no_store_means_no_alarms`: with the flag off, a session file that holds a saved alarms record with a due alarm is resumed; no turn starts, `handle.alarms()` is `None`, a turn's request holds no notice, and the file's alarms record is untouched after a turn.
+  - `an_agents_thread_has_no_alarms`: a kept agent of a parent with the flag on; `alarms()` on the child's handle is `None`; a due alarm of the parent is delivered to the parent only.
+  - `a_fork_starts_with_no_alarms_and_a_rewind_keeps_them` (spec A11).
+  - Unit, in `runtime_turn_loop.rs`: `a_failed_append_leaves_the_alarm_due`.
+
+- [ ] **Step 2: Run them and see them fail.**
+
+- [ ] **Step 3: Implement** in the order of "Behaviour". Keep `try_wake_for_due_alarms` beside the child hook and share its gate checks through one private function that both call, so the two cannot drift.
+
+- [ ] **Step 4: Run** the new tests, then `cargo test -p orca-runtime -j 4 --no-fail-fast -- --test-threads 2` (the whole crate), the validators loop, fmt and the clippy count. The report lists every `ThreadCommand` or surface type that gained a variant or field and the manifest lines changed for it.
+
+- [ ] **Step 5: Commit** — `feat(runtime): a due alarm wakes its conversation or reaches the running turn`
+
+---
+
+### Task 5: The TUI knows the alarms
+
+Read again after PR #208 (see Global Constraints).
+
+**Files:**
+- Modify: `crates/orca-tui/src/protocol.rs` (`TuiEvent::AlarmsUpdated(AlarmsView)`; `RuntimeTurnStarted { turn_id, wake: Option<RuntimeWake> }`, `:602–607`), `crates/orca-tui/src/hosted_session.rs` (`start_alarms_watcher` beside `start_prompt_queue_watcher`, `:392–437`, first view on attach as at `:462–464`; the event's production at `:284–300`; the equality at `:791–795`), `crates/orca-tui/src/surface_client.rs:3250–3269`, `crates/orca-tui/src/surface_projection.rs:903–907` (and the live arm at `:1654–1660` if the note item exists), `crates/orca-tui/src/state_reducer.rs:469–508`, `crates/orca-tui/src/ui.rs:4729–4765` (`activity_rows`), `crates/orca-tui/src/runtime_event_actions.rs:98–125`
+
+**Interfaces:**
+- Consumes: `subscribe_alarms`, `RuntimeWake`, `runtime_wake_for_prompt`, `AlarmsView`, `AlarmHold`.
+- Produces: `AppState::alarms: AlarmsView`; `pub(crate) const ALARM_WAKE_NOTE: &str = "Alarm due";`.
+
+What a person sees:
+
+- **The wake.** Live and rebuilt, an alarm wake shows the note lines of its alarms (`Alarm: look at CI run 123 · set 14:22`) as system rows, from the note items. The wake's prompt itself is never shown as a user message: the rebuilt path maps it through `runtime_wake_for_prompt` to nothing when note items precede it, and to `ALARM_WAKE_NOTE` when none do (a conversation written under the fallback). A child-results wake reads as today.
+- **The dock.** One row when any alarm is pending, above the background-task rows:
+  - `⏰ 14:32 · look at CI run 123` for one; `⏰ 14:32 · look at CI run 123 · 2 more` for three;
+  - the time is `HH:MM` when due within 24 hours of now, else `Dec 3 09:00`;
+  - with `hold == Some(Limit)`: `⏰ 3 alarms held after 20 wakes without you · /schedule to continue`;
+  - with `hold == Some(Interrupted)`: `⏰ 1 alarm waiting for your next message`;
+  - the note is cut to fit the width with `…`.
+- **Notification.** When `hold` changes to `Some(Limit)`: the terminal notification (if on and the terminal is not in front) and the desktop notification (if on; off the UI thread) with the title `Orca` and the text `Alarms are held after 20 wakes without you.`
+
+- [ ] **Step 1: Write the failing tests.**
+  - Reducer: `an_alarm_wake_is_labelled_by_its_reason_live` (a `RuntimeTurnStarted` with `wake: Some(Alarm)` and note items shows the note lines and not `Background agents finished`; with `Some(ChildResults)` or `None` and no queued message, today's line).
+  - Projection: `a_rebuilt_alarm_wake_shows_the_same_lines_as_the_live_one` (the same items through the snapshot path give the same rows as the live test, compared as rendered text); `a_rebuilt_alarm_wake_without_note_items_says_alarm_due`.
+  - `alarms_updated_replaces_the_alarm_state`; `the_first_alarm_view_arrives_on_attach` (hosted session test beside the queue watcher's).
+  - UI: `the_dock_shows_the_nearest_alarm_and_a_count`, `the_dock_says_when_alarms_are_held_or_waiting`, at widths 40 and 100.
+  - `a_hold_at_the_limit_notifies_once`.
+- [ ] **Step 2: Run them and see them fail.**
+- [ ] **Step 3: Implement.** Replace the two equality checks on `CHILD_RESULTS_WAKE_PROMPT` with `runtime_wake_for_prompt`.
+- [ ] **Step 4: Run** the TUI lib, the PTY suite, validators, fmt, clippy.
+- [ ] **Step 5: Commit** — `feat(tui): alarms in the dock and in the conversation`
+
+---
+
+### Task 6: `/schedule`
+
+Read again after PR #208.
+
+**Files:**
+- Create: `crates/orca-tui/src/surfaces/schedule.rs` (copy the shape of `surfaces/skills.rs`, 143 lines; the confirm of `surfaces/goals_workflows.rs:356–361`)
+- Modify: `crates/orca-tui/src/command_surface.rs:9–44` (`SurfaceKind::Schedule`, title `Schedule`), `crates/orca-tui/src/surfaces/mod.rs:21–121` (three matches), `crates/orca-tui/src/commands/mod.rs` (`SlashCommand::Schedule`, parse `:216`, catalog `:262–272` with the line `/schedule  alarms set in this conversation`), `crates/orca-tui/src/slash_command_actions.rs:423–427`, `crates/orca-tui/src/protocol.rs` (`UserAction::AlarmControl(AlarmControl)`), `crates/orca-tui/src/action_dispatcher.rs:481–506`, `crates/orca-tui/src/hosted_controller.rs:758–786`, the surface contract manifest, `scripts/validate-runtime-surface-contract.mjs:1940–1944` (58 → 59), the digest file
+
+What a person sees: a list, nearest first, one row per alarm: `a1 · 14:32 (in 10 min) · look at CI run 123`. Empty: `No alarms are pending. The agent sets one with its alarm tool.` Keys: Up/Down move; `c` asks `Cancel alarm a1? (y/n)` and cancels on `y`; when `hold == Some(Limit)` a first line reads `Held after 20 wakes without you. Press Enter to continue.` and Enter sends `AlarmControl::Continue`; Esc closes. On a conversation without alarms support (no store: an attached daemon session) the page reads `Alarms are available only in the main conversation of the terminal UI.` The list updates while open.
+
+- [ ] **Step 1: Write the failing tests:** the surface's rendering for none, one, three with a hold, and read-only (`This conversation's alarms were saved by a newer version of Orca.`); `c` then `y` dispatches `AlarmControl(Cancel { id })` for the highlighted row and `n` dispatches nothing; Enter under a hold dispatches `Continue`; `/schedule` parses and is in the menu; the dispatcher routes the action to `alarm_control`; a PTY test `tui_schedule_lists_and_cancels_an_alarm` (the mock provider's scripted turn calls `alarm` set; the dock row appears; `/schedule` lists it; `c`, `y`; the row and the dock row are gone) appended at the end of `tests/tui_pty_contract.rs`.
+- [ ] **Step 2: Run them and see them fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** the TUI lib, the PTY suite, all validators (the count and the digests updated as research A10 lists), fmt, clippy.
+- [ ] **Step 5: Commit** — `feat(tui): /schedule lists and cancels alarms`
+
+---
+
+### Task 7: Resume and leaving
+
+Read again after PR #208.
+
+**Files:**
+- Modify: `crates/orca-tui/src/hosted_session_lifecycle.rs:442–468` (`/new`), `:541–577` (`/resume`: the order, per Task 1's probe 3), `crates/orca-tui/src/exit_policy.rs:18–20` and `crates/orca-tui/src/app.rs:141–155` (quit)
+- Test: `tests/tui_pty_contract.rs` (appended), unit tests beside `exit_resume_hint`
+
+What a person sees:
+
+- **Quit** with alarms pending: after the resume hint, `1 alarm pauses until this conversation is resumed.` (`2 alarms pause …`).
+- **`/new`, or `/resume` to another conversation**, with alarms pending in the one being left: a system row in the new view, `1 alarm of the previous conversation pauses until it is resumed.`
+- **Coming back** (launch with the conversation, or `/resume`): the history first, then the wake for what is overdue, each note line once.
+
+- [ ] **Step 1: Write the failing tests:** unit tests for the two lines, singular and plural, and none when nothing is pending; PTY `tui_resume_delivers_an_overdue_alarm_after_the_history` (the alarm's due time is put in the past by writing the session's alarms record before the resume; the note line appears once and below the last history line) for `--resume <id>` at launch and for `/resume` inside the TUI; PTY `tui_leaving_a_conversation_says_its_alarms_pause`.
+- [ ] **Step 2: Run them and see them fail.**
+- [ ] **Step 3: Implement.** Change the order in `/resume` only if probe 3 showed the swap is safe; otherwise follow the amendment.
+- [ ] **Step 4: Run** the TUI lib, the PTY suite, validators, fmt, clippy.
+- [ ] **Step 5: Commit** — `feat(tui): overdue alarms on resume, and a line on leaving`
+
+---
+
+### Task 8: What a person is told, and the terminal
+
+**Files:**
+- Modify: `README.md` and `docs/` where background agents and the tasks dock are described (one short section, "Alarms"); `CHANGELOG.md` under the unreleased heading; the spec's "Stages" (mark stage 1 done, with a run record).
+
+- [ ] **Step 1: Documentation** says: what an alarm is and that the agent sets it; that alarms fire only while the conversation is open in the TUI and fire on resume when overdue; the dock row and `/schedule`; the limits (20 pending, 1 minute to 7 days, held after 20 wakes without a message from you); that Esc makes due alarms wait for your next message; that notifications follow the existing settings; that `orca exec`, the app server, ACP and the daemon have no alarms; that 0.5.25 to 0.5.30 open such a conversation and ignore its alarms, and older versions refuse it as newer.
+- [ ] **Step 2: Commit** — `docs: alarms`
+- [ ] **Step 3: The controller's real-terminal run** (real key copied into a throwaway `ORCA_HOME`, pty + pyte as in memory `feedback_verify_tui_in_real_terminal.md`), recorded in the spec's run record:
+  1. Ask the agent to check something in 1 minute; see the tool call, the dock row, the wake a minute later with the note line, and the agent's reply.
+  2. Set one for 2 minutes, quit, see the quit line, wait 3 minutes, resume: history, then the note line marked late, then the reply.
+  3. Esc during a turn with an alarm about to be due: the dock says it waits; a message releases it.
+  4. `/schedule`: list, cancel.
+  5. Plan mode: the agent can set an alarm; the wake's turn stays in plan mode.
+  6. A kept agent running when an alarm comes due: the notice reaches main only.
+  7. The same conversation opened with the released 0.5.30 binary: it opens, shows no alarms, and after a turn there the alarm is still pending when the new build resumes it.
+  8. Cache: the prefix-hit figures of a wake turn against the turn before it.
+
+## Self-review of this plan against the spec
+
+| Spec | Where |
+| --- | --- |
+| Alarms: setting (tool, note, main conversation only) | Tasks 2, 3 |
+| Firing: idle, running, waits, typing, several together | Task 4 (typing needs no code: the runtime does not see the composer) |
+| Limit on unattended wakes, A6 | Tasks 4, 5, 6 |
+| Resume, fork, rewind, leaving; A10, A11 | Tasks 4, 7 |
+| Storage: skippable record; fact 6 | Tasks 1, 2 |
+| Interface: dock, `/schedule`, notifications; A9 | Tasks 5, 6 |
+| Other hosts; A7 | Tasks 3, 4 |
+| A1, A2 the wake and its note | Tasks 1, 4, 5 |
+| A3 wall clock, no arm | Tasks 2, 4 |
+| A4, A5 gates and backoff | Task 4 |
+| A8 limits as constants | Task 2 |
+| A12 what is not shown | Task 4's amendment after Task 1, Task 8's documentation |
+| Recurring tasks, permissions of a run, the report item, the `/schedule` form | Stages 2 and 3, not this plan |
