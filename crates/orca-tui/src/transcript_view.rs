@@ -157,6 +157,14 @@ fn wrap_line_hanging(line: &Line<'_>, width: u16) -> CompactWrappedLine {
     wrap_line(line, width, hanging_indent(line, width))
 }
 
+pub(crate) fn wrap_styled_line(line: Line<'static>, width: u16) -> Vec<Line<'static>> {
+    if line.width() <= usize::from(width) {
+        return vec![line];
+    }
+    let wrapped = wrap_line(&line, width, 0);
+    wrapped.materialize_rows(0, wrapped.row_count())
+}
+
 /// Rows `line` takes once the transcript wraps it at `width`, for a renderer
 /// that must choose a message's layout before the cache wraps it.
 pub(crate) fn wrapped_row_count(line: &Line<'_>, width: usize) -> usize {

@@ -2766,6 +2766,22 @@ mod tests {
     }
 
     #[test]
+    fn escape_in_small_screen_fallback_keeps_the_hidden_review_diff_open() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+        draw_surface_fixture(&mut fixture, 99, 30);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(textarea_text(&fixture.textarea).is_empty());
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+    }
+
+    #[test]
     fn review_refreshes_after_a_turn_completes() {
         let directory = tempfile::tempdir().unwrap();
         if !crate::console::review::init_test_repository(directory.path()) {

@@ -18,6 +18,8 @@ pub struct ReviewSnapshot {
     pub(crate) branch: Option<GitIdentity>,
     pub(crate) files: Vec<ReviewFile>,
     pub(crate) more_files: usize,
+    pub(crate) partial_status: bool,
+    pub(crate) partial_stats: bool,
     pub(crate) insertions: usize,
     pub(crate) deletions: usize,
 }
@@ -81,7 +83,7 @@ pub(crate) enum ReviewState {
 #[derive(Default)]
 pub(crate) struct Review {
     pub state: ReviewState,
-    pub last_stats: Option<(usize, usize)>,
+    pub last_stats: Option<(usize, usize, bool)>,
     selected: usize,
     list_scroll: usize,
     diff: Option<DiffView>,
@@ -96,7 +98,8 @@ struct DiffView {
     file: ReviewFile,
     result: Option<Result<String, String>>,
     lines: Option<Vec<Line<'static>>>,
-    scroll: u16,
+    width: u16,
+    scroll: usize,
     requested: bool,
 }
 
@@ -200,7 +203,11 @@ pub(crate) fn apply_snapshot(
                     .and_then(|path| snapshot.files.iter().position(|file| &file.path == path))
                     .unwrap_or_else(|| review.selected.min(snapshot.files.len().saturating_sub(1)));
                 state.workspace_git.clone_from(&snapshot.branch);
-                review.last_stats = Some((snapshot.insertions, snapshot.deletions));
+                review.last_stats = Some((
+                    snapshot.insertions,
+                    snapshot.deletions,
+                    snapshot.partial_stats,
+                ));
                 review.state = ReviewState::Ready(*snapshot);
             }
             Ok(None) => {
@@ -260,7 +267,7 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
             .lines
             .as_ref()
             .map_or(0, |lines| lines.len().saturating_sub(page));
-        diff.scroll = move_index(usize::from(diff.scroll), key.code, page, limit) as u16;
+        diff.scroll = move_index(diff.scroll, key.code, page, limit);
     } else if let ReviewState::Ready(snapshot) = &review.state {
         review.selected = move_index(
             review.selected,
@@ -275,6 +282,7 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
                 file: file.clone(),
                 result: None,
                 lines: None,
+                width: 0,
                 scroll: 0,
                 requested: true,
             };
@@ -328,9 +336,7 @@ pub(crate) fn scroll(
             .lines
             .as_ref()
             .map_or(0, |lines| lines.len().saturating_sub(review.page_height));
-        diff.scroll = usize::from(diff.scroll)
-            .saturating_add_signed(lines as isize)
-            .min(max) as u16;
+        diff.scroll = diff.scroll.saturating_add_signed(lines as isize).min(max);
     } else if let ReviewState::Ready(snapshot) = &review.state {
         review.selected = review
             .selected
@@ -367,22 +373,33 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
         body.y += 1;
         body.height = body.height.saturating_sub(1);
         review.page_height = usize::from(body.height);
-        let lines = diff.lines.get_or_insert_with(|| match &diff.result {
-            Some(Ok(text)) if text.is_empty() => vec![Line::styled(
-                "No line changes for this file.",
-                theme.muted_style(),
-            )],
-            Some(Ok(text)) => crate::diff_highlight::render_unified_diff(text, theme, None),
-            Some(Err(error)) => vec![Line::styled(error.clone(), theme.muted_style())],
-            None => Vec::new(),
+        if diff.width != body.width {
+            diff.width = body.width;
+            diff.lines = None;
+        }
+        let lines = diff.lines.get_or_insert_with(|| {
+            let lines = match &diff.result {
+                Some(Ok(text)) if text.is_empty() => vec![Line::styled(
+                    "No line changes for this file.",
+                    theme.muted_style(),
+                )],
+                Some(Ok(text)) => crate::diff_highlight::render_review_diff(text, theme),
+                Some(Err(error)) => vec![Line::styled(error.clone(), theme.muted_style())],
+                None => Vec::new(),
+            };
+            lines
+                .into_iter()
+                .flat_map(|line| crate::transcript_view::wrap_styled_line(line, body.width))
+                .collect()
         });
         if diff.result.is_none() {
             diff.lines = None;
             frame.render_widget(Line::styled("Loading diff…", theme.muted_style()), body);
         } else {
-            let first =
-                usize::from(diff.scroll).min(lines.len().saturating_sub(review.page_height));
-            diff.scroll = first as u16;
+            let first = diff
+                .scroll
+                .min(lines.len().saturating_sub(review.page_height));
+            diff.scroll = first;
             let visible = lines
                 .iter()
                 .skip(first)
@@ -395,7 +412,7 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
     } else if let ReviewState::Ready(snapshot) = &review.state
         && !snapshot.files.is_empty()
     {
-        let more = snapshot.more_files > 0 && body.height > 1;
+        let more = (snapshot.more_files > 0 || snapshot.partial_status) && body.height > 1;
         let page = usize::from(body.height.saturating_sub(u16::from(more)));
         review.page_height = page;
         review.list_scroll = review
@@ -439,10 +456,20 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
         if more {
             frame.render_widget(
                 Line::styled(
-                    format!(
-                        "… {} more files",
-                        crate::surfaces::usage_status::count(snapshot.more_files as u64)
-                    ),
+                    if snapshot.partial_status {
+                        let count =
+                            crate::surfaces::usage_status::count(snapshot.more_files as u64);
+                        if snapshot.more_files == 0 {
+                            "… more files".into()
+                        } else {
+                            format!("… at least {count} more files")
+                        }
+                    } else {
+                        format!(
+                            "… {} more files",
+                            crate::surfaces::usage_status::count(snapshot.more_files as u64)
+                        )
+                    },
                     theme.muted_style(),
                 ),
                 Rect::new(body.x, body.bottom() - 1, body.width, 1),
@@ -516,9 +543,78 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
                 previous_path: None,
             }],
             more_files: 0,
+            partial_status: false,
+            partial_stats: false,
             insertions: 12,
             deletions: 3,
         }))),
     });
     state.console.as_mut().unwrap().review.fixture_diff = Some("diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1 +1 @@\n-old parser\n+new parser\n".into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_renders_all_retained_lines_and_the_byte_limit_notice() {
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut body = "--- a/file\n+++ b/file\n@@ -0,0 +1,151 @@\n".to_owned();
+        body.extend((1..=150).map(|index| format!("+line {index}\n")));
+        body.push_str(&format!(
+            "+{} wrapping tail\n… diff truncated",
+            "long ".repeat(20)
+        ));
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        state.console = Some(Default::default());
+        fixture_snapshot(&mut state);
+        let review = &mut state.console.as_mut().unwrap().review;
+        review.fixture_diff = Some(body);
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE),
+        );
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
+        let mut draw = |state: &mut AppState| {
+            terminal
+                .draw(|frame| {
+                    render_review(
+                        frame,
+                        frame.area(),
+                        &mut state.console.as_mut().unwrap().review,
+                        &theme,
+                    )
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(40)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!draw(&mut state).contains("line 150"));
+        for _ in 0..7 {
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::PageDown, crossterm::event::KeyModifiers::NONE),
+            );
+        }
+        let frame = draw(&mut state);
+        assert!(
+            frame.contains("line 150")
+                && frame.contains("wrapping")
+                && frame.lines().any(|line| line.trim() == "tail")
+                && frame.contains("… diff truncated"),
+            "{frame}"
+        );
+    }
 }

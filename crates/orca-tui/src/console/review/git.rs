@@ -114,7 +114,7 @@ pub(super) fn read_snapshot(
         )?,
         operation,
     )?;
-    let stats = numstat(&numbers.stdout);
+    let stats = numstat(complete_records(&numbers));
     let mut snapshot = ReviewSnapshot {
         branch: discover_git_identity(workspace, |path, args| {
             let output = run(path, args)?;
@@ -128,17 +128,17 @@ pub(super) fn read_snapshot(
         }),
         files: Vec::new(),
         more_files: 0,
+        partial_status: status.stdout_omitted,
+        partial_stats: status.stdout_omitted || numbers.stdout_omitted,
         insertions: 0,
         deletions: 0,
     };
-    if status.output_omitted || numbers.output_omitted {
-        return Err("Git output exceeded the working-tree review limit.".into());
-    }
-    for file in status_files(&status.stdout, prefix.as_bytes()) {
+    for file in status_files(complete_records(&status), prefix.as_bytes()) {
         if snapshot.files.len() < MAX_FILES {
             snapshot.files.push(file);
         } else {
             snapshot.more_files += 1;
+            snapshot.partial_stats |= file.status == ReviewStatus::Untracked;
         }
     }
     for &(insertions, deletions, _) in stats.values() {
@@ -154,9 +154,12 @@ pub(super) fn read_snapshot(
             {
                 file.binary = contents.binary();
                 if !file.binary {
+                    snapshot.partial_stats |= contents.truncated;
                     file.insertions = contents.lines();
                     snapshot.insertions = snapshot.insertions.saturating_add(file.insertions);
                 }
+            } else {
+                snapshot.partial_stats = true;
             }
         } else if let Some(&(insertions, deletions, binary)) = stats.get(file.path.as_bytes()) {
             file.insertions = insertions;
@@ -165,6 +168,19 @@ pub(super) fn read_snapshot(
         }
     }
     Ok(Some(snapshot))
+}
+
+fn complete_records(output: &GitCommandResult) -> &[u8] {
+    let bytes = &output.stdout;
+    if output.stdout_omitted {
+        let end = bytes
+            .iter()
+            .rposition(|byte| *byte == 0)
+            .map_or(0, |index| index + 1);
+        &bytes[..end]
+    } else {
+        bytes
+    }
 }
 
 fn status_files<'a>(bytes: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = ReviewFile> + 'a {
@@ -177,9 +193,8 @@ fn status_files<'a>(bytes: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = R
             };
             let status = ReviewStatus::from_status(code);
             let previous_path = if status == ReviewStatus::Renamed {
-                records
-                    .next()
-                    .and_then(|path| path.strip_prefix(prefix))
+                let old = records.next().filter(|path| !path.is_empty())?;
+                old.strip_prefix(prefix)
                     .and_then(|path| std::str::from_utf8(path).ok())
                     .map(str::to_owned)
             } else {
@@ -466,6 +481,7 @@ mod tests {
             exit_code: Some(0),
             timed_out: false,
             output_omitted: false,
+            stdout_omitted: false,
             stdout,
         };
         let workspace = std::path::Path::new(".");
@@ -497,6 +513,33 @@ mod tests {
         })
         .unwrap_err();
         assert!(failure.contains("timed out"), "{failure}");
+    }
+
+    #[test]
+    fn review_keeps_available_rows_when_git_omits_part_of_the_file_list() {
+        let status: String = (0..600)
+            .map(|index| format!(" M {index:05}-{}\0", "p".repeat(110)))
+            .collect();
+        let snapshot = read_snapshot(std::path::Path::new("."), |_, args| {
+            let (stdout, output_omitted) = match args {
+                ["rev-parse", "--is-inside-work-tree"] => (b"true\n".to_vec(), false),
+                ["status", ..] => (format!("{status} M partial-record").into_bytes(), true),
+                _ => (Vec::new(), false),
+            };
+            Ok(GitCommandResult {
+                success: true,
+                exit_code: Some(0),
+                timed_out: false,
+                output_omitted,
+                stdout_omitted: output_omitted,
+                stdout,
+            })
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(snapshot.files.len(), 500);
+        assert_eq!(snapshot.more_files, 100);
+        assert!(snapshot.partial_status);
     }
 
     #[cfg(unix)]

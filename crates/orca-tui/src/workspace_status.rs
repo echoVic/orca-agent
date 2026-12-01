@@ -263,6 +263,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 output_omitted: false,
+                stdout_omitted: false,
                 stdout: "feature/footer\n".as_bytes().to_vec(),
             })
         });
@@ -291,6 +292,7 @@ mod tests {
                     exit_code: Some(1),
                     timed_out: false,
                     output_omitted: false,
+                    stdout_omitted: false,
                     stdout: Vec::new(),
                 })
             } else {
@@ -299,6 +301,7 @@ mod tests {
                     exit_code: Some(0),
                     timed_out: false,
                     output_omitted: false,
+                    stdout_omitted: false,
                     stdout: "5bbb60aa\n".as_bytes().to_vec(),
                 })
             }
@@ -327,6 +330,7 @@ mod tests {
                 exit_code: Some(128),
                 timed_out: false,
                 output_omitted: false,
+                stdout_omitted: false,
                 stdout: Vec::new(),
             })
         });
@@ -344,6 +348,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: true,
                 output_omitted: false,
+                stdout_omitted: false,
                 stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
@@ -351,6 +356,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 output_omitted: true,
+                stdout_omitted: true,
                 stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
@@ -358,6 +364,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 output_omitted: false,
+                stdout_omitted: false,
                 stdout: "main\ninjected".as_bytes().to_vec(),
             }),
         ];
@@ -384,6 +391,7 @@ mod tests {
                     exit_code: Some(if call == 2 { 0 } else { 1 }),
                     timed_out: false,
                     output_omitted: false,
+                    stdout_omitted: false,
                     stdout: if call == 2 {
                         invalid.as_bytes().to_vec()
                     } else {

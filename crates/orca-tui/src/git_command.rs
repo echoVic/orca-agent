@@ -9,6 +9,7 @@ pub(crate) struct GitCommandResult {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub output_omitted: bool,
+    pub stdout_omitted: bool,
     pub stdout: Vec<u8>,
 }
 
@@ -36,11 +37,18 @@ pub(crate) fn run_git(
         || false,
         limit,
     )?;
+    let stdout_omitted = output.stdout_omitted_bytes > 0;
+    let output_omitted = output.output_was_omitted();
+    let mut stdout = output.stdout;
+    if stdout_omitted {
+        stdout.truncate(output.stdout_head_bytes);
+    }
     Ok(GitCommandResult {
         success: output.status.success(),
         exit_code: output.status.code(),
         timed_out: output.timed_out,
-        output_omitted: output.output_was_omitted(),
-        stdout: output.stdout,
+        output_omitted,
+        stdout_omitted,
+        stdout,
     })
 }

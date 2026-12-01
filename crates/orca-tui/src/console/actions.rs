@@ -22,11 +22,11 @@ pub(crate) fn side_has_focus(state: &AppState) -> bool {
 }
 
 pub(crate) fn escape_column(state: &mut AppState) -> bool {
-    if review::escape(state) {
-        return true;
-    }
     if !side_has_focus(state) {
         return false;
+    }
+    if review::escape(state) {
+        return true;
     }
     let console = state.console.as_mut().unwrap();
     match console.focus {

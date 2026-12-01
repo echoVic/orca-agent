@@ -303,6 +303,7 @@ pub struct CommandOutput {
     pub stdout_observed_bytes: usize,
     pub stderr_observed_bytes: usize,
     pub stdout_omitted_bytes: usize,
+    pub stdout_head_bytes: usize,
     pub stderr_omitted_bytes: usize,
     pub status: ExitStatus,
     pub timed_out: bool,
@@ -534,6 +535,7 @@ fn wait_for_child_output_with_limit(
     let stderr = stderr?;
 
     Ok(CommandOutput {
+        stdout_head_bytes: stdout.retained_head_bytes(),
         stdout: stdout.bytes,
         stderr: stderr.bytes,
         stdout_observed_bytes: stdout.observed_bytes,

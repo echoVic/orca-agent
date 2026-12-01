@@ -126,13 +126,16 @@ fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> L
     if let Some(git) = state.workspace_git.as_ref().map(GitIdentity::label) {
         left.push(Span::styled(label(&git), theme.muted_style()));
     }
-    if let Some((insertions, deletions)) = state
+    if let Some((insertions, deletions, partial)) = state
         .console
         .as_ref()
         .and_then(|console| console.review.last_stats)
     {
         left.push(Span::styled(
-            format!("+{insertions} −{deletions}"),
+            format!(
+                "{}+{insertions} −{deletions}",
+                if partial { "≥" } else { "" }
+            ),
             theme.muted_style(),
         ));
     }
