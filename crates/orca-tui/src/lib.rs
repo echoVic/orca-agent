@@ -96,6 +96,8 @@ mod script_prompt;
 mod script_run;
 mod scrollback;
 mod selection;
+mod session_catalog;
+
 mod session_picker_actions;
 mod setup_actions;
 pub mod shortcuts;

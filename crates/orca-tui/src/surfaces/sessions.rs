@@ -17,9 +17,6 @@ fn relative_time(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-
 use chrono::{DateTime, Utc};
 use orca_runtime::history::{SessionSummary, SessionSummaryPage, StoredSessionHealth};
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
@@ -32,10 +29,12 @@ use crate::command_surface::{
     SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
 };
 use crate::protocol::UserAction;
+#[cfg(test)]
+pub(crate) use crate::session_catalog::with_pages;
+use crate::session_catalog::{CatalogProject, SessionCatalog, read_page};
 use crate::session_picker_actions::{
-    SESSION_PICKER_PAGE_SIZE, SessionPickerAction, available_session_actions_with_health,
-    blocked_storage_message, recoverable_storage_message, session_catalog_identity,
-    session_selector,
+    SessionPickerAction, available_session_actions_with_health, blocked_storage_message,
+    recoverable_storage_message, session_catalog_identity, session_selector,
 };
 use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, AppStatus};
@@ -55,32 +54,8 @@ pub(crate) struct SessionsSurfaceState {
     all_projects: bool,
     show_test_sessions: bool,
     archived: bool,
-    page: SessionSummaryPage,
-    project_keys: HashMap<String, ProjectKey>,
+    catalog: SessionCatalog,
     rename_target: Option<String>,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ProjectKey {
-    Canonical(PathBuf),
-    Saved(String),
-}
-
-fn cache_project_key(keys: &mut HashMap<String, ProjectKey>, cwd: &str) {
-    keys.entry(cwd.to_owned())
-        .or_insert_with(|| match Path::new(cwd).canonicalize() {
-            Ok(path) => ProjectKey::Canonical(path),
-            Err(_) => ProjectKey::Saved(cwd.to_owned()),
-        });
-}
-
-impl SessionsSurfaceState {
-    fn replace_page(&mut self, page: SessionSummaryPage) {
-        for session in &page.sessions {
-            cache_project_key(&mut self.project_keys, &session.cwd);
-        }
-        self.page = page;
-    }
 }
 
 pub(crate) fn open_at_launch(state: &mut AppState) {
@@ -90,27 +65,19 @@ pub(crate) fn open_at_launch(state: &mut AppState) {
     show_session_page(state, page);
     let mut surface = state.command_surface.take().unwrap();
     ensure_matches(state, &mut surface, 0);
-    if matches!(&surface.data, SurfaceData::Sessions(data) if !data.page.backfill_complete)
+    if matches!(&surface.data, SurfaceData::Sessions(data) if !data.catalog.backfill_complete())
         && RuntimeSurfaceHostHandle::wait_for_saved_session_index().is_ok()
     {
         reload(&mut surface);
         ensure_matches(state, &mut surface, 0);
     }
-    if matches!(&surface.data, SurfaceData::Sessions(data) if !data.page.sessions.is_empty()) {
+    if matches!(&surface.data, SurfaceData::Sessions(data) if !data.catalog.sessions().is_empty()) {
         state.command_surface = Some(surface);
     }
 }
 
-pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPage) {
-    page.sessions.retain(|session| !session.archived);
-    let mut seen = HashSet::new();
-    page.sessions
-        .retain(|session| seen.insert(session_key(session).to_owned()));
-    let mut project_keys = HashMap::new();
-    cache_project_key(&mut project_keys, &state.workspace_path);
-    for session in &page.sessions {
-        cache_project_key(&mut project_keys, &session.cwd);
-    }
+pub(crate) fn show_session_page(state: &mut AppState, page: SessionSummaryPage) {
+    let catalog = SessionCatalog::from_page(&state.workspace_path, page);
     open_surface(
         state,
         SurfaceKind::Sessions,
@@ -120,8 +87,7 @@ pub(crate) fn show_session_page(state: &mut AppState, mut page: SessionSummaryPa
             all_projects: false,
             show_test_sessions: false,
             archived: false,
-            page,
-            project_keys,
+            catalog,
             rename_target: None,
         }),
     );
@@ -141,57 +107,13 @@ pub(crate) fn open(state: &mut AppState, query: &str) {
     state.command_surface = Some(surface);
 }
 
-fn read_page(
-    offset: usize,
-    query: Option<&str>,
-    archived: bool,
-) -> std::io::Result<SessionSummaryPage> {
-    #[cfg(test)]
-    if let Some(page) =
-        TEST_PAGES.with_borrow_mut(|pages| pages.as_mut().and_then(|pages| pages.pop_front()))
-    {
-        assert_eq!(page.0, offset);
-        return Ok(page.1);
-    }
-    if archived {
-        RuntimeSurfaceHostHandle::list_saved_session_page_with_archived(
-            offset,
-            SESSION_PICKER_PAGE_SIZE,
-            query,
-        )
-    } else {
-        RuntimeSurfaceHostHandle::list_saved_session_page(offset, SESSION_PICKER_PAGE_SIZE, query)
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_PAGES: std::cell::RefCell<Option<std::collections::VecDeque<(usize, SessionSummaryPage)>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn with_pages(
-    pages: impl IntoIterator<Item = (usize, SessionSummaryPage)>,
-    run: impl FnOnce(),
-) {
-    struct ClearPages;
-    impl Drop for ClearPages {
-        fn drop(&mut self) {
-            TEST_PAGES.with_borrow_mut(|pages| *pages = None);
-        }
-    }
-    TEST_PAGES.with_borrow_mut(|current| *current = Some(pages.into_iter().collect()));
-    let _clear = ClearPages;
-    run();
-}
-
 pub(crate) fn reload(surface: &mut CommandSurface) {
     let SurfaceData::Sessions(data) = &mut surface.data else {
         return;
     };
     let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
-    match read_page(0, query, data.archived) {
-        Ok(page) => data.replace_page(page),
+    match data.catalog.reload(query, data.archived) {
+        Ok(()) => {}
         Err(error) => surface.notice = Some(format!("Could not load saved conversations: {error}")),
     }
 }
@@ -225,11 +147,11 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
     let id = selected_id(state, surface);
     let query = (!surface.query.is_empty()).then(|| surface.query.clone());
     if let SurfaceData::Sessions(data) = &mut surface.data
-        && !data.page.backfill_complete
+        && !data.catalog.backfill_complete()
         && let Ok(page) = read_page(0, query.as_deref(), data.archived)
         && page.backfill_complete
     {
-        data.replace_page(page);
+        data.catalog.replace_page(page);
     }
     loop {
         let (count, found) = relocate(state, surface, id.as_deref());
@@ -241,27 +163,9 @@ pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, ste
         let SurfaceData::Sessions(data) = &mut surface.data else {
             break;
         };
-        let Some(offset) = data.page.next_offset else {
-            break;
-        };
-        match read_page(offset, query.as_deref(), data.archived) {
-            Ok(page) => {
-                let mut seen: HashSet<_> = data
-                    .page
-                    .sessions
-                    .iter()
-                    .map(|session| session_key(session).to_owned())
-                    .collect();
-                for session in page.sessions.into_iter().filter(|session| {
-                    session.archived == data.archived
-                        && seen.insert(session_key(session).to_owned())
-                }) {
-                    cache_project_key(&mut data.project_keys, &session.cwd);
-                    data.page.sessions.push(session);
-                }
-                data.page.next_offset = page.next_offset.filter(|next| *next > offset);
-                data.page.backfill_complete = page.backfill_complete;
-            }
+        match data.catalog.load_more() {
+            Ok(true) => {}
+            Ok(false) => break,
             Err(error) => {
                 surface.notice = Some(format!("Could not load more conversations: {error}"));
                 break;
@@ -285,7 +189,7 @@ pub(crate) fn refresh(
         && let SurfaceData::Sessions(data) = &mut surface.data
     {
         if surface.query.is_empty() && !data.archived {
-            data.replace_page(SessionSummaryPage {
+            data.catalog.replace_page(SessionSummaryPage {
                 sessions,
                 next_offset,
                 backfill_complete,
@@ -320,50 +224,28 @@ pub(crate) fn report(state: &mut AppState, message: String) {
     }
 }
 
-fn session_key(session: &SessionSummary) -> &str {
-    if session.session_id.is_empty() {
-        session_catalog_identity(session)
-    } else {
-        &session.session_id
-    }
-}
-
 fn matching<'a>(
-    workspace_path: &str,
+    workspace_path: &'a str,
     data: &'a SessionsSurfaceState,
     query: &str,
 ) -> Vec<&'a SessionSummary> {
+    matching_projects(workspace_path, data, query)
+        .into_iter()
+        .flat_map(|project| project.sessions)
+        .collect()
+}
+
+fn matching_projects<'a>(
+    workspace_path: &'a str,
+    data: &'a SessionsSurfaceState,
+    query: &str,
+) -> Vec<CatalogProject<'a>> {
     let needle = query.to_lowercase();
-    let workspace_key = data.project_keys.get(workspace_path);
-    let mut rows = data
-        .page
-        .sessions
-        .iter()
-        .filter(|session| session.archived == data.archived && !session.is_child_thread())
-        .filter(|session| data.show_test_sessions || session.provider != "mock")
-        .filter(|session| {
-            data.all_projects || Some(&data.project_keys[&session.cwd]) == workspace_key
-        })
-        .filter(|session| needle.is_empty() || session.title.to_lowercase().contains(&needle))
-        .collect::<Vec<_>>();
-    let mut projects = HashMap::new();
-    for session in &rows {
-        projects
-            .entry(&data.project_keys[&session.cwd])
-            .and_modify(|time: &mut DateTime<Utc>| *time = (*time).max(session.updated_at))
-            .or_insert(session.updated_at);
-    }
-    rows.sort_by_key(|session| {
-        let key = &data.project_keys[&session.cwd];
-        (
-            Some(key) != workspace_key,
-            std::cmp::Reverse(projects[key]),
-            key,
-            std::cmp::Reverse(session.updated_at),
-            &session.session_id,
-        )
-    });
-    rows
+    data.catalog.projects_matching(workspace_path, |session| {
+        (data.show_test_sessions || session.provider != "mock")
+            && (data.all_projects || data.catalog.is_project(session, workspace_path))
+            && (needle.is_empty() || session.title.to_lowercase().contains(&needle))
+    })
 }
 
 fn health_label(health: StoredSessionHealth) -> &'static str {
@@ -381,19 +263,17 @@ pub(super) fn view(
     surface: &CommandSurface,
     data: &SessionsSurfaceState,
 ) -> SurfaceView {
-    let rows = matching(&state.workspace_path, data, &surface.query);
-    let workspace_key = data.project_keys.get(&state.workspace_path);
-    let mut group_labels = HashMap::new();
+    let projects = matching_projects(&state.workspace_path, data, &surface.query);
+    let rows = projects.iter().flat_map(|project| {
+        project
+            .sessions
+            .iter()
+            .map(move |session| (*session, project.label))
+    });
     let now = Utc::now();
     let items = rows
-        .iter()
-        .map(|session| {
-            let key = &data.project_keys[&session.cwd];
-            let group = if Some(key) == workspace_key {
-                state.workspace_path.as_str()
-            } else {
-                *group_labels.entry(key).or_insert(session.cwd.as_str())
-            };
+        .clone()
+        .map(|(session, group)| {
             let mut meta = vec![MetaField {
                 text: relative_time(session.updated_at, now),
                 priority: 5,
@@ -419,7 +299,10 @@ pub(super) fn view(
             }
         })
         .collect();
-    let selected = rows.get(surface.selected);
+    let selected = rows
+        .clone()
+        .nth(surface.selected)
+        .map(|(session, _)| session);
     let detail = selected.map_or_else(Vec::new, |session| {
         [
             session.title.clone(),
@@ -457,7 +340,7 @@ pub(super) fn view(
         tabs: vec![],
         search_placeholder: "Search saved conversations".into(),
         items,
-        empty_text: if !data.page.backfill_complete {
+        empty_text: if !data.catalog.backfill_complete() {
             "Saved conversations are still being indexed."
         } else if !surface.query.is_empty() {
             "No saved conversations match."
@@ -516,11 +399,7 @@ pub(super) fn on_command(
     match command {
         SurfaceCommand::Shortcut('g') => {
             data.archived = !data.archived;
-            data.page = SessionSummaryPage {
-                sessions: Vec::new(),
-                next_offset: None,
-                backfill_complete: true,
-            };
+            data.catalog.reset(data.archived);
             surface.notice = None;
             surface.reset_selection();
             reload(surface);
