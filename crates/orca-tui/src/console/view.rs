@@ -70,39 +70,46 @@ fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> L
     };
     let usage = state.usage();
     let mut right = vec![
-        Span::styled(status, style),
-        Span::styled(
-            displayed_model_name(&state.model_name).to_owned(),
-            theme.muted_style(),
+        (Span::styled(status, style), None),
+        (
+            Span::styled(
+                displayed_model_name(&state.model_name).to_owned(),
+                theme.muted_style(),
+            ),
+            Some(2),
         ),
-        Span::styled(
-            crate::surfaces::usage_status::money(usage.estimated_cost_usd),
-            theme.muted_style(),
+        (
+            Span::styled(
+                crate::surfaces::usage_status::money(usage.estimated_cost_usd),
+                theme.muted_style(),
+            ),
+            None,
         ),
     ];
-    let first_optional = right.len();
     if usage.input_tokens > 0 {
         let hits = usage.cache_tokens.min(usage.input_tokens);
         let percent = 100.0 * hits as f64 / usage.input_tokens as f64;
-        right.push(Span::styled(
-            format!("cache {percent:.0}%"),
-            theme.muted_style(),
+        right.push((
+            Span::styled(format!("cache {percent:.0}%"), theme.muted_style()),
+            Some(1),
         ));
     }
     let limit = state.context_limit_tokens();
     if limit > 0 {
         let used = state.context_used_tokens().min(limit);
         let percent = (used as u128 * 100) / limit as u128;
-        right.push(Span::styled(format!("ctx {percent}%"), theme.muted_style()));
+        right.push((
+            Span::styled(format!("ctx {percent}%"), theme.muted_style()),
+            Some(0),
+        ));
     }
-    // Drop context, then cache, then model while keeping status, spend and pricing visible.
-    let drop_order = (first_optional..right.len()).rev().chain([1]);
-    right.push(if rates::is_peak(now) {
+    let pricing = if rates::is_peak(now) {
         Span::styled("Peak", theme.muted_style())
     } else {
         Span::styled("Off-peak · half price", Style::default().fg(theme.success))
-    });
-    chrome::top_bar_line(theme, left, right, width, drop_order)
+    };
+    right.push((pricing, None));
+    chrome::top_bar_line(theme, left, right, width)
 }
 
 pub(crate) fn render_option_row(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {

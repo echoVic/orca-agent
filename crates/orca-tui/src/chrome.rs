@@ -105,29 +105,38 @@ pub(crate) fn column_block(theme: &Theme, side: ColumnSide, focused: bool) -> Bl
 }
 
 /// Joins fields within each side and aligns the right side to the edge.
-/// Each drop index addresses the remaining right fields after earlier drops.
+/// Optional right fields are dropped in increasing priority order.
+/// Required fields that exceed the width are clipped with an ellipsis.
 pub(crate) fn top_bar_line(
     theme: &Theme,
     left: Vec<Span<'static>>,
-    mut right: Vec<Span<'static>>,
+    mut right: Vec<(Span<'static>, Option<u8>)>,
     width: u16,
-    drop_order: impl IntoIterator<Item = usize>,
 ) -> Line<'static> {
     let width = usize::from(width);
-    let left_width = top_bar_fields_width(&left);
+    let left_width = top_bar_fields_width(left.iter());
     let gap = if left.is_empty() || right.is_empty() {
         0
     } else {
         2
     };
-    for index in drop_order {
-        if left_width + gap + top_bar_fields_width(&right) <= width {
+    while left_width + gap + top_bar_fields_width(right.iter().map(|(span, _)| span)) > width {
+        let Some((index, _)) = right
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, priority))| priority.map(|priority| (index, priority)))
+            .min_by_key(|(_, priority)| *priority)
+        else {
             break;
-        }
+        };
         right.remove(index);
     }
 
-    let right = fit_top_bar_fields(theme, right, width);
+    let right = fit_top_bar_fields(
+        theme,
+        right.into_iter().map(|(span, _)| span).collect(),
+        width,
+    );
     let right_width = right
         .iter()
         .map(|span| renderer_cell_width(&span.content))
@@ -144,12 +153,14 @@ pub(crate) fn top_bar_line(
     Line::from(spans)
 }
 
-fn top_bar_fields_width(fields: &[Span<'_>]) -> usize {
-    fields
-        .iter()
-        .map(|span| renderer_cell_width(&span.content))
-        .sum::<usize>()
-        + fields.len().saturating_sub(1) * UnicodeWidthStr::width(HINT_SEPARATOR)
+fn top_bar_fields_width<'a, 'text: 'a>(
+    fields: impl ExactSizeIterator<Item = &'a Span<'text>>,
+) -> usize {
+    let separators = fields.len().saturating_sub(1) * UnicodeWidthStr::width(HINT_SEPARATOR);
+    separators
+        + fields
+            .map(|span| renderer_cell_width(&span.content))
+            .sum::<usize>()
 }
 
 fn fit_top_bar_fields(
@@ -159,19 +170,23 @@ fn fit_top_bar_fields(
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let separator_width = UnicodeWidthStr::width(HINT_SEPARATOR);
-    for field in fields {
-        if !spans.is_empty() {
-            if budget <= separator_width {
-                break;
-            }
-            spans.push(Span::styled(HINT_SEPARATOR, theme.muted_style()));
-            budget -= separator_width;
-        }
+    let mut fields = fields.into_iter().peekable();
+    while let Some(field) = fields.next() {
         if budget == 0 {
             break;
         }
+        if !spans.is_empty() {
+            spans.push(Span::styled(HINT_SEPARATOR, theme.muted_style()));
+            budget -= separator_width;
+        }
         let text = truncate_renderer_width(&field.content, budget);
         budget -= renderer_cell_width(&text);
+        if fields.peek().is_some() && budget <= separator_width && !text.ends_with('…') {
+            let text =
+                truncate_renderer_width(&format!("{text}…"), renderer_cell_width(&text) + budget);
+            spans.push(Span::styled(text, field.style));
+            break;
+        }
         spans.push(Span::styled(text, field.style));
     }
     spans
@@ -702,12 +717,16 @@ mod tests {
             top_bar_line(
                 &theme(),
                 vec![Span::raw("项目"), Span::raw("main")],
-                ["Idle", "flash", "cache 81%", "Off-peak · half price"]
-                    .into_iter()
-                    .map(Span::raw)
-                    .collect(),
+                [
+                    ("Idle", None),
+                    ("flash", Some(1)),
+                    ("cache 81%", Some(2)),
+                    ("Off-peak · half price", None),
+                ]
+                .into_iter()
+                .map(|(text, priority)| (Span::raw(text), priority))
+                .collect(),
                 width,
-                [1, 1],
             )
         };
         let wide = render(64);
@@ -719,6 +738,8 @@ mod tests {
         assert!(text(&narrow).ends_with("Idle · cache 81% · Off-peak · half price"));
         let tight = render(28);
         assert_eq!(text(&tight), "Idle · Off-peak · half price");
+        assert!(text(&render(20)).ends_with('…'));
+        assert_eq!(text(&render(5)), "Idle…");
     }
 
     #[test]
