@@ -69,13 +69,36 @@ impl AppState {
         }
     }
 
+    fn effective_transcript_width(&self) -> Option<u16> {
+        let width = self.viewport.frame_area?.width;
+        Some(match self.console_layout() {
+            ConsoleLayout::Three { threads, details } => width - threads - details,
+            ConsoleLayout::Two { threads } => width - threads,
+            ConsoleLayout::Off => width,
+        })
+    }
+
+    pub(crate) fn set_frame_area(&mut self, area: ratatui::layout::Rect) {
+        let previous_width = self.effective_transcript_width();
+        self.viewport.frame_area = Some(area);
+        self.clear_selection_if_width_changed(previous_width);
+    }
+
+    fn clear_selection_if_width_changed(&mut self, previous_width: Option<u16>) {
+        if self.effective_transcript_width() != previous_width {
+            self.invalidate_selection();
+        }
+    }
+
     pub(crate) fn toggle_console(&mut self) -> Result<(), &'static str> {
         if self.available_console_layout() == ConsoleLayout::Off {
             return Err(CONSOLE_TOO_SMALL);
         }
+        let previous_width = self.effective_transcript_width();
         if self.console.take().is_none() {
             self.console = Some(ConsoleState::default());
         }
+        self.clear_selection_if_width_changed(previous_width);
         Ok(())
     }
 }

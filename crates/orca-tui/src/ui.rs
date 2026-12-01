@@ -53,7 +53,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     // Recomputed below when the widgets are actually shown; cleared here so
     // panel/status switches never leave stale mouse hit targets behind.
     state.viewport.jump_to_bottom_area = None;
-    state.viewport.frame_area = Some(frame.area());
+    state.set_frame_area(frame.area());
     state.viewport.input_area = None;
     state.viewport.stack_area = None;
     state.viewport.option_row_area = None;

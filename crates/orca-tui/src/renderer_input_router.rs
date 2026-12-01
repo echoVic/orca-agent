@@ -1020,6 +1020,48 @@ mod tests {
     }
 
     #[test]
+    fn console_width_change_clears_drag_before_mouse_up() {
+        let mut fixture = Fixture::new();
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::User(
+                "a long wrapped message ".repeat(30),
+            ));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let area = fixture.state.viewport.transcript_area.unwrap();
+        route_surface_event(&mut fixture, mouse_down(area.x + 4, area.y + 1));
+        for kind in [
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            if matches!(kind, MouseEventKind::Up(_)) {
+                assert!(
+                    fixture
+                        .state
+                        .viewport
+                        .selection
+                        .is_some_and(|selection| selection.dragging)
+                );
+                assert!(fixture.state.viewport.drag_edge_scroll.is_some());
+                console_key(&mut fixture, 't');
+                draw_surface_fixture(&mut fixture, 160, 40);
+            }
+            route_surface_event(
+                &mut fixture,
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: 45,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+        }
+        assert!(fixture.state.viewport.selection.is_none());
+        assert!(fixture.state.viewport.drag_edge_scroll.is_none());
+        assert!(fixture.state.viewport.pending_clipboard_copy.is_none());
+    }
+
+    #[test]
     fn ctrl_t_toggles_the_console_from_the_conversation() {
         for status in [AppStatus::Idle, AppStatus::Running] {
             let mut fixture = Fixture::new();
