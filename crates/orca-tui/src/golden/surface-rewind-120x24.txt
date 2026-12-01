@@ -20,5 +20,5 @@ Rewind
   1 file changed                                                  ⋮ ⋮
                                                                   1   - old();
                                                                     1 + new();
-Enter to choose a restore action · Esc to close
+Enter to choose a restore action · Esc to close · Ctrl+O to expand
  auto-edit                                           /tmp                                           deepseek-flash · max

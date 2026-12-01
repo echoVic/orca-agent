@@ -30,5 +30,5 @@ Add a server
   Arguments  optional · use environment variables for credentials
   Tools  on demand
 Takes effect in new sessions.
-Tab to move between fields · Enter to save · Esc to close
+Tab to move between fields · Enter to save · Esc to close · Ctrl+O to expand
  auto-edit                                                /tmp                                                mock · max

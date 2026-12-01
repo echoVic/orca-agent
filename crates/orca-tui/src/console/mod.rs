@@ -1,0 +1,120 @@
+use crate::types::AppState;
+
+pub(crate) const CONSOLE_TOO_SMALL: &str = "The console needs at least 100 columns and 24 rows.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConsoleLayout {
+    Three { threads: u16, details: u16 },
+    Two { threads: u16 },
+    Off,
+}
+
+impl ConsoleLayout {
+    pub(crate) fn for_size(width: u16, height: u16) -> Self {
+        let columns = u32::from(width);
+        let threads = (columns * 22 / 100).clamp(28, 36) as u16;
+        if width >= 140 && height >= 30 {
+            let details = (columns * 30 / 100).clamp(40, 56) as u16;
+            Self::Three { threads, details }
+        } else if width >= 100 && height >= 24 {
+            Self::Two { threads }
+        } else {
+            Self::Off
+        }
+    }
+}
+
+// The Threads and Details columns gain interaction in later tasks.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ConsoleFocus {
+    Threads,
+    #[default]
+    Center,
+    Details,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DetailsTab {
+    #[default]
+    Review,
+    Plan,
+    Usage,
+}
+
+#[derive(Default)]
+pub(crate) struct ConsoleState {
+    pub focus: ConsoleFocus,
+    #[allow(dead_code)]
+    pub details_tab: DetailsTab,
+}
+
+impl AppState {
+    pub(crate) fn available_console_layout(&self) -> ConsoleLayout {
+        self.viewport.frame_area.map_or(ConsoleLayout::Off, |area| {
+            ConsoleLayout::for_size(area.width, area.height)
+        })
+    }
+
+    pub(crate) fn console_layout(&self) -> ConsoleLayout {
+        if self.console.is_some() {
+            self.available_console_layout()
+        } else {
+            ConsoleLayout::Off
+        }
+    }
+
+    pub(crate) fn toggle_console(&mut self) -> Result<(), &'static str> {
+        if self.console.take().is_some() {
+            return Ok(());
+        }
+        if self.available_console_layout() == ConsoleLayout::Off {
+            return Err(CONSOLE_TOO_SMALL);
+        }
+        self.console = Some(ConsoleState::default());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConsoleLayout::{self, Off, Three, Two};
+
+    #[test]
+    fn console_layout_thresholds() {
+        for (width, height, expected) in [
+            (
+                140,
+                30,
+                Three {
+                    threads: 30,
+                    details: 42,
+                },
+            ),
+            (
+                200,
+                50,
+                Three {
+                    threads: 36,
+                    details: 56,
+                },
+            ),
+            (139, 30, Two { threads: 30 }),
+            (160, 29, Two { threads: 35 }),
+            (100, 24, Two { threads: 28 }),
+            (99, 40, Off),
+            (160, 23, Off),
+            (
+                u16::MAX,
+                50,
+                Three {
+                    threads: 36,
+                    details: 56,
+                },
+            ),
+        ] {
+            assert_eq!(ConsoleLayout::for_size(width, height), expected);
+        }
+    }
+}

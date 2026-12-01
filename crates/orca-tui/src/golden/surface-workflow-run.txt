@@ -22,7 +22,6 @@
 
 
 
-
  ● 1 background task running
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Goals & workflows  goal  workflows  scripts
@@ -31,4 +30,5 @@ Runs                                                              backgrounded �
 › Audit the parser                                                run run-run
   running · session · backgrounded • elapsed 12s
 Ctrl+S to stop the run · Ctrl+F to bring the run to the foreground · Tab to switch tabs · Esc to close
+Ctrl+O to expand
  auto-edit                                           /tmp                                           deepseek-flash · max

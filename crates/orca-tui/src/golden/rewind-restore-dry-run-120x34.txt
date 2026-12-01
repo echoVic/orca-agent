@@ -30,5 +30,5 @@ Rewind to #1 · prompt 0
   Summarize up to here
   Summarize the conversation up to this point
 Preparing the restore preview…
-↑↓ to choose an action · Enter to continue · Esc to close
+↑↓ to choose an action · Enter to continue · Esc to close · Ctrl+O to expand
  auto-edit                                           /tmp                                           deepseek-flash · max

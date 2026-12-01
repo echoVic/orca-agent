@@ -30,5 +30,5 @@ Rewind to #1 · pro│   1 + new();                                             
   Summarize the conversation from this point
   Summarize up to here
   Summarize the conversation up to this point
-↑↓ to choose an action · Enter to continue · Esc to close
+↑↓ to choose an action · Enter to continue · Esc to close · Ctrl+O to expand
  ⇧Tab auto-edit                                   /tmp                                    deepseek-flash · max · ? help

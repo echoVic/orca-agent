@@ -27,6 +27,7 @@ mod composer_image_actions;
 mod composer_images;
 mod composer_input_actions;
 mod composer_textarea;
+mod console;
 mod diagnostics;
 pub mod diff;
 mod diff_highlight;

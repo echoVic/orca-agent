@@ -30,5 +30,5 @@
 Usage & status  usage  status                                                                        DeepSeek · Off-peak
 ⌕ zzzz
 No values match.
-Tab to switch tabs · Ctrl+Y to copy the value · Esc to close
+Tab to switch tabs · Ctrl+Y to copy the value · Esc to close · Ctrl+O to expand
  auto-edit                         /work/demo-app                         deepseek-flash · max · ctx ◔ 25% · 150 · $0.13

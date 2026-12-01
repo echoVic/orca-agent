@@ -30,5 +30,5 @@ Sessions · all projects
   Other thread                                                                          History Healthy
   just now · deepseek-flash
 Enter to resume · Ctrl+F to fork · Ctrl+R to rename · Ctrl+E to archive · Ctrl+D to delete · Ctrl+Y to copy the ID · Ctrl+A to show this project only
-Ctrl+T to show test sessions · Ctrl+G to show archived conversations · Esc to close
+Ctrl+T to show test sessions · Ctrl+G to show archived conversations · Esc to close · Ctrl+O to expand
  auto-edit                                                                    /tmp                                                                    mock · max

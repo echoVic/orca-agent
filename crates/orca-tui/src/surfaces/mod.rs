@@ -91,6 +91,14 @@ pub(crate) fn view_with_theme(
         );
     }
     view.hints.push("Esc to close".into());
+    if state.available_console_layout() != crate::console::ConsoleLayout::Off {
+        let hint = if state.console.is_some() {
+            "Ctrl+O to shrink"
+        } else {
+            "Ctrl+O to expand"
+        };
+        view.hints.push(hint.into());
+    }
     view
 }
 

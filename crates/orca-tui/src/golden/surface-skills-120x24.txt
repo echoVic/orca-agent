@@ -20,5 +20,5 @@ Skills
 
   fixture-tests
   Run the smallest check first · user
-Enter to use · Esc to close
+Enter to use · Esc to close · Ctrl+O to expand
  auto-edit                                                /tmp                                                mock · max

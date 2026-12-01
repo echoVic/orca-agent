@@ -67,6 +67,14 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
         return;
     }
 
+    let layout = state.console_layout();
+    if layout != crate::console::ConsoleLayout::Off {
+        let focus = state.console.as_ref().expect("console is open").focus;
+        state.viewport.transcript_area = None;
+        render_console_columns(frame, layout, focus, theme);
+        return;
+    }
+
     let search_height = u16::from(search_visible(state));
     let input_region = input_region(state);
     let show_composer_hardware_cursor =
@@ -340,6 +348,41 @@ pub fn render(frame: &mut Frame, state: &mut AppState, textarea: &TextArea, them
     if let Some(viewer) = state.image_viewer.clone() {
         crate::image_preview::render_viewer(frame, &viewer, &mut state.image_renderer, theme);
     }
+}
+
+fn render_console_columns(
+    frame: &mut Frame,
+    layout: crate::console::ConsoleLayout,
+    focus: crate::console::ConsoleFocus,
+    theme: &Theme,
+) -> Rect {
+    use crate::chrome::{ColumnSide, column_block};
+    use crate::console::{ConsoleFocus, ConsoleLayout};
+
+    let (threads, details) = match layout {
+        ConsoleLayout::Three { threads, details } => (threads, details),
+        ConsoleLayout::Two { threads } => (threads, 0),
+        ConsoleLayout::Off => return frame.area(),
+    };
+    let [_, body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
+    let [threads, center, details] = Layout::horizontal([
+        Constraint::Length(threads),
+        Constraint::Fill(1),
+        Constraint::Length(details),
+    ])
+    .areas(body);
+    frame.render_widget(
+        column_block(theme, ColumnSide::Right, focus != ConsoleFocus::Details),
+        threads,
+    );
+    if details.width > 0 {
+        frame.render_widget(
+            column_block(theme, ColumnSide::Left, focus != ConsoleFocus::Threads),
+            details,
+        );
+    }
+    center
 }
 
 fn render_recovery_prompt(frame: &mut Frame, state: &AppState, theme: &Theme) {

@@ -14,11 +14,11 @@
   › /resume to continue a saved conversation
   › ? keys · / commands · @ files · $ skills
 
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Goals & workflows  goal  workflows  scripts
 ⌕ Search goals
 › ● Add a parser regression test                                  Add a parser regression test
   active                                                          0 tokens · 0s
 Ctrl+E to edit the goal · Ctrl+T to pause the goal · Ctrl+D to clear the goal · Tab to switch tabs · Esc to close
+Ctrl+O to expand
  auto-edit                                           /tmp                                           deepseek-flash · max

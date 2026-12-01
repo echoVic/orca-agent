@@ -233,10 +233,8 @@ pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
         return false;
     };
     state.invalidate_selection();
-    if state.command_surface.is_some() {
-        state.surface_geometry = None;
-        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, height));
-    }
+    state.surface_geometry = None;
+    state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, height));
     true
 }
 

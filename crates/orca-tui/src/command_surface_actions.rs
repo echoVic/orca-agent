@@ -57,6 +57,17 @@ pub(crate) fn handle_command_surface_key(
         None
     } else if surfaces::rewind::confirmation_pending(&surface) {
         None
+    } else if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
+        match state.toggle_console() {
+            Err(notice) => surface.notice = Some(notice.into()),
+            Ok(()) if surface.notice.as_deref() == Some(crate::console::CONSOLE_TOO_SMALL) => {
+                surface.notice = None;
+            }
+            Ok(()) => {}
+        }
+        state.command_surface = Some(surface);
+        state.surface_geometry = None;
+        return None;
     } else if let Some(form) = &mut surface.form {
         handle_form_key(form, key)
     } else {
@@ -130,7 +141,6 @@ fn handle_list_key(
     }
     match (key.code, ctrl) {
         (KeyCode::Enter, false) => return Some(SurfaceCommand::Primary),
-        (KeyCode::Char('o'), true) => {}
         (KeyCode::Char('u'), true) => surface.clear_query(),
         (KeyCode::Char(key), true) if key.is_ascii_alphabetic() => {
             return Some(SurfaceCommand::Shortcut(key.to_ascii_lowercase()));

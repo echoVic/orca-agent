@@ -85,6 +85,25 @@ pub(crate) fn panel_block(theme: &Theme, title: &str, accent: Color) -> Block<'s
     block
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ColumnSide {
+    Left,
+    Right,
+}
+
+pub(crate) fn column_block(theme: &Theme, side: ColumnSide, focused: bool) -> Block<'static> {
+    let border = match side {
+        ColumnSide::Left => Borders::LEFT,
+        ColumnSide::Right => Borders::RIGHT,
+    };
+    let style = if focused {
+        theme.accent_style()
+    } else {
+        theme.dim_style()
+    };
+    Block::default().borders(border).border_style(style)
+}
+
 /// `↑↓ move · Enter confirm · Esc cancel`: keys in accent, verbs muted. Items
 /// are dropped from the right until the line fits `width`.
 pub(crate) fn hint_line(theme: &Theme, width: usize, items: &[(&str, &str)]) -> Line<'static> {

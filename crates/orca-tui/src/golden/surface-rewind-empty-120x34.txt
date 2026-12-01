@@ -30,5 +30,5 @@
 Rewind
 ⌕ Search checkpoints
 No checkpoints yet. They appear after Orca edits files.
-Esc to close
+Esc to close · Ctrl+O to expand
  auto-edit                                           /tmp                                           deepseek-flash · max

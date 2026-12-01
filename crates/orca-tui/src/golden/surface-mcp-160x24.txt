@@ -20,5 +20,5 @@ MCP  servers  tools  prompts
 
   + Add a server
 
-Tab to switch tabs · Esc to close
+Tab to switch tabs · Esc to close · Ctrl+O to expand
  auto-edit                                                                    /tmp                                                                    mock · max

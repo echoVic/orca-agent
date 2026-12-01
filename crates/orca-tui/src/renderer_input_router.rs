@@ -998,9 +998,169 @@ mod tests {
         assert!(narrow.contains("First thread") && !narrow.contains("Preview for 0"));
     }
 
+    fn console_key(fixture: &mut Fixture, key: char) {
+        surface_key(fixture, KeyCode::Char(key), KeyModifiers::CONTROL);
+    }
+
     #[test]
-    fn ctrl_o_inside_a_surface_does_nothing_and_does_not_expand_tool_output() {
-        let mut fixture = surface_fixture(2);
+    fn ctrl_t_toggles_the_console_from_the_conversation() {
+        for status in [AppStatus::Idle, AppStatus::Running] {
+            let mut fixture = Fixture::new();
+            fixture.state.status = status;
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            assert_eq!(
+                fixture.state.console.as_ref().unwrap().focus,
+                crate::console::ConsoleFocus::Center
+            );
+            console_key(&mut fixture, 't');
+            assert!(fixture.state.console.is_none());
+            assert_eq!(fixture.state.status, status);
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn ctrl_t_inside_sessions_still_shows_test_sessions() {
+        let mut fixture = saved_sessions_fixture();
+        let before = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(before.contains("Ctrl+T to show test sessions"));
+        let page = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+        crate::surfaces::sessions::with_pages([(0, page)], || console_key(&mut fixture, 't'));
+        assert!(fixture.state.console.is_none());
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40).contains("Ctrl+T to hide test sessions")
+        );
+    }
+
+    #[test]
+    fn ctrl_t_inside_goals_still_pauses_the_goal() {
+        let mut fixture = Fixture::new();
+        fixture
+            .state
+            .replace_current_goal_for_test(Some(orca_core::goal_types::ThreadGoal {
+                session_id: "test".into(),
+                objective: "Add a parser regression test".into(),
+                status: orca_core::goal_types::ThreadGoalStatus::Active,
+                token_budget: None,
+                tokens_used: 0,
+                time_used_seconds: 0,
+                created_at: 0,
+                updated_at: 0,
+            }));
+        submit_slash(&mut fixture, "/goal");
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::GoalPause)
+        ));
+    }
+
+    #[test]
+    fn ctrl_t_inside_questionnaire_still_begins_chat() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        fixture.state.update(TuiEvent::UserInputRequested {
+            key: TuiInteractionKey::new(
+                orca_core::cancel::OperationIdAllocator::new().allocate(),
+                "questionnaire",
+                TuiInteractionKind::UserInput,
+            ),
+            questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                "Choose one",
+                vec!["Yes".into()],
+            ),
+        });
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert!(matches!(
+            fixture.state.user_input_dialog.as_ref().unwrap().mode(),
+            crate::user_input_dialog::UserInputDialogMode::Chat { .. }
+        ));
+    }
+
+    #[test]
+    fn ctrl_t_on_a_small_terminal_leaves_one_line() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 90, 30);
+        let count = fixture.state.transcript.messages.len();
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(fixture.state.transcript.messages.len(), count + 1);
+        assert_eq!(
+            crate::test_support::last_notice(&fixture.state),
+            Some("The console needs at least 100 columns and 24 rows.")
+        );
+    }
+
+    #[test]
+    fn ctrl_o_in_a_panel_opens_the_console_with_the_same_surface() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        for key in ['f', 'i', 'l'] {
+            surface_key(&mut fixture, KeyCode::Char(key), KeyModifiers::NONE);
+        }
+        let before = fixture.state.command_surface.as_ref().unwrap();
+        let selection = (before.selected, before.tab);
+        assert_eq!(before.query, "fil");
+        for open in [true, false] {
+            console_key(&mut fixture, 'o');
+            assert_eq!(fixture.state.console.is_some(), open);
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            assert_eq!(surface.query, "fil");
+            assert_eq!((surface.selected, surface.tab), selection);
+        }
+        draw_surface_fixture(&mut fixture, 90, 30);
+        console_key(&mut fixture, 'o');
+        assert!(fixture.state.console.is_none());
+        assert_eq!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .unwrap()
+                .notice
+                .as_deref(),
+            Some("The console needs at least 100 columns and 24 rows.")
+        );
+    }
+
+    #[test]
+    fn panel_hints_offer_ctrl_o_only_when_the_console_fits() {
+        let mut fixture = Fixture::new();
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        assert!(
+            draw_surface_fixture(&mut fixture, 120, 34)
+                .lines()
+                .any(|line| line.ends_with("Ctrl+O to expand"))
+        );
+        assert!(!draw_surface_fixture(&mut fixture, 90, 30).contains("Ctrl+O to expand"));
+    }
+
+    #[test]
+    fn golden_console_skeleton() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert_eq!(
+            frame
+                .lines()
+                .filter(|row| row.matches('│').count() == 2)
+                .count(),
+            39
+        );
+        crate::test_support::assert_golden("console-skeleton-160x40", &frame);
+    }
+
+    #[test]
+    fn ctrl_o_in_the_console_center_still_expands_tool_output() {
+        let mut fixture = Fixture::new();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        assert!(fixture.state.console.is_some());
         fixture
             .state
             .push_message(crate::transcript_state::ChatMessage::ToolCall {
@@ -1014,14 +1174,9 @@ mod tests {
                 expanded: false,
             });
         surface_key(&mut fixture, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        let surface = fixture.state.command_surface.as_ref().unwrap();
-        assert_eq!((surface.selected, surface.detail_open), (0, false));
         assert!(matches!(
             fixture.state.transcript.messages.last(),
-            Some(crate::transcript_state::ChatMessage::ToolCall {
-                expanded: false,
-                ..
-            })
+            Some(crate::transcript_state::ChatMessage::ToolCall { expanded: true, .. })
         ));
     }
 
@@ -1550,7 +1705,13 @@ mod tests {
             .as_ref()
             .expect("Help surface");
         let view = crate::surfaces::view(&fixture.state, surface, 110);
-        assert!(!view.items.is_empty());
+        assert!(view.items.iter().any(|item| {
+            item.title == "ctrl+t"
+                && item
+                    .meta
+                    .iter()
+                    .any(|meta| meta.text == "open or close the console")
+        }));
         for item in view.items {
             let hint = crate::shortcuts::shortcut_hints()
                 .find(|hint| {

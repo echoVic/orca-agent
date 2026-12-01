@@ -20,6 +20,9 @@ Global
 › ctrl+/
   open or return from side conversation
 
+  ctrl+t
+  open or close the console
+
   ctrl+f
   find in transcript when input is empty
 
@@ -32,9 +35,6 @@ Global
   ctrl+home/end
   jump to top or bottom
 
-  ctrl+l
-  clear screen
 
-
-Tab to switch tabs · Esc to close
+Tab to switch tabs · Esc to close · Ctrl+O to expand
  auto-edit                   /Users/dev/Documents/GitHub/blade-deepseek                   deepseek-flash · max
