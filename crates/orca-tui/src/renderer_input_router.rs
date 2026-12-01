@@ -1543,6 +1543,56 @@ mod tests {
     }
 
     #[test]
+    fn large_threads_catalog_reuses_its_rows_for_end_and_streaming() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let names: Vec<_> = (0..5000)
+            .map(|index| format!("thread-{index:04}"))
+            .collect();
+        let sessions: Vec<_> = names
+            .iter()
+            .map(|id| (id.as_str(), workspace.as_str()))
+            .collect();
+        let page = paged_sessions(&sessions, None, true);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let builds = |fixture: &Fixture| {
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .projection_builds
+                .get()
+        };
+        let before = builds(&fixture);
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        let end = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            end.contains("› Usage") && end.contains("thread-4999"),
+            "{end}"
+        );
+        fixture.state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+        fixture
+            .state
+            .update(TuiEvent::MessageDelta("Streaming answer".into()));
+        let streamed = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(streamed.contains("› Usage"), "{streamed}");
+        assert_eq!(
+            builds(&fixture),
+            before,
+            "stable inputs reuse the row projection"
+        );
+    }
+
+    #[test]
     fn threads_catalog_reads_on_a_worker_while_the_console_can_draw() {
         let mut fixture = Fixture::new();
         let (events, results) = mpsc::unbounded();

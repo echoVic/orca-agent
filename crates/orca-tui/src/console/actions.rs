@@ -9,7 +9,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::threads::{ConsoleEntry, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use super::{catalog_loading, preview, review};
-use crate::agent_workspace::AgentWorkspaceRow;
 use crate::protocol::UserAction;
 use crate::types::{AppState, AppStatus, PanelMode};
 
@@ -186,7 +185,7 @@ pub(crate) fn handle_console_key(
                     current,
                     ..
                 }) if threads.query.is_empty() => {
-                    let project = project.as_ref().clone();
+                    let project = project.clone();
                     let expand = match key.code {
                         KeyCode::Right => true,
                         KeyCode::Left => false,
@@ -210,9 +209,7 @@ pub(crate) fn handle_console_key(
                 {
                     console.focus = ConsoleFocus::Center;
                 }
-                Some(ThreadRow::Agent {
-                    task: AgentWorkspaceRow::Subagent { task, .. },
-                }) if key.code == KeyCode::Enter => {
+                Some(ThreadRow::Agent { task }) if key.code == KeyCode::Enter => {
                     agent = Some(task.id.clone());
                     console.focus = ConsoleFocus::Center;
                 }
@@ -301,7 +298,7 @@ pub(crate) fn handle_console_key(
     true
 }
 
-fn near_catalog_end(rows: &[ThreadRow<'_>], from: usize, to: usize) -> bool {
+fn near_catalog_end(rows: &[ThreadRow], from: usize, to: usize) -> bool {
     let low = from.min(to);
     let high = from.max(to);
     rows.iter()

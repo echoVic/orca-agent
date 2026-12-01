@@ -200,7 +200,7 @@ struct ReadyPreview {
     scroll: usize,
 }
 
-fn selected_summary(state: &AppState) -> Option<(&SessionSummary, bool)> {
+fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>, bool)> {
     let console = state.console.as_ref()?;
     if console.focus != ConsoleFocus::Threads
         || !side_has_focus(state)
@@ -215,14 +215,14 @@ fn selected_summary(state: &AppState) -> Option<(&SessionSummary, bool)> {
             current: false,
             ..
         }
-        | ThreadRow::SavedChild { summary } => *summary,
+        | ThreadRow::SavedChild { summary } => summary.clone(),
         _ => return None,
     };
     let current_project = console
         .threads
         .catalog
         .as_ref()?
-        .is_project(summary, &state.workspace_path);
+        .is_project(&summary, &state.workspace_path);
     Some((summary, current_project))
 }
 
@@ -230,7 +230,7 @@ pub(crate) fn sync_preview(state: &mut AppState) {
     let selected = selected_summary(state).map(|(summary, current)| {
         (
             PreviewKey {
-                session_id: session_selector(summary),
+                session_id: session_selector(&summary),
                 updated_at: summary.updated_at,
             },
             (!current).then(|| summary.cwd.clone()),
@@ -387,11 +387,11 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     )
     .contains(&SessionPickerAction::Resume)
     {
-        Some(blocked_storage_message(summary))
+        Some(blocked_storage_message(&summary))
     } else {
-        let session_id = session_selector(summary);
+        let session_id = session_selector(&summary);
         if summary.health == orca_runtime::history::StoredSessionHealth::RecoverableTail {
-            state.push_action_receipt(&recoverable_storage_message(summary, "Resume"));
+            state.push_action_receipt(&recoverable_storage_message(&summary, "Resume"));
         }
         state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
         sync_preview(state);

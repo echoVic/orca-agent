@@ -30,6 +30,8 @@ pub(crate) struct SessionCatalog {
     page: SessionSummaryPage,
     loaded_pages: usize,
     seen: HashSet<String>,
+    children: HashMap<String, Vec<usize>>,
+    revision: u64,
     project_keys: HashMap<String, ProjectKey>,
 }
 
@@ -46,6 +48,8 @@ impl SessionCatalog {
                 backfill_complete: true,
             },
             seen: HashSet::new(),
+            children: HashMap::new(),
+            revision: 0,
             project_keys: HashMap::new(),
         };
         cache_project_key(&mut catalog.project_keys, workspace_path);
@@ -85,6 +89,7 @@ impl SessionCatalog {
         }
         self.page = page;
         self.loaded_pages = 1;
+        self.index_children();
     }
 
     pub(crate) fn has_more(&self) -> bool {
@@ -114,6 +119,7 @@ impl SessionCatalog {
         self.page.next_offset = page.next_offset.filter(|next| *next > offset);
         self.page.backfill_complete = page.backfill_complete;
         self.loaded_pages += 1;
+        self.index_children();
         Ok(true)
     }
 
@@ -195,18 +201,38 @@ impl SessionCatalog {
         projects
     }
 
-    pub(crate) fn children_of(&self, parent_id: &str) -> Vec<&SessionSummary> {
-        let mut children = self
-            .sessions()
-            .iter()
-            .filter(|session| {
-                session.archived == self.archived
-                    && session.is_child_thread()
-                    && session.parent_id.as_deref() == Some(parent_id)
-            })
-            .collect::<Vec<_>>();
-        children.sort_by_key(|session| (Reverse(session.updated_at), &session.session_id));
-        children
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn index_children(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+        self.children.clear();
+        let sessions = &self.page.sessions;
+        for (index, session) in sessions.iter().enumerate() {
+            if session.archived == self.archived
+                && session.is_child_thread()
+                && let Some(parent) = &session.parent_id
+            {
+                self.children.entry(parent.clone()).or_default().push(index);
+            }
+        }
+        for children in self.children.values_mut() {
+            children.sort_by_key(|&index| {
+                let session = &sessions[index];
+                (Reverse(session.updated_at), &session.session_id)
+            });
+        }
+    }
+
+    pub(crate) fn children_of(&self, parent_id: &str) -> impl Iterator<Item = &SessionSummary> {
+        self.children
+            .get(parent_id)
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.page.sessions[index])
     }
 }
 
@@ -313,7 +339,6 @@ mod tests {
         assert_eq!(
             catalog
                 .children_of("parent")
-                .iter()
                 .map(|session| session.session_id.as_str())
                 .collect::<Vec<_>>(),
             ["newest", "child"]

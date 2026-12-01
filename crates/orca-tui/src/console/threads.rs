@@ -1,8 +1,10 @@
-use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use orca_core::task_types::TaskStatus;
+use orca_core::task_types::{BackgroundTaskSummary, TaskStatus};
 use orca_runtime::history::SessionSummary;
 use ratatui::{Frame, layout::Rect, text::Line};
 use unicode_width::UnicodeWidthStr;
@@ -18,6 +20,8 @@ pub(crate) const SHORTCUTS: &[(char, &str)] = &[('r', "retry")];
 #[derive(Default)]
 pub(crate) struct ThreadsState {
     pub catalog: Option<SessionCatalog>,
+    #[cfg(test)]
+    pub projection_builds: std::cell::Cell<usize>,
     pub loading: super::catalog_loading::CatalogLoading,
     pub query: String,
     pub query_cursor: usize,
@@ -26,7 +30,8 @@ pub(crate) struct ThreadsState {
     pub selected_id: Option<RowIdentity>,
     pub scroll: usize,
     pub current_project_collapsed: bool,
-    previous_rows: Vec<RowIdentity>,
+    previous_rows: Option<Arc<ThreadRows>>,
+    projection: RefCell<Option<ThreadProjection>>,
     pub expanded: HashSet<ProjectKey>,
     pub reveal_selection: bool,
     pub hits: Vec<(Rect, RowIdentity)>,
@@ -34,7 +39,7 @@ pub(crate) struct ThreadsState {
     pub notice: Option<String>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(crate) enum ConsoleEntry {
     GoalsWorkflows,
     Skills,
@@ -63,7 +68,7 @@ impl ConsoleEntry {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) enum RowIdentity {
     NewThread,
     Project(ProjectKey),
@@ -74,51 +79,46 @@ pub(crate) enum RowIdentity {
     Entry(ConsoleEntry),
 }
 
-pub(crate) enum ThreadRow<'a> {
+pub(crate) enum ThreadRow {
     NewThread,
     Project {
-        key: Cow<'a, ProjectKey>,
-        label: &'a str,
+        key: ProjectKey,
+        label: String,
         count: usize,
         expanded: bool,
         current: bool,
     },
     Current {
-        session_id: Option<&'a str>,
+        session_id: Option<String>,
     },
     Session {
-        summary: &'a SessionSummary,
+        summary: Arc<SessionSummary>,
         current: bool,
         context: bool,
     },
     Agent {
-        task: AgentWorkspaceRow<'a>,
+        task: BackgroundTaskSummary,
     },
     SavedChild {
-        summary: &'a SessionSummary,
+        summary: Arc<SessionSummary>,
     },
     Entry(ConsoleEntry),
 }
 
-impl ThreadRow<'_> {
+impl ThreadRow {
     pub(crate) fn identity(&self) -> RowIdentity {
         match self {
             Self::NewThread => RowIdentity::NewThread,
             Self::Project { current: true, .. } => RowIdentity::CurrentProject,
-            Self::Project { key, .. } => RowIdentity::Project(key.as_ref().clone()),
+            Self::Project { key, .. } => RowIdentity::Project(key.clone()),
             Self::Current {
                 session_id: Some(id),
-            } => RowIdentity::Saved((*id).into()),
+            } => RowIdentity::Saved(id.clone()),
             Self::Current { session_id: None } => RowIdentity::Current,
             Self::Session { summary, .. } | Self::SavedChild { summary } => {
                 RowIdentity::Saved(crate::session_picker_actions::session_selector(summary))
             }
-            Self::Agent { task } => match task.identity() {
-                crate::agent_workspace::AgentWorkspaceIdentity::Task(id) => RowIdentity::Agent(id),
-                crate::agent_workspace::AgentWorkspaceIdentity::WorkflowAgent {
-                    call_id, ..
-                } => RowIdentity::Agent(call_id),
-            },
+            Self::Agent { task } => RowIdentity::Agent(task.id.clone()),
             Self::Entry(entry) => RowIdentity::Entry(*entry),
         }
     }
@@ -131,20 +131,46 @@ impl ThreadRow<'_> {
     }
 }
 
+pub(crate) struct ThreadRows {
+    rows: Vec<ThreadRow>,
+    identities: Vec<RowIdentity>,
+    positions: HashMap<RowIdentity, usize>,
+}
+
+impl Deref for ThreadRows {
+    type Target = [ThreadRow];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+struct ThreadProjection {
+    catalog: Option<u64>,
+    workspace: String,
+    query: String,
+    current_id: Option<String>,
+    title: Option<String>,
+    current_project_collapsed: bool,
+    expanded: HashSet<ProjectKey>,
+    tasks: Vec<BackgroundTaskSummary>,
+    rows: Arc<ThreadRows>,
+}
+
 impl ThreadsState {
-    pub(crate) fn selected_index(&self, rows: &[ThreadRow<'_>]) -> Option<usize> {
-        let locate = |id: &RowIdentity| rows.iter().position(|row| row.identity() == *id);
+    pub(crate) fn selected_index(&self, rows: &ThreadRows) -> Option<usize> {
+        let locate = |id: &RowIdentity| rows.positions.get(id).copied();
         if let Some(id) = &self.selected_id {
             locate(id).or_else(|| {
-                let previous = self
-                    .previous_rows
-                    .iter()
-                    .position(|row| row == id)
-                    .unwrap_or(self.selected);
-                self.previous_rows[..previous.min(self.previous_rows.len())]
-                    .iter()
-                    .rev()
-                    .find_map(locate)
+                self.previous_rows
+                    .as_ref()
+                    .and_then(|previous| {
+                        let index = previous.positions.get(id).copied().unwrap_or(self.selected);
+                        previous.identities[..index.min(previous.len())]
+                            .iter()
+                            .rev()
+                            .find_map(locate)
+                    })
                     .or(Some(0))
             })
         } else {
@@ -153,10 +179,54 @@ impl ThreadsState {
     }
 }
 
-pub(crate) fn thread_rows<'a>(
-    state: &'a AppState,
-    threads: &'a ThreadsState,
-) -> Vec<ThreadRow<'a>> {
+pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<ThreadRows> {
+    let catalog = threads.catalog.as_ref().map(SessionCatalog::revision);
+    let current_id = state.current_session_id();
+    let title = state.current_session_title();
+    let tasks = state.visible_conversation_tasks();
+    let mut cache = threads.projection.borrow_mut();
+    if let Some(previous) = cache.as_ref()
+        && previous.catalog == catalog
+        && previous.workspace == state.workspace_path
+        && previous.query == threads.query
+        && previous.current_id.as_deref() == current_id
+        && previous.title.as_deref() == title
+        && previous.current_project_collapsed == threads.current_project_collapsed
+        && previous.expanded == threads.expanded
+        && previous.tasks == tasks
+    {
+        return previous.rows.clone();
+    }
+    let rows = build_rows(state, threads);
+    let identities: Vec<_> = rows.iter().map(ThreadRow::identity).collect();
+    let mut positions = HashMap::with_capacity(identities.len());
+    for (index, id) in identities.iter().enumerate() {
+        positions.entry(id.clone()).or_insert(index);
+    }
+    let rows = Arc::new(ThreadRows {
+        rows,
+        identities,
+        positions,
+    });
+    *cache = Some(ThreadProjection {
+        catalog,
+        workspace: state.workspace_path.clone(),
+        query: threads.query.clone(),
+        current_id: current_id.map(str::to_owned),
+        title: title.map(str::to_owned),
+        current_project_collapsed: threads.current_project_collapsed,
+        expanded: threads.expanded.clone(),
+        tasks: tasks.to_vec(),
+        rows: rows.clone(),
+    });
+    rows
+}
+
+fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
+    #[cfg(test)]
+    threads
+        .projection_builds
+        .set(threads.projection_builds.get() + 1);
     let mut rows = vec![ThreadRow::NewThread];
     let needle = threads.query.to_lowercase();
     let current_id = state.current_session_id();
@@ -173,15 +243,15 @@ pub(crate) fn thread_rows<'a>(
         let key = ProjectKey::Saved(state.workspace_path.clone());
         let expanded = !needle.is_empty() || !threads.current_project_collapsed;
         rows.push(ThreadRow::Project {
-            key: Cow::Owned(key),
-            label: &state.workspace_path,
+            key,
+            label: state.workspace_path.clone(),
             count: 1,
             expanded,
             current: true,
         });
         if expanded {
             rows.push(ThreadRow::Current {
-                session_id: current_id,
+                session_id: current_id.map(str::to_owned),
             });
             push_agents(state, &mut rows);
         }
@@ -201,7 +271,6 @@ pub(crate) fn thread_rows<'a>(
                 let children = threads.catalog.as_ref().map_or_else(Vec::new, |catalog| {
                     catalog
                         .children_of(&session.session_id)
-                        .into_iter()
                         .filter(|child| !context || matches(&child.title))
                         .collect::<Vec<_>>()
                 });
@@ -218,8 +287,8 @@ pub(crate) fn thread_rows<'a>(
                 threads.expanded.contains(project.key.as_ref())
             };
         rows.push(ThreadRow::Project {
-            key: project.key,
-            label: project.label,
+            key: project.key.into_owned(),
+            label: project.label.to_owned(),
             count: sessions.len() + usize::from(show_live),
             expanded,
             current: project.current,
@@ -229,25 +298,23 @@ pub(crate) fn thread_rows<'a>(
         }
         if show_live {
             rows.push(ThreadRow::Current {
-                session_id: current_id,
+                session_id: current_id.map(str::to_owned),
             });
             push_agents(state, &mut rows);
         }
         for (summary, context, children) in sessions {
             let current = Some(summary.session_id.as_str()) == current_id;
             rows.push(ThreadRow::Session {
-                summary,
+                summary: Arc::new(summary.clone()),
                 current,
                 context,
             });
             if current && !context {
                 push_agents(state, &mut rows);
             } else {
-                rows.extend(
-                    children
-                        .into_iter()
-                        .map(|summary| ThreadRow::SavedChild { summary }),
-                );
+                rows.extend(children.into_iter().map(|summary| ThreadRow::SavedChild {
+                    summary: Arc::new(summary.clone()),
+                }));
             }
         }
     }
@@ -255,17 +322,21 @@ pub(crate) fn thread_rows<'a>(
     rows
 }
 
-fn push_agents<'a>(state: &'a AppState, rows: &mut Vec<ThreadRow<'a>>) {
+fn push_agents(state: &AppState, rows: &mut Vec<ThreadRow>) {
     rows.extend(
         agent_workspace_rows(state.visible_conversation_tasks())
             .into_iter()
-            .filter(|task| matches!(task, AgentWorkspaceRow::Subagent { .. }))
-            .map(|task| ThreadRow::Agent { task }),
+            .filter_map(|row| match row {
+                AgentWorkspaceRow::Subagent { task, .. } => {
+                    Some(ThreadRow::Agent { task: task.clone() })
+                }
+                _ => None,
+            }),
     );
 }
 
 fn row_lines(
-    row: &ThreadRow<'_>,
+    row: &ThreadRow,
     state: &AppState,
     theme: &Theme,
     selected: bool,
@@ -353,9 +424,7 @@ fn row_lines(
             }
             lines
         }
-        ThreadRow::Agent {
-            task: AgentWorkspaceRow::Subagent { task, .. },
-        } => {
+        ThreadRow::Agent { task } => {
             let status = if task.status.is_active() {
                 "running"
             } else if task.status == TaskStatus::Completed {
@@ -365,7 +434,6 @@ fn row_lines(
             };
             child(&task.description, status)
         }
-        ThreadRow::Agent { .. } => Vec::new(),
         ThreadRow::SavedChild { summary } => child(
             &summary.title,
             &chrome::relative_time(summary.updated_at, now),
@@ -390,15 +458,15 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
     if let Some(selected) = selected
         && (threads.reveal_selection || selected != threads.selected)
     {
-        scroll = scroll.min(selected);
-        while scroll < selected
-            && rows[scroll.max(1)..=selected]
-                .iter()
-                .map(|row| usize::from(row.height()))
-                .sum::<usize>()
-                > usize::from(page_height)
-        {
-            scroll += 1;
+        let mut remaining = page_height.saturating_sub(rows[selected].height());
+        let first = scroll.max(1).min(selected);
+        scroll = selected;
+        for index in (first..selected).rev() {
+            let Some(next) = remaining.checked_sub(rows[index].height()) else {
+                break;
+            };
+            remaining = next;
+            scroll = index;
         }
     }
     let now = Utc::now();
@@ -459,13 +527,12 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             Rect::new(area.x, content_bottom + offset as u16, area.width, 1),
         );
     }
-    let previous_rows: Vec<_> = rows.iter().map(ThreadRow::identity).collect();
     if let Some(selected) = selected {
-        let id = previous_rows[selected].clone();
+        let id = rows.identities[selected].clone();
         threads.selected = selected;
         threads.selected_id = Some(id);
     }
-    threads.previous_rows = previous_rows;
+    threads.previous_rows = Some(rows);
     threads.scroll = scroll;
     threads.reveal_selection = false;
     threads.hits = hits;
