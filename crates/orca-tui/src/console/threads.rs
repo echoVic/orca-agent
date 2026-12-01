@@ -480,8 +480,11 @@ fn row_lines(
                 "running"
             } else if *status == TaskStatus::Completed {
                 "done"
-            } else if *status == TaskStatus::Cancelled {
-                "cancelled"
+            } else if matches!(
+                status,
+                TaskStatus::Cancelled | TaskStatus::Stopped | TaskStatus::Blocked
+            ) {
+                crate::ui::task_status_label(*status)
             } else {
                 "failed"
             };
@@ -600,7 +603,7 @@ mod tests {
     use serde_json::{from_value, json};
 
     #[test]
-    fn cancelled_agents_show_as_cancelled_in_threads() {
+    fn ended_agents_show_their_status_in_threads() {
         let state = AppState::new(
             crossbeam_channel::unbounded().0,
             "test".into(),
@@ -610,6 +613,8 @@ mod tests {
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let now = Utc::now();
         for (status, label) in [
+            (TaskStatus::Stopped, "stopped"),
+            (TaskStatus::Blocked, "blocked"),
             (TaskStatus::Cancelled, "cancelled"),
             (TaskStatus::Failed, "failed"),
         ] {
