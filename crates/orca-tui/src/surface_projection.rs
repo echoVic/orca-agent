@@ -3041,6 +3041,111 @@ mod tests {
         });
     }
 
+    #[test]
+    fn an_agent_that_ends_before_its_launch_result_still_appears_after_its_launch() {
+        use crate::transcript_state::ChatMessage;
+
+        crate::hosted_child::tests::with_streaming_main(|_, mut snapshot| {
+            let operation = snapshot.foreground_operation.as_ref().unwrap();
+            let turn_id = operation.agent_loop_turns[0].turn_id.clone();
+            let fence = operation.generations[0].fence.clone();
+            let template = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks = template.tasks;
+            snapshot.tasks[0].parent_operation = Some(operation.operation_id.clone());
+            snapshot.subagents = template.subagents;
+            snapshot.subagents[0].batch_id = NonEmptyText::try_new("async-accept").unwrap();
+            snapshot.subagents[0].owner = SurfaceSubagentOwner::Generation { fence };
+            snapshot.items.clear();
+            snapshot.tools.clear();
+
+            let (sender, _) = crossbeam_channel::unbounded();
+            let mut live = AppState::new(sender, "test".into(), "mock".into(), "/tmp".into());
+            let sync = |state: &mut AppState, snapshot: &SurfaceSnapshot| {
+                state.update(TuiEvent::SurfaceProjectionSynced(Box::new(
+                    SurfaceProjectionState::from_surface_snapshot(snapshot),
+                )));
+            };
+            let notes = |messages: &[ChatMessage]| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        ChatMessage::System { text, .. } | ChatMessage::Assistant(text) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let launch = "Delegating to 1 agent";
+            let end = "Agent failed: child";
+            let reply = "later reply";
+            let start_position = snapshot.cursor.next_seq.get();
+            let positions = |offset| SequenceNumber::new(start_position + offset);
+            let mut transcript_positions =
+                std::collections::BTreeMap::from([("start:agent-child".into(), positions(0))]);
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(1);
+            sync(&mut live, &snapshot);
+            assert_eq!(notes(&live.transcript.messages), [launch], "live start");
+
+            snapshot.tasks[0].status = SurfaceTaskStatus::Failed;
+            snapshot.tasks[0].completed_at = Some(UnixMillis::new(2));
+            snapshot.subagents[0].status = SurfaceSubagentStatus::Failed;
+            transcript_positions.insert("end:agent-child".into(), positions(1));
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(2);
+            sync(&mut live, &snapshot);
+            assert_eq!(notes(&live.transcript.messages), [launch, end], "live end");
+
+            let mut tool = completed_tool_view("async-accept", "subagent", "child", None);
+            tool.request.turn_id = turn_id.clone();
+            let result_id = SurfaceItemId::new();
+            transcript_positions.insert(format!("item:{}", result_id.as_str()), positions(2));
+            snapshot.items.push(SurfaceItem::ToolResultMessage {
+                id: result_id,
+                turn_id: turn_id.clone(),
+                tool_call_id: tool.request.tool_call_id.clone(),
+                content: DisplayText::new("running"),
+                terminal: tool.result.as_ref().unwrap().terminal.clone(),
+                pinned: false,
+            });
+            snapshot.tools.push(tool);
+            snapshot.transcript_positions = transcript_positions.clone().into();
+            snapshot.cursor.next_seq = positions(3);
+            sync(&mut live, &snapshot);
+            live.update(TuiEvent::AssistantResponseCompleted(
+                Some(reply.into()),
+                None,
+            ));
+            live.update(TuiEvent::SessionCompleted {
+                status: "success".into(),
+            });
+            let reply_id = SurfaceItemId::new();
+            transcript_positions.insert(format!("item:{}", reply_id.as_str()), positions(3));
+            snapshot.items.push(SurfaceItem::AssistantMessage {
+                id: reply_id,
+                turn_id,
+                text: DisplayText::new(reply),
+                pinned: false,
+                cut_short: None,
+            });
+            snapshot.transcript_positions = transcript_positions.into();
+            snapshot.cursor.next_seq = positions(4);
+
+            let expected = [launch, end, reply];
+            assert_eq!(
+                notes(&live.transcript.messages),
+                expected,
+                "live after result"
+            );
+            assert_eq!(
+                notes(&history_messages_from_surface_snapshot(&snapshot)),
+                expected,
+                "rebuilt transcript"
+            );
+        });
+    }
+
     fn goal_projection_goal() -> SurfaceGoal {
         SurfaceGoal {
             goal_id: SurfaceGoalId::try_new("tui-goal-projection").unwrap(),

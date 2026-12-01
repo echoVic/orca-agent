@@ -195,7 +195,7 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
         }
     }
     let mut rows = Vec::new();
-    let mut batches = HashSet::new();
+    let mut batches = HashMap::new();
     for (task, summary) in tasks {
         let agent = agents.get(&task.task_id).copied();
         let operation = owner(task, agent).and_then(|id| operations.get(id));
@@ -215,14 +215,14 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
             .max()
             .copied()
             .unwrap_or(snapshot.items.len());
-        let launch_item = agent.and_then(|agent| {
-            turns
-                .filter_map(|turn| tool_results.get(&(turn, agent.batch_id.as_str())))
-                .min()
-                .copied()
-        });
         let key = batch_key(summary);
-        if batches.insert(key) {
+        let launch_anchor = *batches.entry(key).or_insert_with(|| {
+            let launch_item = agent.and_then(|agent| {
+                turns
+                    .filter_map(|turn| tool_results.get(&(turn, agent.batch_id.as_str())))
+                    .min()
+                    .copied()
+            });
             let (boundary, position) = match launch_item {
                 Some(boundary) => (boundary, item_positions[boundary - 1]),
                 None => {
@@ -230,24 +230,26 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
                     (position.map_or(owning_end, boundary_at), position)
                 }
             };
+            let created_at = task.created_at.get();
             rows.push((
                 boundary,
                 position,
-                task.created_at.get(),
+                created_at,
                 false,
                 key,
                 delegating_line(summary.subagent_batch_size.unwrap_or(1) as usize),
             ));
-        }
+            launch_item.map(|_| (boundary, position, created_at))
+        });
         if let Some(text) = ended(summary) {
             let time = task.completed_at.map(|time| time.get());
-            let position = agent.and_then(|agent| {
+            let mut position = agent.and_then(|agent| {
                 snapshot
                     .transcript_positions
                     .get(&format!("end:{}", agent.subagent_id.as_str()))
                     .copied()
             });
-            let boundary = position.map_or_else(
+            let mut boundary = position.map_or_else(
                 || {
                     let boundary = time
                         .and_then(|end| {
@@ -262,7 +264,7 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
                             })
                         })
                         .map_or(owning_end, |(_, _, boundary)| *boundary);
-                    if launch_item.is_some() {
+                    if launch_anchor.is_some() {
                         boundary
                     } else {
                         boundary.max(owning_end)
@@ -270,10 +272,19 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
                 },
                 boundary_at,
             );
+            let mut sort_time = time.unwrap_or(i64::MAX).max(task.created_at.get());
+            if let Some((launch_boundary, launch_position, launch_time)) = launch_anchor {
+                boundary = boundary.max(launch_boundary);
+                position = position.max(launch_position);
+                // When the end lands at the launch anchor, let the end flag break ties.
+                if (boundary, position) == (launch_boundary, launch_position) {
+                    sort_time = sort_time.max(launch_time);
+                }
+            }
             rows.push((
                 boundary,
                 position,
-                time.unwrap_or(i64::MAX).max(task.created_at.get()),
+                sort_time,
                 true,
                 summary.id.as_str(),
                 text,
