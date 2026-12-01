@@ -77,6 +77,7 @@ mod tests {
     #[test]
     fn git_reads_the_workspace_when_orca_inherits_a_different_git_directory() {
         const CHILD: &str = "ORCA_TEST_GIT_WORKSPACE";
+        const FIXTURE_CHILD: &str = "ORCA_TEST_GIT_FIXTURE";
         if let Some(workspace) = std::env::var_os(CHILD) {
             assert_eq!(
                 crate::workspace_status::snapshot(Path::new(&workspace)).git,
@@ -87,28 +88,36 @@ mod tests {
             return;
         }
         let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        let other = root.path().join("other");
-        for (path, branch) in [(&workspace, "workspace"), (&other, "other")] {
-            std::fs::create_dir(path).unwrap();
-            let output = Command::new("git")
-                .current_dir(path)
-                .args(["init", "-q", "-b", branch])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "git_command::tests::git_reads_the_workspace_when_orca_inherits_a_different_git_directory"]);
+        if std::env::var_os(FIXTURE_CHILD).is_none() {
+            child
+                .env(FIXTURE_CHILD, "1")
+                .env("GIT_DIR", root.path().join(".git"))
+                .env("GIT_WORK_TREE", root.path());
+        } else {
+            let workspace = root.path().join("workspace");
+            let other = root.path().join("other");
+            for (path, branch) in [(&workspace, "workspace"), (&other, "other")] {
+                std::fs::create_dir(path).unwrap();
+                let mut init = Command::new("git");
+                init.current_dir(path).args(["init", "-q", "-b", branch]);
+                for name in GIT_LOCAL_ENV {
+                    init.env_remove(name);
+                }
+                let output = init.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            child
+                .env(CHILD, &workspace)
+                .env("GIT_DIR", other.join(".git"))
+                .env("GIT_WORK_TREE", &other);
         }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "git_command::tests::git_reads_the_workspace_when_orca_inherits_a_different_git_directory"])
-            .env(CHILD, &workspace)
-            .env("GIT_DIR", other.join(".git"))
-            .env("GIT_WORK_TREE", &other)
-            .output()
-            .unwrap();
+        let output = child.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
