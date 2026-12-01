@@ -1194,7 +1194,10 @@ pub(crate) mod tests {
 
         // The prompt's turn ends and the runtime starts the queued message's:
         // it reads after the prompt, once.
-        tui.receive(TuiEvent::RuntimeTurnStarted { turn_id });
+        tui.receive(TuiEvent::RuntimeTurnStarted {
+            turn_id,
+            wake: None,
+        });
         assert!(matches!(
             tui.state.transcript.messages.as_slice(),
             [
@@ -1242,7 +1245,10 @@ pub(crate) mod tests {
 
         let (queue, turn_id) = queue_after(&sent[0]);
         tui.receive(TuiEvent::PromptQueueUpdated(queue));
-        tui.receive(TuiEvent::RuntimeTurnStarted { turn_id });
+        tui.receive(TuiEvent::RuntimeTurnStarted {
+            turn_id,
+            wake: None,
+        });
         assert_eq!(tui.user_messages(), ["cli", "typed"]);
     }
 

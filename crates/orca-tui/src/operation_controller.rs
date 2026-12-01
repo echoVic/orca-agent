@@ -464,6 +464,16 @@ impl TuiSurfaceTaskControl {
         self.lock_hosted().settings_config = Some(config);
     }
 
+    pub(crate) fn desktop_notifications_enabled(&self) -> bool {
+        let config = self.lock_hosted().settings_config.clone();
+        config.is_some_and(|config| {
+            config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .desktop_notifications
+        })
+    }
+
     pub(crate) fn restrict_hosted_settings(&self, restricted: bool) {
         let _order = self
             .hosted

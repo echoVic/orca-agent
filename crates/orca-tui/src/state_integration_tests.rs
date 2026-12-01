@@ -1421,6 +1421,7 @@ mod agent_visit {
         let mut state = state();
         let start = TuiEvent::RuntimeTurnStarted {
             turn_id: "same".into(),
+            wake: None,
         };
         state.update(start.clone());
         let count = state.transcript.messages.len();
@@ -2589,6 +2590,7 @@ fn assert_queue_snapshot_cannot_restart_its_completed_turn(
     state.update(TuiEvent::PromptQueueUpdated(running.clone()));
     state.update(TuiEvent::RuntimeTurnStarted {
         turn_id: first_turn,
+        wake: None,
     });
     state.update(TuiEvent::SessionCompleted {
         status: "cancelled".to_string(),
@@ -2639,6 +2641,7 @@ fn assert_queue_snapshot_cannot_restart_its_completed_turn(
     assert_eq!(state.status, AppStatus::Running);
     state.update(TuiEvent::RuntimeTurnStarted {
         turn_id: successor_turn,
+        wake: None,
     });
     assert_eq!(state.status, AppStatus::Running);
 }
@@ -2700,7 +2703,10 @@ fn resetting_the_session_resets_its_queue_revision_and_turn_identity() {
         .turn_id()
         .to_string();
     state.update(TuiEvent::PromptQueueUpdated(running));
-    state.update(TuiEvent::RuntimeTurnStarted { turn_id });
+    state.update(TuiEvent::RuntimeTurnStarted {
+        turn_id,
+        wake: None,
+    });
 
     state.reset_session_projection();
     let next_thread = crate::test_support::runtime_queue_running_the_first(&["new thread"]);
@@ -2719,7 +2725,10 @@ fn a_queued_message_the_runtime_starts_reads_as_its_own_turn() {
     let turn_id = queue.items[0].client_user_message_id.turn_id().to_string();
     state.update(TuiEvent::PromptQueueUpdated(queue));
 
-    state.update(TuiEvent::RuntimeTurnStarted { turn_id });
+    state.update(TuiEvent::RuntimeTurnStarted {
+        turn_id,
+        wake: None,
+    });
     state.update(TuiEvent::MessageDelta("Second answer.".to_string()));
     state.update(TuiEvent::AssistantResponseCompleted(
         Some("Second answer.".to_string()),
@@ -2741,12 +2750,62 @@ fn a_queued_message_the_runtime_starts_reads_as_its_own_turn() {
 }
 
 #[test]
+fn an_alarm_wake_is_labelled_by_its_reason_live() {
+    use orca_runtime::runtime_host::RuntimeWake;
+
+    for (wake, expected) in [
+        (Some(RuntimeWake::Alarm), "notice: Alarm due"),
+        (
+            Some(RuntimeWake::ChildResults),
+            "notice: Background agents finished; continuing with their results.",
+        ),
+        (
+            None,
+            "notice: Background agents finished; continuing with their results.",
+        ),
+    ] {
+        let mut live = state();
+        let start = TuiEvent::RuntimeTurnStarted {
+            turn_id: "wake".into(),
+            wake,
+        };
+        live.update(start.clone());
+        live.update(start);
+        assert_eq!(transcript_lines(&live), [expected]);
+
+        let mut queued = state();
+        let queue = queue_with("queued follow-up");
+        let turn_id = queue.items[0].client_user_message_id.turn_id().to_string();
+        queued.update(TuiEvent::PromptQueueUpdated(queue));
+        queued.update(TuiEvent::RuntimeTurnStarted { turn_id, wake });
+        assert_eq!(transcript_lines(&queued), ["user: queued follow-up"]);
+    }
+}
+
+#[test]
+fn alarms_updated_replaces_the_alarm_state() {
+    let mut state = state();
+    let empty = orca_runtime::AlarmsView::default();
+    let held = orca_runtime::AlarmsView {
+        hold: Some(orca_runtime::AlarmHold::Interrupted),
+        ..empty.clone()
+    };
+    state.update(TuiEvent::AlarmsUpdated(Some(empty.clone())));
+    assert_eq!(state.alarms, Some(empty));
+    state.update(TuiEvent::AlarmsUpdated(Some(held.clone())));
+    assert_eq!(state.alarms, Some(held));
+    state.reset_view_projection();
+    assert_eq!(state.alarms, None);
+}
+
+#[test]
 fn a_wake_for_finished_agents_keeps_the_answer_before_it() {
     let mut state = state();
     answered(&mut state, "first", "First answer.");
 
     state.update(TuiEvent::RuntimeTurnStarted {
         turn_id: "turn_wake".to_string(),
+        wake: None,
     });
     state.update(TuiEvent::MessageDelta("The agents found it.".to_string()));
     state.update(TuiEvent::AssistantResponseCompleted(
@@ -3513,6 +3572,7 @@ fn fix5_late_compacted_keeps_only_its_notice() {
     state.update(
         TuiEvent::RuntimeTurnStarted {
             turn_id: "next".into(),
+            wake: None,
         }
         .at_operation_cursor(
             true,
@@ -3571,6 +3631,7 @@ fn fix4_late_failure_keeps_its_line_without_finishing_the_new_stream() {
         &second,
         TuiEvent::RuntimeTurnStarted {
             turn_id: "next".into(),
+            wake: None,
         },
     );
     state.update(TuiEvent::OpenMessageRestored("not finished".into()));
@@ -3638,6 +3699,7 @@ fn committed_lifecycle_keeps_the_newer_operations_dialog() {
         };
         let queued_start = || TuiEvent::RuntimeTurnStarted {
             turn_id: "B".into(),
+            wake: None,
         };
         deliver(
             &mut state,
@@ -3652,6 +3714,7 @@ fn committed_lifecycle_keeps_the_newer_operations_dialog() {
             } else {
                 TuiEvent::RuntimeTurnStarted {
                     turn_id: "A".into(),
+                    wake: None,
                 }
             },
         );

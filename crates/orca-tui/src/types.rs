@@ -671,6 +671,8 @@ pub struct AppState {
     pub(crate) cleared_draft: Option<crate::queued_input::QueuedComposerState>,
     pub(crate) composer_images: ComposerImageState,
     pub(crate) queued_submission: QueuedSubmissionState,
+    pub(crate) alarms: Option<orca_runtime::AlarmsView>,
+    pub(crate) alarm_now_ms: Option<Box<dyn Fn() -> Option<i64> + Send>>,
     pub history_cursor: Option<usize>,
     pub draft_before_history: Option<String>,
     pub last_ctrl_c: Option<Instant>,
@@ -802,12 +804,28 @@ impl AppState {
         self.conversation_target == ConversationTarget::Main && !self.side_conversation_active()
     }
 
+    pub(crate) fn main_alarm_view_visible(&self) -> bool {
+        self.tracks_main_turn_usage()
+            && self.panel_mode == PanelMode::Conversation
+            && self.status != AppStatus::Setup
+            && (self.console_layout() == crate::console::ConsoleLayout::Off
+                || (!crate::ui::command_surface_visible(self)
+                    && !self.details_overlay_visible()
+                    && self
+                        .console
+                        .as_ref()
+                        .is_some_and(|console| console.preview.active.is_none())))
+    }
+
     pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
         if self.conversation_target != target {
             self.surface_metrics.discard_turn();
         }
         self.finished_child = false;
         self.conversation_target = target;
+        if !self.tracks_main_turn_usage() {
+            self.alarms = None;
+        }
     }
 
     pub(crate) fn clear_task_transcript(&mut self) {
@@ -1175,6 +1193,8 @@ impl AppState {
             cleared_draft: None,
             composer_images: ComposerImageState::default(),
             queued_submission: QueuedSubmissionState::default(),
+            alarms: None,
+            alarm_now_ms: None,
             history_cursor: None,
             draft_before_history: None,
             last_ctrl_c: None,
@@ -1575,6 +1595,7 @@ impl AppState {
         // Queue revisions and queued turn identities belong to the thread
         // being projected, and start afresh when its session is replaced.
         self.queued_submission = QueuedSubmissionState::default();
+        self.alarms = None;
         self.runtime_turn_id = None;
         self.surface_session.reset();
         self.lifecycle_cursor = None;

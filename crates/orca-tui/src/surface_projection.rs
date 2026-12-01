@@ -958,11 +958,8 @@ fn history_message_from_surface_item(
         .map(|text| {
             // Nobody typed the prompt of a turn the thread woke for: it is
             // shown as the note the turn was announced with while it ran.
-            if text == orca_runtime::runtime_host::CHILD_RESULTS_WAKE_PROMPT {
-                crate::transcript_state::ChatMessage::System {
-                    text: crate::state_reducer::CHILD_RESULTS_WAKE_NOTE.to_string(),
-                    expanded: false,
-                }
+            if let Some(wake) = orca_runtime::runtime_host::runtime_wake_for_prompt(&text) {
+                crate::state_reducer::runtime_wake_message(wake)
             } else {
                 crate::transcript_state::ChatMessage::User(text)
             }
@@ -4450,6 +4447,49 @@ mod tests {
             ),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn a_rebuilt_alarm_wake_shows_the_same_row_as_the_live_one() {
+        use orca_runtime::runtime_host::{ALARM_WAKE_PROMPT, RuntimeWake};
+
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.items = vec![SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(ALARM_WAKE_PROMPT),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(9))
+                    .unwrap(),
+            },
+            pinned: true,
+            origin: orca_runtime::surface::SurfaceItemOrigin::UserInput,
+        }];
+        let mut rebuilt = kept_reply_test_state();
+        for message in history_messages_from_surface_snapshot(&snapshot) {
+            rebuilt.push_message(message);
+        }
+        let mut live = kept_reply_test_state();
+        live.update(TuiEvent::RuntimeTurnStarted {
+            turn_id: "wake".into(),
+            wake: Some(RuntimeWake::Alarm),
+        });
+        let alarm_rows = |state: &mut crate::types::AppState| {
+            crate::test_support::frame_string(state, 120, 40)
+                .lines()
+                .filter(|line| {
+                    line.contains("Alarm due")
+                        || line.contains("Background agents finished")
+                        || line.contains(ALARM_WAKE_PROMPT)
+                })
+                .map(|line| line.trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(alarm_rows(&mut live), ["    ℹ Alarm due"]);
+        assert_eq!(alarm_rows(&mut rebuilt), alarm_rows(&mut live));
+        assert_eq!(rebuilt.transcript.messages.len(), 1);
     }
 
     /// A turn that went on after a reply holds two responses with nothing

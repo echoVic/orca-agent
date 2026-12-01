@@ -20,6 +20,7 @@ use orca_core::workflow_types::{
 };
 use orca_file_search::SearchPhase;
 use orca_runtime::surface::{TaskTranscriptItem, TaskTranscriptToolStatus};
+use orca_runtime::{AlarmHold, AlarmsView, MAX_UNATTENDED_ALARM_WAKES};
 
 use crate::agent_workspace::{AgentHitArea, AgentHitTarget, AgentWorkspaceRow};
 use crate::chrome::{GUTTER_CONTINUATION, GUTTER_WIDTH, TAIL_ROW};
@@ -4873,6 +4874,13 @@ fn activity_rows(
     if let Some(line) = main_behind_child_line(state, theme) {
         rows.push((line, Some(AgentHitTarget::Main)));
     }
+    if state.main_alarm_view_visible()
+        && let Some(view) = state.alarms.as_ref().filter(|view| !view.alarms.is_empty())
+        && let Some(now_ms) = state.alarm_now_ms.as_ref().and_then(|now| now())
+        && let Some(line) = alarm_activity_row(view, now_ms, &chrono::Local, width, theme)
+    {
+        rows.push((line, None));
+    }
 
     if matches!(
         state.panel_mode,
@@ -5076,6 +5084,59 @@ fn dock_rows<'a>(
     picked.truncate(cap);
     picked.sort_unstable();
     picked.into_iter().map(|index| visible[index]).collect()
+}
+
+fn alarm_activity_row<Tz: chrono::TimeZone>(
+    view: &AlarmsView,
+    now_ms: i64,
+    tz: &Tz,
+    width: u16,
+    theme: &Theme,
+) -> Option<Line<'static>>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use crate::chrome::truncate_renderer_width;
+
+    let nearest = view.alarms.first()?;
+    let count = view.alarms.len();
+    let width = usize::from(width);
+    let noun = if count == 1 { "alarm" } else { "alarms" };
+    let text = match view.hold {
+        Some(AlarmHold::Limit) => format!(
+            " ◷ {count} {noun} held after {MAX_UNATTENDED_ALARM_WAKES} wakes without you · /schedule to continue"
+        ),
+        Some(AlarmHold::Interrupted) => format!(" ◷ {count} {noun} waiting for your next message"),
+        None => {
+            const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+            let format = if nearest.due_at_ms.abs_diff(now_ms) < DAY_MS {
+                "%H:%M"
+            } else {
+                "%b %-d %H:%M"
+            };
+            let time = chrono::DateTime::from_timestamp_millis(nearest.due_at_ms).map_or_else(
+                || nearest.due_at_ms.to_string(),
+                |due| due.with_timezone(tz).format(format).to_string(),
+            );
+            let prefix = format!(" ◷ {time} · ");
+            let suffix = if count > 1 {
+                format!(" · {} more", count - 1)
+            } else {
+                String::new()
+            };
+            let note_width = width.saturating_sub(prefix.width() + suffix.width());
+            if note_width == 0 {
+                format!("{prefix}…{suffix}")
+            } else {
+                let note = truncate_renderer_width(&one_line_label(&nearest.note), note_width);
+                format!("{prefix}{note}{suffix}")
+            }
+        }
+    };
+    Some(Line::styled(
+        truncate_renderer_width(&text, width),
+        Style::default().fg(theme.muted),
+    ))
 }
 
 /// `idle` is whether Enter can open a background approval now: opening one
@@ -6930,6 +6991,120 @@ mod tests {
         pub(super) static TOOL_IMAGE_MARKER_CHECKS: std::cell::Cell<usize> = const {
             std::cell::Cell::new(0)
         };
+    }
+
+    fn alarm_dock_fixture() -> (AlarmsView, i64) {
+        use chrono::TimeZone;
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 1, 14, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+        let alarm = orca_runtime::Alarm {
+            id: "a1".into(),
+            note: "look at CI run 123".into(),
+            set_at_ms: now,
+            due_at_ms: now + 120_000,
+        };
+        (
+            AlarmsView {
+                alarms: vec![alarm],
+                ..AlarmsView::default()
+            },
+            now,
+        )
+    }
+
+    #[test]
+    fn the_dock_shows_the_nearest_alarm_and_a_count() {
+        use chrono::TimeZone;
+        let (mut view, now) = alarm_dock_fixture();
+        let theme = Theme::named(ThemeName::Dark);
+        let row = |view: &AlarmsView| {
+            alarm_activity_row(view, now, &chrono::Utc, 100, &theme)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(row(&view), " ◷ 14:32 · look at CI run 123");
+        for offset in 1..=2 {
+            let mut alarm = view.alarms[0].clone();
+            alarm.due_at_ms += offset * 60_000;
+            view.alarms.push(alarm);
+        }
+        assert_eq!(row(&view), " ◷ 14:32 · look at CI run 123 · 2 more");
+        view.alarms.truncate(1);
+        view.alarms[0].due_at_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 3, 9, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(row(&view), " ◷ Dec 3 09:00 · look at CI run 123");
+        assert!(
+            alarm_activity_row(&AlarmsView::default(), now, &chrono::Utc, 40, &theme).is_none()
+        );
+    }
+
+    #[test]
+    fn the_dock_says_when_alarms_are_held_or_waiting() {
+        let (mut view, now) = alarm_dock_fixture();
+        let theme = Theme::named(ThemeName::Dark);
+        view.hold = Some(AlarmHold::Interrupted);
+        for width in [40, 100] {
+            let row = alarm_activity_row(&view, now, &chrono::Utc, width, &theme).unwrap();
+            assert_eq!(row.to_string(), " ◷ 1 alarm waiting for your next message");
+        }
+        view.alarms.resize(3, view.alarms[0].clone());
+        view.hold = Some(AlarmHold::Limit);
+        let limit = alarm_activity_row(&view, now, &chrono::Utc, 100, &theme).unwrap();
+        assert_eq!(
+            limit.to_string(),
+            " ◷ 3 alarms held after 20 wakes without you · /schedule to continue"
+        );
+        let narrow = alarm_activity_row(&view, now, &chrono::Utc, 40, &theme).unwrap();
+        assert_eq!(
+            narrow.to_string(),
+            " ◷ 3 alarms held after 20 wakes without…"
+        );
+        assert!(narrow.width() <= 40);
+    }
+
+    #[test]
+    fn the_dock_row_fits_the_console_centre() {
+        let (mut view, now) = alarm_dock_fixture();
+        let theme = Theme::named(ThemeName::Dark);
+        view.alarms[0].note = "確認します CI check ".repeat(10);
+        view.alarms.resize(3, view.alarms[0].clone());
+        for width in [40, 68, 72, 100] {
+            let row = alarm_activity_row(&view, now, &chrono::Utc, width, &theme).unwrap();
+            let text = row.to_string();
+            assert!(row.width() <= width as usize, "{text}");
+            assert!(text.starts_with(" ◷ 14:32 · 確認"), "{text}");
+            assert!(text.ends_with("… · 2 more"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_agents_view_shows_no_alarm_row() {
+        let (view, now) = alarm_dock_fixture();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut state = test_state();
+        state.alarm_now_ms = Some(Box::new(move || Some(now)));
+        state.alarms = Some(view.clone());
+        let has_alarm = |state: &AppState| {
+            activity_lines(state, &theme, 80)
+                .iter()
+                .any(|row| row.to_string().contains('◷'))
+        };
+        assert!(has_alarm(&state));
+        state.panel_mode = PanelMode::Agents;
+        assert!(!has_alarm(&state));
+        state.panel_mode = PanelMode::Conversation;
+        state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent(
+            "agent",
+        ));
+        assert!(!has_alarm(&state));
+        state.set_conversation_target(orca_core::conversation::ConversationTarget::Main);
+        state.alarms = Some(view);
+        state.side_conversation_visible = true;
+        assert!(!has_alarm(&state));
     }
 
     fn set_surface_metrics(
