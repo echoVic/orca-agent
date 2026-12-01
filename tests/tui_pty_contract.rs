@@ -3776,10 +3776,24 @@ fn surface_terminal(
     (process, output, home, cwd)
 }
 
+fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    process.resize(160, 40).unwrap();
+    wait_for_screen(
+        process,
+        output,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.starts_with('─') && line.chars().count() == 160)
+        },
+        "the composer separator fills the new width before any further input",
+    );
+}
+
 #[test]
 fn tui_console_ctrl_t_opens_and_closes() {
     let (mut process, mut output, _home, _cwd) = surface_terminal(None);
-    process.resize(160, 40).unwrap();
+    resize_console_wide(&mut process, &mut output);
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "Ctrl+T opens the console");
     assert_screen_has_text(
@@ -3805,7 +3819,7 @@ fn tui_console_ctrl_t_opens_and_closes() {
 #[test]
 fn tui_console_ctrl_o_expands_mcp_and_back() {
     let (mut process, mut output, _home, _cwd) = surface_terminal(None);
-    process.resize(160, 40).unwrap();
+    resize_console_wide(&mut process, &mut output);
     process.write(b"/mcp\r").unwrap();
     assert_screen_shows(&process, &mut output, "Ctrl+O to expand", "MCP panel");
     process.write(b"\x0f").unwrap();
@@ -3840,7 +3854,7 @@ fn tui_console_ctrl_o_expands_mcp_and_back() {
 #[test]
 fn tui_console_falls_back_below_100_columns_and_returns() {
     let (mut process, mut output, _home, _cwd) = surface_terminal(None);
-    process.resize(160, 40).unwrap();
+    resize_console_wide(&mut process, &mut output);
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "wide console");
     process.resize(90, 30).unwrap();
@@ -3867,7 +3881,7 @@ fn tui_console_falls_back_below_100_columns_and_returns() {
 #[test]
 fn tui_console_preview_then_enter_resumes_that_session() {
     let (mut process, mut output, home, cwd) = surface_terminal(None);
-    process.resize(160, 40).unwrap();
+    resize_console_wide(&mut process, &mut output);
     let catalog = home.path().join("sessions");
     std::fs::create_dir_all(&catalog).unwrap();
     let mut selected = None;
@@ -4602,6 +4616,12 @@ impl PtyProcess {
             ws_ypixel: 0,
         };
         if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // The TUI uses the slave for I/O without acquiring it as a
+        // controlling terminal, so the resize needs an explicit wakeup.
+        let pid = libc::pid_t::try_from(self.pid()).expect("the TUI's pid");
+        if unsafe { libc::kill(pid, libc::SIGWINCH) } == -1 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

@@ -151,11 +151,15 @@ tt a key press Escape >/dev/null 2>&1
 tt a type '你好世界 🐋' >/dev/null 2>&1; sleep 0.5
 check "unicode input renders"    tt a expect text "你好世界"
 tt a key press Ctrl+u >/dev/null 2>&1
+tt a key press Ctrl+t >/dev/null 2>&1
+check "Threads before resize" tt a expect text "Threads"
 tt a resize 40 12 >/dev/null 2>&1; sleep 1.2
+check "narrow 40x12 hides Threads" tt a expect text "Threads" --not
 check "narrow 40x12 renders"     tt a expect text "auto-edit"
 tt a screenshot -o "$SHOT/12-narrow.png" >/dev/null 2>&1
 tt a resize 100 30 >/dev/null 2>&1; sleep 1.2
-check "back to 100x30"           tt a expect text "deepseek-flash"
+check "back to 100x30 shows Threads" tt a expect text "Threads"
+tt a key press Ctrl+t >/dev/null 2>&1
 tt a key press Ctrl+c >/dev/null 2>&1; sleep 1.0
 check "ctrl+c arms quit (hint)"  tt a expect text "Press Ctrl+C again to quit"
 tt a key press Ctrl+c >/dev/null 2>&1; sleep 1.2
@@ -216,7 +220,11 @@ check "Tab lets Threads search" tt console expect text "⌕ console-filter"
 tt console key press Ctrl+t >/dev/null 2>&1
 check "Ctrl+T returns to the composer" tt console expect text "Message Orca"
 check "Ctrl+T closes Threads" tt console expect text "Threads" --not
+tt console key press Ctrl+t >/dev/null 2>&1
+check "Threads before 90-column resize" tt console expect text "Threads"
 tt console resize 90 30 >/dev/null 2>&1
+check "90-column resize hides Threads" tt console expect text "Threads" --not
+tt console key press Ctrl+t >/dev/null 2>&1
 tt console key press Ctrl+t >/dev/null 2>&1
 check "Ctrl+T reports the narrow layout" tt console expect text "The console needs at least 100 columns and 24 rows."
 check "90-column terminal keeps the composer" tt console expect text "Message Orca"
