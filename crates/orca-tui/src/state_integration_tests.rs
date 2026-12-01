@@ -2081,37 +2081,42 @@ mod agent_visit {
     fn return_focus_keeps_console_changes_made_after_the_main_projection() {
         use crate::console::{ConsoleFocus, DetailsTab, threads::RowIdentity};
 
-        let mut state = visiting_child();
-        state.set_frame_area(ratatui::layout::Rect::new(0, 0, 160, 40));
-        state.toggle_console().unwrap();
-        crate::surfaces::help::open(&mut state);
+        for open_page in [false, true] {
+            let mut state = visiting_child();
+            state.set_frame_area(ratatui::layout::Rect::new(0, 0, 160, 40));
+            state.toggle_console().unwrap();
+            crate::surfaces::help::open(&mut state);
 
-        show_returned_main(&mut state);
-        assert!(state.command_surface.is_none());
-        scroll_up_in_long_conversation(&mut state);
-        let offset = state.viewport.scroll_offset;
-        let console = state.console.as_mut().unwrap();
-        console.threads.selected_id = Some(RowIdentity::Agent("child".into()));
-        console.focus = ConsoleFocus::Details;
-        console.details_tab = DetailsTab::Usage;
-        console.details_search = "tokens".into();
-        crate::surfaces::help::open(&mut state);
+            show_returned_main(&mut state);
+            assert!(state.command_surface.is_none());
+            scroll_up_in_long_conversation(&mut state);
+            let offset = state.viewport.scroll_offset;
+            let console = state.console.as_mut().unwrap();
+            console.threads.selected_id = Some(RowIdentity::Agent("child".into()));
+            console.focus = ConsoleFocus::Details;
+            console.details_tab = DetailsTab::Usage;
+            console.details_search = "tokens".into();
+            if open_page {
+                crate::surfaces::help::open(&mut state);
+            }
+            let focus = state.console.as_ref().unwrap().focus;
 
-        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+            state.update(TuiEvent::ChildFocusChanged { task_id: None });
 
-        let console = state.console.as_ref().unwrap();
-        assert!(
-            matches!(&console.threads.selected_id, Some(RowIdentity::Agent(id)) if id == "child")
-        );
-        assert_eq!(console.focus, ConsoleFocus::Details);
-        assert_eq!(console.details_tab, DetailsTab::Usage);
-        assert_eq!(console.details_search, "tokens");
-        assert_eq!(
-            state.command_surface.as_ref().unwrap().kind,
-            crate::command_surface::SurfaceKind::Help
-        );
-        assert_eq!(state.viewport.scroll_offset, offset);
-        assert!(!state.viewport.auto_scroll);
+            let console = state.console.as_ref().unwrap();
+            assert!(
+                matches!(&console.threads.selected_id, Some(RowIdentity::Agent(id)) if id == "child")
+            );
+            assert_eq!(console.focus, focus);
+            assert_eq!(console.details_tab, DetailsTab::Usage);
+            assert_eq!(console.details_search, "tokens");
+            assert_eq!(
+                state.command_surface.as_ref().map(|surface| surface.kind),
+                open_page.then_some(crate::command_surface::SurfaceKind::Help)
+            );
+            assert_eq!(state.viewport.scroll_offset, offset);
+            assert!(!state.viewport.auto_scroll);
+        }
     }
 }
 
