@@ -235,6 +235,10 @@ impl SessionRecords {
             .trim_end_matches(['\r', '\n'])
     }
 
+    pub(super) fn raw_line(&self) -> &[u8] {
+        &self.line
+    }
+
     fn stop(&mut self, health: StoredSessionHealth, code: &str, offset: u64) {
         self.done = true;
         self.health = health;

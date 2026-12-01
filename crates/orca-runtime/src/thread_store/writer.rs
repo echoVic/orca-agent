@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use orca_core::conversation::{Message, SummaryState, is_rewindable_user_prompt};
+use orca_core::conversation::{
+    Message, SummaryState, is_internal_image_analysis, is_rewindable_user_prompt,
+};
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventEnvelope, EventPublicationStore, EventType};
 use orca_core::plan_types::{PlanItem, PlanStatus};
@@ -2232,6 +2234,202 @@ impl SessionWriter {
         Ok(true)
     }
 
+    /// Commit the notices and acknowledgement in the same transcript replacement.
+    pub(crate) fn commit_request_notices(
+        &self,
+        notices: &[String],
+        opening_prompt: Option<&str>,
+        alarms: Option<&AlarmsRecord>,
+        checkpoint: Option<(TurnId, orca_provider::prompt_cache::PromptCacheCheckpoint)>,
+    ) -> io::Result<()> {
+        if notices.is_empty() {
+            return Err(io::Error::other("request notice batch is empty"));
+        }
+        let mut ledger = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let opener = opening_prompt
+            .map(|prompt| {
+                ledger
+                    .iter()
+                    .enumerate()
+                    .find(|(_, record)| {
+                        record.turn_id.is_some()
+                            && record.turn_id == self.turn_id
+                            && matches!(&record.message, StoredMessage::User { .. })
+                    })
+                    .and_then(|(index, record)| {
+                        record.item_id.as_ref().map(|id| (index, id, prompt))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::other("alarm delivery could not find the turn opener")
+                    })
+            })
+            .transpose()?;
+        let deliveries: Vec<_> = notices
+            .iter()
+            .map(|notice| {
+                StoredConversationRecord::identified(
+                    ConversationItemId::new(),
+                    TurnId::new(),
+                    StoredMessage::from(&Message::system(notice.clone())),
+                )
+            })
+            .collect();
+        let _lock = acquire_file_lock(&self.path)?;
+        // Open writers have plaintext transcripts. Stream through the existing
+        // records without re-encoding history or loading its image assets.
+        let mut records = iter_records(&self.path, HydrateImages::None)?;
+        let result = atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |file| {
+            let mut output = io::BufWriter::new(file);
+            let append_deliveries = |output: &mut io::BufWriter<&mut File>| -> io::Result<()> {
+                for delivery in &deliveries {
+                    output.write_all(&encode_record_line(
+                        &self.path,
+                        &delivery.as_session_record(),
+                    )?)?;
+                }
+                Ok(())
+            };
+            let mut found_opener = false;
+            let mut later_users = 0;
+            while let Some(record) = records.next() {
+                let record = record?;
+                if let Some((_, opener_id, prompt)) = opener {
+                    match record {
+                        SessionRecord::Message { ref id, .. } if id.as_ref() == Some(opener_id) => {
+                            append_deliveries(&mut output)?;
+                            found_opener = true;
+                        }
+                        SessionRecord::ManualCompactionSnapshot(_) if found_opener => {
+                            // The snapshot supersedes the earlier message records.
+                            output.write_all(&self.compaction_with_opening_notices(
+                                records.text(),
+                                prompt,
+                                later_users,
+                                &deliveries,
+                            )?)?;
+                            continue;
+                        }
+                        SessionRecord::Message {
+                            message:
+                                StoredMessage::User {
+                                    ref content,
+                                    ref images,
+                                    ..
+                                },
+                            ..
+                        } if found_opener
+                            && (!images.is_empty() || !is_internal_image_analysis(content)) =>
+                        {
+                            later_users += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if let SessionRecord::Ignorable(bytes) = record {
+                    output.write_all(&bytes)?;
+                    if !bytes.ends_with(b"\n") {
+                        output.write_all(b"\n")?;
+                    }
+                } else {
+                    output.write_all(records.raw_line())?;
+                    if !records.raw_line().ends_with(b"\n") {
+                        output.write_all(b"\n")?;
+                    }
+                }
+            }
+            if opener.is_none() {
+                append_deliveries(&mut output)?;
+            } else if !found_opener {
+                return Err(io::Error::other(
+                    "alarm delivery could not find the saved turn opener",
+                ));
+            }
+            if let Some(record) = alarms {
+                output.write_all(&encode_record_line(
+                    &self.path,
+                    &SessionRecord::AlarmsSnapshot(record.clone()),
+                )?)?;
+            }
+            if let Some((turn_id, checkpoint)) = checkpoint {
+                output.write_all(&encode_record_line(
+                    &self.path,
+                    &SessionRecord::PromptCacheCheckpoint(
+                        super::types::SessionPromptCacheCheckpointRecord {
+                            turn_id,
+                            checkpoint,
+                            recorded_at: Utc::now(),
+                        },
+                    ),
+                )?)?;
+            }
+            output.flush()
+        });
+        if let Err(error) = result {
+            // A directory sync can fail after the replacement has landed.
+            // Resolve that ambiguous result using this batch's durable identity.
+            let present = iter_records(&self.path, HydrateImages::None).is_ok_and(|mut records| {
+                records.any(|record| {
+                    matches!(record, Ok(SessionRecord::Message { id, .. })
+                    if id == deliveries[0].item_id)
+                })
+            });
+            if !present {
+                return Err(io::Error::other(error));
+            }
+        }
+        let position = opener.map_or(ledger.len(), |(index, _, _)| index);
+        ledger.splice(position..position, deliveries);
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
+    }
+
+    fn compaction_with_opening_notices(
+        &self,
+        line: &str,
+        prompt: &str,
+        later_users: usize,
+        deliveries: &[StoredConversationRecord],
+    ) -> io::Result<Vec<u8>> {
+        let value = serde_json::from_str(line).map_err(io::Error::other)?;
+        let value = assets::hydrate(&self.path, value, HydrateImages::All)?;
+        let mut record: SessionRecord = serde_json::from_value(value).map_err(io::Error::other)?;
+        let SessionRecord::ManualCompactionSnapshot(snapshot) = &mut record else {
+            return Err(io::Error::other(
+                "alarm delivery expected a compaction snapshot",
+            ));
+        };
+        let prompt = redact_sensitive_text(prompt);
+        let opener = snapshot
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, message)| {
+                matches!(message, StoredMessage::User { content, images, .. }
+                if !images.is_empty() || !is_internal_image_analysis(content))
+            })
+            .nth(later_users);
+        if let Some((position, StoredMessage::User { content, .. })) = opener
+            && content == &prompt
+        {
+            snapshot.messages.splice(
+                position..position,
+                deliveries.iter().map(|delivery| delivery.message.clone()),
+            );
+            encode_record_line(&self.path, &record)
+        } else {
+            // This intermediate snapshot dropped the opener. A later one
+            // that retained it will receive the notices in its own position.
+            let mut original = line.as_bytes().to_vec();
+            original.push(b'\n');
+            Ok(original)
+        }
+    }
+
     pub(crate) fn append_detached_message(&mut self, message: &Message) -> io::Result<()> {
         self.append_conversation_record(StoredConversationRecord::identified(
             ConversationItemId::new(),
@@ -3217,6 +3415,42 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         panic!("append probe timed out");
+    }
+
+    #[test]
+    fn opening_alarm_precedes_the_opener_even_when_a_steer_repeats_it() {
+        let (_directory, path, mut writer) = new_transcript();
+        writer.enter_turn(TurnId::new());
+        let mut conversation = orca_core::conversation::Conversation::new();
+        for text in ["older", "repeated", "repeated"] {
+            let message = Message::user(text.to_owned());
+            if text == "older" {
+                writer.append_detached_message(&message).unwrap();
+            } else {
+                writer.append_message(&message).unwrap();
+                conversation.messages.push(message);
+            }
+        }
+        let identity = crate::session::ManualCompactionPersistenceIdentity {
+            operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            snapshot_id: uuid::Uuid::now_v7().to_string(),
+        };
+        writer
+            .append_manual_compaction_snapshot(&identity, 3, "local_truncation", &conversation)
+            .unwrap();
+        let notice = "<alarm id=\"a1\">check CI</alarm>";
+        writer
+            .commit_request_notices(&[notice.to_owned()], Some("repeated"), None, None)
+            .unwrap();
+        let transcript = read_transcript(&path).unwrap();
+        assert!(matches!(transcript.messages.as_slice(), [
+            Message::System { content, .. },
+            Message::User { content: opener, .. },
+            Message::User { content: steer, .. },
+        ] if content == notice && opener == "repeated" && steer == "repeated"));
     }
 
     #[test]

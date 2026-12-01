@@ -508,7 +508,17 @@ fn deliver_loop_notices<W: io::Write>(
         .task_id
         .as_deref()
         .or(input.request.turn_context.root_task_id);
-    let service = include_shell.then(|| terminal_service(input)).flatten();
+    let store = input
+        .loop_state
+        .runtime
+        .extensions
+        .extension_context()
+        .stores()
+        .thread_store();
+    // An alarm-enabled request orders its shell completions at the send boundary.
+    let service = (include_shell && store.get::<std::sync::Arc<crate::AlarmStore>>().is_none())
+        .then(|| terminal_service(input))
+        .flatten();
     let usage = input.operation.controller.usage();
     let (conversation, writer, observer) = input
         .prepared_conversation
@@ -929,6 +939,21 @@ mod tests {
     };
     use crate::tasks::TaskRegistry;
     use crate::tool_execution::policy_for_tool_execution;
+
+    #[test]
+    fn a_failed_append_leaves_the_alarm_due() {
+        let store = crate::AlarmStore::restore(None);
+        let now = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let clock = now.clone();
+        store.set_clock(std::sync::Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let error = store.deliver_request(&store.deliverable(), |_| {
+            Err(io::Error::other("write failed"))
+        });
+        assert_eq!(error.unwrap_err().to_string(), "write failed");
+        assert_eq!(store.due(), [alarm]);
+    }
 
     #[test]
     fn settle_children_indeterminate_requires_a_live_lease_to_wait() {

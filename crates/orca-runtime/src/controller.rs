@@ -2387,7 +2387,9 @@ fn drain_turn_start_notices(
     {
         return Ok(());
     }
-    let service = thread_extensions.and_then(ExtensionData::get::<TerminalService>);
+    let service = thread_extensions
+        .filter(|extensions| extensions.get::<Arc<crate::AlarmStore>>().is_none())
+        .and_then(ExtensionData::get::<TerminalService>);
     let parts = session.runtime_parts();
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,

@@ -21,6 +21,7 @@ fn turn_config_actor(cwd: &std::path::Path) -> ThreadActor {
     .unwrap();
     let mcp = prepared.thread.session().mcp_registry().clone();
     let handle = RuntimeThreadHandle {
+        alarms: None,
         thread_id: prepared.thread.thread_id().to_string(),
         session_id: prepared.thread.session().session_id().map(str::to_string),
         parent_thread_id: None,

@@ -30,6 +30,7 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc::{self as tokio_mpsc, error::TrySendError};
 use tokio::task::JoinHandle;
 
+use crate::alarms::{AlarmError, AlarmHold, AlarmStore, AlarmsView, MAX_UNATTENDED_ALARM_WAKES};
 use crate::background_turn::RuntimeTurnContinuation;
 use crate::child_agent_types::{
     SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload, SubagentActivityReceipt,
@@ -151,6 +152,30 @@ pub const CHILD_RESULTS_WAKE_PROMPT: &str = "[Background agents finished; their 
 /// The shortest gap between two such turns, so a wake that keeps failing to
 /// start does not spin the actor.
 const CHILD_RESULTS_WAKE_BACKOFF: Duration = Duration::from_secs(2);
+const ALARM_WAKE_BACKOFF: Duration = Duration::from_secs(2);
+
+pub const ALARM_WAKE_PROMPT: &str = "[At least one alarm you set is due; each note is in an alarm notice above. First say in one line which alarm fired, then do what its note says, and act on any task notifications above, or tell the user why not.]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeWake {
+    ChildResults,
+    Alarm,
+}
+
+pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
+    match text {
+        CHILD_RESULTS_WAKE_PROMPT => Some(RuntimeWake::ChildResults),
+        ALARM_WAKE_PROMPT => Some(RuntimeWake::Alarm),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlarmControl {
+    Cancel { id: String },
+    Continue,
+}
+
 const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
 // Detached workers have a five-second adoption deadline. Allow that startup
 // window to elapse before turning repeated poll failures into durable health.
@@ -3389,6 +3414,7 @@ impl fmt::Debug for OperationHandle {
 
 #[derive(Clone)]
 pub struct RuntimeThreadHandle {
+    alarms: Option<Arc<AlarmStore>>,
     thread_id: String,
     session_id: Option<String>,
     parent_thread_id: Option<String>,
@@ -3413,6 +3439,7 @@ pub struct RuntimeThreadHandle {
 }
 
 pub struct QueueSurfaceFollow {
+    pub wake: Option<RuntimeWake>,
     pub operation: surface::SurfaceOperationId,
     pub client: surface::RuntimeSurfaceClientHandle,
     pub terminal_failure: mpsc::Receiver<surface::WaitOperationTerminalResult>,
@@ -4347,6 +4374,21 @@ impl RuntimeThreadHandle {
         reply_rx.recv().unwrap_or(Err(
             crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable,
         ))
+    }
+
+    pub fn alarms(&self) -> Option<Arc<AlarmStore>> {
+        self.alarms.clone()
+    }
+
+    pub fn subscribe_alarms(&self) -> Option<tokio::sync::watch::Receiver<AlarmsView>> {
+        self.alarms.as_ref().map(|store| store.subscribe())
+    }
+
+    pub fn alarm_control(&self, action: AlarmControl) -> Result<AlarmsView, AlarmError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::AlarmControl { action, reply })
+            .map_err(|_| AlarmError::RuntimeUnavailable)?;
+        result.recv().unwrap_or(Err(AlarmError::RuntimeUnavailable))
     }
 
     /// Subscribe to authoritative queue revisions. Receivers can always read
@@ -5341,6 +5383,10 @@ enum ThreadCommand {
                 crate::prompt_queue::PromptQueueMutationError,
             >,
         >,
+    },
+    AlarmControl {
+        action: AlarmControl,
+        reply: SyncSender<Result<AlarmsView, AlarmError>>,
     },
     SurfaceDetach {
         client: surface::RuntimeSurfaceClientHandle,
@@ -6402,6 +6448,7 @@ async fn run_host_supervisor(
                 );
                 thread.thread_extensions().insert(Arc::clone(&mcp_startup));
                 let handle = RuntimeThreadHandle {
+                    alarms: None,
                     thread_id: thread_id.clone(),
                     session_id,
                     parent_thread_id,
@@ -6467,6 +6514,7 @@ async fn run_host_supervisor(
                     #[cfg(test)]
                     ephemeral_close_commit_failures,
                 );
+                let handle = actor.handle.clone();
                 actor.settle_stranded_kept_subagents(&handle.task_registry);
                 let join = tokio::spawn(async move {
                     let _actor_exit = actor_exit;
@@ -13036,6 +13084,9 @@ struct ThreadActor {
     last_child_results_wake: Option<Instant>,
     /// The results that wake was for, so it is not repeated for them.
     last_child_results_wake_owed: Vec<String>,
+    last_alarm_wake: Option<Instant>,
+    last_alarm_wake_due: Vec<String>,
+    unattended_alarm_wakes: u32,
     recap_cancellations: HashMap<crate::recap::RecapRequestId, CancelToken>,
     recap_workers: HashMap<crate::recap::RecapRequestId, thread::JoinHandle<()>>,
     recap_inflight_keys: HashMap<String, crate::recap::RecapRequestId>,
@@ -17819,7 +17870,7 @@ impl ThreadActor {
     fn new(
         thread: RuntimeThread,
         config: RunConfig,
-        handle: RuntimeThreadHandle,
+        mut handle: RuntimeThreadHandle,
         executor: Arc<dyn ThreadOperationExecutor>,
         background_capacity: usize,
         resident_surface: Option<ResidentSurfaceState>,
@@ -17827,6 +17878,11 @@ impl ThreadActor {
         #[cfg(test)] ephemeral_close_commit_failures: usize,
     ) -> Self {
         let prompt_queue_path = thread.session().surface_commit_path();
+        if config.alarms.interactive && handle.parent_thread_id.is_none() {
+            let store = AlarmStore::restore(prompt_queue_path.as_deref());
+            thread.thread_extensions().insert(Arc::clone(&store));
+            handle.alarms = Some(store);
+        }
         let prompt_queue_snapshot = prompt_queue_path
             .as_deref()
             .map(crate::thread_store::read_prompt_queue_snapshot)
@@ -17900,6 +17956,9 @@ impl ThreadActor {
             subagent_relay_failure_counts: HashMap::new(),
             last_child_results_wake: None,
             last_child_results_wake_owed: Vec::new(),
+            last_alarm_wake: None,
+            last_alarm_wake_due: Vec::new(),
+            unattended_alarm_wakes: 0,
             recap_cancellations: HashMap::new(),
             recap_workers: HashMap::new(),
             recap_inflight_keys: HashMap::new(),
@@ -17967,6 +18026,11 @@ impl ThreadActor {
         let _ = self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Pause {
             expected_revision: self.prompt_queue.snapshot().revision,
         });
+        if let Some(store) = self.handle.alarms.as_ref()
+            && self.prompt_queue.snapshot().paused
+        {
+            store.set_hold(Some(AlarmHold::Interrupted));
+        }
     }
 
     /// Steer input the finished operation accepted but never showed the
@@ -18081,42 +18145,29 @@ impl ThreadActor {
         })
     }
 
-    /// Starts a turn on the idle main thread when a finished background agent
-    /// still owes it a result, so the main agent reads it and carries on
-    /// instead of waiting for the user's next message. The turn's opening
-    /// drains every pending result, so agents that finish together share one
-    /// turn. It only happens when an interactive surface observes the thread
-    /// (and so shows the turn and routes its approvals), nothing is queued
-    /// (that turn delivers the results too), the queue is not paused (an
-    /// interrupt means the user took over), nothing waits on the user, and
-    /// not again within [`CHILD_RESULTS_WAKE_BACKOFF`].
+    fn can_wake_idle_thread(&self) -> bool {
+        self.handle.parent_thread_id.is_none()
+            && self.active.is_none()
+            && !self.goal_controller.is_blocking()
+            && self
+                .handle
+                .prompt_queue_dispatch_ready
+                .load(Ordering::Acquire)
+            && self
+                .handle
+                .prompt_queue_surface_attached
+                .load(Ordering::Acquire)
+            && self.prompt_queue.snapshot().items.is_empty()
+            && !self.surface_holds_the_thread()
+    }
+
+    /// Deliver all owed child results in one turn when the main thread is idle.
     fn try_wake_for_finished_child_results(&mut self) {
-        // Agent and side threads share or fork the main thread's task tree;
-        // its results belong to the main thread alone.
-        if self.handle.parent_thread_id.is_some()
-            || self.active.is_some()
-            || self.goal_controller.is_blocking()
-        {
-            return;
-        }
-        let queue = self.prompt_queue.snapshot();
-        if !self
-            .handle
-            .prompt_queue_dispatch_ready
-            .load(Ordering::Acquire)
-            || queue.paused
-            || !queue.items.is_empty()
-        {
-            return;
-        }
-        if !self
-            .handle
-            .prompt_queue_surface_attached
-            .load(Ordering::Acquire)
+        if !self.can_wake_idle_thread()
+            || self.prompt_queue.snapshot().paused
             || self
                 .last_child_results_wake
                 .is_some_and(|at| at.elapsed() < CHILD_RESULTS_WAKE_BACKOFF)
-            || self.surface_holds_the_thread()
         {
             return;
         }
@@ -18143,19 +18194,98 @@ impl ThreadActor {
         }
         self.last_child_results_wake = Some(Instant::now());
         self.last_child_results_wake_owed = owed;
+        self.start_idle_wake(
+            CHILD_RESULTS_WAKE_PROMPT,
+            started,
+            "finished background agents could not wake the thread",
+        );
+    }
+
+    fn try_wake_for_due_alarms(&mut self) {
+        let Some(store) = self.handle.alarms.as_ref() else {
+            return;
+        };
+        let due = store.due();
+        if due.is_empty() {
+            store.set_hold(None);
+            return;
+        }
+        if self.prompt_queue.snapshot().paused {
+            store.set_hold(Some(AlarmHold::Interrupted));
+            return;
+        }
+        if self.unattended_alarm_wakes >= MAX_UNATTENDED_ALARM_WAKES {
+            store.set_hold(Some(AlarmHold::Limit));
+            return;
+        }
+        if store.view().hold.is_some()
+            || !self.can_wake_idle_thread()
+            || self
+                .last_alarm_wake
+                .is_some_and(|at| at.elapsed() < ALARM_WAKE_BACKOFF)
+        {
+            return;
+        }
+        let ids: Vec<_> = due.into_iter().map(|alarm| alarm.id).collect();
+        if ids == self.last_alarm_wake_due {
+            return;
+        }
+        let started = self.runtime_started_turn(None);
+        if started.observer.is_none() {
+            return;
+        }
+        self.last_alarm_wake = Some(Instant::now());
+        self.last_alarm_wake_due = ids;
+        self.unattended_alarm_wakes += 1;
+        self.start_idle_wake(
+            ALARM_WAKE_PROMPT,
+            started,
+            "a due alarm could not wake the thread",
+        );
+    }
+
+    fn reset_alarm_wakes(&mut self) {
+        if let Some(store) = &self.handle.alarms {
+            self.unattended_alarm_wakes = 0;
+            self.last_alarm_wake_due.clear();
+            store.set_hold(None);
+        }
+    }
+
+    fn apply_alarm_control(&mut self, action: AlarmControl) -> Result<AlarmsView, AlarmError> {
+        let store = self.handle.alarms().ok_or(AlarmError::RuntimeUnavailable)?;
+        match action {
+            AlarmControl::Cancel { id } => {
+                store.cancel(&id)?;
+            }
+            AlarmControl::Continue => {
+                let queue = self.prompt_queue.snapshot();
+                if queue.paused && store.view().hold == Some(AlarmHold::Interrupted) {
+                    self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Start {
+                        expected_revision: queue.revision,
+                    })
+                    .map_err(|error| AlarmError::NotSaved(error.to_string()))?;
+                }
+                self.reset_alarm_wakes();
+            }
+        }
+        Ok(store.view())
+    }
+
+    fn start_idle_wake(&mut self, prompt: &str, started: RuntimeStartedTurn, failure: &str) {
         let follows_surface =
             started.surface_observers.is_some() && self.resident_surface.0.is_some();
-        match self.start_runtime_turn_on_surface(CHILD_RESULTS_WAKE_PROMPT, &[], started.clone()) {
+        match self.start_runtime_turn_on_surface(prompt, &[], started.clone()) {
             Ok(_) => return,
             Err(error) if follows_surface => {
-                eprintln!("orca: finished background agents could not wake the thread: {error:?}");
+                eprintln!("orca: {failure}: {error:?}");
                 return;
             }
             Err(_) => {}
         }
         // The surface could not take the turn: it runs unrecorded there, as
         // on a thread that has none.
-        let request = started.apply(HostedTurnRequest::new(CHILD_RESULTS_WAKE_PROMPT));
+        let request = started.apply(HostedTurnRequest::new(prompt));
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.handle_idle_command(ThreadCommand::StartTurn {
             request: Box::new(request),
@@ -18166,7 +18296,7 @@ impl ThreadActor {
         match receive_reply(reply_rx, "background results turn start") {
             Ok(Ok(_)) => {}
             Ok(Err(error)) | Err(error) => {
-                eprintln!("orca: finished background agents could not wake the thread: {error}");
+                eprintln!("orca: {failure}: {error}");
             }
         }
     }
@@ -18419,6 +18549,7 @@ impl ThreadActor {
         if self.close_stopped_idle_task_queue() {
             return;
         }
+        self.reset_alarm_wakes();
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
             &item.input.images,
@@ -19057,6 +19188,7 @@ impl ThreadActor {
                 self.close_stopped_idle_task_queue();
                 self.resume_recovered_continuation_turns();
                 self.try_drain_prompt_queue();
+                self.try_wake_for_due_alarms();
                 self.try_wake_for_finished_child_results();
             }
             if self.one_shot_close_ready() {
@@ -19822,6 +19954,9 @@ impl ThreadActor {
                 ThreadCommand::RegisterTaskPromptQueue { reply, .. } => {
                     let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
                 }
+                ThreadCommand::AlarmControl { reply, .. } => {
+                    let _ = reply.send(Err(AlarmError::RuntimeUnavailable));
+                }
                 ThreadCommand::PromptQueue { reply, .. } => {
                     let _ = reply.send(Err(
                         crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable,
@@ -20327,8 +20462,16 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.register_task_prompt_queue(close, cancel, *turn));
             }
+            ThreadCommand::AlarmControl { action, reply } => {
+                let _ = reply.send(self.apply_alarm_control(action));
+            }
             ThreadCommand::PromptQueue { action, reply } => {
+                let adds_words =
+                    matches!(action, crate::prompt_queue::PromptQueueAction::Add { .. });
                 let result = self.apply_prompt_queue_action(action);
+                if adds_words && result.is_ok() {
+                    self.reset_alarm_wakes();
+                }
                 let should_drain = result
                     .as_ref()
                     .is_ok_and(|snapshot| !snapshot.paused && !snapshot.items.is_empty());
@@ -21124,6 +21267,9 @@ impl ThreadActor {
                 request.root_task_id = Some(root_task_id.clone());
                 let steer_handle = ThreadSteerHandle::default();
                 let execution_policy = RuntimeExecutionPolicyHandle::new(config.clone(), 0);
+                if request.is_backtrack_target() {
+                    self.reset_alarm_wakes();
+                }
                 let goal_turn = request.surface_goal_turn.take();
                 let generation = self.spawn_generation(
                     state,
@@ -21482,8 +21628,17 @@ impl ThreadActor {
                     operation_id: active.operation_id,
                 }));
             }
+            ThreadCommand::AlarmControl { action, reply } => {
+                let _ = reply.send(self.apply_alarm_control(action));
+            }
             ThreadCommand::PromptQueue { action, reply } => {
-                let _ = reply.send(self.apply_prompt_queue_action(action));
+                let adds_words =
+                    matches!(action, crate::prompt_queue::PromptQueueAction::Add { .. });
+                let result = self.apply_prompt_queue_action(action);
+                if adds_words && result.is_ok() {
+                    self.reset_alarm_wakes();
+                }
+                let _ = reply.send(result);
             }
             ThreadCommand::SurfaceDetach {
                 client,
@@ -22609,6 +22764,7 @@ impl ThreadActor {
                     && !self.task_queue_stop_requested()
                     && !active.resume_queued;
                 let result = if accepts && active.steer_handle.push(input) {
+                    self.reset_alarm_wakes();
                     SteerOperationResult::Accepted { generation }
                 } else {
                     SteerOperationResult::Rejected {
@@ -27418,6 +27574,57 @@ mod tests {
     #[test]
     fn goal_run_failed_history_reports_actual_unavailable_reason() {
         assert_goal_run_completion_context("mock_fail", false, true, RunStatus::Failed);
+    }
+
+    #[test]
+    fn an_alarm_waits_for_a_blocking_goal() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+        config.alarms.interactive = true;
+        let host = RuntimeHost::start().unwrap();
+        let handle = host.start_thread(config.clone(), "fixture handle").unwrap();
+        let thread = RuntimeThread::start(&config, "goal gate").unwrap();
+        let mut actor = ThreadActor::new(
+            thread,
+            config,
+            handle,
+            Arc::new(LegacyThreadOperationExecutor),
+            1,
+            None,
+            Duration::from_secs(30),
+            0,
+        );
+        let store = actor.handle.alarms().unwrap();
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        actor
+            .handle
+            .prompt_queue_dispatch_ready
+            .store(true, Ordering::Release);
+        let (follows, _received) = mpsc::channel();
+        actor.handle.set_prompt_queue_surface_observer(
+            Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+            follows,
+        );
+        assert!(actor.goal_controller.begin_blocking());
+        *now.lock().unwrap() = alarm.due_at_ms;
+        actor.try_wake_for_due_alarms();
+        assert_eq!(store.due(), [alarm.clone()]);
+        assert_eq!(actor.unattended_alarm_wakes, 0);
+        actor.goal_controller.finish_blocking();
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        actor.try_wake_for_due_alarms();
+        assert_eq!(actor.unattended_alarm_wakes, 1);
+        assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
+        assert!(actor.active.is_some());
+        host.shutdown().unwrap();
     }
 
     #[test]
@@ -49802,6 +50009,7 @@ mod tests {
         let raw_thread_id = uuid::Uuid::now_v7();
         let thread_id = raw_thread_id.to_string();
         let handle = RuntimeThreadHandle {
+            alarms: None,
             thread_id: thread_id.clone(),
             session_id: None,
             parent_thread_id: None,
