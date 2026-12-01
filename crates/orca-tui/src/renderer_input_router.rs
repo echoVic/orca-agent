@@ -1241,6 +1241,80 @@ mod tests {
     }
 
     #[test]
+    fn console_chords_in_compacting_and_a_plain_input_request() {
+        for compacting in [false, true] {
+            let mut fixture = Fixture::new();
+            if compacting {
+                fixture.state.status = AppStatus::Compacting;
+            } else {
+                fixture.state.update(TuiEvent::UserInputRequested {
+                    key: TuiInteractionKey::new(
+                        orca_core::cancel::OperationIdAllocator::new().allocate(),
+                        "question",
+                        TuiInteractionKind::UserInput,
+                    ),
+                    questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                        "Type a response",
+                        vec![],
+                    ),
+                });
+                assert!(fixture.state.user_input_dialog.is_none());
+                assert_eq!(fixture.state.status, AppStatus::WaitingUserInput);
+            }
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            assert!(fixture.state.console.is_some());
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 'o');
+            assert!(fixture.state.console.is_some());
+            console_key(&mut fixture, 't');
+            assert!(fixture.state.console.is_none());
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_test_helper_sends_the_actual_console_chord() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::press_in_mcp_panel(&mut fixture.state, KeyCode::Char('o'));
+        assert!(fixture.state.console.is_some());
+    }
+
+    #[test]
+    fn ctrl_o_draws_each_layout_without_losing_the_in_progress_mcp_form() {
+        let mut fixture = mcp_surface_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("notes".into()));
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let (tab, selected, focus) = {
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            (
+                surface.tab,
+                surface.selected,
+                surface.form.as_ref().unwrap().focus,
+            )
+        };
+        assert!(tab > 0 || selected > 0);
+        for open in [true, false] {
+            console_key(&mut fixture, 'o');
+            draw_surface_fixture(&mut fixture, 160, 40);
+            assert_eq!(fixture.state.console.is_some(), open);
+            let surface = fixture.state.command_surface.as_ref().unwrap();
+            let form = surface.form.as_ref().unwrap();
+            assert_eq!(
+                (surface.tab, surface.selected, form.focus),
+                (tab, selected, focus)
+            );
+            assert!(
+                matches!(&form.fields[0].kind, crate::command_surface::FormFieldKind::Text { value, .. } if value == "notes")
+            );
+        }
+    }
+
+    #[test]
     fn ctrl_o_during_small_screen_fallback_keeps_the_console_open() {
         let mut fixture = mcp_surface_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);
@@ -1320,7 +1394,7 @@ mod tests {
         let task = serde_json::from_value(serde_json::json!({
             "id": "reviewer", "type": "subagent", "status": "running",
             "description": "Review the test case", "createdAtMs": 0,
-            "subagentChildThreadId": "reviewer-thread", "subagentTurn": 1,
+            "subagentChildThreadId": "reviewer-thread", "subagentTurn": 1, "publicationRevision": 7,
         }))
         .unwrap();
         fixture.state.replace_workflow_tasks_for_test(vec![task]);
@@ -1328,6 +1402,34 @@ mod tests {
             "Add the regression case and check that it passes when the todo is already complete.",
         );
         fixture
+    }
+
+    #[test]
+    fn console_center_hit_targets_follow_the_composer_surface_and_dock() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let composer = fixture.state.viewport.input_area.unwrap();
+        assert_eq!((composer.x, composer.width), (35, 77));
+        route_surface_event(&mut fixture, mouse_down(composer.x + 5, composer.y + 1));
+        assert!(fixture.state.viewport.composer_mouse_selecting);
+        let dock = fixture.state.agent_hit_areas.iter().find(|hit| matches!(&hit.target, crate::agent_workspace::AgentHitTarget::DockAgent(id) if id == "reviewer")).unwrap().rect;
+        assert_eq!((dock.x, dock.width), (35, 77));
+        route_surface_event(&mut fixture, mouse_down(dock.x + 5, dock.y));
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::FocusChildThread { .. })
+        ));
+        submit_slash(&mut fixture, "/mcp");
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let geometry = fixture.state.surface_geometry.as_ref().unwrap();
+        let area = fixture.state.painted_surface_area.unwrap();
+        assert_eq!((area.x, area.width), (35, 77));
+        assert!((area.y..area.bottom()).any(|row| {
+            surface_hit_index(geometry, 35, row).is_some()
+                && surface_hit_index(geometry, 34, row).is_none()
+        }));
     }
 
     #[test]
@@ -2115,10 +2217,11 @@ mod tests {
             Implement,
             Settings,
             Submit,
+            ConsoleToggle,
             QuestionnaireEdit,
         }
         use Effect::*;
-        // Columns: Enter, Esc, ?, Ctrl+F, paste, composer click, coalesced wheel.
+        // Columns: Enter, Esc, ?, Ctrl+F, paste, composer click, coalesced wheel, Ctrl+T, Ctrl+O.
         let expected = [
             (
                 Setup,
@@ -2199,10 +2302,27 @@ mod tests {
                 row: 2,
                 modifiers: KeyModifiers::NONE,
             }),
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
         ];
         let mut mismatches = Vec::new();
         for (layer, effects) in expected {
-            for (column, (event, expected)) in events.iter().zip(effects).enumerate() {
+            for (column, (event, expected)) in events
+                .iter()
+                .zip(effects.into_iter().chain([
+                    if layer == Questionnaire {
+                        QuestionnaireEdit
+                    } else {
+                        Inert
+                    },
+                    if layer == CommandSurface {
+                        ConsoleToggle
+                    } else {
+                        Inert
+                    },
+                ]))
+                .enumerate()
+            {
                 let mut fixture = if matches!(layer, Confirm | CommandSurface) {
                     surface_fixture(2)
                 } else {
@@ -2283,6 +2403,9 @@ mod tests {
                     CommandSurface => {}
                 }
                 assert_eq!(state.blocking_layer(), Some(layer));
+                if column >= 7 {
+                    state.console = Some(Default::default());
+                }
                 draw_surface_fixture(&mut fixture, 100, 24);
                 let state = &mut fixture.state;
                 if layer == Recovery {
@@ -2311,6 +2434,7 @@ mod tests {
                     Some(UserAction::Submit(_) | UserAction::SubmitWithMentions { .. }) => Submit,
                     Some(action) => panic!("{layer:?} column {column}: unexpected {action:?}"),
                     None if exit.is_some() => Exit,
+                    None if column >= 7 && state.console.is_none() => ConsoleToggle,
                     None if state.transcript.search.open => Find,
                     None if state.blocking_layer() != Some(layer) => Close,
                     None if textarea_text(&fixture.textarea) == "pasted" => DraftPaste,

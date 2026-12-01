@@ -389,7 +389,6 @@ pub(crate) mod test_support {
         let action_tx = state.event_tx.clone();
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (code, modifiers) = match code {
-            KeyCode::Char('o') => (KeyCode::Char('x'), KeyModifiers::CONTROL),
             KeyCode::Char(_) => (code, KeyModifiers::CONTROL),
             _ => (code, KeyModifiers::NONE),
         };
