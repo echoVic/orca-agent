@@ -209,8 +209,8 @@ pub(crate) fn handle_console_key(
                 {
                     console.focus = ConsoleFocus::Center;
                 }
-                Some(ThreadRow::Agent { task }) if key.code == KeyCode::Enter => {
-                    agent = Some(task.id.clone());
+                Some(ThreadRow::Agent { id, .. }) if key.code == KeyCode::Enter => {
+                    agent = Some(id.clone());
                     console.focus = ConsoleFocus::Center;
                 }
                 Some(ThreadRow::Session { current: false, .. } | ThreadRow::SavedChild { .. })

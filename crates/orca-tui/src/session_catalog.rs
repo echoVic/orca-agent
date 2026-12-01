@@ -89,7 +89,7 @@ impl SessionCatalog {
         }
         self.page = page;
         self.loaded_pages = 1;
-        self.index_children();
+        self.rebuild_child_index();
     }
 
     pub(crate) fn has_more(&self) -> bool {
@@ -119,7 +119,7 @@ impl SessionCatalog {
         self.page.next_offset = page.next_offset.filter(|next| *next > offset);
         self.page.backfill_complete = page.backfill_complete;
         self.loaded_pages += 1;
-        self.index_children();
+        self.rebuild_child_index();
         Ok(true)
     }
 
@@ -205,7 +205,7 @@ impl SessionCatalog {
         self.revision
     }
 
-    fn index_children(&mut self) {
+    fn rebuild_child_index(&mut self) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);

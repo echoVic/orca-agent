@@ -2743,15 +2743,15 @@ expectFailure(
     ],
     [
       "frame preparation before input wake",
-      /let\s+poll_timeout\s*=\s*frame\.prepare_iteration\(now,\s*state,\s*presentation\);[\s\S]*?let\s+input_events\s*=\s*input_wake\.receive\(poll_timeout,\s*\|\|\s*frame\.resume\(terminal,\s*presentation\)\)\?;/,
-      "let input_events = input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))?;\n            let poll_timeout = frame.prepare_iteration(now, state, presentation);",
+      /let\s+poll_timeout\s*=\s*frame\.prepare_iteration\(now,\s*state,\s*presentation\);[\s\S]*?let\s+mut\s+raw_input\s*=\s*if\s+deferred_input\.is_empty\(\)\s*\{\s*input_wake\.receive\(poll_timeout,\s*\|\|\s*frame\.resume\(terminal,\s*presentation\)\)\?\s*\}\s*else\s*\{\s*std::mem::take\(&mut\s+deferred_input\)\s*\};/,
+      "let mut raw_input = if deferred_input.is_empty() { input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))? } else { std::mem::take(&mut deferred_input) };\n            let poll_timeout = frame.prepare_iteration(now, state, presentation);",
       /frame\.prepare_iteration/,
     ],
     [
       "input coalescing distance",
-      /coalesce_input_events\(input_events,\s*3\)/,
-      "coalesce_input_events(input_events, 4)",
-      /use\s+crate::input_event_actions::coalesce_input_events;/,
+      /coalesce_input_events_with_offsets\(raw_input\.iter\(\)\.cloned\(\),\s*3,/,
+      "coalesce_input_events_with_offsets(raw_input.iter().cloned(), 4,",
+      /use\s+crate::input_event_actions::\{BatchedInputEvent,\s*coalesce_input_events_with_offsets\};/,
     ],
     [
       "input and runtime admission limits",

@@ -97,7 +97,9 @@ pub(crate) enum ThreadRow {
         context: bool,
     },
     Agent {
-        task: BackgroundTaskSummary,
+        id: String,
+        description: String,
+        status: TaskStatus,
     },
     SavedChild {
         summary: Arc<SessionSummary>,
@@ -118,7 +120,7 @@ impl ThreadRow {
             Self::Session { summary, .. } | Self::SavedChild { summary } => {
                 RowIdentity::Saved(crate::session_picker_actions::session_selector(summary))
             }
-            Self::Agent { task } => RowIdentity::Agent(task.id.clone()),
+            Self::Agent { id, .. } => RowIdentity::Agent(id.clone()),
             Self::Entry(entry) => RowIdentity::Entry(*entry),
         }
     }
@@ -327,9 +329,11 @@ fn push_agents(state: &AppState, rows: &mut Vec<ThreadRow>) {
         agent_workspace_rows(state.visible_conversation_tasks())
             .into_iter()
             .filter_map(|row| match row {
-                AgentWorkspaceRow::Subagent { task, .. } => {
-                    Some(ThreadRow::Agent { task: task.clone() })
-                }
+                AgentWorkspaceRow::Subagent { task, .. } => Some(ThreadRow::Agent {
+                    id: task.id.clone(),
+                    description: task.description.clone(),
+                    status: task.status,
+                }),
                 _ => None,
             }),
     );
@@ -425,15 +429,19 @@ fn row_lines(
             }
             lines
         }
-        ThreadRow::Agent { task } => {
-            let status = if task.status.is_active() {
+        ThreadRow::Agent {
+            description,
+            status,
+            ..
+        } => {
+            let status = if status.is_active() {
                 "running"
-            } else if task.status == TaskStatus::Completed {
+            } else if *status == TaskStatus::Completed {
                 "done"
             } else {
                 "failed"
             };
-            child(&task.description, status)
+            child(description, status)
         }
         ThreadRow::SavedChild { summary } => child(
             &summary.title,
