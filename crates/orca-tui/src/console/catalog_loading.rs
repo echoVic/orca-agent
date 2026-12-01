@@ -1,4 +1,3 @@
-#[cfg(test)]
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +18,7 @@ pub(crate) struct CatalogLoading {
 pub struct CatalogCompletion {
     token: u64,
     query: String,
+    final_read: bool,
     result: Result<SessionCatalog, String>,
 }
 
@@ -63,19 +63,34 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     match std::thread::Builder::new()
         .name("orca-tui-threads-catalog".into())
         .spawn(move || {
+            let filter = (!query.is_empty()).then_some(query.as_str());
+            let send = |result: io::Result<SessionCatalog>, final_read| {
+                event_tx.send(TuiEvent::ThreadsCatalogLoaded(Box::new(
+                    CatalogCompletion {
+                        token,
+                        query: query.clone(),
+                        final_read,
+                        result: result.map_err(|error| error.to_string()),
+                    },
+                )))
+            };
             let result = if let Some(mut catalog) = page {
                 catalog.load_more().map(|_| catalog)
             } else {
-                let filter = (!query.is_empty()).then_some(query.as_str());
                 loader(&workspace, filter)
             };
-            let _ = event_tx.send(TuiEvent::ThreadsCatalogLoaded(Box::new(
-                CatalogCompletion {
-                    token,
-                    query,
-                    result: result.map_err(|error| error.to_string()),
-                },
-            )));
+            let provisional = result
+                .as_ref()
+                .is_ok_and(|catalog| !catalog.backfill_complete());
+            if send(result, !provisional).is_ok() && provisional {
+                #[cfg(not(test))]
+                let result =
+                    orca_runtime::surface::RuntimeSurfaceHostHandle::wait_for_saved_session_index()
+                        .and_then(|()| loader(&workspace, filter));
+                #[cfg(test)]
+                let result = loader(&workspace, filter);
+                let _ = send(result, true);
+            }
         }) {
         Ok(_) => threads.loading.pending = Some(token),
         Err(error) => threads.notice = Some(format!("Could not load saved conversations: {error}")),
@@ -88,7 +103,9 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
     };
     let threads = &mut console.threads;
     if threads.loading.pending == Some(completion.token) {
-        threads.loading.pending = None;
+        if completion.final_read {
+            threads.loading.pending = None;
+        }
         if threads.query == completion.query {
             match completion.result {
                 Ok(catalog) => {

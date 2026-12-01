@@ -1560,6 +1560,74 @@ mod tests {
     }
 
     #[test]
+    fn threads_refreshes_an_empty_query_result_after_backfill() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let (release, proceed) = mpsc::bounded(1);
+        let (reads, queries) = mpsc::unbounded();
+        let first_read = std::sync::atomic::AtomicBool::new(true);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, query| {
+                reads.send(query.map(str::to_owned)).unwrap();
+                let page = if first_read.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    paged_sessions(&[], Some(0), false)
+                } else {
+                    proceed
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap();
+                    paged_sessions(&[("needle in history", workspace)], None, true)
+                };
+                Ok(crate::session_catalog::SessionCatalog::from_page(
+                    workspace, page,
+                ))
+            },
+            || {
+                fixture.state.console = Some(Default::default());
+                fixture.state.console.as_mut().unwrap().threads.query = "needle".into();
+                crate::console::catalog_loading::request(&mut fixture.state, false);
+                let timeout = std::time::Duration::from_secs(2);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert_eq!(
+                    queries.recv_timeout(timeout).unwrap().as_deref(),
+                    Some("needle")
+                );
+                assert!(
+                    !fixture
+                        .state
+                        .console
+                        .as_ref()
+                        .unwrap()
+                        .threads
+                        .catalog
+                        .as_ref()
+                        .unwrap()
+                        .backfill_complete()
+                );
+                release.send(()).unwrap();
+                fixture
+                    .state
+                    .update(results.recv_timeout(timeout).expect("backfill refresh"));
+                assert_eq!(
+                    queries.recv_timeout(timeout).unwrap().as_deref(),
+                    Some("needle")
+                );
+                let catalog = fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .threads
+                    .catalog
+                    .as_ref()
+                    .unwrap();
+                assert!(catalog.backfill_complete());
+                assert_eq!(catalog.sessions()[0].title, "needle in history");
+            },
+        );
+    }
+
+    #[test]
     fn threads_selection_survives_an_agent_inserted_above_it() {
         let mut fixture = console_threads_fixture();
         fixture.state.replace_workflow_tasks_for_test(vec![]);
