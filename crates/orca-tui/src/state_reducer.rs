@@ -287,6 +287,9 @@ impl AppState {
                 }
             }
             TuiEvent::ChildFocusChanged { task_id } => {
+                // A returned-main projection already reset the view. Input can
+                // change it before the reader stops and this event arrives.
+                let reset_view = task_id.is_some() || self.conversation_target.task_id().is_some();
                 if task_id.is_none() {
                     self.main_behind_child = None;
                 }
@@ -308,9 +311,11 @@ impl AppState {
                 if self.selected_agent_dock_task().is_none() {
                     self.agent_dock_selected_task_id = None;
                 }
-                self.task_transcript = None;
-                self.panel_mode = PanelMode::Conversation;
-                self.scroll_to_bottom();
+                if reset_view {
+                    self.task_transcript = None;
+                    self.panel_mode = PanelMode::Conversation;
+                    self.scroll_to_bottom();
+                }
             }
             TuiEvent::SurfaceProjectionSynced(projection) => {
                 if self.apply_surface_projection_state(*projection) {

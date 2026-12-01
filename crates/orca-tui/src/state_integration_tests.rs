@@ -1897,6 +1897,185 @@ mod agent_visit {
         );
         assert_eq!(state.status, AppStatus::Idle);
     }
+
+    fn open_child_task_transcript(state: &mut AppState) {
+        let request = crate::protocol::TaskTranscriptRequest {
+            task_id: "child".into(),
+            expected_revision: 1,
+        };
+        state.begin_task_transcript_request(request.clone());
+        state.update(TuiEvent::TaskTranscriptResult {
+            request,
+            result: crate::protocol::TaskTranscriptResult::unavailable("no saved transcript"),
+        });
+    }
+
+    fn scroll_up_in_long_conversation(state: &mut AppState) {
+        state.update(TuiEvent::ConversationReprojected {
+            agent_lines: Default::default(),
+            messages: (0..40)
+                .map(|row| ChatMessage::Assistant(format!("Transcript row {row}")))
+                .collect(),
+            plan: None,
+        });
+        crate::test_support::frame_string(state, 100, 30);
+        assert!(state.viewport.scroll_offset > 3);
+        state.scroll_up(3);
+        assert!(!state.viewport.auto_scroll);
+    }
+
+    fn assert_conversation_at_end(state: &mut AppState) {
+        assert_eq!(state.panel_mode, PanelMode::Conversation);
+        assert!(state.task_transcript().is_none());
+        assert!(state.viewport.auto_scroll);
+        crate::test_support::frame_string(state, 100, 30);
+        assert_eq!(
+            state.viewport.scroll_offset,
+            state
+                .viewport
+                .total_lines
+                .saturating_sub(state.viewport.visible_height)
+        );
+    }
+
+    fn show_returned_main(state: &mut AppState) {
+        let mut main = parent_of_child();
+        // An agent without a bound thread opens a transcript in the Agents panel.
+        main.subagents[0].child_thread_id = None;
+        state.update(TuiEvent::ReturnedMainProjection(
+            Box::new(SurfaceProjectionState::from_surface_snapshot(&main)),
+            None,
+        ));
+        assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+    }
+
+    fn visiting_child() -> AppState {
+        let mut state = state();
+        let main = parent_of_child();
+        let mut child = main.clone();
+        child.tasks.clear();
+        child.subagents.clear();
+        focus(&mut state, "child", &main, &child);
+        state
+    }
+
+    #[test]
+    fn return_focus_keeps_the_agents_panel_opened_on_main() {
+        let mut state = visiting_child();
+        show_returned_main(&mut state);
+        state.show_agents();
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        assert!(crate::test_support::frame_string(&mut state, 100, 30).contains("Tasks Workspace"));
+        assert!(state.main_behind_child.is_none());
+        assert!(state.agent_dock_selected_task_id.is_none());
+        assert!(state.focused_workflow_tasks.is_empty());
+    }
+
+    #[test]
+    fn return_focus_keeps_the_scroll_position_changed_on_main() {
+        let mut state = visiting_child();
+        show_returned_main(&mut state);
+        scroll_up_in_long_conversation(&mut state);
+        let offset = state.viewport.scroll_offset;
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_eq!(state.viewport.scroll_offset, offset);
+        assert!(!state.viewport.auto_scroll);
+    }
+
+    #[test]
+    fn return_focus_keeps_the_task_transcript_opened_on_main() {
+        let mut state = visiting_child();
+        show_returned_main(&mut state);
+        let actions = state.event_tx.clone();
+        assert!(crate::agent_workspace_actions::open_agent_task(
+            &mut state, &actions, "child"
+        ));
+        let request = state.task_transcript().unwrap().request.clone();
+        state.update(TuiEvent::TaskTranscriptResult {
+            request,
+            result: crate::protocol::TaskTranscriptResult::unavailable("no saved transcript"),
+        });
+        state.scroll_task_transcript_down();
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        let transcript = state
+            .task_transcript()
+            .expect("the task transcript stayed open");
+        assert_eq!(transcript.request.task_id, "child");
+        assert!(transcript.result.is_some());
+        assert_eq!(transcript.scroll, 1);
+    }
+
+    #[test]
+    fn return_focus_without_intervening_input_leaves_main_at_the_end() {
+        let mut state = visiting_child();
+        scroll_up_in_long_conversation(&mut state);
+        state.show_agents();
+        open_child_task_transcript(&mut state);
+
+        show_returned_main(&mut state);
+        assert_conversation_at_end(&mut state);
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_conversation_at_end(&mut state);
+    }
+
+    #[test]
+    fn entering_and_switching_agents_starts_each_conversation_at_the_end() {
+        let mut state = state();
+        let main = parent_of_child();
+        let mut child = main.clone();
+        child.tasks.clear();
+        child.subagents.clear();
+        for id in ["child", "sibling"] {
+            scroll_up_in_long_conversation(&mut state);
+            state.show_agents();
+            open_child_task_transcript(&mut state);
+
+            focus(&mut state, id, &main, &child);
+
+            assert_eq!(state.conversation_target().task_id(), Some(id));
+            assert_conversation_at_end(&mut state);
+        }
+    }
+
+    #[test]
+    fn retiring_a_finished_agent_starts_its_read_only_conversation_at_the_end() {
+        let mut state = visiting_child();
+        scroll_up_in_long_conversation(&mut state);
+        state.show_agents();
+        open_child_task_transcript(&mut state);
+
+        state.update(TuiEvent::FinishedChildProjection {
+            task_id: "child".into(),
+            main_status: crate::types::SideParentStatus::Idle,
+            projection: None,
+            closed_queue: None,
+        });
+
+        assert_eq!(state.conversation_target().task_id(), Some("child"));
+        assert!(state.finished_child);
+        assert_conversation_at_end(&mut state);
+    }
+
+    #[test]
+    fn return_focus_that_switches_to_main_still_resets_the_view() {
+        let mut state = visiting_child();
+        scroll_up_in_long_conversation(&mut state);
+        state.show_agents();
+        open_child_task_transcript(&mut state);
+
+        state.update(TuiEvent::ChildFocusChanged { task_id: None });
+
+        assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+        assert_conversation_at_end(&mut state);
+    }
 }
 
 #[test]

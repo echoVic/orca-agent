@@ -4208,6 +4208,63 @@ pub(crate) mod live_child_for_test {
         fixture.shutdown();
         assert_eq!(names, ["archive"]);
     }
+
+    #[test]
+    fn failed_return_keeps_the_child_panel_and_scroll() {
+        let fixture = ViewOnChild::start();
+        let mut state = fresh_state();
+        state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("child".into()),
+        });
+        state.update(TuiEvent::ConversationReprojected {
+            agent_lines: Default::default(),
+            messages: (0..40)
+                .map(|row| {
+                    crate::transcript_state::ChatMessage::Assistant(format!("Child row {row}"))
+                })
+                .collect(),
+            plan: None,
+        });
+        crate::test_support::frame_string(&mut state, 100, 30);
+        assert!(state.viewport.scroll_offset > 3);
+        state.scroll_up(3);
+        let offset = state.viewport.scroll_offset;
+        state.show_agents();
+
+        fixture.parent.shutdown().unwrap();
+        fixture
+            .view
+            .handle(super::HostedChildAction::Return, &fixture.control);
+
+        let events: Vec<_> = fixture
+            .events
+            .try_iter()
+            .map(TuiEvent::into_test_payload)
+            .collect();
+        assert!(events.iter().any(|event| matches!(event, TuiEvent::OperationRejected(message) if message.starts_with("failed to return to parent conversation:"))));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            TuiEvent::ReturnedMainProjection(..) | TuiEvent::ChildFocusChanged { .. }
+        )));
+        for event in events {
+            state.update(event);
+        }
+        let (child, _, attachment) = fixture.view.visible_binding(
+            Some(fixture.parent.clone()),
+            &fixture.view.main_sender(),
+            SessionAttachmentId::new(1),
+        );
+        assert_eq!(attachment, SessionAttachmentId::new(2));
+        assert_eq!(child.unwrap().thread_id(), fixture.child.thread_id());
+        assert_eq!(state.conversation_target().task_id(), Some("child"));
+        assert_eq!(state.panel_mode, crate::types::PanelMode::Agents);
+        assert_eq!(state.viewport.scroll_offset, offset);
+        assert!(!state.viewport.auto_scroll);
+
+        fixture.control.unbind_view();
+        drop(fixture.view.close());
+        fixture.host.shutdown().unwrap();
+    }
 }
 
 #[cfg(test)]
