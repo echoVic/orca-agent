@@ -190,6 +190,12 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 {
                     return Ok(None);
                 }
+                if let Event::Paste(text) = &event
+                    && crate::console::actions::paste_into_column(self.state, text)
+                {
+                    self.vim_state.cancel_pending_command();
+                    return Ok(None);
+                }
                 if !surface_owns_input && matches!(event, Event::Paste(_)) {
                     flush_pending_insert_escape_before_non_key(
                         self.vim_state,
@@ -1514,6 +1520,77 @@ mod tests {
         surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
         surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
         fixture
+    }
+
+    #[test]
+    fn threads_catalog_reads_on_a_worker_while_the_console_can_draw() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+        let (release, proceed) = mpsc::bounded(1);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, _| {
+                assert_eq!(
+                    std::thread::current().name(),
+                    Some("orca-tui-threads-catalog")
+                );
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                Ok(crate::session_catalog::SessionCatalog::from_page(
+                    workspace,
+                    paged_sessions(&[("Loaded saved thread", workspace)], None, true),
+                ))
+            },
+            || {
+                draw_surface_fixture(&mut fixture, 160, 40);
+                console_key(&mut fixture, 't');
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("New thread"));
+                assert!(!frame.contains("Loaded saved thread"));
+                release.send(()).unwrap();
+            },
+        );
+        fixture.state.update(
+            results
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Loaded saved thread"));
+    }
+
+    #[test]
+    fn threads_selection_survives_an_agent_inserted_above_it() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
+        select_saved_preview(&mut fixture, "");
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("› Saved parser tests"), "{frame}");
+        let agent = console_conversation_fixture().state.workflow_tasks()[0].clone();
+        fixture.state.replace_workflow_tasks_for_test(vec![agent]);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+    }
+
+    #[test]
+    fn paste_follows_console_column_focus_and_preserves_the_draft() {
+        let mut fixture = console_threads_fixture();
+        let draft = textarea_text(&fixture.textarea);
+        route_surface_event(&mut fixture, Event::Paste("saved parser".into()));
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().threads.query,
+            "saved parser"
+        );
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+        draw_surface_fixture(&mut fixture, 120, 34);
+        for _ in 0..2 {
+            surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        }
+        route_surface_event(&mut fixture, Event::Paste("leave the draft alone".into()));
+        assert_eq!(textarea_text(&fixture.textarea), draft);
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub(crate) struct CatalogProject<'a> {
     pub sessions: Vec<&'a SessionSummary>,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct SessionCatalog {
     workspace_path: String,
     query: Option<String>,
@@ -32,6 +33,7 @@ pub(crate) struct SessionCatalog {
 }
 
 impl SessionCatalog {
+    #[cfg(not(test))]
     pub(crate) fn open(
         workspace_path: &str,
         query: Option<&str>,
@@ -91,6 +93,10 @@ impl SessionCatalog {
             cache_project_key(&mut self.project_keys, &session.cwd);
         }
         self.page = page;
+    }
+
+    pub(crate) fn has_more(&self) -> bool {
+        self.page.next_offset.is_some()
     }
 
     pub(crate) fn load_more(&mut self) -> io::Result<bool> {
@@ -242,11 +248,6 @@ pub(crate) fn read_page(
 #[cfg(test)]
 thread_local! {
     static TEST_PAGES: std::cell::RefCell<Option<std::collections::VecDeque<(usize, SessionSummaryPage)>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn has_test_pages() -> bool {
-    TEST_PAGES.with_borrow(|pages| pages.as_ref().is_some_and(|pages| !pages.is_empty()))
 }
 
 #[cfg(test)]

@@ -78,7 +78,7 @@ fn selected_summary(state: &AppState) -> Option<(&SessionSummary, bool)> {
         return None;
     }
     let rows = thread_rows(state, &console.threads);
-    let summary = match rows.get(console.threads.selected)? {
+    let summary = match rows.get(console.threads.selected_index(&rows)?)? {
         ThreadRow::Session {
             summary,
             current: false,

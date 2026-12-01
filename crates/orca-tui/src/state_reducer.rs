@@ -222,6 +222,9 @@ impl AppState {
     pub fn update(&mut self, event: TuiEvent) {
         self.reconcile_message_tracking();
         match event {
+            TuiEvent::ThreadsCatalogLoaded(completion) => {
+                crate::console::catalog_loading::apply(self, *completion);
+            }
             TuiEvent::ConversationPreviewLoaded {
                 session_id,
                 token,

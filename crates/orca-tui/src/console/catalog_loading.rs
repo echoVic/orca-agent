@@ -1,0 +1,130 @@
+#[cfg(test)]
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::protocol::TuiEvent;
+use crate::session_catalog::SessionCatalog;
+use crate::types::AppState;
+
+static NEXT_CATALOG_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+pub(crate) struct CatalogLoading {
+    requested_query: Option<String>,
+    pending: Option<u64>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct CatalogCompletion {
+    token: u64,
+    query: String,
+    result: Result<SessionCatalog, String>,
+}
+
+pub(crate) fn request(state: &mut AppState, more: bool) {
+    let Some(console) = state.console.as_mut() else {
+        return;
+    };
+    let Some(event_tx) = state.console_event_tx.clone() else {
+        return;
+    };
+    let threads = &mut console.threads;
+    if threads.loading.pending.is_some() {
+        return;
+    }
+    let same_query = threads.loading.requested_query.as_ref() == Some(&threads.query);
+    if !more && same_query {
+        return;
+    }
+    let page = if more && same_query {
+        let Some(catalog) = threads
+            .catalog
+            .as_ref()
+            .filter(|catalog| catalog.has_more())
+        else {
+            return;
+        };
+        Some(catalog.clone())
+    } else {
+        None
+    };
+    #[cfg(test)]
+    let Some(loader) = TEST_LOADER.with_borrow(Clone::clone) else {
+        return;
+    };
+    #[cfg(not(test))]
+    let loader =
+        |workspace: &str, query: Option<&str>| SessionCatalog::open(workspace, query, false);
+    let workspace = state.workspace_path.clone();
+    let query = threads.query.clone();
+    let token = NEXT_CATALOG_ID.fetch_add(1, Ordering::Relaxed);
+    threads.loading.requested_query = Some(query.clone());
+    match std::thread::Builder::new()
+        .name("orca-tui-threads-catalog".into())
+        .spawn(move || {
+            let result = if let Some(mut catalog) = page {
+                catalog.load_more().map(|_| catalog)
+            } else {
+                let filter = (!query.is_empty()).then_some(query.as_str());
+                loader(&workspace, filter)
+            };
+            let _ = event_tx.send(TuiEvent::ThreadsCatalogLoaded(Box::new(
+                CatalogCompletion {
+                    token,
+                    query,
+                    result: result.map_err(|error| error.to_string()),
+                },
+            )));
+        }) {
+        Ok(_) => threads.loading.pending = Some(token),
+        Err(error) => threads.notice = Some(format!("Could not load saved conversations: {error}")),
+    }
+}
+
+pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
+    let Some(mut console) = state.console.take() else {
+        return;
+    };
+    let threads = &mut console.threads;
+    if threads.loading.pending == Some(completion.token) {
+        threads.loading.pending = None;
+        if threads.query == completion.query {
+            match completion.result {
+                Ok(catalog) => {
+                    threads.catalog = Some(catalog);
+                    threads.notice = None;
+                }
+                Err(error) => {
+                    threads.notice = Some(format!("Could not load saved conversations: {error}"))
+                }
+            }
+        }
+    }
+    state.console = Some(console);
+}
+
+#[cfg(test)]
+type TestLoader =
+    std::sync::Arc<dyn Fn(&str, Option<&str>) -> io::Result<SessionCatalog> + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOADER: std::cell::RefCell<Option<TestLoader>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_catalog_loader(
+    loader: impl Fn(&str, Option<&str>) -> io::Result<SessionCatalog> + Send + Sync + 'static,
+    run: impl FnOnce(),
+) {
+    struct ClearLoader;
+    impl Drop for ClearLoader {
+        fn drop(&mut self) {
+            TEST_LOADER.with_borrow_mut(|loader| *loader = None);
+        }
+    }
+    TEST_LOADER.with_borrow_mut(|current| *current = Some(std::sync::Arc::new(loader)));
+    let _clear = ClearLoader;
+    run();
+}

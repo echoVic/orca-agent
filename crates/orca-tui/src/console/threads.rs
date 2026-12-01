@@ -16,19 +16,21 @@ use crate::types::AppState;
 #[derive(Default)]
 pub(crate) struct ThreadsState {
     pub catalog: Option<SessionCatalog>,
+    pub loading: super::catalog_loading::CatalogLoading,
     pub query: String,
     pub query_cursor: usize,
     pub selected: usize,
+    pub selected_id: Option<RowIdentity>,
     pub scroll: usize,
     pub collapsed: HashSet<ProjectKey>,
     pub expanded: HashSet<ProjectKey>,
     pub reveal_selection: bool,
-    pub hits: Vec<(Rect, usize)>,
+    pub hits: Vec<(Rect, RowIdentity)>,
     pub page_height: u16,
     pub notice: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ConsoleEntry {
     GoalsWorkflows,
     Skills,
@@ -57,6 +59,16 @@ impl ConsoleEntry {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) enum RowIdentity {
+    NewThread,
+    Project(ProjectKey),
+    Current,
+    Saved(String),
+    Agent(String),
+    Entry(ConsoleEntry),
+}
+
 pub(crate) enum ThreadRow<'a> {
     NewThread,
     Project {
@@ -81,10 +93,38 @@ pub(crate) enum ThreadRow<'a> {
 }
 
 impl ThreadRow<'_> {
+    pub(crate) fn identity(&self) -> RowIdentity {
+        match self {
+            Self::NewThread => RowIdentity::NewThread,
+            Self::Project { key, .. } => RowIdentity::Project(key.as_ref().clone()),
+            Self::Current | Self::Session { current: true, .. } => RowIdentity::Current,
+            Self::Session { summary, .. } | Self::SavedChild { summary } => RowIdentity::Saved(
+                crate::session_picker_actions::session_catalog_identity(summary).into(),
+            ),
+            Self::Agent { task } => match task.identity() {
+                crate::agent_workspace::AgentWorkspaceIdentity::Task(id) => RowIdentity::Agent(id),
+                crate::agent_workspace::AgentWorkspaceIdentity::WorkflowAgent {
+                    call_id, ..
+                } => RowIdentity::Agent(call_id),
+            },
+            Self::Entry(entry) => RowIdentity::Entry(*entry),
+        }
+    }
+
     pub fn height(&self) -> u16 {
         match self {
             Self::Session { .. } | Self::Current => 2,
             _ => 1,
+        }
+    }
+}
+
+impl ThreadsState {
+    pub(crate) fn selected_index(&self, rows: &[ThreadRow<'_>]) -> Option<usize> {
+        if let Some(id) = &self.selected_id {
+            rows.iter().position(|row| row.identity() == *id)
+        } else {
+            Some(self.selected.min(rows.len().saturating_sub(1)))
         }
     }
 }
@@ -283,20 +323,20 @@ fn row_lines(
 }
 
 pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
+    super::catalog_loading::request(state, false);
     let mut console = state.console.take().expect("console is open");
     let focused = console.focus == super::ConsoleFocus::Threads;
     let threads = &mut console.threads;
-    if threads.catalog.is_none() && threads.notice.is_none() {
-        threads.load_catalog(&state.workspace_path);
-    }
     let mut y = area.y;
     let rows = thread_rows(state, threads);
-    let selected = threads.selected.min(rows.len().saturating_sub(1));
+    let selected = threads.selected_index(&rows);
     let notice = threads.notice.clone();
     let content_bottom = area.bottom().saturating_sub(u16::from(notice.is_some()));
     let page_height = content_bottom.saturating_sub(area.y + 3);
     let mut scroll = threads.scroll.min(rows.len().saturating_sub(1));
-    if threads.reveal_selection {
+    if let Some(selected) = selected
+        && (threads.reveal_selection || selected != threads.selected)
+    {
         scroll = scroll.min(selected);
         while scroll < selected
             && rows[scroll.max(1)..=selected]
@@ -320,14 +360,14 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             &rows[0],
             state,
             theme,
-            focused && selected == 0,
+            focused && selected == Some(0),
             area.width,
             now,
         )[0]
         .clone(),
         Rect::new(area.x, y, area.width, 1),
     );
-    hits.push((Rect::new(area.x, y, area.width, 1), 0));
+    hits.push((Rect::new(area.x, y, area.width, 1), RowIdentity::NewThread));
     y += 1;
     frame.render_widget(
         chrome::search_line(
@@ -351,13 +391,13 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
                 row,
                 state,
                 theme,
-                focused && selected == index,
+                focused && selected == Some(index),
                 area.width,
                 now,
             )),
             area,
         );
-        hits.push((area, index));
+        hits.push((area, row.identity()));
         y += row.height();
     }
     if let Some(notice) = notice {
@@ -369,29 +409,13 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             Rect::new(area.x, content_bottom, area.width, 1),
         );
     }
-    threads.selected = selected;
+    if let Some((selected, id)) = selected.map(|index| (index, rows[index].identity())) {
+        threads.selected = selected;
+        threads.selected_id = Some(id);
+    }
     threads.scroll = scroll;
     threads.reveal_selection = false;
     threads.hits = hits;
     threads.page_height = page_height;
     state.console = Some(console);
-}
-
-impl ThreadsState {
-    pub fn load_catalog(&mut self, workspace: &str) {
-        #[cfg(test)]
-        if !crate::session_catalog::has_test_pages() {
-            return;
-        }
-        let query = (!self.query.is_empty()).then_some(self.query.as_str());
-        match SessionCatalog::open(workspace, query, false) {
-            Ok(catalog) => {
-                self.catalog = Some(catalog);
-                self.notice = None;
-            }
-            Err(error) => {
-                self.notice = Some(format!("Could not load saved conversations: {error}"))
-            }
-        }
-    }
 }

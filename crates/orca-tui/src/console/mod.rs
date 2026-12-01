@@ -1,4 +1,5 @@
 pub(crate) mod actions;
+pub(crate) mod catalog_loading;
 pub(crate) mod preview;
 pub(crate) mod threads;
 pub(crate) mod view;

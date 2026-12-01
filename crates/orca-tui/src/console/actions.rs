@@ -6,9 +6,9 @@ use orca_core::config::RunConfig;
 use ratatui::layout::Position;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::preview;
 use super::threads::{ConsoleEntry, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
+use super::{catalog_loading, preview};
 use crate::agent_workspace::AgentWorkspaceRow;
 use crate::protocol::UserAction;
 use crate::types::{AppState, AppStatus, PanelMode};
@@ -51,8 +51,9 @@ pub(crate) fn set_threads_query(state: &mut AppState, query: String) {
     threads.query_cursor = query.len();
     threads.query = query;
     threads.selected = 0;
+    threads.selected_id = None;
     threads.scroll = 0;
-    threads.load_catalog(&state.workspace_path);
+    catalog_loading::request(state, false);
     preview::sync_preview(state);
 }
 
@@ -108,7 +109,7 @@ pub(crate) fn handle_console_key(
 
     let threads = &mut console.threads;
     let rows = thread_rows(state, threads);
-    let selected = threads.selected.min(rows.len() - 1);
+    let selected = threads.selected_index(&rows);
     let page = threads.page_height as isize / 2;
     let plain = key.modifiers.is_empty();
     let ctrl = key.modifiers == KeyModifiers::CONTROL;
@@ -130,23 +131,24 @@ pub(crate) fn handle_console_key(
     let mut resume = false;
     let mut fetch = false;
     if let Some(step) = step {
-        let next = selected.saturating_add_signed(step).min(rows.len() - 1);
-        let catalog_end = rows
-            .iter()
-            .rposition(|row| !matches!(row, ThreadRow::Entry(_)))
-            .unwrap_or(0);
-        fetch = step > 0 && next <= catalog_end && next.saturating_add(3) >= catalog_end;
+        let next = selected.map_or(0, |index| {
+            index.saturating_add_signed(step).min(rows.len() - 1)
+        });
+        fetch = step > 0 && near_catalog_end(&rows, next);
+        let id = rows[next].identity();
         threads.selected = next;
+        threads.selected_id = Some(id);
         threads.reveal_selection = true;
-    } else if let Some(row) = rows.get(selected) {
+    } else {
+        let row = selected.and_then(|index| rows.get(index));
         match key.code {
             KeyCode::Enter | KeyCode::Left | KeyCode::Right if plain => match row {
-                ThreadRow::Project {
+                Some(ThreadRow::Project {
                     key: project,
                     expanded,
                     current,
                     ..
-                } if threads.query.is_empty() => {
+                }) if threads.query.is_empty() => {
                     let project = project.as_ref().clone();
                     let expand = match key.code {
                         KeyCode::Right => true,
@@ -165,24 +167,24 @@ pub(crate) fn handle_console_key(
                         threads.expanded.remove(&project);
                     }
                 }
-                ThreadRow::NewThread if key.code == KeyCode::Enter => new_thread = true,
-                ThreadRow::Current | ThreadRow::Session { current: true, .. }
+                Some(ThreadRow::NewThread) if key.code == KeyCode::Enter => new_thread = true,
+                Some(ThreadRow::Current | ThreadRow::Session { current: true, .. })
                     if key.code == KeyCode::Enter =>
                 {
                     console.focus = ConsoleFocus::Center;
                 }
-                ThreadRow::Agent {
+                Some(ThreadRow::Agent {
                     task: AgentWorkspaceRow::Subagent { task, .. },
-                } if key.code == KeyCode::Enter => {
+                }) if key.code == KeyCode::Enter => {
                     agent = Some(task.id.clone());
                     console.focus = ConsoleFocus::Center;
                 }
-                ThreadRow::Session { current: false, .. } | ThreadRow::SavedChild { .. }
+                Some(ThreadRow::Session { current: false, .. } | ThreadRow::SavedChild { .. })
                     if key.code == KeyCode::Enter =>
                 {
                     resume = true
                 }
-                ThreadRow::Entry(next) if key.code == KeyCode::Enter => entry = Some(*next),
+                Some(ThreadRow::Entry(next)) if key.code == KeyCode::Enter => entry = Some(*next),
                 _ if key.code == KeyCode::Left => {
                     threads.query_cursor = previous_boundary(&threads.query, threads.query_cursor);
                 }
@@ -214,13 +216,10 @@ pub(crate) fn handle_console_key(
             _ => {}
         }
     }
-    if fetch
-        && let Some(catalog) = threads.catalog.as_mut()
-        && let Err(error) = catalog.load_more()
-    {
-        threads.notice = Some(format!("Could not load more conversations: {error}"));
-    }
     state.console = Some(console);
+    if fetch {
+        catalog_loading::request(state, true);
+    }
     if let Some((text, cursor)) = query {
         set_threads_query(state, text);
         state.console.as_mut().unwrap().threads.query_cursor = cursor;
@@ -265,11 +264,33 @@ pub(crate) fn handle_console_key(
     true
 }
 
+fn near_catalog_end(rows: &[ThreadRow<'_>], selected: usize) -> bool {
+    rows.iter()
+        .rposition(|row| !matches!(row, ThreadRow::Entry(_)))
+        .is_some_and(|end| selected <= end && selected.saturating_add(3) >= end)
+}
+
 fn previous_boundary(text: &str, cursor: usize) -> usize {
     text[..cursor]
         .grapheme_indices(true)
         .next_back()
         .map_or(0, |(index, _)| index)
+}
+
+pub(crate) fn paste_into_column(state: &mut AppState, pasted: &str) -> bool {
+    if state.blocking_layer().is_some() || !side_has_focus(state) {
+        return false;
+    }
+    let console = state.console.as_ref().unwrap();
+    if console.focus == ConsoleFocus::Threads {
+        let mut query = console.threads.query.clone();
+        let text = crate::command_surface::single_line(pasted);
+        let cursor = console.threads.query_cursor;
+        query.insert_str(cursor, &text);
+        set_threads_query(state, query);
+        state.console.as_mut().unwrap().threads.query_cursor = cursor + text.len();
+    }
+    true
 }
 
 pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bool {
@@ -286,13 +307,21 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
         .is_some_and(|area| area.contains(position))
     {
         console.focus = ConsoleFocus::Threads;
-        if let Some((_, index)) = console
+        let id = console
             .threads
             .hits
             .iter()
             .find(|(area, _)| area.contains(position))
-        {
-            console.threads.selected = *index;
+            .map(|(_, id)| id.clone());
+        if let Some(id) = id {
+            console.threads.selected_id = Some(id);
+            let threads = &state.console.as_ref().unwrap().threads;
+            let rows = thread_rows(state, threads);
+            if let Some(selected) = threads.selected_index(&rows)
+                && near_catalog_end(&rows, selected)
+            {
+                catalog_loading::request(state, true);
+            }
         }
         preview::sync_preview(state);
         return true;
