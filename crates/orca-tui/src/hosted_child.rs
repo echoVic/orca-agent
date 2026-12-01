@@ -6198,6 +6198,134 @@ pub(crate) mod tests {
         test.parent.shutdown();
     }
 
+    fn check_pending_child_edit(next_view: Option<&str>) {
+        use crate::protocol::{ChildInputContext, ChildQueueEdit, TuiEvent, UserAction};
+        use orca_runtime::prompt_queue::{PromptQueueAction, PromptQueueState};
+
+        let child = ChildThread::start();
+        let mut state = AgentVisit::new(&child).state;
+        let snapshot = super::read_parent_snapshot(&child.thread).unwrap();
+        let thread_id = child.thread.thread_id().to_owned();
+        let context = ChildInputContext {
+            owner: "main".into(),
+            thread_id: thread_id.clone(),
+            surface: child.thread.typed_surface(),
+            roots: Vec::new(),
+        };
+        let projection = || Box::new(SurfaceProjectionState::from_surface_snapshot(&snapshot));
+        let attachment = state.active_session_attachment.unwrap();
+        let (actions, _) = crossbeam_channel::unbounded::<UserAction>();
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = crate::vim::VimState::new(false);
+        let mut textarea =
+            crate::composer_textarea::make_textarea_with_text("newer draft", &vim, &theme);
+        let mut presentation = crate::terminal_presentation::TerminalPresentation::new(
+            false,
+            crate::terminal_presentation::TerminalPresentationProfile::from_env(),
+        );
+        let mut handle =
+            |event, state: &mut AppState, textarea: &mut ratatui_textarea::TextArea| {
+                crate::runtime_event_actions::handle_runtime_event(
+                    event,
+                    state,
+                    &actions,
+                    &pending,
+                    textarea,
+                    &mut vim,
+                    &theme,
+                    &mut presentation,
+                );
+            };
+        handle(
+            TuiEvent::ChildProjectionReset {
+                task_id: "first".into(),
+                main_status: None,
+                projection: projection(),
+                input_context: Some(context),
+            },
+            &mut state,
+            &mut textarea,
+        );
+        let mut queue = PromptQueueState::from_snapshot(Default::default());
+        let waiting = queue
+            .apply(
+                PromptQueueAction::Add {
+                    input: "waiting message".into(),
+                },
+                1,
+            )
+            .unwrap();
+        handle(
+            TuiEvent::ChildQueueUpdated {
+                thread_id: thread_id.clone(),
+                attachment,
+                snapshot: waiting.clone(),
+                edit: None,
+            },
+            &mut state,
+            &mut textarea,
+        );
+        let delete = state
+            .begin_latest_queued_edit()
+            .expect("waiting message can be edited");
+        let id = waiting.items[0].id.clone();
+
+        let reset = match next_view {
+            None => TuiEvent::ReturnedMainProjection(projection(), None),
+            Some(task_id) => TuiEvent::ChildProjectionReset {
+                task_id: task_id.into(),
+                main_status: None,
+                projection: projection(),
+                input_context: None,
+            },
+        };
+        handle(reset, &mut state, &mut textarea);
+        let text_before_receipt = crate::composer_textarea::textarea_text(&textarea);
+        let target = state.conversation_target().task_id().map(str::to_owned);
+        handle(
+            TuiEvent::ChildQueueUpdated {
+                thread_id,
+                attachment,
+                snapshot: queue.apply(delete, 2).unwrap(),
+                edit: Some(ChildQueueEdit::Deleted(id)),
+            },
+            &mut state,
+            &mut textarea,
+        );
+        child.shutdown();
+
+        assert_eq!(target.as_deref(), next_view);
+        if next_view == Some("first") {
+            assert_eq!(text_before_receipt, "newer draft");
+            assert_eq!(
+                crate::composer_textarea::textarea_text(&textarea),
+                "waiting message"
+            );
+        } else {
+            assert_eq!(text_before_receipt, "newer draft\n\nwaiting message");
+            assert_eq!(
+                crate::composer_textarea::textarea_text(&textarea),
+                text_before_receipt
+            );
+        }
+    }
+
+    #[test]
+    fn pending_child_edit_returns_to_the_draft_on_main() {
+        check_pending_child_edit(None);
+    }
+
+    #[test]
+    fn pending_child_edit_returns_to_the_draft_on_opening_another_agent() {
+        check_pending_child_edit(Some("second"));
+    }
+
+    #[test]
+    fn pending_child_edit_waits_for_its_receipt_across_a_same_child_gap() {
+        check_pending_child_edit(Some("first"));
+    }
+
     fn check_enter_in_agents_view(main_idle: bool) {
         let mut test = HeldAgent::start("hold", false, main_idle);
         let row = test.agents(1).pop().unwrap();

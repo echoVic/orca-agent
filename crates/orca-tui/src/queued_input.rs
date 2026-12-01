@@ -234,6 +234,10 @@ impl QueuedSubmissionState {
         self.pending_edit = None;
     }
 
+    pub(crate) fn take_pending_edit(&mut self) -> Option<QueuedComposerState> {
+        self.pending_edit.take().map(|edit| edit.composer)
+    }
+
     fn take_ready_edit(&mut self) -> Option<QueuedComposerState> {
         self.ready_edit.take()
     }

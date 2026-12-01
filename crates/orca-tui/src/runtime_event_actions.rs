@@ -8,7 +8,8 @@ use crate::bridge;
 use crate::composer_images::ComposerImageAttachment;
 use crate::composer_input_actions::sync_vim_mode_label;
 use crate::composer_textarea::{
-    make_textarea_with_returned_text, make_textarea_with_text, textarea_text,
+    expand_pending_pastes_with_bindings, make_textarea_with_returned_text, make_textarea_with_text,
+    textarea_text,
 };
 use crate::protocol::{TuiEvent, UserAction};
 use crate::terminal_presentation::{TerminalNotification, TerminalPresentation};
@@ -295,6 +296,17 @@ pub(crate) fn handle_runtime_event(
         vim_state.reset_insert(textarea, theme);
         sync_vim_mode_label(state, vim_state);
         *textarea = make_textarea_with_text("", vim_state, theme);
+    }
+    if let Some(mut composer) = state.returned_child_edit.take() {
+        vim_state.flush_pending_insert_escape(textarea);
+        let mut draft = textarea_text(textarea);
+        let text = expand_pending_pastes_with_bindings(
+            &composer.visible_text,
+            &composer.pending_pastes,
+            &mut composer.mention_bindings,
+        );
+        state.append_returned(&mut draft, text, composer.mention_bindings, composer.images);
+        *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
     }
     if state.plan_approval_dialog.is_none() {
         if workflow_notification_turn_boundary {
