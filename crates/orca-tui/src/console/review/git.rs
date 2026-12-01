@@ -14,7 +14,6 @@ const MAX_FILES: usize = 500;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const GIT_LIMIT: usize = 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const TRUNCATED: &str = "\n… diff truncated";
 
 pub(super) fn git(workspace: &Path, args: &[&str]) -> io::Result<GitCommandResult> {
@@ -40,15 +39,19 @@ fn require_success(output: GitCommandResult, operation: &str) -> Result<GitComma
     }
 }
 
-fn base(
+fn diff_bases(
     workspace: &Path,
     run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
-) -> Result<&'static str, String> {
+) -> Result<&'static [&'static [&'static str]], String> {
     let output = checked(
         run(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]),
         "find the base revision",
     )?;
-    Ok(if output.success { "HEAD" } else { EMPTY_TREE })
+    Ok(if output.success {
+        &[&["HEAD"]]
+    } else {
+        &[&["--cached"], &[]]
+    })
 }
 
 fn repository_prefix(
@@ -79,7 +82,7 @@ pub(super) fn read_snapshot(
         return Ok(None);
     }
     let prefix = repository_prefix(workspace, &mut run)?;
-    let base = base(workspace, &mut run)?;
+    let bases = diff_bases(workspace, &mut run)?;
     let operation = "list working-tree changes";
     let status = require_success(
         checked(
@@ -99,27 +102,32 @@ pub(super) fn read_snapshot(
         operation,
     )?;
     let operation = "count changed lines";
-    let numbers = require_success(
-        checked(
-            run(
-                workspace,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--relative",
-                    "--numstat",
-                    "-z",
-                    base,
-                    "--",
-                    ".",
-                ],
-            ),
+    let mut numbers = Vec::with_capacity(bases.len());
+    for base in bases {
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--relative",
+            "--numstat",
+            "-z",
+        ];
+        args.extend_from_slice(base);
+        args.extend(["--", "."]);
+        numbers.push(require_success(
+            checked(run(workspace, &args), operation)?,
             operation,
-        )?,
-        operation,
-    )?;
-    let stats = numstat(complete_records(&numbers));
+        )?);
+    }
+    let mut stats = HashMap::<_, (usize, usize, bool)>::new();
+    for output in &numbers {
+        for (path, (added, removed, binary)) in numstat(complete_records(output)) {
+            let total = stats.entry(path).or_default();
+            total.0 = total.0.saturating_add(added);
+            total.1 = total.1.saturating_add(removed);
+            total.2 |= binary;
+        }
+    }
     let mut snapshot = ReviewSnapshot {
         branch: discover_git_identity(workspace, |path, args| {
             let output = run(path, args)?;
@@ -134,7 +142,7 @@ pub(super) fn read_snapshot(
         files: Vec::new(),
         more_files: 0,
         partial_status: status.stdout_omitted,
-        partial_stats: status.stdout_omitted || numbers.stdout_omitted,
+        partial_stats: status.stdout_omitted || numbers.iter().any(|output| output.stdout_omitted),
         insertions: 0,
         deletions: 0,
     };
@@ -348,24 +356,27 @@ pub(super) fn read_diff(
         }
         return Ok(bounded_diff(diff.as_bytes(), contents.truncated));
     }
-    let base = base(workspace, &mut run)?;
-    let mut args = vec![
-        "--literal-pathspecs",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--relative",
-        base,
-        "--",
-        &file.path,
-    ];
-    if let Some(previous) = file.previous_path.as_deref() {
-        args.push(previous);
-    }
+    let bases = diff_bases(workspace, &mut run)?;
+    let mut diff = Vec::new();
+    let mut omitted = false;
     let operation = "read the file diff";
-    let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
-    Ok(bounded_diff(&output.stdout, output.output_omitted))
+    for base in bases {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--relative",
+        ];
+        args.extend_from_slice(base);
+        args.extend(["--", &file.path]);
+        args.extend(file.previous_path.as_deref());
+        let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
+        diff.extend(output.stdout);
+        omitted |= output.output_omitted;
+    }
+    Ok(bounded_diff(&diff, omitted))
 }
 
 fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
@@ -453,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn review_of_a_repository_without_commits_compares_with_the_empty_tree() {
+    fn unborn_review_shows_changes_staged_for_the_first_commit() {
         let directory = tempfile::tempdir().unwrap();
         let canonical = directory.path().canonicalize().unwrap();
         let workspace = canonical.as_path();
@@ -470,6 +481,27 @@ mod tests {
             read_diff(workspace, &snapshot.files[0], git)
                 .unwrap()
                 .contains("+staged")
+        );
+    }
+
+    #[test]
+    fn unborn_sha256_review_shows_staged_and_unstaged_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().canonicalize().unwrap();
+        if !git(&workspace, &["init", "-q", "--object-format=sha256"])
+            .is_ok_and(|output| output.success)
+        {
+            return;
+        }
+        std::fs::write(workspace.join("staged.txt"), "staged\n").unwrap();
+        repo_git(&workspace, &["add", "staged.txt"]);
+        std::fs::write(workspace.join("staged.txt"), "staged\nunstaged\n").unwrap();
+        let snapshot = ready(&workspace);
+        assert_eq!((snapshot.insertions, snapshot.deletions), (2, 0));
+        let diff = read_diff(&workspace, &snapshot.files[0], git).unwrap();
+        assert!(
+            diff.contains("+staged") && diff.contains("+unstaged"),
+            "{diff}"
         );
     }
 
