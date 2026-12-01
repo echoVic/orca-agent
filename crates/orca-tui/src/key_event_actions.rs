@@ -1883,7 +1883,9 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// 1. Close the image viewer (`focused_child_esc_closes_the_image_viewer`).
 /// 2. Defer Full Access, plan approval, questionnaires, confirmations and
 ///    command surfaces to status-key routing.
-/// 3. Close transcript search, then clear the mouse selection.
+/// 3. Dismiss the running slash menu before changing console focus or the
+///    conversation view. Otherwise close transcript search, then clear the
+///    mouse selection.
 /// 4. Close the task transcript within Agents, leaving the panel open.
 /// 5. Collapse the dock when it is visible.
 /// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
@@ -1899,8 +1901,8 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// 11. Step back in the questionnaire or cancel it.
 /// 12. Dismiss a confirmation, including a file restore, or leave the command
 ///     surface in order of form, search, narrow preview, and surface.
-/// 13. Dismiss the slash menu in Idle, WaitingUserInput or Running. In
-///     Conversation, the mention popup handles Escape before the editor.
+/// 13. Dismiss the slash menu in Idle or WaitingUserInput. In Conversation,
+///     the mention popup handles Escape before the editor.
 /// 14. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
 ///     clear a draft, or backtrack.
 /// 15. Interrupt a running or compacting turn.
@@ -1941,6 +1943,14 @@ where
         )
     );
     if key.code == KeyCode::Esc && !modal {
+        if layer.is_none()
+            && state.status == AppStatus::Running
+            && state.panel_mode == PanelMode::Conversation
+            && state.slash_menu.take().is_some()
+        {
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
         if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled
             || dismiss_conversation_layer(state)
         {
