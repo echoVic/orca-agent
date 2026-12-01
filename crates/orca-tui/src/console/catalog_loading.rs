@@ -62,7 +62,8 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     if !more && same_query {
         return;
     }
-    let page = if more && same_query {
+    let loaded_query_matches = threads.loading.loaded_query.as_ref() == Some(&threads.query);
+    let page = if more && same_query && loaded_query_matches {
         let Some(catalog) = threads
             .catalog
             .as_ref()
@@ -74,7 +75,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     } else {
         None
     };
-    let pages_to_refresh = if threads.loading.loaded_query.as_ref() == Some(&threads.query) {
+    let pages_to_refresh = if loaded_query_matches {
         threads
             .catalog
             .as_ref()
@@ -237,4 +238,70 @@ pub(crate) fn with_catalog_loader(
     TEST_LOADER.with_borrow_mut(|current| *current = Some(std::sync::Arc::new(loader)));
     let _clear = ClearLoader;
     run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossbeam_channel::unbounded;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[test]
+    fn loading_more_retries_the_first_page_of_a_failed_search() {
+        let (events, results) = unbounded();
+        let mut state = AppState::new(unbounded().0, "test".into(), "model".into(), "/work".into());
+        state.console = Some(Default::default());
+        state.console_event_tx = Some(events);
+        let first_broader_read = AtomicBool::new(true);
+
+        with_catalog_loader(
+            move |workspace, offset, query| {
+                let (title, next_offset) = match (query, offset) {
+                    (Some("build"), 0) => ("Build service", Some(1)),
+                    (Some("buil"), 0) if first_broader_read.swap(false, Ordering::Relaxed) => {
+                        return Err(io::Error::other("temporary read failure"));
+                    }
+                    (Some("buil"), 0) => ("Rebuilding cache", Some(1)),
+                    (Some("buil"), 1) => ("Build docs", None),
+                    _ => return Err(io::Error::other("unexpected page")),
+                };
+                Ok(SessionSummaryPage {
+                    sessions: vec![
+                        serde_json::from_value(serde_json::json!({
+                            "session_id": title, "title": title, "cwd": workspace,
+                            "provider": "test", "created_at": "2026-11-29T00:00:00Z",
+                            "updated_at": "2026-11-29T00:00:00Z", "path": format!("{title}.jsonl"),
+                            "archived": false, "forked": false, "runtime_workspace_roots": [],
+                            "permission_rule_count": 0, "additional_working_directories": [],
+                            "network_domain_permissions": {},
+                        }))
+                        .unwrap(),
+                    ],
+                    next_offset,
+                    backfill_complete: true,
+                })
+            },
+            || {
+                let timeout = Duration::from_secs(2);
+                super::super::actions::set_threads_query(&mut state, "build".into());
+                state.update(results.recv_timeout(timeout).unwrap());
+                super::super::actions::set_threads_query(&mut state, "buil".into());
+                state.update(results.recv_timeout(timeout).unwrap());
+                assert!(state.console.as_ref().unwrap().threads.notice.is_some());
+
+                request(&mut state, true);
+                state.update(results.recv_timeout(timeout).unwrap());
+                let threads = &state.console.as_ref().unwrap().threads;
+                let catalog = threads.catalog.as_ref().unwrap();
+                let titles: Vec<_> = catalog
+                    .sessions()
+                    .iter()
+                    .map(|session| session.title.as_str())
+                    .collect();
+                assert_eq!(titles, ["Rebuilding cache"]);
+                assert!(threads.notice.is_none());
+            },
+        );
+    }
 }
