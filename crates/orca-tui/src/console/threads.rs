@@ -342,19 +342,20 @@ fn push_agents<'a>(
     rows: &mut Vec<ThreadRow>,
     saved_children: impl Iterator<Item = &'a SessionSummary>,
 ) {
-    let mut live_children = HashSet::new();
-    for row in agent_workspace_rows(state.visible_conversation_tasks()) {
-        if let AgentWorkspaceRow::Subagent { task, .. } = row {
-            if let Some(id) = task.subagent_child_thread_id.as_deref() {
-                live_children.insert(id);
-            }
-            rows.push(ThreadRow::Agent {
-                id: task.id.clone(),
-                description: task.description.clone(),
-                status: task.status,
-            });
-        }
-    }
+    let workspace_rows = agent_workspace_rows(state.visible_conversation_tasks());
+    let agents = workspace_rows.iter().filter_map(|row| match row {
+        AgentWorkspaceRow::Subagent { task, .. } => Some(*task),
+        _ => None,
+    });
+    let live_children: HashSet<_> = agents
+        .clone()
+        .filter_map(|task| task.subagent_child_thread_id.as_deref())
+        .collect();
+    rows.extend(agents.map(|task| ThreadRow::Agent {
+        id: task.id.clone(),
+        description: task.description.clone(),
+        status: task.status,
+    }));
     rows.extend(
         saved_children
             .filter(|summary| !live_children.contains(summary.session_id.as_str()))
