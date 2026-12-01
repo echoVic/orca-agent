@@ -109,16 +109,13 @@ fn mcp_prompt_server_connecting(
         return None;
     }
     let command = text.split_whitespace().next()?.strip_prefix("/mcp__")?;
-    let server = state.mcp_catalog.servers.iter().find(|server| {
+    let catalog = state.composer_mcp_catalog();
+    let server = catalog.servers.iter().find(|server| {
         server.status == crate::surface_projection::McpServerStatusView::Starting
             && command
                 .strip_prefix(server.name.as_str())
                 .is_some_and(|rest| rest.starts_with("__"))
-            && state
-                .mcp_catalog
-                .server_prompts(&server.name)
-                .next()
-                .is_none()
+            && catalog.server_prompts(&server.name).next().is_none()
     })?;
     let text = format!(
         "MCP server {} is still connecting; try again in a moment.",
@@ -1311,6 +1308,48 @@ mod tests {
             assert!(outcome.is_none());
             assert_eq!(state.transcript.messages.len(), before);
         }
+        assert!(action_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_child_mcp_prompt_for_a_server_still_connecting_says_so() {
+        use orca_core::conversation::ConversationTarget;
+
+        let mut state = mcp_state(&[]);
+        state.set_conversation_target(ConversationTarget::subagent("child"));
+        state.child_mcp_catalog.servers = vec![crate::surface_projection::McpServerView {
+            name: "srv".into(),
+            status: crate::surface_projection::McpServerStatusView::Starting,
+            prompts_error: None,
+        }];
+        let mut config = test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut run = |state: &mut AppState| {
+            handle_slash_command("/mcp__srv__x", &mut config, &shared, state, &action_tx)
+        };
+
+        assert!(matches!(run(&mut state), Some(SlashOutcome::Continue)));
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::System { text, .. })
+                if text == "MCP server srv is still connecting; try again in a moment."
+        ));
+
+        state.child_mcp_catalog.prompts = vec![crate::surface_projection::McpPromptView {
+            server: "srv".into(),
+            name: "other".into(),
+            description: None,
+            arguments: Vec::new(),
+        }];
+        assert!(
+            run(&mut state).is_none(),
+            "child server already listed prompts"
+        );
+        state.child_mcp_catalog.prompts.clear();
+        state.set_conversation_target(ConversationTarget::Main);
+        assert!(run(&mut state).is_none(), "main has no such server");
+        assert_eq!(state.transcript.messages.len(), 1);
         assert!(action_rx.try_recv().is_err());
     }
 
