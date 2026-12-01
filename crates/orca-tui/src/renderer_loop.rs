@@ -261,7 +261,7 @@ struct InputPlacement {
     layer: Option<crate::types::BlockingLayer>,
     painted_surface: bool,
     details_overlay: bool,
-    preview: bool,
+    preview: Option<u64>,
 }
 
 fn input_placement(state: &AppState) -> InputPlacement {
@@ -272,7 +272,7 @@ fn input_placement(state: &AppState) -> InputPlacement {
         layer: state.blocking_layer(),
         painted_surface: state.surface_geometry.is_some(),
         details_overlay: state.details_overlay_visible(),
-        preview: console.is_some_and(|console| console.preview.active.is_some()),
+        preview: console.and_then(|console| console.preview.identity()),
     }
 }
 
@@ -577,6 +577,81 @@ mod tests {
             130
         );
         assert_eq!(fixture.state.console.as_ref().unwrap().threads.scroll, 2);
+    }
+
+    #[test]
+    fn clicking_a_different_preview_draws_before_the_next_wheel() {
+        use crate::console::threads::RowIdentity;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let mut fixture = Fixture::new();
+        for number in 0..80 {
+            fixture
+                .state
+                .push_message(ChatMessage::User(format!("Message {number}")));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let bottom = fixture.state.viewport.scroll_offset;
+        fixture.state.toggle_console().unwrap();
+        let cwd = &fixture.state.workspace_path;
+        let sessions = ["saved-a", "saved-b"].into_iter().map(|id| serde_json::from_value(serde_json::json!({
+            "session_id": id, "title": id, "cwd": cwd, "provider": "mock",
+            "created_at": "2026-11-29T00:00:00Z", "updated_at": "2026-11-29T00:00:00Z", "path": format!("{id}.jsonl"),
+            "archived": false, "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+            "additional_working_directories": [], "network_domain_permissions": {},
+        })).unwrap()).collect();
+        let console = fixture.state.console.as_mut().unwrap();
+        console.focus = crate::console::ConsoleFocus::Threads;
+        console.threads.catalog = Some(crate::session_catalog::SessionCatalog::from_page(
+            cwd,
+            orca_runtime::history::SessionSummaryPage {
+                sessions,
+                next_offset: None,
+                backfill_complete: true,
+            },
+        ));
+        console.threads.selected_id = Some(RowIdentity::Saved("saved-a".into()));
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        let console = fixture.state.console.as_ref().unwrap();
+        let preview = console.preview.area.expect("preview A is painted");
+        let (row, _) = console
+            .threads
+            .hits
+            .iter()
+            .find(|(_, id)| *id == RowIdentity::Saved("saved-b".into()))
+            .unwrap();
+        for (kind, column, row) in [
+            (MouseEventKind::Down(MouseButton::Left), row.x, row.y),
+            (MouseEventKind::ScrollUp, preview.x, preview.y + 2),
+        ] {
+            fixture
+                .input_tx
+                .send(Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }))
+                .unwrap();
+        }
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert_eq!(fixture.state.viewport.scroll_offset, bottom);
     }
 
     #[test]

@@ -129,6 +129,10 @@ pub(crate) struct PreviewState {
 }
 
 impl PreviewState {
+    pub(crate) fn identity(&self) -> Option<u64> {
+        self.active.as_ref().map(|preview| preview.token)
+    }
+
     #[cfg(test)]
     pub(crate) fn laid_out_messages(&self) -> usize {
         match self.active.as_ref().map(|preview| &preview.body) {
