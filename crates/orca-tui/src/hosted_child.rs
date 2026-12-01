@@ -969,9 +969,9 @@ fn focus_child(
         };
 
     #[cfg(test)]
-    if let Some(before_reset) = BEFORE_CHILD_RESET.take() {
-        before_reset(&child_bridge);
-    }
+    let defer_bridge_start = BEFORE_CHILD_RESET
+        .take()
+        .is_some_and(|before_reset| before_reset(&child_bridge));
     AttachmentRouting::switch_attachment(
         attachment_routing,
         root_event_tx,
@@ -1047,6 +1047,11 @@ fn focus_child(
     if let Some(current) = focus.as_ref()
         && let Some((_, bridge)) = &current.interactive
     {
+        #[cfg(test)]
+        if !defer_bridge_start {
+            bridge.start();
+        }
+        #[cfg(not(test))]
         bridge.start();
         if let Ok(parent) = read_parent_snapshot(&current.parent_thread)
             && finished_revision(&parent, &current.task_id).is_some()
@@ -1067,7 +1072,7 @@ const CHECKPOINT: &str =
     "This agent's conversation could not be loaded. Showing its last checkpoint.";
 
 #[cfg(test)]
-type BeforeChildReset = Box<dyn FnOnce(&HostedChildEventBridge)>;
+type BeforeChildReset = Box<dyn FnOnce(&HostedChildEventBridge) -> bool>;
 #[cfg(test)]
 thread_local! { static BEFORE_CHILD_RESET: std::cell::Cell<Option<BeforeChildReset>> = const { std::cell::Cell::new(None) }; }
 
@@ -7726,6 +7731,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn check_finished_edge() {
+        use orca_runtime::prompt_queue::PromptQueueAction;
+
         let parent = parent_with_kept_agents();
         let marker = parent.home.path().join("finish-child");
         let prompt = format!(
@@ -7751,6 +7758,20 @@ pub(crate) mod tests {
                 break row.clone();
             }
         };
+        let child = parent
+            .host
+            .handle()
+            .resolve_live_thread(row.subagent_child_thread_id.as_deref().unwrap())
+            .unwrap();
+        // The parent publishes the binding before the child's operation starts.
+        // Focus only after the operation has something for the reader to follow.
+        wait_for_surface(&child, |snapshot| {
+            snapshot
+                .foreground_operation
+                .as_ref()
+                .filter(|operation| operation.terminal.is_none())
+                .map(|_| ())
+        });
         let mut visit = AgentVisit::new(&parent);
         let (captured, attachment_rx) = crossbeam_channel::bounded(1);
         let thread = parent.thread.clone();
@@ -7771,6 +7792,9 @@ pub(crate) mod tests {
                 );
                 std::thread::sleep(super::Duration::from_millis(10));
             }
+            // Keep the child reader parked until retirement so it cannot
+            // clear the operation binding ahead of the wrong notices.
+            true
         })));
         visit.view.handle(
             super::HostedChildAction::Focus {
@@ -7780,6 +7804,7 @@ pub(crate) mod tests {
             &visit.control,
         );
         let (old_surface, old_client) = attachment_rx.try_recv().unwrap();
+        assert!(visit.control.has_focused_child_surface());
         let (actions, source) = crossbeam_channel::unbounded();
         let mut runtime = crate::agent_runtime::TuiAgentRuntime::spawn_hosted(
             source,
@@ -7790,14 +7815,37 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut end_event = None;
-        for event in visit.events.try_iter() {
-            if matches!(&event,super::TuiEvent::Attached(attached) if matches!(attached.event,super::TuiEvent::BackgroundTasksUpdated(_)))
-            {
-                end_event = Some(event);
-            } else if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+        let mut catalog_delivered = false;
+        while end_event.is_none() || !catalog_delivered {
+            let event = visit
+                .events
+                .recv_timeout(super::Duration::from_secs(5))
+                .expect("focus delivers the initial catalog and the committed task end");
+            if let super::TuiEvent::Attached(attached) = &event {
+                match attached.event {
+                    super::TuiEvent::BackgroundTasksUpdated(_) => {
+                        end_event = Some(event);
+                        continue;
+                    }
+                    super::TuiEvent::MainMcpCatalogWhileVisiting(_) => catalog_delivered = true,
+                    _ => {}
+                }
+            }
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
                 visit.state.update(payload);
             }
         }
+        // Announcing readiness enables main's finished-result wake. Keep its
+        // real queue paused while testing how the child end reaches the view.
+        assert!(
+            parent
+                .thread
+                .prompt_queue(PromptQueueAction::Pause {
+                    expected_revision: queue(&parent.thread).revision,
+                })
+                .unwrap()
+                .paused
+        );
         crate::hosted_session::announce_runtime_ready(
             &parent.thread,
             &visit.view.main_sender(),
@@ -7848,14 +7896,19 @@ pub(crate) mod tests {
             assert_eq!(attachment, old);
         }
         crate::renderer_runtime::tests::deliver_to_hosted_view(&runtime,&mut visit.state,end_event.expect("an end committed during open is delivered after reset without another main publication"));
-        while !matches!(visit.state.transcript.messages.last(),Some(crate::transcript_state::ChatMessage::System{text,..}) if text==super::READ_ONLY)
-        {
+        loop {
             let event = visit
                 .events
                 .recv_timeout(super::Duration::from_secs(5))
                 .expect("renderer and dispatcher install the finished view");
             if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                // The finished catalog follows the conversation on the same sender.
+                let finished_catalog =
+                    matches!(payload, super::TuiEvent::MainMcpCatalogWhileVisiting(_));
                 visit.state.update(payload);
+                if finished_catalog {
+                    break;
+                }
             }
         }
         visit.apply();
