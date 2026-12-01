@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossbeam_channel::Sender;
@@ -116,6 +117,7 @@ pub(crate) struct ConversationPreview {
     key: PreviewKey,
     other_project: Option<String>,
     saved_agent: bool,
+    path: PathBuf,
     token: u64,
     body: PreviewBody,
     notice: Option<String>,
@@ -238,14 +240,15 @@ pub(crate) fn sync_preview(state: &mut AppState) {
                 updated_at: summary.updated_at,
             },
             (!current).then(|| summary.cwd.clone()),
-            summary.parent_id.is_some(),
+            summary.is_child_thread(),
+            summary.path.clone(),
         )
     });
     let Some(console) = state.console.as_mut() else {
         return;
     };
     let previews = &mut console.preview;
-    let Some((key, other_project, saved_agent)) = selected else {
+    let Some((key, other_project, saved_agent, path)) = selected else {
         previews.clear();
         return;
     };
@@ -268,6 +271,7 @@ pub(crate) fn sync_preview(state: &mut AppState) {
         key,
         other_project,
         saved_agent,
+        path,
         token: NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed),
         body,
         notice: None,
@@ -286,7 +290,12 @@ fn start_pending(state: &mut AppState) {
         && matches!(preview.body, PreviewBody::Loading)
         && let Some(event_tx) = state.console_event_tx.clone()
     {
-        match spawn_preview_load(preview.key.session_id.clone(), preview.token, event_tx) {
+        match spawn_preview_load(
+            preview.key.session_id.clone(),
+            preview.path.clone(),
+            preview.token,
+            event_tx,
+        ) {
             Ok(true) => state.preview_load = Some(preview.token),
             Ok(false) => {}
             Err(error) => {
@@ -300,6 +309,7 @@ fn start_pending(state: &mut AppState) {
 
 fn spawn_preview_load(
     session_id: String,
+    path: PathBuf,
     token: u64,
     event_tx: Sender<TuiEvent>,
 ) -> std::io::Result<bool> {
@@ -320,7 +330,14 @@ fn spawn_preview_load(
     std::thread::Builder::new()
         .name("orca-tui-conversation-preview".into())
         .spawn(move || {
-            let result = loader(&session_id);
+            const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
+            let result = if std::fs::metadata(path)
+                .is_ok_and(|metadata| metadata.len() > MAX_TRANSCRIPT_BYTES)
+            {
+                Err("This conversation is too large to preview.".into())
+            } else {
+                loader(&session_id)
+            };
             #[cfg(test)]
             let result = result.map(|messages| messages.into_iter().collect());
             let _ = event_tx.send(TuiEvent::ConversationPreviewLoaded {
@@ -599,6 +616,7 @@ mod tests {
                     key,
                     other_project: None,
                     saved_agent: false,
+                    path: PathBuf::new(),
                     token: 1,
                     body: cached.unwrap_or(PreviewBody::Loading),
                     notice: None,

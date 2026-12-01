@@ -2559,6 +2559,39 @@ mod tests {
     }
 
     #[test]
+    fn oversized_saved_conversation_can_switch_without_loading_a_preview() {
+        let (mut fixture, results) = preview_fixture();
+        let transcript = tempfile::NamedTempFile::new().unwrap();
+        transcript.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
+        let mut page = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+        page.sessions[0].path = transcript.path().to_owned();
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        );
+        let (reads, loaded) = mpsc::unbounded();
+        crate::console::preview::with_loader(
+            move |_| {
+                reads.send(()).unwrap();
+                Ok(vec![])
+            },
+            || select_saved_preview(&mut fixture, "saved"),
+        );
+        fixture
+            .state
+            .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("This conversation is too large to preview."),
+            "{frame}"
+        );
+        assert!(loaded.is_empty());
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+    }
+
+    #[test]
     fn saved_agent_preview_is_read_only() {
         let (mut fixture, results) = preview_fixture();
         select_saved_preview(&mut fixture, "saved helper");
