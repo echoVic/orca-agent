@@ -3,6 +3,9 @@ use std::io::{self, Read};
 use std::path::{Component, Path};
 use std::time::Duration;
 
+use orca_platform::fs::VerifiedDirectory;
+use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
+
 use super::{ReviewFile, ReviewSnapshot, ReviewStatus};
 use crate::git_command::{GitCommandResult, run_git};
 use crate::workspace_status::discover_git_identity;
@@ -66,6 +69,8 @@ pub(super) fn read_snapshot(
     workspace: &Path,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Result<Option<ReviewSnapshot>, String> {
+    let root = open_workspace_root(workspace).ok();
+    let root_identity = root.as_ref().and_then(|root| root.identity().ok());
     let inside = checked(
         run(workspace, &["rev-parse", "--is-inside-work-tree"]),
         "find the working tree",
@@ -145,11 +150,17 @@ pub(super) fn read_snapshot(
         snapshot.insertions = snapshot.insertions.saturating_add(insertions);
         snapshot.deletions = snapshot.deletions.saturating_add(deletions);
     }
-    let root = workspace.canonicalize().ok();
+    let root_unchanged = root_identity.is_some()
+        && open_workspace_root(workspace)
+            .and_then(|directory| directory.identity())
+            .ok()
+            == root_identity;
     for file in &mut snapshot.files {
         if file.status == ReviewStatus::Untracked {
+            file.workspace_identity = root_identity;
             if let Some(contents) = root
-                .as_deref()
+                .as_ref()
+                .filter(|_| root_unchanged)
                 .and_then(|root| read_untracked(root, file).ok())
             {
                 file.binary = contents.binary();
@@ -211,6 +222,7 @@ fn status_files<'a>(bytes: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = R
                 insertions: 0,
                 deletions: 0,
                 binary: false,
+                workspace_identity: None,
             });
         }
     })
@@ -268,7 +280,7 @@ impl Untracked {
     }
 }
 
-fn read_untracked(root: &Path, file: &ReviewFile) -> io::Result<Untracked> {
+fn read_untracked(root: &VerifiedDirectory, file: &ReviewFile) -> io::Result<Untracked> {
     let relative = Path::new(&file.path);
     let invalid = || {
         io::Error::new(
@@ -283,26 +295,22 @@ fn read_untracked(root: &Path, file: &ReviewFile) -> io::Result<Untracked> {
     {
         return Err(invalid());
     }
-    let path = root.join(relative);
-    let parent = path.parent().ok_or_else(invalid)?;
-    orca_tools::open_workspace_root(parent)?;
-    let metadata = path.symlink_metadata()?;
-    let symlink = metadata.file_type().is_symlink();
     let mut contents = Untracked {
         bytes: Vec::new(),
-        symlink,
+        symlink: false,
         truncated: false,
     };
-    if symlink {
-        let target = std::fs::read_link(&path)?;
-        contents.bytes = target.to_string_lossy().as_bytes().to_vec();
-    } else if metadata.is_file() {
-        let file = orca_tools::open_workspace_file(root, &path)?;
-        contents.truncated = file.metadata()?.len() > MAX_DIFF_BYTES as u64;
-        file.take(MAX_DIFF_BYTES as u64)
-            .read_to_end(&mut contents.bytes)?;
-    } else {
-        return Err(invalid());
+    match open_relative_file(root, relative) {
+        Ok(file) => {
+            contents.truncated = file.metadata()?.len() > MAX_DIFF_BYTES as u64;
+            file.take(MAX_DIFF_BYTES as u64)
+                .read_to_end(&mut contents.bytes)?;
+        }
+        Err(error) => {
+            let target = read_relative_link(root, relative).map_err(|_| error)?;
+            contents.symlink = true;
+            contents.bytes = target.to_string_lossy().as_bytes().to_vec();
+        }
     }
     Ok(contents)
 }
@@ -316,11 +324,12 @@ pub(super) fn read_diff(
         return Err("The filename cannot be displayed as text.".into());
     }
     if file.status == ReviewStatus::Untracked {
-        let root = workspace
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        let contents = read_untracked(&root, file)
-            .map_err(|error| format!("Could not read the file: {error}"))?;
+        let unreadable = |error| format!("Could not read the file: {error}");
+        let root = open_workspace_root(workspace).map_err(unreadable)?;
+        if root.identity().map(Some).map_err(unreadable)? != file.workspace_identity {
+            return Err("Could not read the file: the workspace directory changed.".into());
+        }
+        let contents = read_untracked(&root, file).map_err(unreadable)?;
         if contents.binary() {
             return Ok("Binary file".into());
         }
@@ -391,7 +400,8 @@ mod tests {
     #[test]
     fn review_lists_changed_and_untracked_files_with_counts() {
         let directory = tempfile::tempdir().unwrap();
-        let workspace = directory.path();
+        let canonical = directory.path().canonicalize().unwrap();
+        let workspace = canonical.as_path();
         if !git_available(workspace) {
             return;
         }
@@ -445,7 +455,8 @@ mod tests {
     #[test]
     fn review_of_a_repository_without_commits_compares_with_the_empty_tree() {
         let directory = tempfile::tempdir().unwrap();
-        let workspace = directory.path();
+        let canonical = directory.path().canonicalize().unwrap();
+        let workspace = canonical.as_path();
         if !git_available(workspace) {
             return;
         }
@@ -459,6 +470,44 @@ mod tests {
             read_diff(workspace, &snapshot.files[0], git)
                 .unwrap()
                 .contains("+staged")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_marks_files_unreadable_when_the_workspace_directory_moves_after_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let workspace = root.join("workspace");
+        let other = root.join("other");
+        for (path, contents) in [(&workspace, "original\n"), (&other, "outside\noutside\n")] {
+            std::fs::create_dir(path).unwrap();
+            if !git_available(path) {
+                return;
+            }
+            repo_git(path, &["init", "-q"]);
+            std::fs::write(path.join("notes.txt"), contents).unwrap();
+        }
+        let listed = read_snapshot(&workspace, |path, args| {
+            let output = git(path, args)?;
+            if args.first() == Some(&"status") {
+                std::fs::rename(&workspace, root.join("moved"))?;
+                std::os::unix::fs::symlink(&other, &workspace)?;
+            }
+            Ok(output)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed.files[0].path, "notes.txt");
+        assert_eq!(
+            listed.files[0].insertions, 0,
+            "the original workspace was moved"
+        );
+        assert!(listed.partial_stats);
+        assert!(
+            read_diff(&workspace, &listed.files[0], git)
+                .unwrap_err()
+                .contains("Could not read the file")
         );
     }
 
@@ -546,7 +595,7 @@ mod tests {
     #[test]
     fn review_displays_untracked_link_targets_without_opening_them() {
         let directory = tempfile::tempdir().unwrap();
-        let workspace = directory.path().join("repo");
+        let workspace = directory.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir(&workspace).unwrap();
         if !git_available(&workspace) {
             return;

@@ -38,7 +38,7 @@ mod workspace_read;
 pub mod write_file;
 
 pub use workspace_read::{
-    open_relative_file, open_root as open_workspace_root, open_workspace_file,
+    open_relative_file, open_root as open_workspace_root, open_workspace_file, read_relative_link,
 };
 
 pub use registry::{Tool, ToolContext, ToolRegistry, validate_tool_request};

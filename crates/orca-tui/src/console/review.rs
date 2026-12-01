@@ -32,6 +32,7 @@ pub(crate) struct ReviewFile {
     pub deletions: usize,
     pub binary: bool,
     valid_path: bool,
+    workspace_identity: Option<orca_platform::fs::FileIdentity>,
     previous_path: Option<String>,
 }
 
@@ -540,6 +541,7 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
                 deletions: 3,
                 binary: false,
                 valid_path: true,
+                workspace_identity: None,
                 previous_path: None,
             }],
             more_files: 0,

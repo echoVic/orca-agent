@@ -3036,7 +3036,12 @@ mod tests {
         let mut fixture = Fixture::new();
         let (events, results) = mpsc::unbounded();
         fixture.state.console_event_tx = Some(events);
-        fixture.state.workspace_path = directory.path().display().to_string();
+        fixture.state.workspace_path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
         let timeout = Duration::from_secs(4);
         crate::console::review::with_worker(|| {
             draw_surface_fixture(&mut fixture, 160, 40);

@@ -64,6 +64,25 @@ pub fn open_workspace_file(root: &Path, path: &Path) -> io::Result<File> {
 
 /// Open a regular file beneath a directory the caller already owns.
 pub fn open_relative_file(root: &VerifiedDirectory, path: &Path) -> io::Result<File> {
+    let (directory, name) = relative_parent(root, path)?;
+    open_file_in(directory.as_ref().unwrap_or(root), name)
+        .map_err(|error| changed_path(path, error))
+}
+
+/// Read a link beneath a directory the caller already owns.
+pub fn read_relative_link(root: &VerifiedDirectory, path: &Path) -> io::Result<PathBuf> {
+    let (directory, name) = relative_parent(root, path)?;
+    directory
+        .as_ref()
+        .unwrap_or(root)
+        .read_link(name)
+        .map_err(|error| changed_path(path, error))
+}
+
+fn relative_parent<'a>(
+    root: &VerifiedDirectory,
+    path: &'a Path,
+) -> io::Result<(Option<VerifiedDirectory>, &'a OsStr)> {
     let parent = path.parent().ok_or_else(not_regular)?;
     let name = path.file_name().ok_or_else(not_regular)?;
     let mut directory = None;
@@ -76,8 +95,7 @@ pub fn open_relative_file(root: &VerifiedDirectory, path: &Path) -> io::Result<F
                 .map_err(|error| changed_path(path, error))?,
         );
     }
-    open_file_in(directory.as_ref().unwrap_or(root), name)
-        .map_err(|error| changed_path(path, error))
+    Ok((directory, name))
 }
 
 pub(crate) fn open_file_in(directory: &VerifiedDirectory, name: &OsStr) -> io::Result<File> {
