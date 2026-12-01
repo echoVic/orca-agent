@@ -107,6 +107,7 @@ pub(crate) fn handle_console_key(
         return consumed;
     }
 
+    let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let threads = &mut console.threads;
     let rows = thread_rows(state, threads);
     let selected = threads.selected_index(&rows);

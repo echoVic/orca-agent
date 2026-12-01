@@ -1946,6 +1946,14 @@ where
         && crate::console::actions::side_has_focus(state)
         && key.code != KeyCode::BackTab
     {
+        if key.code != KeyCode::Char('?')
+            && resolve_shortcut(ShortcutContext::Global, key)
+                == Some(ShortcutAction::Global(GlobalShortcut::ToggleShortcuts))
+        {
+            vim_state.cancel_pending_command();
+            crate::surfaces::help::open(state);
+            return Ok(KeyEventFlow::Continue);
+        }
         return Ok(KeyEventFlow::Unhandled);
     }
 

@@ -1972,6 +1972,44 @@ mod tests {
     }
 
     #[test]
+    fn side_columns_open_help_with_function_and_control_keys_and_search_with_question_mark() {
+        use crate::console::ConsoleFocus::{Details, Threads};
+        for focus in [Threads, Details] {
+            for (key, mods) in [
+                (KeyCode::F(1), KeyModifiers::NONE),
+                (KeyCode::Char('k'), KeyModifiers::CONTROL),
+            ] {
+                let mut fixture = console_threads_fixture();
+                fixture.state.console.as_mut().unwrap().focus = focus;
+                surface_key(&mut fixture, key, mods);
+                assert_eq!(
+                    fixture
+                        .state
+                        .command_surface
+                        .as_ref()
+                        .map(|surface| surface.kind),
+                    Some(SurfaceKind::Help),
+                    "{focus:?} {key:?}"
+                );
+            }
+        }
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(fixture.state.console.as_ref().unwrap().threads.query, "?");
+        assert!(fixture.state.command_surface.is_none());
+        surface_key(
+            &mut fixture,
+            KeyCode::Char('€'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let expected = if cfg!(windows) { "?€" } else { "?" };
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().threads.query,
+            expected
+        );
+    }
+
+    #[test]
     fn esc_in_threads_clears_search_then_focuses_the_center() {
         use crate::console::ConsoleFocus::{Center, Threads};
         let mut fixture = console_threads_fixture();
