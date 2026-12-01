@@ -236,6 +236,15 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
         .current_session_title()
         .unwrap_or("Current conversation");
     let matches = |title: &str| title.to_lowercase().contains(&needle);
+    let matches_saved_child = |child: &&SessionSummary| !needle.is_empty() && matches(&child.title);
+    let current_children = || {
+        threads
+            .catalog
+            .iter()
+            .zip(current_id)
+            .flat_map(|(catalog, id)| catalog.children_of(id))
+            .filter(matches_saved_child)
+    };
     let projects = threads
         .catalog
         .as_ref()
@@ -255,7 +264,7 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             rows.push(ThreadRow::Current {
                 session_id: current_id.map(str::to_owned),
             });
-            push_agents(state, &mut rows);
+            push_agents(state, &mut rows, current_children());
         }
     }
     for project in projects {
@@ -302,7 +311,7 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             rows.push(ThreadRow::Current {
                 session_id: current_id.map(str::to_owned),
             });
-            push_agents(state, &mut rows);
+            push_agents(state, &mut rows, current_children());
         }
         for (summary, context, children) in sessions {
             let current = Some(summary.session_id.as_str()) == current_id;
@@ -312,7 +321,11 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
                 context,
             });
             if current && !context {
-                push_agents(state, &mut rows);
+                push_agents(
+                    state,
+                    &mut rows,
+                    children.into_iter().filter(matches_saved_child),
+                );
             } else {
                 rows.extend(children.into_iter().map(|summary| ThreadRow::SavedChild {
                     summary: Arc::new(summary.clone()),
@@ -324,17 +337,29 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
     rows
 }
 
-fn push_agents(state: &AppState, rows: &mut Vec<ThreadRow>) {
+fn push_agents<'a>(
+    state: &AppState,
+    rows: &mut Vec<ThreadRow>,
+    saved_children: impl Iterator<Item = &'a SessionSummary>,
+) {
+    let mut live_children = HashSet::new();
+    for row in agent_workspace_rows(state.visible_conversation_tasks()) {
+        if let AgentWorkspaceRow::Subagent { task, .. } = row {
+            if let Some(id) = task.subagent_child_thread_id.as_deref() {
+                live_children.insert(id);
+            }
+            rows.push(ThreadRow::Agent {
+                id: task.id.clone(),
+                description: task.description.clone(),
+                status: task.status,
+            });
+        }
+    }
     rows.extend(
-        agent_workspace_rows(state.visible_conversation_tasks())
-            .into_iter()
-            .filter_map(|row| match row {
-                AgentWorkspaceRow::Subagent { task, .. } => Some(ThreadRow::Agent {
-                    id: task.id.clone(),
-                    description: task.description.clone(),
-                    status: task.status,
-                }),
-                _ => None,
+        saved_children
+            .filter(|summary| !live_children.contains(summary.session_id.as_str()))
+            .map(|summary| ThreadRow::SavedChild {
+                summary: Arc::new(summary.clone()),
             }),
     );
 }
@@ -547,4 +572,93 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
     threads.hits = hits;
     threads.page_height = page_height;
     state.console = Some(console);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orca_runtime::history::SessionSummaryPage;
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn threads_search_shows_saved_agents_under_the_current_conversation() {
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "model".into(),
+            "/work".into(),
+        );
+        state.replace_session_identity_for_test(
+            Some("service".into()),
+            Some("Build service".into()),
+        );
+        state.replace_workflow_tasks_for_test(vec![
+            from_value(json!({
+                "id": "task-17", "type": "subagent", "status": "running",
+                "description": "Build docs", "createdAtMs": 0,
+                "subagentChildThreadId": "docs",
+            }))
+            .unwrap(),
+        ]);
+        let summary = |id: &str, title: &str, parent: Option<&str>| {
+            from_value(json!({
+                "session_id": id, "title": title, "cwd": state.workspace_path,
+                "provider": "test", "created_at": "2026-11-29T00:00:00Z",
+                "updated_at": "2026-11-29T00:00:00Z", "path": format!("{id}.jsonl"),
+                "parent_id": parent, "archived": false, "forked": false,
+                "runtime_workspace_roots": [], "permission_rule_count": 0,
+                "additional_working_directories": [], "network_domain_permissions": {},
+            }))
+            .unwrap()
+        };
+        let children = [
+            summary("cache", "Build cache", Some("service")),
+            summary("docs", "Build docs", Some("service")),
+            summary("logs", "Check logs", Some("service")),
+        ];
+        let neighbor = summary("neighbor", "Review tests", None);
+        let parent = summary("service", "Build service", None);
+
+        for parents in [vec![parent], vec![neighbor], vec![]] {
+            let threads = ThreadsState {
+                query: "Build".into(),
+                catalog: Some(SessionCatalog::from_page(
+                    &state.workspace_path,
+                    SessionSummaryPage {
+                        sessions: parents.into_iter().chain(children.clone()).collect(),
+                        next_offset: None,
+                        backfill_complete: true,
+                    },
+                )),
+                ..Default::default()
+            };
+            let rows = thread_rows(&state, &threads);
+            let actions: Vec<_> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    ThreadRow::Session {
+                        summary,
+                        current: true,
+                        ..
+                    } => Some(("conversation", summary.session_id.as_str())),
+                    ThreadRow::Current {
+                        session_id: Some(id),
+                    } => Some(("conversation", id.as_str())),
+                    ThreadRow::Agent { id, .. } => Some(("live agent", id.as_str())),
+                    ThreadRow::SavedChild { summary } => {
+                        Some(("saved agent", summary.session_id.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                actions,
+                [
+                    ("conversation", "service"),
+                    ("live agent", "task-17"),
+                    ("saved agent", "cache")
+                ]
+            );
+        }
+    }
 }
