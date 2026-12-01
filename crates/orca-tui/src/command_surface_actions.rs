@@ -74,7 +74,6 @@ pub(crate) fn handle_command_surface_key(
                 surface.detail_scroll = 0;
             }
             surface.painted_width = 0;
-            surface.painted_external_detail = false;
         }
         state.command_surface = Some(surface);
         state.surface_geometry = None;
@@ -343,7 +342,6 @@ pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
                 .scroll
                 .saturating_add_signed(step)
                 .min(surface.selected);
-            state.surface_geometry = None;
         }
         state.command_surface = Some(surface);
         surfaces::rewind::request_preview(state);

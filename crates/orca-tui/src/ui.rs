@@ -544,7 +544,6 @@ pub(crate) fn paint_command_surface(
     let surface = state.command_surface.as_mut().expect("surface is open");
     surface.painted_width = area.width;
     surface.painted_page = page;
-    surface.painted_external_detail = detail_area.is_some();
     let geometry = surface_view::render_command_surface(
         frame,
         area,

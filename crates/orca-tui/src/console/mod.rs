@@ -93,7 +93,6 @@ impl AppState {
         self.surface_geometry = None;
         if let Some(surface) = &mut self.command_surface {
             surface.painted_width = 0;
-            surface.painted_external_detail = false;
         }
         self.painted_surface_area = None;
         self.confirm_visible = false;

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,8 @@ use orca_core::config::RunConfig;
 use orca_runtime::history::SessionTranscript;
 
 use crate::bridge;
-use crate::input_event_actions::coalesce_input_events;
+use crate::frame_scheduler::IterationEvent;
+use crate::input_event_actions::{BatchedInputEvent, coalesce_input_events_with_offsets};
 use crate::insert_escape::flush_expired_insert_escape;
 use crate::protocol::UserAction;
 use crate::renderer_event_router::RendererIterationEventRouter;
@@ -148,51 +150,62 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
             }
             let poll_timeout = frame.prepare_iteration(now, state, presentation);
 
-            let mut input_events = if deferred_input.is_empty() {
+            let mut raw_input = if deferred_input.is_empty() {
                 input_wake.receive(poll_timeout, || frame.resume(terminal, presentation))?
             } else {
                 std::mem::take(&mut deferred_input)
             };
-            let resized = input_events
-                .iter()
-                .position(|event| matches!(event, Event::Resize(..)));
-            if let Some(index) = resized {
-                deferred_input = input_events.split_off(index + 1);
-            }
 
             if interaction_acks.drain(state, textarea, vim_state, theme) {
                 frame.mark_dirty();
             }
 
-            let input_events = coalesce_input_events(input_events, 3, |x, y| {
-                let position = ratatui::layout::Position::new(x, y);
-                [
-                    state.viewport.stack_area,
-                    state.viewport.transcript_area,
-                    state.painted_surface_area,
-                    state
-                        .console
-                        .as_ref()
-                        .and_then(|console| console.preview.area),
-                    state
-                        .console
-                        .as_ref()
-                        .and_then(|console| console.threads_area),
-                    state
-                        .console
-                        .as_ref()
-                        .and_then(|console| console.details_area),
-                ]
-                .map(|area| area.is_some_and(|area| area.contains(position)))
-            });
+            let input_events =
+                coalesce_input_events_with_offsets(raw_input.iter().cloned(), 3, |x, y| {
+                    let position = ratatui::layout::Position::new(x, y);
+                    [
+                        state.viewport.stack_area,
+                        state.viewport.transcript_area,
+                        state.painted_surface_area,
+                        state
+                            .console
+                            .as_ref()
+                            .and_then(|console| console.preview.area),
+                        state
+                            .console
+                            .as_ref()
+                            .and_then(|console| console.threads_area),
+                        state
+                            .console
+                            .as_ref()
+                            .and_then(|console| console.details_area),
+                    ]
+                    .map(|area| area.is_some_and(|area| area.contains(position)))
+                });
+            let barrier = Cell::new(None);
             let iteration = frame.run_iteration(
-                input_events,
+                input_events
+                    .into_iter()
+                    .take_while(|_| barrier.get().is_none()),
                 runtime_inbox.pending(),
                 usize::MAX,
                 max_runtime_events,
                 Instant::now,
                 |event| {
-                    RendererIterationEventRouter::new(
+                    let (event, offset, resize) = match event {
+                        IterationEvent::Input((offset, input)) => {
+                            let resize =
+                                matches!(input, BatchedInputEvent::Event(Event::Resize(..)));
+                            let offset =
+                                matches!(input, BatchedInputEvent::Event(_)).then_some(offset);
+                            (IterationEvent::Input(input), offset, resize)
+                        }
+                        IterationEvent::Runtime(event) => {
+                            (IterationEvent::Runtime(event), None, false)
+                        }
+                    };
+                    let before = offset.map(|_| input_placement(state));
+                    let exit = RendererIterationEventRouter::new(
                         runtime,
                         state,
                         config,
@@ -206,9 +219,18 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         presentation,
                         initial_prompt,
                     )
-                    .route(event, Instant::now(), || clear_terminal(terminal))
+                    .route(event, Instant::now(), || clear_terminal(terminal))?;
+                    if let Some(offset) = offset
+                        && (resize || before != Some(input_placement(state)))
+                    {
+                        barrier.set(Some(offset));
+                    }
+                    Ok::<_, io::Error>(exit)
                 },
             )?;
+            if let Some(offset) = barrier.get() {
+                deferred_input = raw_input.split_off(offset);
+            }
             runtime.sync_composer(config, workspace_root, state, textarea, Instant::now());
             if let Some(code) = iteration.exit_code {
                 return Ok(code);
@@ -219,7 +241,7 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                 state,
                 textarea,
                 theme,
-                if resized.is_some() {
+                if barrier.get().is_some() {
                     Some(Instant::now())
                 } else {
                     iteration.draw_at
@@ -230,6 +252,29 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                 },
             )?;
         }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct InputPlacement {
+    layout: crate::console::ConsoleLayout,
+    layer: Option<crate::types::BlockingLayer>,
+    painted_surface: bool,
+    details_overlay: bool,
+    preview: bool,
+}
+
+fn input_placement(state: &AppState) -> InputPlacement {
+    use crate::console::{ConsoleFocus, ConsoleLayout};
+    let layout = state.console_layout();
+    let console = state.console.as_ref();
+    InputPlacement {
+        layout,
+        layer: state.blocking_layer(),
+        painted_surface: state.surface_geometry.is_some(),
+        details_overlay: matches!(layout, ConsoleLayout::Two { .. })
+            && console.is_some_and(|console| console.focus == ConsoleFocus::Details),
+        preview: console.is_some_and(|console| console.preview.active.is_some()),
     }
 }
 
@@ -448,6 +493,95 @@ mod tests {
     }
 
     #[test]
+    fn wheel_batches_keep_both_the_center_and_external_detail_targets() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        let home = crate::test_support::isolate_orca_home();
+        let skill = home.path().join("skills/long-preview");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            format!(
+                "---\nname: long-preview\ndescription: Read the preview\n---\n{}",
+                "A preview line that wraps within the Details column and then continues.\n"
+                    .repeat(100)
+            ),
+        )
+        .unwrap();
+        for columns in [[45, 120], [120, 45]] {
+            let mut fixture = Fixture::new();
+            fixture.state.console = Some(Default::default());
+            crate::surfaces::skills::open(&mut fixture.state, &fixture.config);
+            let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+                })
+                .unwrap();
+            for column in columns {
+                fixture
+                    .input_tx
+                    .send(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::ScrollDown,
+                        column,
+                        row: 10,
+                        modifiers: KeyModifiers::NONE,
+                    }))
+                    .unwrap();
+            }
+            fixture.state.last_ctrl_c = Some(Instant::now());
+            fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert_eq!(
+                fixture
+                    .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                    .unwrap(),
+                130
+            );
+            assert_eq!(
+                fixture
+                    .state
+                    .command_surface
+                    .as_ref()
+                    .unwrap()
+                    .detail_scroll,
+                3,
+                "{columns:?}"
+            );
+            assert!(fixture.state.surface_geometry.is_some());
+        }
+    }
+
+    #[test]
+    fn toggling_the_console_draws_before_routing_the_next_positioned_wheel() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        let mut fixture = Fixture::new();
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
+            })
+            .unwrap();
+        fixture.queue_key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        fixture
+            .input_tx
+            .send(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+        assert_eq!(fixture.state.console.as_ref().unwrap().threads.scroll, 2);
+    }
+
+    #[test]
     fn resize_draws_before_space_and_wheel_in_the_same_batch() {
         use crate::command_surface::{SurfaceData, SurfaceItem, SurfaceKind};
         use crossterm::event::{MouseEvent, MouseEventKind};
@@ -477,8 +611,8 @@ mod tests {
                 crate::ui::render(frame, &mut fixture.state, &fixture.textarea, &fixture.theme)
             })
             .unwrap();
-        terminal.backend_mut().resize(150, 40);
-        fixture.input_tx.send(Event::Resize(150, 40)).unwrap();
+        terminal.backend_mut().resize(120, 34);
+        fixture.input_tx.send(Event::Resize(120, 34)).unwrap();
         fixture.queue_key(KeyCode::Char(' '), KeyModifiers::NONE);
         fixture
             .input_tx
@@ -498,7 +632,7 @@ mod tests {
             130
         );
         assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
-        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 1);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 0);
     }
 
     #[test]

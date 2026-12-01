@@ -44,7 +44,7 @@ Spec §12 left these open, or the code contradicts the spec. They are binding fo
 3. **`Tab` moves focus: Threads → center → Details → Threads.**
    - `Shift+Tab` keeps cycling the approval mode, which the status bar advertises.
    - `Tab` yields to the slash menu and `@` completion in the composer, and to tabs and fields inside a command page.
-   - A click focuses a column.
+   - A click focuses a column. While a command page is open it owns the mouse, so clicking Threads keeps focus in the page. Esc closes the page first.
 4. **Two columns (100–139 columns, or fewer than 30 rows):** Details stays a focus stop. While focused, it is drawn over the center column with a one-row tab line. The focus cycle is the same in both layouts.
 5. **Agents of other conversations show their title and last update time.** The session index records a child's parent but not its run status. Live status is shown for the current conversation's agents only.
 6. **No `▾` on the project and branch.** Neither can be switched in phase 2 (spec §7.3), and a dropdown marker that opens nothing misleads.

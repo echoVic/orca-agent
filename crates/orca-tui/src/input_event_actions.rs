@@ -234,32 +234,43 @@ pub(crate) fn handle_resize_event(ev: &Event, state: &mut AppState) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(crate) fn coalesce_input_events<Region: Eq>(
     events: impl IntoIterator<Item = Event>,
     wheel_step: i32,
     region_at: impl Fn(u16, u16) -> Region,
 ) -> Vec<BatchedInputEvent> {
+    coalesce_input_events_with_offsets(events, wheel_step, region_at)
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect()
+}
+
+pub(crate) fn coalesce_input_events_with_offsets<Region: Eq>(
+    events: impl IntoIterator<Item = Event>,
+    wheel_step: i32,
+    region_at: impl Fn(u16, u16) -> Region,
+) -> Vec<(usize, BatchedInputEvent)> {
     let mut batched = Vec::new();
     let mut pending_scroll = 0i32;
-    let mut pending_position = None;
+    let mut pending_position = None::<(usize, u16, u16)>;
 
-    let flush_scroll = |batched: &mut Vec<BatchedInputEvent>,
-                        pending: &mut i32,
-                        position: &mut Option<(u16, u16)>| {
-        if *pending != 0 {
-            batched.push(match position.take() {
-                Some((column, row)) => BatchedInputEvent::ScrollAt {
+    let flush_scroll = |batched: &mut Vec<_>, pending: &mut i32, position: &mut Option<_>| {
+        if let Some((offset, column, row)) = position.take() {
+            batched.push((
+                offset,
+                BatchedInputEvent::ScrollAt {
                     lines: *pending,
                     column,
                     row,
                 },
-                None => BatchedInputEvent::ScrollLines(*pending),
-            });
+            ));
             *pending = 0;
         }
     };
 
-    for event in events {
+    for (index, event) in events.into_iter().enumerate() {
+        let offset = index + 1;
         match event {
             Event::Mouse(mouse)
                 if matches!(
@@ -273,17 +284,18 @@ pub(crate) fn coalesce_input_events<Region: Eq>(
                     wheel_step
                 };
                 if pending_scroll.signum() != delta.signum()
-                    || pending_position
-                        .is_some_and(|(x, y)| region_at(x, y) != region_at(mouse.column, mouse.row))
+                    || pending_position.is_some_and(|(_, x, y)| {
+                        region_at(x, y) != region_at(mouse.column, mouse.row)
+                    })
                 {
                     flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
                 }
                 pending_scroll = pending_scroll.saturating_add(delta);
-                pending_position = Some((mouse.column, mouse.row));
+                pending_position = Some((offset, mouse.column, mouse.row));
             }
             event => {
                 flush_scroll(&mut batched, &mut pending_scroll, &mut pending_position);
-                batched.push(BatchedInputEvent::Event(event));
+                batched.push((offset, BatchedInputEvent::Event(event)));
             }
         }
     }
