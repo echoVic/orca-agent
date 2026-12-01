@@ -2,7 +2,9 @@
 
 - Date: 2026-12-01
 - Status: every section approved in conversation with the owner on
-  2026-12-01, and the written document approved the same day
+  2026-12-01, and the written document approved the same day. Amended the
+  same day after the stage 1 research: see "Amendments after the stage 1
+  research", which wins over the earlier text where they differ
 - Baseline: `main` at `38cfcd2e` (v0.5.30)
 - Depends on: PR #208 (the console) for stage 3's edit form only
 - Evidence: two read-only readings of the code at the baseline (what exists
@@ -448,6 +450,103 @@ Each stage ships alone.
   with nothing to report; quit and resume across a due time.
 - Windows and Linux in CI. No Unix-only call is added.
 
+## Amendments after the stage 1 research
+
+The research for stage 1 read the code at `38cfcd2e` question by question
+(`.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/research.md`, kept
+outside the repository; the plan quotes what it uses). It ran nothing. The
+controller checked its main claims against the code. Where this section and
+the text above differ, this section wins. Nothing here changes a decision
+the owner took; A4, A6 and A9 change what a person can observe and were
+reported to the owner as such.
+
+**A1. The wake keeps the origin of a person's turn.** The surface reducer
+accepts an admitted turn only with one user item whose origin is the
+person's input, and the origin is saved inside a record that 0.5.25 to
+0.5.30 know: a new origin there would make those versions quarantine the
+conversation, not skip a record. So the alarm wake is, like the wake for
+finished agents, a turn opened by a fixed prompt of the runtime's. The
+rebuilt display recognises that prompt; the live display is told the reason
+with the turn's start. "Origins of their own" in "How it sits in the
+runtime" and in "Interface" is withdrawn for stage 1. Stage 2 decides the
+report item's form with its own research.
+
+**A2. The note a person sees.** The alarm's notice to the model is a system
+delivery, which is not an item of the conversation's display. The note the
+person sees (`Alarm: look at CI run 123 · set 14:22`) therefore needs an
+item of its own beside the wake's prompt. Stage 1's first task probes
+whether a system item with the existing runtime-context origin can be added
+with the wake, and at a boundary of a running turn, and is shown again after
+the conversation is reopened, by this version and by 0.5.30. If it can, live
+and rebuilt displays both show the note from that item. If it cannot, both
+show a fixed line, `Alarm due`, and the note is read in the agent's reply
+and in `/schedule`; the controller rules after the probe.
+
+**A3. No timer arm, and the wall clock.** The conversation's actor already
+passes its loop at least every 50 ms, idle or not, and its own comments warn
+against a sleep armed inside `select!`. The monotonic clock does not advance
+while a Mac or a Linux machine sleeps. So a due time is a wall-clock instant
+in milliseconds, compared on each pass through a clock that tests can set.
+There is no new arm. A turn that is running takes the notice in its own
+thread at each loop boundary, where a finished agent's result is taken
+today; the actor does not deliver it. This answers fact 2 below: its first
+half was wrong.
+
+**A4. What holds an alarm.** The gates are those of the wake for finished
+agents, and that list has one entry the text above left out: the prompt
+queue is paused. Esc pauses it until the person's next message. So after the
+person interrupts a turn, due alarms wait for their next message, as
+finished agents do. The dock row says they are waiting.
+
+**A5. When the wake cannot start.** The alarm wake has its own two-second
+backoff and does not wake twice for the same set of due alarms. A new due
+alarm or a message from the person clears that guard.
+
+**A6. The count of unattended wakes.** It is kept in memory and not saved:
+resuming a conversation is the person acting. A typed message, a queued
+message and a steer reset it, and so does "continue" in `/schedule`.
+Answering an approval or a question does not reset it in stage 1. A wake
+shared with finished agents counts once.
+
+**A7. Where the tool is offered.** The `computer` tool's flag is also set
+for the daemon, so the alarm tool gets a flag of its own, set by the TUI's
+launch alone and fixed for the session. With the flag off the tool is not
+offered, no alarm store exists, nothing fires and nothing is delivered. A
+hidden tool can still be called by name, so the tool also refuses when it
+runs without the store. It is offered only at depth 0 and never to an agent
+with a tool list of its own. The system prompt is the same for every kind of
+session and has no room left, so the guidance on when to set an alarm lives
+in the tool's description. Offering the tool changes the cached prefix of
+TUI conversations once, on upgrade.
+
+**A8. Limits.** Stage 1 fixes its three limits as constants in one place.
+"Set in: configuration" in the table of limits becomes true when someone
+needs to change one.
+
+**A9. Notifications.** Desktop and terminal notifications are both off
+unless the person has turned them on, the desktop one does not exist on
+Windows, and the terminal one is sent only when the terminal is not in
+front. "A notification is sent" means: through whichever of the two is on.
+The dock row and `/schedule` are the signals every person sees.
+
+**A10. Resume.** `/resume` inside the TUI opens the wake's gates before it
+shows the history. Stage 1 changes that order so that an overdue alarm
+arrives after the history, as it does when the TUI is launched with a
+conversation. A conversation opened by a name that is neither an id nor
+"latest" starts its thread with the person's first message, so its overdue
+alarms arrive then.
+
+**A11. Saved state.** The record is the first real record that older
+versions skip, so it writes the skip mark itself, with a version number. A
+rewind leaves alarms as they are, which the code already does. An alarm's
+note is redacted where a plan's text is. A `/fork` copies none, which the
+code already does.
+
+**A12. What a person does not see.** An alarm delivered into a running turn
+shows no line of its own unless the probe of A2 passes for that case; a
+finished agent's result behaves the same way today. After `/compact`, a kept
+notice shows as a plain system row.
+
 ## Facts the plan must confirm first
 
 The readings were not run. Each stage's plan starts with a task that
@@ -455,9 +554,11 @@ confirms these in the code and, where it says so, by a probe. If one is
 false, the plan stops for a ruling.
 
 1. A runtime-started turn can be given an origin of its own without changing
-   what the model receives.
+   what the model receives. **Answered by the stage 1 research: no. See A1
+   and A2.**
 2. The idle `select!` is the only place a due time has to be noticed, and a
    turn that is running reaches a settled boundary where a notice can land.
+   **Answered: no arm is needed, and the boundary exists. See A3.**
 3. A child can run under a mode other than its parent's, sandboxed while the
    parent is not. The fallback, if it cannot run in this process, is a
    detached worker, which already takes its own execution settings.
@@ -467,4 +568,6 @@ false, the plan stops for a ruling.
    network (the case that matters: `gh run view`). If it cannot, the
    documentation says that a task which watches CI needs `full-auto`.
 6. A session record can be marked so that versions from 0.5.25 on skip it.
+   **Confirmed by reading the tags (0.5.25 skips, 0.5.24 does not); stage
+   1's first task proves it with a 0.5.25 binary.**
 7. The archive of sessions can hold a run's conversation and still open it.
