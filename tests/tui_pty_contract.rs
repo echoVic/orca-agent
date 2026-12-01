@@ -4687,3 +4687,89 @@ fn duplicate_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     // `try_clone` duplicates with close-on-exec.
     fd.try_clone()
 }
+
+#[test]
+fn tui_running_slash_menu_closes_without_interrupting_and_opens_status() {
+    let home = tempfile::tempdir().expect("temporary ORCA_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let release = cwd.path().join("release");
+    let mut process = PtyProcess::spawn_with_prompt(
+        home.path(),
+        cwd.path(),
+        &format!("mock_stream_release_marker {}", release.display()),
+    )
+    .expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let running = |screen: &str| {
+        screen
+            .lines()
+            .any(|line| line.contains("Running ") && line.contains("Esc interrupt"))
+    };
+    wait_for_screen(
+        &process,
+        &mut output,
+        running,
+        "the mock turn did not start",
+    );
+
+    process.write(b"/sta").expect("type the status prefix");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("/status") && screen.contains("Show session status"),
+        "the running slash menu did not show /status",
+    );
+
+    process.write(b"\x1b").expect("dismiss the slash menu");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("Show session status") && screen.contains("/sta") && running(screen)
+        },
+        "Esc did not leave the draft and the running turn on screen",
+    );
+
+    process
+        .write(b"\x15/sta")
+        .expect("replace the draft with the status prefix");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Show session status",
+        "the menu did not reopen",
+    );
+    process
+        .write(b"\r")
+        .expect("accept the highlighted status command");
+    let status_open =
+        |screen: &str| screen.contains("Usage & status") && screen.contains("Endpoint");
+    wait_for_screen(
+        &process,
+        &mut output,
+        status_open,
+        "highlighted /status did not open the Status tab",
+    );
+    process.write(b"\x1b").expect("close the Status tab");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !status_open(screen) && running(screen),
+        "the held turn was lost after closing Status",
+    );
+    process
+        .write(b"/status \r")
+        .expect("submit typed /status with the menu closed");
+    wait_for_screen(
+        &process,
+        &mut output,
+        status_open,
+        "typed /status did not open the same tab",
+    );
+
+    cancel_running_turn_and_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}

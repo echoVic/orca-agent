@@ -8530,4 +8530,118 @@ pub(crate) mod tests {
             "the view reports no error: {seen:?}"
         );
     }
+
+    #[test]
+    fn running_agent_can_use_the_slash_menu_and_stop_from_it() {
+        use crate::composer_textarea::{make_textarea, textarea_text};
+        use crate::protocol::UserAction;
+        use crate::theme::Theme;
+        use crate::types::AppStatus;
+        use crate::vim::VimState;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut held = HeldAgent::start("hold", false, false);
+        let row = held.agents(1).pop().unwrap();
+        let child = held.child(&row);
+        wait_for_surface(&child, |snapshot| {
+            (!snapshot.assistant_streams.is_empty()).then_some(())
+        });
+        let mut visit = AgentVisit::new(&held.parent);
+        visit.open(&row);
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+        while visit.state.status != AppStatus::Running {
+            let event = visit
+                .events
+                .recv_deadline(deadline)
+                .expect("agent's Running projection");
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                visit.state.update(payload);
+            }
+        }
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut config = held.parent.config.clone();
+        let shared = super::Arc::new(super::Mutex::new(config.clone()));
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut press = |code, state: &mut AppState, textarea: &mut _, vim: &mut _| {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(crate::queued_input_actions::handle_running_key(
+                &Event::Key(key),
+                &key,
+                state,
+                &mut config,
+                &shared,
+                &tx,
+                textarea,
+                vim,
+                &theme,
+            ));
+        };
+        let mut textarea = make_textarea(&vim, &theme);
+        for ch in "/mo".chars() {
+            press(KeyCode::Char(ch), &mut visit.state, &mut textarea, &mut vim);
+        }
+        let highlight = |state: &AppState| {
+            let menu = state
+                .slash_menu
+                .as_ref()
+                .expect("running agent's slash menu");
+            menu.items[menu.selected].command.clone()
+        };
+        assert_eq!(highlight(&visit.state), "/model");
+        press(KeyCode::Down, &mut visit.state, &mut textarea, &mut vim);
+        assert_eq!(highlight(&visit.state), "/mode");
+        press(KeyCode::Up, &mut visit.state, &mut textarea, &mut vim);
+        assert_eq!(highlight(&visit.state), "/model");
+        press(KeyCode::Tab, &mut visit.state, &mut textarea, &mut vim);
+        assert_eq!(textarea_text(&textarea), "/model ");
+        assert!(visit.state.slash_menu.is_none());
+
+        textarea = make_textarea(&vim, &theme);
+        for ch in "/sta".chars() {
+            press(KeyCode::Char(ch), &mut visit.state, &mut textarea, &mut vim);
+        }
+        assert_eq!(highlight(&visit.state), "/status");
+        press(KeyCode::Enter, &mut visit.state, &mut textarea, &mut vim);
+        let surface = visit.state.command_surface.take().expect("status surface");
+        assert_eq!(
+            surface.kind,
+            crate::command_surface::SurfaceKind::UsageStatus
+        );
+        assert_eq!(surface.tab, 1);
+        assert!(rx.is_empty());
+
+        for ch in "/sto".chars() {
+            press(KeyCode::Char(ch), &mut visit.state, &mut textarea, &mut vim);
+        }
+        assert_eq!(highlight(&visit.state), "/stop");
+        press(KeyCode::Enter, &mut visit.state, &mut textarea, &mut vim);
+        let stop = rx
+            .try_recv()
+            .expect("highlighted /stop emits the stop intent");
+        assert!(
+            matches!(&stop, UserAction::StopTask { task_id, origin: orca_runtime::surface::StopOrigin::AgentConversation, .. } if *task_id == row.id)
+        );
+        assert!(rx.is_empty());
+        let (actions, source) = crossbeam_channel::unbounded();
+        let (events, _received) = crossbeam_channel::unbounded();
+        let (mut dispatcher, _commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+            source,
+            events,
+            visit.control.clone(),
+            8,
+            8,
+        )
+        .unwrap();
+        actions.send(stop).unwrap();
+        let closed = wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
+        assert_eq!(
+            closed.closed.unwrap().reason,
+            orca_runtime::prompt_queue::QueueCloseReason::Stopped
+        );
+        dispatcher.shutdown().unwrap();
+        held.finish_main();
+        drop(visit);
+        held.parent.shutdown();
+    }
 }

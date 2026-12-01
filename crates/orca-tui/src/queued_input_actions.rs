@@ -23,6 +23,7 @@ use crate::shortcuts::{RunningShortcut, ShortcutAction, ShortcutContext, resolve
 use crate::slash_command_actions::{
     SlashOutcome, handle_composer_slash_command, handle_conversation_stop,
 };
+use crate::slash_menu_actions::{SlashMenuKey, edit_slash_menu};
 use crate::theme::Theme;
 use crate::types::{AppState, AppStatus, PanelMode};
 use crate::vim::VimState;
@@ -299,42 +300,31 @@ pub(crate) fn handle_running_key(
     }
 
     if state.panel_mode == PanelMode::Conversation
+        && (matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Esc
+        ) || (key.code == KeyCode::Enter && key.modifiers.is_empty()))
+    {
+        match edit_slash_menu(ev, key, state, config, textarea, vim_state, theme) {
+            SlashMenuKey::Unhandled => {}
+            SlashMenuKey::Handled => {
+                vim_state.cancel_pending_command();
+                return true;
+            }
+            SlashMenuKey::Submit(command) => {
+                // Submit the selected command through the typed running path below.
+                *textarea = make_textarea_with_text(&command, vim_state, theme);
+                state.slash_menu = None;
+            }
+        }
+    }
+
+    if state.panel_mode == PanelMode::Conversation
         && handle_composer_editor_shortcut(ev, key, state, config, textarea, vim_state, theme)
     {
         return true;
     }
     if handle_composer_image_preview_key(*key, state, textarea) {
-        vim_state.cancel_pending_command();
-        return true;
-    }
-
-    if state.panel_mode == PanelMode::Conversation
-        && matches!(
-            key.code,
-            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter
-        )
-        && state.slash_menu.as_ref().is_some_and(|menu| {
-            if matches!(key.code, KeyCode::Up | KeyCode::Down) {
-                menu.items
-                    .iter()
-                    .any(|item| item.command == commands::STOP_COMMAND.0)
-            } else {
-                menu.items[menu.selected].command == commands::STOP_COMMAND.0
-                    && (key.code == KeyCode::Tab || key.modifiers.is_empty())
-            }
-        })
-        && crate::slash_menu_actions::handle_slash_menu_key(
-            ev,
-            key,
-            state,
-            config,
-            shared_config,
-            action_tx,
-            textarea,
-            vim_state,
-            theme,
-        )
-    {
         vim_state.cancel_pending_command();
         return true;
     }
@@ -404,6 +394,7 @@ pub(crate) fn handle_running_key(
                     return false;
                 }
                 insert_composer_newline(textarea, state);
+                state.slash_menu = None;
             }
             RunningShortcut::EditLatestQueued => {
                 if state.panel_mode != PanelMode::Conversation {
@@ -1036,5 +1027,110 @@ mod tests {
                     && diagnostic.detail().contains("unknown slash command")
         ));
         assert!(action_rx.try_recv().is_err());
+    }
+
+    // Seed an already open menu to test key routing independently of whether
+    // editing a running composer can currently open it.
+    fn running_slash_keys(
+        draft: &str,
+        with_menu: bool,
+        keys: &[(KeyCode, crossterm::event::KeyModifiers)],
+    ) -> (AppState, String, mpsc::Receiver<UserAction>) {
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = state_with_tx(tx.clone());
+        let mut config = crate::test_support::test_run_config();
+        let shared = Arc::new(Mutex::new(config.clone()));
+        let theme = theme();
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text(draft, &vim, &theme);
+        if with_menu {
+            crate::slash_menu_actions::update_slash_menu(&textarea, &mut state, &config);
+            assert!(state.slash_menu.is_some());
+        }
+        for &(code, modifiers) in keys {
+            let key = KeyEvent::new(code, modifiers);
+            handle_running_key(
+                &Event::Key(key),
+                &key,
+                &mut state,
+                &mut config,
+                &shared,
+                &tx,
+                &mut textarea,
+                &mut vim,
+                &theme,
+            );
+        }
+        (state, textarea_text(&textarea), rx)
+    }
+
+    #[test]
+    fn running_slash_menu_moves_and_completes_the_highlight() {
+        use crossterm::event::KeyModifiers;
+        let down = (KeyCode::Down, KeyModifiers::NONE);
+        let up = (KeyCode::Up, KeyModifiers::NONE);
+        let tab = (KeyCode::Tab, KeyModifiers::NONE);
+
+        let (state, _, _) = running_slash_keys("/mo", true, &[down]);
+        let menu = state.slash_menu.unwrap();
+        assert_eq!(menu.items[menu.selected].command, "/mode");
+
+        let (state, draft, actions) = running_slash_keys("/mo", true, &[down, up, tab]);
+        assert_eq!(draft, "/model ");
+        assert!(state.slash_menu.is_none());
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn running_slash_menu_status_matches_typed_status() {
+        use crate::command_surface::SurfaceKind;
+        use crossterm::event::KeyModifiers;
+        let enter = [(KeyCode::Enter, KeyModifiers::NONE)];
+        for (text, menu) in [("/status", false), ("/sta", true)] {
+            let (state, draft, actions) = running_slash_keys(text, menu, &enter);
+            let surface = state.command_surface.expect(text);
+            assert_eq!((surface.kind, surface.tab), (SurfaceKind::UsageStatus, 1));
+            assert_eq!(state.status, AppStatus::Running);
+            assert!(draft.is_empty() && actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn running_slash_menu_new_refuses_like_typed_new() {
+        use crossterm::event::KeyModifiers;
+        let enter = [(KeyCode::Enter, KeyModifiers::NONE)];
+        for (text, menu) in [("/new", false), ("/ne", true)] {
+            let (state, draft, actions) = running_slash_keys(text, menu, &enter);
+            assert!(
+                matches!(state.transcript.messages.last(), Some(ChatMessage::Error(error))
+                if error == "finish or cancel the current work before starting a new conversation"),
+                "{text}"
+            );
+            assert_eq!(state.status, AppStatus::Running);
+            assert!(draft.is_empty() && actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn running_slash_menu_enter_completes_a_command_with_required_arguments() {
+        use crossterm::event::KeyModifiers;
+        let enter = [(KeyCode::Enter, KeyModifiers::NONE)];
+        let (state, draft, actions) = running_slash_keys("/rem", true, &enter);
+        assert_eq!(draft, "/remember ");
+        assert!(state.slash_menu.is_none());
+        assert!(state.transcript.messages.is_empty() && actions.is_empty());
+    }
+
+    #[test]
+    fn running_slash_menu_ctrl_enter_submits_the_typed_text() {
+        use crossterm::event::KeyModifiers;
+        let enter = [(KeyCode::Enter, KeyModifiers::CONTROL)];
+        let (state, draft, actions) = running_slash_keys("/sta", true, &enter);
+        assert!(state.command_surface.is_none());
+        assert!(
+            matches!(state.transcript.messages.last(), Some(ChatMessage::Diagnostic(diagnostic))
+            if diagnostic.detail().contains("unknown slash command `/sta`"))
+        );
+        assert!(draft.is_empty() && actions.is_empty());
     }
 }

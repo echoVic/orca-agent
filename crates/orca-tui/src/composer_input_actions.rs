@@ -16,7 +16,7 @@ use crate::types::{AppState, AppStatus};
 use crate::vim::VimState;
 
 pub(crate) fn refresh_input_menus(textarea: &TextArea, state: &mut AppState, config: &RunConfig) {
-    if state.status == AppStatus::Idle {
+    if matches!(state.status, AppStatus::Idle | AppStatus::Running) {
         update_slash_menu(textarea, state, config);
     } else {
         state.slash_menu = None;
@@ -844,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn running_slash_text_never_opens_local_command_menu() {
+    fn running_slash_text_opens_the_local_command_menu() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut state = AppState::new(
             tx,
@@ -856,8 +856,8 @@ mod tests {
         let config = crate::test_support::test_run_config();
         let theme = Theme::named(ThemeName::Dark);
         let mut vim = VimState::new(false);
-        let mut textarea = make_textarea_with_text("/compac", &vim, &theme);
-        let key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE);
+        let mut textarea = make_textarea_with_text("/m", &vim, &theme);
+        let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE);
 
         apply_composer_key_input(
             &Event::Key(key),
@@ -869,8 +869,10 @@ mod tests {
             &theme,
         );
 
-        assert_eq!(textarea_text(&textarea), "/compact");
-        assert!(state.slash_menu.is_none());
+        assert_eq!(textarea_text(&textarea), "/mo");
+        let menu = state.slash_menu.expect("/mo opens the menu while running");
+        assert_eq!(menu.items[menu.selected].command, "/model");
+        assert_eq!(menu.items[1].command, "/mode");
     }
 
     #[test]

@@ -1738,6 +1738,75 @@ mod tests {
             Some("MCP prompt /mcp__github__review_pr cancelled")
         );
     }
+
+    fn assert_slash_menu_escape(status: AppStatus) {
+        use crate::vim::VimMode;
+
+        for (enabled, mode) in [
+            (false, VimMode::Insert),
+            (true, VimMode::Insert),
+            (true, VimMode::Normal),
+        ] {
+            for focused_child in [false, true] {
+                let mut fixture = ChildKeys::new();
+                if !focused_child {
+                    fixture
+                        .state
+                        .update(crate::protocol::TuiEvent::ChildFocusChanged { task_id: None });
+                }
+                if status == AppStatus::Running {
+                    fixture.state.enter_running();
+                }
+                assert_eq!(fixture.state.status, status);
+                fixture.vim = VimState::new(enabled);
+                fixture.vim.mode = mode;
+                fixture.textarea.insert_str("/mo");
+                crate::slash_menu_actions::update_slash_menu(
+                    &fixture.textarea,
+                    &mut fixture.state,
+                    &test_run_config(),
+                );
+                assert!(fixture.state.slash_menu.is_some());
+
+                fixture.esc();
+
+                assert!(
+                    fixture.actions.is_empty(),
+                    "{status:?}, Vim {enabled} {mode:?}, child {focused_child}: Esc sent an action with the menu open"
+                );
+                assert_eq!(
+                    (
+                        fixture.state.slash_menu.is_some(),
+                        fixture.vim.mode,
+                        fixture.textarea.lines()
+                    ),
+                    (false, mode, &[String::from("/mo")][..]),
+                    "{status:?}, Vim {enabled} {mode:?}, child {focused_child}",
+                );
+                assert_eq!(fixture.state.status, status);
+                if focused_child {
+                    fixture.still_on_child();
+                    fixture.expect_return();
+                } else if status == AppStatus::Running && !enabled {
+                    fixture.esc();
+                    assert!(matches!(
+                        fixture.actions.try_recv(),
+                        Ok(UserAction::Interrupt)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_slash_menu_esc_closes_without_changing_vim_or_draft() {
+        assert_slash_menu_escape(AppStatus::Idle);
+    }
+
+    #[test]
+    fn running_slash_menu_esc_matches_idle_without_interrupting_or_leaving() {
+        assert_slash_menu_escape(AppStatus::Running);
+    }
 }
 
 fn dismiss_conversation_layer(state: &mut AppState) -> bool {
@@ -1769,7 +1838,10 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
         Some(BlockingLayer::Setup | BlockingLayer::Approval | BlockingLayer::Recovery)
     ) || match state.status {
         AppStatus::Idle | AppStatus::WaitingUserInput => state.slash_menu.is_some() || mention_open,
-        AppStatus::Running => state.panel_mode == PanelMode::Conversation && mention_open,
+        AppStatus::Running => {
+            state.panel_mode == PanelMode::Conversation
+                && (state.slash_menu.is_some() || mention_open)
+        }
         _ => false,
     }
 }
@@ -1817,8 +1889,8 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// 10. Step back in the questionnaire or cancel it.
 /// 11. Dismiss a confirmation, including a file restore, or leave the command
 ///     surface in order of form, search, narrow preview, and surface.
-/// 12. Dismiss the slash menu in Idle or WaitingUserInput. In Conversation,
-///     the mention popup handles Escape before the editor.
+/// 12. Dismiss the slash menu in Idle, WaitingUserInput or Running. In
+///     Conversation, the mention popup handles Escape before the editor.
 /// 13. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
 ///     clear a draft, or backtrack.
 /// 14. Interrupt a running or compacting turn.
