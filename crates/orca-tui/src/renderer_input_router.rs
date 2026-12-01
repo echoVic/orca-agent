@@ -2462,6 +2462,37 @@ mod tests {
     }
 
     #[test]
+    fn saved_agent_preview_is_read_only() {
+        let (mut fixture, results) = preview_fixture();
+        select_saved_preview(&mut fixture, "saved helper");
+        crate::console::preview::with_loader(
+            |session| {
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    format!("Transcript for {session}"),
+                )])
+            },
+            || {
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            },
+        );
+        fixture
+            .state
+            .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Transcript for saved-child"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            fixture.action_rx.is_empty(),
+            "saved agents must stay read only"
+        );
+        assert!(
+            frame.contains("Preview · Agent conversation, read only"),
+            "{frame}"
+        );
+        assert!(!frame.contains("Enter to switch"), "{frame}");
+    }
+
+    #[test]
     fn another_projects_preview_refuses_to_switch_and_names_its_path() {
         let (mut fixture, results) = preview_fixture();
         load_preview(&mut fixture, &results, "other project");

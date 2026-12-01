@@ -115,6 +115,7 @@ struct PreviewKey {
 pub(crate) struct ConversationPreview {
     key: PreviewKey,
     other_project: Option<String>,
+    saved_agent: bool,
     token: u64,
     body: PreviewBody,
     notice: Option<String>,
@@ -233,13 +234,14 @@ pub(crate) fn sync_preview(state: &mut AppState) {
                 updated_at: summary.updated_at,
             },
             (!current).then(|| summary.cwd.clone()),
+            summary.parent_id.is_some(),
         )
     });
     let Some(console) = state.console.as_mut() else {
         return;
     };
     let previews = &mut console.preview;
-    let Some((key, other_project)) = selected else {
+    let Some((key, other_project, saved_agent)) = selected else {
         previews.clear();
         return;
     };
@@ -261,6 +263,7 @@ pub(crate) fn sync_preview(state: &mut AppState) {
     previews.active = Some(ConversationPreview {
         key,
         other_project,
+        saved_agent,
         token: NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed),
         body,
         notice: None,
@@ -370,6 +373,9 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     let Some((summary, current_project)) = selected_summary(state) else {
         return;
     };
+    if summary.parent_id.is_some() {
+        return;
+    }
     let notice = if !current_project {
         Some(preview_banner(Some(&summary.cwd)))
     } else if state.status != AppStatus::Idle {
@@ -450,7 +456,11 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         return;
     }
     previews.area = Some(area);
-    let banner = preview_banner(preview.other_project.as_deref());
+    let banner = if preview.saved_agent {
+        "Preview · Agent conversation, read only".into()
+    } else {
+        preview_banner(preview.other_project.as_deref())
+    };
     let notice = preview.notice.as_deref().filter(|text| *text != banner);
     frame.render_widget(
         crate::chrome::preview_banner(theme, &banner, area.width),
@@ -584,6 +594,7 @@ mod tests {
                 previews.active = Some(ConversationPreview {
                     key,
                     other_project: None,
+                    saved_agent: false,
                     token: 1,
                     body: cached.unwrap_or(PreviewBody::Loading),
                     notice: None,
