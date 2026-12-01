@@ -1817,21 +1817,21 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
 ///    WaitingUserInput.
 /// 7. Return from a focused child unless the status layer owns Escape.
-/// In the console, with focus on Threads or Details, clear that column's search, else move focus to the center.
+/// 8. In the console, with focus on Threads or Details, clear that column's search, else move focus to the center.
 ///
 /// Status, when preflight yields the key:
 ///
-/// 8. Advance or exit the current setup step.
-/// 9. Dismiss Full Access, deny a pending approval, dismiss idle plan approval,
+/// 9. Advance or exit the current setup step.
+/// 10. Dismiss Full Access, deny a pending approval, dismiss idle plan approval,
 ///    or hide the idle recovery prompt, in that order.
-/// 10. Step back in the questionnaire or cancel it.
-/// 11. Dismiss a confirmation, including a file restore, or leave the command
+/// 11. Step back in the questionnaire or cancel it.
+/// 12. Dismiss a confirmation, including a file restore, or leave the command
 ///     surface in order of form, search, narrow preview, and surface.
-/// 12. Dismiss the slash menu in Idle or WaitingUserInput. In Conversation,
+/// 13. Dismiss the slash menu in Idle or WaitingUserInput. In Conversation,
 ///     the mention popup handles Escape before the editor.
-/// 13. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
+/// 14. In Idle, let the editor handle Escape, cancel an expanding MCP prompt,
 ///     clear a draft, or backtrack.
-/// 14. Interrupt a running or compacting turn.
+/// 15. Interrupt a running or compacting turn.
 pub(crate) fn handle_key_event_preflight<F>(
     key: KeyEvent,
     state: &mut AppState,
