@@ -21,8 +21,14 @@ use crate::types::{AppState, AppStatus};
 const CACHE_CAPACITY: usize = 8;
 static NEXT_PREVIEW_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct ConversationPreview {
+#[derive(Eq, PartialEq)]
+struct PreviewKey {
     session_id: String,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub(crate) struct ConversationPreview {
+    key: PreviewKey,
     other_project: Option<String>,
     token: u64,
     body: PreviewBody,
@@ -33,7 +39,7 @@ pub(crate) struct ConversationPreview {
 pub(crate) struct PreviewState {
     pub active: Option<ConversationPreview>,
     pub area: Option<Rect>,
-    finished: VecDeque<(String, PreviewBody)>,
+    finished: VecDeque<(PreviewKey, PreviewBody)>,
 }
 
 impl PreviewState {
@@ -41,17 +47,14 @@ impl PreviewState {
         if let Some(preview) = self.active.take()
             && !matches!(preview.body, PreviewBody::Loading)
         {
-            self.finished.push_front((preview.session_id, preview.body));
+            self.finished.push_front((preview.key, preview.body));
             self.finished.truncate(CACHE_CAPACITY);
         }
         self.area = None;
     }
 
-    fn take_finished(&mut self, id: &str) -> Option<PreviewBody> {
-        let index = self
-            .finished
-            .iter()
-            .position(|(session_id, _)| session_id == id)?;
+    fn take_finished(&mut self, key: &PreviewKey) -> Option<PreviewBody> {
+        let index = self.finished.iter().position(|(cached, _)| cached == key)?;
         self.finished.remove(index).map(|(_, body)| body)
     }
 }
@@ -97,7 +100,10 @@ fn selected_summary(state: &AppState) -> Option<(&SessionSummary, bool)> {
 pub(crate) fn sync_preview(state: &mut AppState) {
     let selected = selected_summary(state).map(|(summary, current)| {
         (
-            session_selector(summary),
+            PreviewKey {
+                session_id: session_selector(summary),
+                updated_at: summary.updated_at,
+            },
             (!current).then(|| summary.cwd.clone()),
         )
     });
@@ -105,24 +111,24 @@ pub(crate) fn sync_preview(state: &mut AppState) {
         return;
     };
     let previews = &mut console.preview;
-    let Some((session_id, other_project)) = selected else {
+    let Some((key, other_project)) = selected else {
         previews.clear();
         return;
     };
     if previews
         .active
         .as_ref()
-        .is_some_and(|preview| preview.session_id == session_id)
+        .is_some_and(|preview| preview.key == key)
     {
         return;
     }
     // Taking a cached entry first leaves room to retain the preview being closed.
-    let cached = previews.take_finished(&session_id);
+    let cached = previews.take_finished(&key);
     previews.clear();
     let token = NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed);
     let body = cached.unwrap_or_else(|| {
         if let Some(event_tx) = state.console_event_tx.clone()
-            && let Err(error) = spawn_preview_load(session_id.clone(), token, event_tx)
+            && let Err(error) = spawn_preview_load(key.session_id.clone(), token, event_tx)
         {
             return PreviewBody::Failed(format!(
                 "Could not start the conversation preview: {error}"
@@ -131,7 +137,7 @@ pub(crate) fn sync_preview(state: &mut AppState) {
         PreviewBody::Loading
     });
     previews.active = Some(ConversationPreview {
-        session_id,
+        key,
         other_project,
         token,
         body,
@@ -180,7 +186,7 @@ pub(crate) fn apply_loaded(
     if let Some(previews) = state.console.as_mut().map(|console| &mut console.preview)
         && let Some(preview) = previews.active.as_mut()
         && preview.token == token
-        && preview.session_id == session_id
+        && preview.key.session_id == session_id
         && matches!(preview.body, PreviewBody::Loading)
     {
         previews.finished.truncate(CACHE_CAPACITY - 1);
@@ -375,14 +381,18 @@ mod tests {
     #[test]
     fn preview_cache_evicts_the_least_recently_used_finished_entry() {
         let mut previews = PreviewState::default();
+        let key_for = |index: usize| PreviewKey {
+            session_id: index.to_string(),
+            updated_at: chrono::DateTime::UNIX_EPOCH,
+        };
         let open = |previews: &mut PreviewState, index: usize| {
-            let session_id = index.to_string();
-            let body = previews.take_finished(&session_id);
+            let key = key_for(index);
+            let body = previews.take_finished(&key);
             let was_cached = body.is_some();
             previews.clear();
             previews.finished.truncate(CACHE_CAPACITY - 1);
             previews.active = Some(ConversationPreview {
-                session_id,
+                key,
                 other_project: None,
                 token: 0,
                 body: body.unwrap_or_else(|| PreviewBody::Failed(String::new())),
@@ -396,6 +406,6 @@ mod tests {
         assert!(open(&mut previews, 0));
         assert!(!open(&mut previews, 8));
         assert!(open(&mut previews, 0));
-        assert!(previews.take_finished("1").is_none());
+        assert!(previews.take_finished(&key_for(1)).is_none());
     }
 }

@@ -1900,6 +1900,83 @@ mod tests {
     }
 
     #[test]
+    fn threads_refreshes_the_preview_after_resuming_and_leaving_a_saved_session() {
+        use crate::console::ConsoleFocus;
+        let (mut fixture, results) = preview_fixture();
+        load_preview(&mut fixture, &results, "saved parser");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ResumeSavedSession { .. })
+        ));
+        fixture
+            .state
+            .replace_session_identity_for_test(Some("saved".into()), None);
+        fixture
+            .state
+            .push_message(crate::transcript_state::ChatMessage::Assistant(
+                "New turn".into(),
+            ));
+        fixture
+            .state
+            .replace_session_identity_for_test(Some("next".into()), None);
+        let timeout = std::time::Duration::from_secs(2);
+        let mut revised = paged_sessions(&[("saved", "/work/demo-app")], None, true);
+        revised.sessions[0].title = "Saved parser revised".into();
+        revised.sessions[0].updated_at = chrono::Utc::now() + chrono::TimeDelta::seconds(1);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, query| {
+                assert_eq!(query, Some("saved parser"));
+                Ok(crate::session_catalog::SessionCatalog::from_page(
+                    workspace,
+                    revised.clone(),
+                ))
+            },
+            || {
+                fixture.state.update(TuiEvent::NewSessionStarted);
+                fixture.state.update(
+                    results
+                        .recv_timeout(timeout)
+                        .expect("new session refreshes Threads"),
+                );
+                crate::console::preview::with_loader(
+                    |_| {
+                        Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                            "New turn in saved conversation".into(),
+                        )])
+                    },
+                    || {
+                        fixture.state.console.as_mut().unwrap().focus = ConsoleFocus::Threads;
+                        draw_surface_fixture(&mut fixture, 160, 40);
+                        fixture.state.update(
+                            results
+                                .recv_timeout(timeout)
+                                .expect("new revision reloads preview"),
+                        );
+                    },
+                );
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(
+                    frame.contains("› Saved parser revised")
+                        && frame.contains("New turn in saved conversation"),
+                    "{frame}"
+                );
+                fixture.state.update(TuiEvent::SavedSessionsUpdated {
+                    sessions: vec![],
+                    next_offset: None,
+                    backfill_complete: true,
+                    notice: "Saved catalog changed".into(),
+                });
+                fixture.state.update(
+                    results
+                        .recv_timeout(timeout)
+                        .expect("catalog update refreshes Threads"),
+                );
+            },
+        );
+    }
+
+    #[test]
     fn a_late_preview_result_for_an_old_selection_is_dropped() {
         let (mut fixture, results) = preview_fixture();
         crate::console::preview::with_loader(

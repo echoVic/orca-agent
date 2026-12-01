@@ -22,6 +22,13 @@ pub struct CatalogCompletion {
     result: Result<SessionCatalog, String>,
 }
 
+pub(crate) fn refresh(state: &mut AppState) {
+    if let Some(console) = state.console.as_mut() {
+        console.threads.loading.requested_query = None;
+        request(state, false);
+    }
+}
+
 pub(crate) fn request(state: &mut AppState, more: bool) {
     let Some(console) = state.console.as_mut() else {
         return;
@@ -106,7 +113,9 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
         if completion.final_read {
             threads.loading.pending = None;
         }
-        if threads.query == completion.query {
+        if threads.query == completion.query
+            && threads.loading.requested_query.as_ref() == Some(&completion.query)
+        {
             match completion.result {
                 Ok(catalog) => {
                     threads.catalog = Some(catalog);

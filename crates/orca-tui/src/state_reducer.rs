@@ -340,6 +340,7 @@ impl AppState {
                 self.announced_subagent_batches.clear();
                 self.announced_subagent_terminals.clear();
                 self.push_action_receipt("Started a new conversation.");
+                crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::SessionProjectionReset(projection) => {
                 let seed = projection.foreground_operation_id.clone().map(|owner| {
@@ -351,6 +352,7 @@ impl AppState {
                     }
                 });
                 self.reset_main_projection(*projection, seed);
+                crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::ReturnedMainProjection(projection, seed) => {
                 self.reset_main_projection(*projection, seed);
@@ -393,6 +395,7 @@ impl AppState {
                     backfill_complete,
                     notice,
                 );
+                crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::SavedSessionActionFailed(message) => {
                 crate::surfaces::sessions::report(self, message);
@@ -1734,6 +1737,7 @@ impl AppState {
             SurfaceSessionProjectionApply::Accepted(Some(
                 SurfaceSessionProjectionEffect::Renamed { title },
             )) => {
+                crate::console::catalog_loading::refresh(self);
                 self.push_action_receipt(&format!("Renamed conversation to {title}."));
                 self.set_status(AppStatus::Idle);
             }
