@@ -3254,6 +3254,7 @@ mod tests {
             task_id: "reviewer".into(),
             main_status: crate::types::SideParentStatus::Idle,
             projection: None,
+            closed_queue: None,
         });
         assert_eq!(
             fixture.state.conversation_target().task_id(),

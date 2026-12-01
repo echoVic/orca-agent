@@ -3669,9 +3669,13 @@ fn hosted_tui_provider_failure_surfaces_diagnostic_before_terminal() {
 fn foreground_usage_excludes_background_spend_and_keeps_the_queued_turn() {
     with_orca_home(|_| {
         let mut harness = AttachedHostedTuiHarness::start(test_config(HistoryMode::Record));
-        harness.send(UserAction::Submit("mock_stream_usage_delay_ms 300".into()));
+        harness.send(UserAction::Submit(
+            "mock_stream_usage_delay_ms 300".into(),
+            Default::default(),
+        ));
         harness.recv_until(|event| matches!(event, TuiEvent::TurnStarted { .. }));
         harness.send(UserAction::QueuePrompt {
+            target: Default::default(),
             prompt: "mock_usage".into(),
             bindings: orca_runtime::mentions::MentionBindings::new("mock_usage"),
             images: Vec::new(),
@@ -6299,7 +6303,7 @@ fn resumed_legacy_usage_projects_context_before_next_turn() {
         assert_eq!(resumed_state.context_used_tokens(), 41_483);
         assert_eq!(resumed_state.context_limit_tokens(), 768_928);
 
-        harness.send(UserAction::Submit("mock_usage".into()));
+        harness.send(UserAction::Submit("mock_usage".into(), Default::default()));
         loop {
             let event = harness
                 .event_rx
