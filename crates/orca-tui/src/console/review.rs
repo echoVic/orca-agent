@@ -104,6 +104,21 @@ struct DiffView {
     width: u16,
     scroll: usize,
     requested: bool,
+    refreshing: bool,
+}
+
+impl DiffView {
+    fn pending(file: ReviewFile) -> Self {
+        Self {
+            file,
+            result: None,
+            lines: None,
+            width: 0,
+            scroll: 0,
+            requested: true,
+            refreshing: false,
+        }
+    }
 }
 
 static NEXT_REVIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -194,6 +209,9 @@ pub(crate) fn apply_snapshot(
     if let Some(review) = state.console.as_mut().map(|console| &mut console.review)
         && review.pending.take() == Some(token)
     {
+        let refreshing_diff = review
+            .diff
+            .take_if(|diff| diff.refreshing && !review.snapshot_requested);
         match result {
             Ok(Some(snapshot)) => {
                 let selected_file = match &review.state {
@@ -201,24 +219,14 @@ pub(crate) fn apply_snapshot(
                     _ => None,
                 };
                 review.selected = selected_file
-                    .and_then(|selected| {
-                        let mut same_path = snapshot
-                            .files
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, file)| file.path == selected.path);
-                        let (first, file) = same_path.next()?;
-                        if file.status == selected.status {
-                            return Some(first);
-                        }
-                        let Some((second, file)) = same_path.next() else {
-                            return Some(first);
-                        };
-                        std::iter::once((second, file)).chain(same_path).find_map(
-                            |(index, file)| (file.status == selected.status).then_some(index),
-                        )
-                    })
+                    .and_then(|selected| matching_file(&snapshot.files, selected))
                     .unwrap_or_else(|| review.selected.min(snapshot.files.len().saturating_sub(1)));
+                if let Some(diff) = refreshing_diff
+                    && let Some(index) = matching_file(&snapshot.files, &diff.file)
+                {
+                    review.selected = index;
+                    review.diff = Some(DiffView::pending(snapshot.files[index].clone()));
+                }
                 state.workspace_git.clone_from(&snapshot.branch);
                 review.last_stats = Some((
                     snapshot.insertions,
@@ -238,6 +246,23 @@ pub(crate) fn apply_snapshot(
     start_work(state);
 }
 
+fn matching_file(files: &[ReviewFile], previous: &ReviewFile) -> Option<usize> {
+    let mut same_path = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.path == previous.path);
+    let (first, file) = same_path.next()?;
+    if file.status == previous.status {
+        return Some(first);
+    }
+    let Some(second) = same_path.next() else {
+        return Some(first);
+    };
+    std::iter::once(second)
+        .chain(same_path)
+        .find_map(|(index, file)| (file.status == previous.status).then_some(index))
+}
+
 pub(crate) fn apply_diff(
     state: &mut AppState,
     token: u64,
@@ -253,7 +278,7 @@ pub(crate) fn apply_diff(
         && let Some(diff) = review
             .diff
             .as_mut()
-            .filter(|diff| diff.file.path == path && !diff.requested)
+            .filter(|diff| diff.file.path == path && !diff.requested && !diff.refreshing)
     {
         diff.result = Some(result);
     }
@@ -274,6 +299,16 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
         return;
     }
     if key.code == KeyCode::Char('r') {
+        if let Some(diff) = state
+            .console
+            .as_mut()
+            .and_then(|console| console.review.diff.as_mut())
+        {
+            diff.result = None;
+            diff.lines = None;
+            diff.requested = false;
+            diff.refreshing = true;
+        }
         refresh(state);
         return;
     }
@@ -295,14 +330,7 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
         if key.code == KeyCode::Enter
             && let Some(file) = snapshot.files.get(review.selected)
         {
-            let diff = DiffView {
-                file: file.clone(),
-                result: None,
-                lines: None,
-                width: 0,
-                scroll: 0,
-                requested: true,
-            };
+            let diff = DiffView::pending(file.clone());
             #[cfg(test)]
             let diff = match &review.fixture_diff {
                 Some(text) => DiffView {

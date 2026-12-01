@@ -499,7 +499,13 @@ mod tests {
     }
 
     #[test]
-    fn review_requires_refresh_before_opening_a_tracked_diff_in_a_replaced_workspace() {
+    fn refreshing_an_open_diff_uses_the_replaced_workspace() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use super::super::{ReviewState, handle_key, with_worker};
+        use crate::protocol::TuiEvent;
+        use crate::types::AppState;
+
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let workspace = root.join("workspace");
@@ -526,14 +532,57 @@ mod tests {
         let diff = read_diff(&workspace, tracked, git).unwrap();
         assert!(diff.contains("+original workspace edit"), "{diff}");
 
+        let (events, results) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            workspace.display().to_string(),
+        );
+        state.console_event_tx = Some(events);
+        state.console = Some(Default::default());
+        state.console.as_mut().unwrap().review.state = ReviewState::Ready(before);
         std::fs::rename(&workspace, root.join("moved")).unwrap();
         std::fs::rename(&replacement, &workspace).unwrap();
-        let error = read_diff(&workspace, tracked, git).unwrap_err();
-        assert!(error.contains("Refresh Review"), "{error}");
+        let timeout = std::time::Duration::from_secs(4);
+        with_worker(|| {
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            let stale = results.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                &stale,
+                TuiEvent::ReviewDiffLoaded { result: Err(error), .. }
+                    if error.contains("Refresh Review")
+            ));
+            state.update(stale);
 
-        let after = ready(&workspace);
-        let diff = read_diff(&workspace, &after.files[0], git).unwrap();
-        assert!(diff.contains("+replacement workspace edit"), "{diff}");
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            );
+            let review = &state.console.as_ref().unwrap().review;
+            assert!(
+                review
+                    .diff
+                    .as_ref()
+                    .is_some_and(|diff| diff.result.is_none())
+            );
+            state.update(results.recv_timeout(timeout).unwrap());
+            state.update(results.recv_timeout(timeout).unwrap());
+            let review = &state.console.as_ref().unwrap().review;
+            let diff = review
+                .diff
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            assert!(diff.contains("+replacement workspace edit"), "{diff}");
+        });
     }
 
     #[cfg(unix)]
