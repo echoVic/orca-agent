@@ -104,6 +104,120 @@ pub(crate) fn column_block(theme: &Theme, side: ColumnSide, focused: bool) -> Bl
     Block::default().borders(border).border_style(style)
 }
 
+/// Joins fields within each side and aligns the right side to the edge.
+/// Status and pricing bracket the optional fields on the right.
+#[allow(dead_code)] // Used by the console top bar in the next task.
+pub(crate) fn top_bar_line(
+    theme: &Theme,
+    left: Vec<Span<'static>>,
+    mut right: Vec<Span<'static>>,
+    width: u16,
+) -> Line<'static> {
+    let width = usize::from(width);
+    let left_width = top_bar_fields_width(&left);
+    let gap = if left.is_empty() || right.is_empty() {
+        0
+    } else {
+        2
+    };
+    while right.len() > 2 && left_width + gap + top_bar_fields_width(&right) > width {
+        right.remove(1);
+    }
+
+    let right = fit_top_bar_fields(theme, right, width);
+    let right_width = right
+        .iter()
+        .map(|span| renderer_cell_width(&span.content))
+        .sum::<usize>();
+    let mut spans = fit_top_bar_fields(theme, left, width.saturating_sub(right_width + gap));
+    let painted_left = spans
+        .iter()
+        .map(|span| renderer_cell_width(&span.content))
+        .sum::<usize>();
+    if !right.is_empty() {
+        spans.push(Span::raw(" ".repeat(width - painted_left - right_width)));
+        spans.extend(right);
+    }
+    Line::from(spans)
+}
+
+fn top_bar_fields_width(fields: &[Span<'_>]) -> usize {
+    fields
+        .iter()
+        .map(|span| renderer_cell_width(&span.content))
+        .sum::<usize>()
+        + fields.len().saturating_sub(1) * UnicodeWidthStr::width(HINT_SEPARATOR)
+}
+
+fn fit_top_bar_fields(
+    theme: &Theme,
+    fields: Vec<Span<'static>>,
+    mut budget: usize,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let separator_width = UnicodeWidthStr::width(HINT_SEPARATOR);
+    for field in fields {
+        if !spans.is_empty() {
+            if budget <= separator_width {
+                break;
+            }
+            spans.push(Span::styled(HINT_SEPARATOR, theme.muted_style()));
+            budget -= separator_width;
+        }
+        if budget == 0 {
+            break;
+        }
+        let text = truncate_renderer_width(&field.content, budget);
+        budget -= renderer_cell_width(&text);
+        spans.push(Span::styled(text, field.style));
+    }
+    spans
+}
+
+#[allow(dead_code)] // Used when Threads can preview another conversation.
+pub(crate) fn preview_banner(theme: &Theme, text: &str, width: u16) -> Line<'static> {
+    Line::styled(
+        truncate_renderer_width(text, usize::from(width)),
+        theme.accent_style(),
+    )
+}
+
+#[allow(dead_code)] // Used by the console Usage tab.
+pub(crate) fn usage_bar(theme: &Theme, fraction: f64, width: u16) -> Span<'static> {
+    const BLOCKS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let eighths = (fraction.clamp(0.0, 1.0) * f64::from(width) * 8.0).round() as usize;
+    let mut bar = "█".repeat(eighths / 8);
+    bar.push_str(BLOCKS[eighths % 8]);
+    Span::styled(bar, theme.accent_style())
+}
+
+#[allow(dead_code)] // Used by the Details column.
+pub(crate) fn tab_strip(
+    theme: &Theme,
+    tabs: &[&str],
+    active: usize,
+    focused: bool,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, tab) in tabs.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let style = if index == active {
+            let active_style = if focused {
+                theme.accent_style()
+            } else {
+                Style::default().fg(theme.text)
+            };
+            active_style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.muted_style()
+        };
+        spans.push(Span::styled((*tab).to_owned(), style));
+    }
+    Line::from(spans)
+}
+
 /// `↑↓ move · Enter confirm · Esc cancel`: keys in accent, verbs muted. Items
 /// are dropped from the right until the line fits `width`.
 pub(crate) fn hint_line(theme: &Theme, width: usize, items: &[(&str, &str)]) -> Line<'static> {
@@ -534,6 +648,89 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn usage_bar_uses_eighth_blocks() {
+        for (fraction, width, expected) in [
+            (0.5, 8, "████"),
+            (0.06, 8, "▌"),
+            (0.0, 8, ""),
+            (1.5, 2, "██"),
+            (1.0, 0, ""),
+        ] {
+            assert_eq!(usage_bar(&theme(), fraction, width).content, expected);
+        }
+    }
+
+    #[test]
+    fn column_block_is_accented_only_when_focused() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+
+        for (side, column) in [(ColumnSide::Left, 0), (ColumnSide::Right, 3)] {
+            let area = Rect::new(0, 0, 4, 2);
+            for (focused, style) in [(false, theme().dim_style()), (true, theme().accent_style())] {
+                let mut buffer = Buffer::empty(area);
+                column_block(&theme(), side, focused).render(area, &mut buffer);
+                let border = &buffer[(column, 0)];
+                assert_eq!(border.symbol(), "│");
+                assert_eq!(border.style().fg, style.fg);
+                assert_eq!(border.style().add_modifier, style.add_modifier);
+                assert_eq!(buffer[(3 - column, 0)].symbol(), " ");
+            }
+        }
+    }
+
+    #[test]
+    fn top_bar_drops_right_fields_before_overflowing() {
+        let render = |width| {
+            top_bar_line(
+                &theme(),
+                vec![Span::raw("项目"), Span::raw("main")],
+                ["Idle", "flash", "cache 81%", "Off-peak · half price"]
+                    .into_iter()
+                    .map(Span::raw)
+                    .collect(),
+                width,
+            )
+        };
+        let wide = render(64);
+        assert_eq!(wide.width(), 64);
+        assert!(text(&wide).starts_with("项目 · main"));
+        assert!(text(&wide).ends_with("Idle · flash · cache 81% · Off-peak · half price"));
+        let narrow = render(54);
+        assert_eq!(narrow.width(), 54);
+        assert!(text(&narrow).ends_with("Idle · cache 81% · Off-peak · half price"));
+        let tight = render(28);
+        assert_eq!(text(&tight), "Idle · Off-peak · half price");
+    }
+
+    #[test]
+    fn tab_strip_marks_the_active_tab() {
+        let focused = tab_strip(&theme(), &["Review", "Plan", "Usage"], 1, true);
+        let inactive = tab_strip(&theme(), &["Review", "Plan", "Usage"], 1, false);
+        assert_eq!(text(&focused), "Review  Plan  Usage");
+        for line in [&focused, &inactive] {
+            for span in line
+                .spans
+                .iter()
+                .filter(|span| !span.content.trim().is_empty())
+            {
+                assert_eq!(
+                    span.style.add_modifier.contains(Modifier::UNDERLINED),
+                    span.content == "Plan"
+                );
+            }
+        }
+        assert_eq!(focused.spans[2].style.fg, Some(theme().border));
+        assert_eq!(inactive.spans[2].style.fg, Some(theme().text));
+    }
+
+    #[test]
+    fn preview_banner_truncates_by_display_width() {
+        let line = preview_banner(&theme(), "Preview · 打开会话", 13);
+        assert!(line.width() <= 13);
+        assert!(text(&line).ends_with('…'));
     }
 
     #[test]
