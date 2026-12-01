@@ -26,7 +26,7 @@ use crate::renderer_runtime::RendererRuntimeEventOwner;
 use crate::renderer_runtime_inbox::RendererRuntimeInboxOwner;
 use crate::terminal_presentation::TerminalPresentation;
 use crate::theme::Theme;
-use crate::types::{AppState, AppStatus};
+use crate::types::{AppState, AppStatus, BlockingLayer};
 use crate::vim::VimState;
 
 pub(crate) struct RendererLoopOwner<'a, 'text> {
@@ -182,6 +182,7 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     ]
                     .map(|area| area.is_some_and(|area| area.contains(position)))
                 });
+            let layer_before_input = state.blocking_layer();
             let barrier = Cell::new(None);
             let iteration = frame.run_iteration(
                 input_events
@@ -230,6 +231,21 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
             )?;
             if let Some(offset) = barrier.get() {
                 deferred_input = raw_input.split_off(offset);
+                let layer = state.blocking_layer();
+                if layer != layer_before_input
+                    && matches!(
+                        layer,
+                        Some(BlockingLayer::Confirm | BlockingLayer::FullAccess)
+                    )
+                {
+                    // A new confirmation only accepts input read after its first frame.
+                    deferred_input.retain(|event| {
+                        matches!(
+                            event,
+                            Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                        )
+                    });
+                }
             }
             runtime.sync_composer(config, workspace_root, state, textarea, Instant::now());
             if let Some(code) = iteration.exit_code {
@@ -706,6 +722,57 @@ mod tests {
         );
         assert!(fixture.state.command_surface.as_ref().unwrap().detail_open);
         assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn deleting_a_saved_conversation_requires_enter_after_the_prompt_is_painted() {
+        let mut fixture = Fixture::new();
+        let session = serde_json::from_value(serde_json::json!({
+            "session_id": "saved", "storage_identity": "saved", "title": "Saved conversation",
+            "cwd": fixture.workspace_root, "provider": "deepseek", "created_at": "2026-11-29T00:00:00Z",
+            "updated_at": "2026-11-29T00:00:00Z", "path": "saved.jsonl", "archived": false,
+            "forked": false, "runtime_workspace_roots": [], "permission_rule_count": 0,
+            "additional_working_directories": [], "network_domain_permissions": {},
+        }))
+        .unwrap();
+        crate::surfaces::sessions::show_session_page(
+            &mut fixture.state,
+            orca_runtime::history::SessionSummaryPage {
+                sessions: vec![session],
+                next_offset: None,
+                backfill_complete: true,
+            },
+        );
+        fixture.queue_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        fixture.queue_key(KeyCode::Enter, KeyModifiers::NONE);
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        let actions = fixture.action_rx.clone();
+        let input = fixture.input_tx.clone();
+        let mut iteration = 0;
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let exit = fixture
+            .run(&mut terminal, |_| Ok(()), |_| {}, |terminal, _, _| {
+                iteration += 1;
+                let send = |code, modifiers| {
+                    input.send(Event::Key(KeyEvent::new(code, modifiers))).unwrap();
+                };
+                match iteration {
+                    1 => send(KeyCode::F(12), KeyModifiers::NONE),
+                    2 => {
+                        let painted = terminal.backend().to_string();
+                        assert!(painted.contains("Delete saved conversation?"), "{painted}");
+                        assert!(actions.is_empty(), "the first Enter preceded the prompt");
+                        send(KeyCode::Enter, KeyModifiers::NONE);
+                    }
+                    3 => {
+                        assert!(matches!(actions.try_recv(), Ok(UserAction::DeleteSavedSession { session_id }) if session_id == "saved"));
+                        send(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                    }
+                    _ => panic!("unexpected iteration"),
+                }
+            })
+            .unwrap();
+        assert_eq!(exit, 130);
     }
 
     #[test]
