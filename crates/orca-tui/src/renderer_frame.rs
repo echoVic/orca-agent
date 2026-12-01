@@ -100,6 +100,7 @@ impl RendererFrameOwner {
             || state.viewport.response_copies.is_active()
             || state.viewport.drag_edge_scroll.is_some()
             || state.edit_highlight_needs_tick()
+            || state.console.as_ref().is_some_and(|console| console.preview.needs_layout())
             // Keeps the loop waking while a turn hold may need ending.
             || state.awaited_turn.is_some()
             || presentation.animation_active(state.status);

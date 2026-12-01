@@ -21,6 +21,9 @@ use crate::types::{AppState, AppStatus};
 const CACHE_CAPACITY: usize = 8;
 const MAX_MESSAGES: usize = 200;
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const LAYOUT_BYTES_PER_FRAME: usize = 128 * 1024;
+const LAYOUT_MESSAGES_PER_FRAME: usize = 16;
 
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
@@ -33,7 +36,21 @@ pub struct PreviewHistory {
 impl FromIterator<ChatMessage> for PreviewHistory {
     fn from_iter<T: IntoIterator<Item = ChatMessage>>(iter: T) -> Self {
         let mut history = Self::default();
-        for message in iter {
+        for mut message in iter {
+            let size = message_text_bytes(&message);
+            let text = match &message {
+                ChatMessage::Assistant(text)
+                | ChatMessage::AssistantChunk { text, .. }
+                | ChatMessage::ProposedPlan(text) => Some(text),
+                _ => None,
+            };
+            if size > MAX_MESSAGE_BYTES || text.is_some_and(|text| text.lines().nth(512).is_some())
+            {
+                message = ChatMessage::System {
+                    text: "This message is too large to show in the preview.".into(),
+                    expanded: false,
+                };
+            }
             history.text_bytes += message_text_bytes(&message);
             history.messages.push_back(message);
             while history.messages.len() > MAX_MESSAGES || history.text_bytes > MAX_TEXT_BYTES {
@@ -119,10 +136,18 @@ impl PreviewState {
         }
     }
 
+    pub(crate) fn needs_layout(&self) -> bool {
+        self.area.is_some() && self.active.as_ref().is_some_and(|preview| {
+            matches!(&preview.body, PreviewBody::Ready(ready) if ready.prepared_messages < ready.messages.len())
+        })
+    }
+
     fn clear(&mut self) {
-        if let Some(preview) = self.active.take()
-            && matches!(preview.body, PreviewBody::Ready(_))
+        if let Some(mut preview) = self.active.take()
+            && let PreviewBody::Ready(ready) = &mut preview.body
         {
+            ready.cache = TranscriptRenderCache::default();
+            ready.prepared_messages = 0;
             self.finished.push_front((preview.key, preview.body));
             self.trim_cache(0, CACHE_CAPACITY);
         }
@@ -170,6 +195,7 @@ struct ReadyPreview {
     omitted: bool,
     revisions: Vec<u64>,
     cache: TranscriptRenderCache,
+    prepared_messages: usize,
     scroll: usize,
 }
 
@@ -322,6 +348,7 @@ pub(crate) fn apply_loaded(
                 text_bytes: history.text_bytes,
                 omitted: history.omitted,
                 cache: TranscriptRenderCache::default(),
+                prepared_messages: 0,
                 scroll: 0,
             })),
             Err(error) => PreviewBody::Failed(error),
@@ -451,11 +478,24 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             }
             let width = usize::from(body.width);
             let height = usize::from(body.height);
-            let messages = &ready.messages;
+            let mut budget = LAYOUT_BYTES_PER_FRAME;
+            for message in ready
+                .messages
+                .iter()
+                .skip(ready.prepared_messages)
+                .take(LAYOUT_MESSAGES_PER_FRAME)
+            {
+                let Some(remaining) = budget.checked_sub(message_text_bytes(message)) else {
+                    break;
+                };
+                budget = remaining;
+                ready.prepared_messages += 1;
+            }
+            let messages = &ready.messages[..ready.prepared_messages];
             let outcome =
                 ready.cache.prepare(
                     messages,
-                    &ready.revisions,
+                    &ready.revisions[..ready.prepared_messages],
                     TranscriptRenderContext::new(theme, width, state.tick, false)
                         .with_reflow_window(0, ready.scroll, height),
                     |index, message, theme, width, tick, force_expand| {
@@ -530,36 +570,41 @@ mod tests {
             "/tmp".into(),
         );
         state.console = Some(Default::default());
-        let open = |state: &mut AppState, index: usize, bytes: usize| {
-            let session_id = index.to_string();
-            let key = PreviewKey {
-                session_id: session_id.clone(),
-                updated_at: chrono::DateTime::UNIX_EPOCH,
+        let open =
+            |state: &mut AppState, index: usize, bytes: usize| {
+                let session_id = index.to_string();
+                let key = PreviewKey {
+                    session_id: session_id.clone(),
+                    updated_at: chrono::DateTime::UNIX_EPOCH,
+                };
+                let previews = &mut state.console.as_mut().unwrap().preview;
+                let cached = previews.take_finished(&key);
+                let was_cached = cached.is_some();
+                previews.clear();
+                previews.active = Some(ConversationPreview {
+                    key,
+                    other_project: None,
+                    token: 1,
+                    body: cached.unwrap_or(PreviewBody::Loading),
+                    notice: None,
+                });
+                if !was_cached {
+                    state.preview_load = Some(1);
+                    apply_loaded(
+                        state,
+                        &session_id,
+                        1,
+                        Ok((0..bytes.div_ceil(MAX_MESSAGE_BYTES))
+                            .map(|index| {
+                                ChatMessage::Assistant("x".repeat(
+                                    (bytes - index * MAX_MESSAGE_BYTES).min(MAX_MESSAGE_BYTES),
+                                ))
+                            })
+                            .collect()),
+                    );
+                }
+                was_cached
             };
-            let previews = &mut state.console.as_mut().unwrap().preview;
-            let cached = previews.take_finished(&key);
-            let was_cached = cached.is_some();
-            previews.clear();
-            previews.active = Some(ConversationPreview {
-                key,
-                other_project: None,
-                token: 1,
-                body: cached.unwrap_or(PreviewBody::Loading),
-                notice: None,
-            });
-            if !was_cached {
-                state.preview_load = Some(1);
-                apply_loaded(
-                    state,
-                    &session_id,
-                    1,
-                    Ok([ChatMessage::Assistant("x".repeat(bytes))]
-                        .into_iter()
-                        .collect()),
-                );
-            }
-            was_cached
-        };
         for index in 0..8 {
             assert!(!open(&mut state, index, 1));
         }
@@ -567,8 +612,19 @@ mod tests {
         assert!(!open(&mut state, 8, 1));
         assert!(open(&mut state, 0, 1));
         assert!(!open(&mut state, 1, 1));
-        assert!(!open(&mut state, 9, MAX_TEXT_BYTES));
-        assert!(!open(&mut state, 0, 1));
+        assert!(!open(&mut state, 9, 190 * MAX_MESSAGE_BYTES));
+        assert!(!open(&mut state, 10, 190 * MAX_MESSAGE_BYTES));
+        assert!(!open(&mut state, 9, 1));
+    }
+
+    #[test]
+    fn preview_bounds_a_single_oversized_markdown_message_before_rendering() {
+        let history: PreviewHistory = [ChatMessage::Assistant("# Section\n".repeat(200_000))]
+            .into_iter()
+            .collect();
+        let message = history.messages.front().unwrap();
+        assert!(message_text_bytes(message) <= 64 * 1024);
+        assert!(matches!(message, ChatMessage::System { text, .. } if text.contains("too large")));
     }
 
     #[test]
