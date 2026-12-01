@@ -5786,6 +5786,95 @@ fn terminal_surface_task_is_not_selectable_in_conversation_dock() {
 }
 
 #[test]
+fn main_turn_usage_is_recorded_while_reading_an_agent_transcript() {
+    use orca_runtime::surface::{SurfaceTaskId, TaskRevision, TaskTranscriptSnapshot};
+
+    for open_before_turn in [false, true] {
+        let mut state = state();
+        let actions = state.event_tx.clone();
+        let mut task = workflow_task_summary("agent-child", "child");
+        task.task_type = TaskType::Subagent;
+        task.publication_revision = Some(7);
+        state.replace_workflow_tasks_for_test(vec![task]);
+
+        let owner = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let deliver = |state: &mut AppState, seq, event: TuiEvent| {
+            state.update(event.at_operation_cursor(
+                true,
+                &crate::surface_projection::test_surface_cursor(seq),
+                &owner,
+            ));
+        };
+        let open_transcript = |state: &mut AppState| {
+            assert!(crate::agent_workspace_actions::open_agent_task(
+                state,
+                &actions,
+                "agent-child",
+            ));
+            let request = state.task_transcript().unwrap().request.clone();
+            state.update(TuiEvent::TaskTranscriptResult {
+                request,
+                result: crate::protocol::TaskTranscriptResult::Found(TaskTranscriptSnapshot {
+                    task_id: SurfaceTaskId::try_new("agent-child").unwrap(),
+                    task_revision: TaskRevision::try_new(7).unwrap(),
+                    checkpoint_revision: 1,
+                    turn: 1,
+                    usage: Default::default(),
+                    complete: false,
+                    items: vec![],
+                }),
+            });
+        };
+        if open_before_turn {
+            open_transcript(&mut state);
+        }
+        deliver(
+            &mut state,
+            1,
+            TuiEvent::TurnStarted {
+                started_at_ms: None,
+                turn: 1,
+                task: None,
+            },
+        );
+        if !open_before_turn {
+            open_transcript(&mut state);
+        }
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        assert!(state.task_transcript().is_some());
+        assert_eq!(state.conversation_target(), &ConversationTarget::Main);
+        deliver(
+            &mut state,
+            2,
+            TuiEvent::OperationUsageFinalized(UsageTotals {
+                input_tokens: 120,
+                output_tokens: 35,
+                cache_tokens: 70,
+                estimated_cost_usd: 0.125,
+                ..Default::default()
+            }),
+        );
+        deliver(
+            &mut state,
+            2,
+            TuiEvent::SessionCompleted {
+                status: "success".to_string(),
+            },
+        );
+
+        assert_eq!(state.panel_mode, PanelMode::Agents);
+        let turns = state.surface_metrics.turns();
+        assert_eq!(turns.len(), 1, "opened before turn: {open_before_turn}");
+        let turn = &turns[0];
+        assert_eq!(
+            (turn.input_tokens, turn.output_tokens, turn.cache_tokens),
+            (120, 35, 70)
+        );
+        assert!((turn.cost_usd - 0.125).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn open_agent_transcript_refreshes_on_new_publication_and_ignores_stale_reply() {
     let (tx, rx) = mpsc::unbounded();
     let mut state = AppState::new(

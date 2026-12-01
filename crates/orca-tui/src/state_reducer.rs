@@ -1436,12 +1436,12 @@ impl AppState {
                 self.scroll_to_bottom();
             }
             TuiEvent::OperationUsageFinalized(usage) => {
-                if self.main_usage_visible() {
+                if self.tracks_main_turn_usage() {
                     self.surface_metrics.set_terminal_usage(usage);
                 }
             }
             TuiEvent::SessionCompleted { status } => {
-                if self.main_usage_visible() {
+                if self.tracks_main_turn_usage() {
                     self.surface_metrics.finish_turn();
                 } else {
                     self.surface_metrics.discard_turn();
@@ -1740,7 +1740,7 @@ impl AppState {
     }
 
     fn begin_main_turn_usage(&mut self, started_at_ms: Option<u64>) {
-        if self.main_usage_visible() {
+        if self.tracks_main_turn_usage() {
             let at = started_at_ms
                 .and_then(|ms| i64::try_from(ms).ok())
                 .and_then(chrono::DateTime::from_timestamp_millis)
