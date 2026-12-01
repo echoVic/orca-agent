@@ -5,7 +5,8 @@
   2026-12-01, and the written document approved the same day. Amended the
   same day after the stage 1 research: see "Amendments after the stage 1
   research", which wins over the earlier text where they differ. A13 was
-  added on 2026-12-02 after the console merged
+  added on 2026-12-02 after the console merged, and A14 the same day after
+  stage 1's probes
 - Baseline: `main` at `38cfcd2e` (v0.5.30)
 - Depends on: PR #208 (the console) for stage 3's edit form only
 - Evidence: two read-only readings of the code at the baseline (what exists
@@ -572,6 +573,23 @@ and "Interface" for stage 1:
   Threads resumes nothing and fires nothing; it shows an earlier alarm wake
   as the line `Alarm due`.
 
+**A14. After stage 1's probes (2026-12-02).** The probe of A2 failed: the
+item beside the wake is refused when it is committed, and a running turn has
+no way to commit one. So in stage 1 an alarm wake shows the fixed line
+`Alarm due` live, after a reopen and in a preview, and an alarm delivered
+into a running turn shows no line. The note is not shown by the terminal
+after the alarm has fired (it is gone from `/schedule` by then, which A2 got
+wrong); instead the wake asks the agent to say first, in one line, which
+alarm fired. The note is deliberately not carried in the wake's prompt for
+the display to read back, because a turn's prompt is treated as the person's
+words (a `$name` in it loads that skill). A note line of its own needs the
+conversation's commit rules widened and a proof that 0.5.25 to 0.5.30 still
+open such a conversation; that belongs to stage 2, where a run of a
+recurring task needs a label too. The other probes held: 0.5.25 and 0.5.30
+skip the saved record; inside the terminal a resumed conversation shows its
+history, then its resume line, then the wake; an agent kept in the process
+cannot reach the main conversation's alarms.
+
 ## Facts the plan must confirm first
 
 The readings were not run. Each stage's plan starts with a task that
@@ -593,6 +611,6 @@ false, the plan stops for a ruling.
    network (the case that matters: `gh run view`). If it cannot, the
    documentation says that a task which watches CI needs `full-auto`.
 6. A session record can be marked so that versions from 0.5.25 on skip it.
-   **Confirmed by reading the tags (0.5.25 skips, 0.5.24 does not); stage
-   1's first task proves it with a 0.5.25 binary.**
+   **Confirmed by reading the tags (0.5.25 skips, 0.5.24 does not) and by
+   running the released 0.5.25 and 0.5.30 binaries. See A14.**
 7. The archive of sessions can hold a run's conversation and still open it.
