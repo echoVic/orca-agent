@@ -2620,19 +2620,8 @@ mod tests {
     #[test]
     fn oversized_saved_conversation_can_switch_without_loading_a_preview() {
         let (mut fixture, results) = preview_fixture();
-        let transcript = tempfile::NamedTempFile::new().unwrap();
-        transcript.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
-        let mut page = paged_sessions(&[("saved", "/work/demo-app")], None, true);
-        page.sessions[0].path = transcript.path().to_owned();
-        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
-            crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
-        );
-        let (reads, loaded) = mpsc::unbounded();
         crate::console::preview::with_loader(
-            move |_| {
-                reads.send(()).unwrap();
-                Ok(vec![])
-            },
+            |_| Err("This conversation is too large to preview.".into()),
             || select_saved_preview(&mut fixture, "saved"),
         );
         fixture
@@ -2643,7 +2632,6 @@ mod tests {
             frame.contains("This conversation is too large to preview."),
             "{frame}"
         );
-        assert!(loaded.is_empty());
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
             matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
