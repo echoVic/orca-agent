@@ -200,6 +200,29 @@ tt p key press u >/dev/null 2>&1; sleep 1.2
 check "--plan starts in plan"    tt p expect text "⇧Tab plan"
 tt p close >/dev/null 2>&1; rm -rf "$P"
 
+# ---------------------------------------------------------------- console layout
+C=$(mktemp -d /tmp/orca-ext-console.XXXXXX)
+tt console run --cols 160 --rows 40 --cwd "$C" "$ORCA" >/dev/null 2>&1
+tt console expect text "Trust workspace" >/dev/null 2>&1 && tt console key press u >/dev/null 2>&1
+check "wide console composer" tt console expect text "Message Orca"
+tt console key press Ctrl+t >/dev/null 2>&1
+check "Ctrl+T opens Threads at 160 columns" tt console expect text "Threads"
+tt console key press Tab >/dev/null 2>&1
+tt console key press Right >/dev/null 2>&1
+check "Tab lets Details select Plan" tt console expect text "No plan yet"
+tt console key press Tab >/dev/null 2>&1
+tt console type 'console-filter' >/dev/null 2>&1
+check "Tab lets Threads search" tt console expect text "⌕ console-filter"
+tt console key press Ctrl+t >/dev/null 2>&1
+check "Ctrl+T returns to the composer" tt console expect text "Message Orca"
+check "Ctrl+T closes Threads" tt console expect text "Threads" --not
+tt console resize 90 30 >/dev/null 2>&1
+tt console key press Ctrl+t >/dev/null 2>&1
+check "Ctrl+T reports the narrow layout" tt console expect text "The console needs at least 100 columns and 24 rows."
+check "90-column terminal keeps the composer" tt console expect text "Message Orca"
+tt console close >/dev/null 2>&1
+rm -rf "$C"
+
 # ------------------------------------------------------------- part F: live (opt-in)
 if [ "${LIVE:-0}" = "1" ] && [ -z "${ORCA_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ] \
    && [ ! -f "${ORCA_HOME:-$HOME/.orca}/auth.json" ]; then
