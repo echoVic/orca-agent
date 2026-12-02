@@ -250,6 +250,9 @@ impl AppState {
             TuiEvent::ThreadsCatalogLoaded(completion) => {
                 crate::console::catalog_loading::apply(self, *completion);
             }
+            TuiEvent::SavedCatalogLoaded(completion) => {
+                crate::surfaces::sessions::apply_catalog(self, *completion);
+            }
             TuiEvent::ConversationPreviewLoaded {
                 session_id,
                 token,

@@ -383,6 +383,8 @@ pub enum TuiEvent {
     #[doc(hidden)]
     ThreadsCatalogLoaded(Box<crate::console::catalog_loading::CatalogCompletion>),
     #[doc(hidden)]
+    SavedCatalogLoaded(Box<crate::surfaces::sessions::SavedCatalogCompletion>),
+    #[doc(hidden)]
     ConversationPreviewLoaded {
         session_id: String,
         token: u64,

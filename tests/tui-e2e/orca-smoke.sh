@@ -42,8 +42,10 @@ if [ -z "$WS" ]; then
   CLEANUP=1
 fi
 WSREAL=$(cd "$WS" && pwd -P)
-SHOT="$(cd "$(dirname "$0")" && pwd)/shots"
+BASE="$(cd "$(dirname "$0")" && pwd)"
+SHOT="$BASE/shots"
 mkdir -p "$WS" "$SHOT"
+source "$BASE/common.sh"
 
 pass=0 fail=0
 ok() { printf 'PASS  %s\n' "$1"; pass=$((pass + 1)); }
@@ -53,7 +55,7 @@ check() { # check <desc> <cmd...>
   shift
   if "$@" >/dev/null 2>&1; then ok "$d"; else no "$d"; fi
 }
-tt() { tui-test --session "$S" "$@"; }
+tt() { run_tui_test --session "$S" "$@"; }
 
 tt close --all >/dev/null 2>&1 || true
 
@@ -62,7 +64,7 @@ echo "workspace: $WSREAL"
 # 1. launch: first-run welcome for an untrusted workspace
 tt run --cols 100 --rows 30 --cwd "$WS" "$ORCA" >/dev/null 2>&1 || no "launch orca"
 tt wait idle --timeout 15000 >/dev/null 2>&1
-check "welcome screen renders"        tt expect text "Welcome" --timeout 15000
+check "welcome screen renders"        expect_within 10 expect text "Welcome"
 check "workspace path shown"          tt expect text "$WSREAL"
 check "untrusted banner"              tt expect text "Folder trust: untrusted"
 check "doctor summary shown"          tt expect text "Local doctor checks"
@@ -74,7 +76,7 @@ tt screenshot -o "$SHOT/01-welcome.png" >/dev/null 2>&1
 # the choice directly; there is no Enter-to-confirm step)
 tt key press u >/dev/null 2>&1
 tt wait idle --timeout 15000 >/dev/null 2>&1
-check "version in splash"             tt expect text "v[0-9]+\.[0-9]+\.[0-9]+" --regex
+check "version in splash"             expect_within 10 expect text "v[0-9]+\.[0-9]+\.[0-9]+" --regex
 check "model in splash"               tt expect text "deepseek-flash"
 check "cwd in splash"                 tt expect text "$WSREAL"
 check "composer visible"              tt expect text "Message Orca"
@@ -135,12 +137,7 @@ check "restored layout shows Threads" tt expect text "Threads"
 tt key press Ctrl+c >/dev/null 2>&1
 sleep 0.4
 tt key press Ctrl+c >/dev/null 2>&1
-sleep 1.2
-if tt state 2>/dev/null | grep -qE '^exited: [0-9]+'; then
-  ok "clean exit after ctrl+c ctrl+c"
-else
-  no "clean exit after ctrl+c ctrl+c"
-fi
+check "clean exit after ctrl+c ctrl+c" tt wait exit --timeout 5000
 
 tt close --all >/dev/null 2>&1
 [ "${CLEANUP:-0}" = "1" ] && rm -rf "$WS"

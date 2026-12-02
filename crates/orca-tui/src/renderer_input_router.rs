@@ -4730,6 +4730,31 @@ mod tests {
     }
 
     #[test]
+    fn resume_paints_while_the_catalog_loads_and_updates_without_input() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console_event_tx = Some(events);
+
+        submit_slash(&mut fixture, "/resume");
+        let loading = draw_surface_fixture(&mut fixture, 100, 30);
+        assert!(loading.contains("Sessions · this project"), "{loading}");
+        assert!(
+            loading.contains("Loading saved conversations…"),
+            "{loading}"
+        );
+
+        fixture
+            .state
+            .update(results.recv_timeout(Duration::from_secs(5)).unwrap());
+        let loaded = draw_surface_fixture(&mut fixture, 100, 30);
+        assert!(
+            loaded.contains("No saved conversations in this project. Ctrl+A shows all projects."),
+            "{loaded}"
+        );
+    }
+
+    #[test]
     fn sessions_group_by_project_and_show_two_line_items() {
         let mut fixture = saved_sessions_fixture();
         surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);

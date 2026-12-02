@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use chrono::Utc;
 use orca_runtime::history::{SessionSummary, SessionSummaryPage, StoredSessionHealth};
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
@@ -9,7 +11,7 @@ use crate::command_surface::{
     CommandSurface, ConfirmRequest, FormField, FormFieldKind, SurfaceData, SurfaceForm,
     SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
 };
-use crate::protocol::UserAction;
+use crate::protocol::{TuiEvent, UserAction};
 #[cfg(test)]
 pub(crate) use crate::session_catalog::with_pages;
 use crate::session_catalog::{CatalogProject, SessionCatalog, read_page};
@@ -31,13 +33,30 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
     ('g', "show archived conversations"),
 ];
 
-pub(crate) struct SessionsSurfaceState {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SessionFilters {
     all_projects: bool,
     show_test_sessions: bool,
     archived: bool,
+}
+
+pub(crate) struct SessionsSurfaceState {
+    filters: SessionFilters,
     catalog: SessionCatalog,
+    initial_load: Option<u64>,
     rename_target: Option<String>,
 }
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SavedCatalogCompletion {
+    token: u64,
+    filters: SessionFilters,
+    query: String,
+    result: Result<SessionCatalog, String>,
+}
+
+static NEXT_LOAD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn open_at_launch(state: &mut AppState) {
     let Ok(page) = read_page(0, None, false) else {
@@ -65,10 +84,9 @@ pub(crate) fn show_session_page(state: &mut AppState, page: SessionSummaryPage) 
         0,
         "",
         SurfaceData::Sessions(SessionsSurfaceState {
-            all_projects: false,
-            show_test_sessions: false,
-            archived: false,
+            filters: SessionFilters::default(),
             catalog,
+            initial_load: None,
             rename_target: None,
         }),
     );
@@ -83,17 +101,94 @@ pub(crate) fn open(state: &mut AppState, query: &str) {
     show_session_page(state, empty);
     let mut surface = state.command_surface.take().unwrap();
     surface.insert_query(&crate::command_surface::single_line(query));
-    reload(&mut surface);
-    ensure_matches(state, &mut surface, 0);
+    if let Some(events) = &state.console_event_tx {
+        load_in_background(&mut surface, &state.workspace_path, events);
+    } else {
+        reload(&mut surface);
+        ensure_matches(state, &mut surface, 0);
+    }
     state.command_surface = Some(surface);
+}
+
+fn load_in_background(
+    surface: &mut CommandSurface,
+    workspace: &str,
+    events: &crossbeam_channel::Sender<TuiEvent>,
+) {
+    let SurfaceData::Sessions(data) = &mut surface.data else {
+        return;
+    };
+    let token = NEXT_LOAD_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let filters = data.filters;
+    let query = surface.query.clone();
+    let workspace = workspace.to_owned();
+    let events = events.clone();
+    let mut catalog = data.catalog.clone();
+    let worker = std::thread::Builder::new()
+        .name("orca-tui-saved-catalog".into())
+        .spawn(move || {
+            let search = (!query.is_empty()).then_some(query.as_str());
+            let load = || -> std::io::Result<SessionCatalog> {
+                catalog.reload(search, filters.archived)?;
+                while !catalog.backfill_complete() {
+                    RuntimeSurfaceHostHandle::wait_for_saved_session_index()?;
+                    catalog.reload(search, filters.archived)?;
+                }
+                while catalog_projects(&workspace, &catalog, filters, &query).is_empty()
+                    && catalog.load_more()?
+                {}
+                Ok(catalog)
+            };
+            let result = load().map_err(|error| error.to_string());
+            let _ = events.send(TuiEvent::SavedCatalogLoaded(Box::new(
+                SavedCatalogCompletion {
+                    token,
+                    filters,
+                    query,
+                    result,
+                },
+            )));
+        });
+    data.initial_load = worker.ok().map(|_| token);
+    if data.initial_load.is_none() {
+        surface.notice = Some("Could not start loading saved conversations.".into());
+    }
+}
+
+pub(crate) fn apply_catalog(state: &mut AppState, completion: SavedCatalogCompletion) {
+    let Some(surface) = &mut state.command_surface else {
+        return;
+    };
+    let SurfaceData::Sessions(data) = &mut surface.data else {
+        return;
+    };
+    if data.initial_load != Some(completion.token) {
+        return;
+    }
+    data.initial_load = None;
+    if (data.filters != completion.filters || surface.query != completion.query)
+        && let Some(events) = &state.console_event_tx
+    {
+        load_in_background(surface, &state.workspace_path, events);
+        return;
+    }
+    match completion.result {
+        Ok(catalog) => data.catalog = catalog,
+        Err(error) => surface.notice = Some(format!("Could not load saved conversations: {error}")),
+    }
+    surface.reset_selection();
+    state.surface_geometry = None;
 }
 
 pub(crate) fn reload(surface: &mut CommandSurface) {
     let SurfaceData::Sessions(data) = &mut surface.data else {
         return;
     };
+    if data.initial_load.is_some() {
+        return;
+    }
     let query = (!surface.query.is_empty()).then_some(surface.query.as_str());
-    match data.catalog.reload(query, data.archived) {
+    match data.catalog.reload(query, data.filters.archived) {
         Ok(()) => {}
         Err(error) => surface.notice = Some(format!("Could not load saved conversations: {error}")),
     }
@@ -122,14 +217,16 @@ fn relocate(state: &AppState, surface: &mut CommandSurface, id: Option<&str>) ->
 }
 
 pub(crate) fn ensure_matches(state: &AppState, surface: &mut CommandSurface, step: isize) {
-    if step < 0 || !matches!(surface.data, SurfaceData::Sessions(_)) {
+    if step < 0
+        || !matches!(&surface.data, SurfaceData::Sessions(data) if data.initial_load.is_none())
+    {
         return;
     }
     let id = selected_id(state, surface);
     let query = (!surface.query.is_empty()).then(|| surface.query.clone());
     if let SurfaceData::Sessions(data) = &mut surface.data
         && !data.catalog.backfill_complete()
-        && let Ok(page) = read_page(0, query.as_deref(), data.archived)
+        && let Ok(page) = read_page(0, query.as_deref(), data.filters.archived)
         && page.backfill_complete
     {
         data.catalog.replace_page(page);
@@ -169,7 +266,11 @@ pub(crate) fn refresh(
     if let Some(surface) = &mut state.command_surface
         && let SurfaceData::Sessions(data) = &mut surface.data
     {
-        if surface.query.is_empty() && !data.archived {
+        if data.initial_load.is_some()
+            && let Some(events) = &state.console_event_tx
+        {
+            load_in_background(surface, &state.workspace_path, events);
+        } else if surface.query.is_empty() && !data.filters.archived {
             data.catalog.replace_page(SessionSummaryPage {
                 sessions,
                 next_offset,
@@ -221,10 +322,19 @@ fn matching_projects<'a>(
     data: &'a SessionsSurfaceState,
     query: &str,
 ) -> Vec<CatalogProject<'a>> {
+    catalog_projects(workspace_path, &data.catalog, data.filters, query)
+}
+
+fn catalog_projects<'a>(
+    workspace_path: &'a str,
+    catalog: &'a SessionCatalog,
+    filters: SessionFilters,
+    query: &str,
+) -> Vec<CatalogProject<'a>> {
     let needle = query.to_lowercase();
-    data.catalog.projects_matching(workspace_path, |session| {
-        (data.show_test_sessions || session.provider != "mock")
-            && (data.all_projects || data.catalog.is_project(session, workspace_path))
+    catalog.projects_matching(workspace_path, |session| {
+        (filters.show_test_sessions || session.provider != "mock")
+            && (filters.all_projects || catalog.is_project(session, workspace_path))
             && (needle.is_empty() || session.title.to_lowercase().contains(&needle))
     })
 }
@@ -308,11 +418,11 @@ pub(super) fn view(
     SurfaceView {
         title_note: None,
         form_error: None,
-        title: if data.archived && data.all_projects {
+        title: if data.filters.archived && data.filters.all_projects {
             "Sessions · archived · all projects"
-        } else if data.archived {
+        } else if data.filters.archived {
             "Sessions · archived · this project"
-        } else if data.all_projects {
+        } else if data.filters.all_projects {
             "Sessions · all projects"
         } else {
             "Sessions · this project"
@@ -321,20 +431,22 @@ pub(super) fn view(
         tabs: vec![],
         search_placeholder: "Search saved conversations".into(),
         items,
-        empty_text: if !data.catalog.backfill_complete() {
+        empty_text: if data.initial_load.is_some() {
+            "Loading saved conversations…"
+        } else if !data.catalog.backfill_complete() {
             "Saved conversations are still being indexed."
         } else if !surface.query.is_empty() {
             "No saved conversations match."
-        } else if data.archived {
+        } else if data.filters.archived {
             "No archived conversations."
-        } else if data.all_projects {
+        } else if data.filters.all_projects {
             "No saved conversations."
         } else {
             "No saved conversations in this project. Ctrl+A shows all projects."
         }
         .into(),
         detail,
-        hints: (!data.archived && selected.is_some())
+        hints: (!data.filters.archived && selected.is_some())
             .then(|| "Enter to resume".into())
             .into_iter()
             .chain(
@@ -343,12 +455,16 @@ pub(super) fn view(
                     .filter(|(binding, _)| {
                         matches!(binding, 'a' | 't' | 'g')
                             || (selected.is_some()
-                                && (!data.archived || matches!(binding, 'e' | 'y')))
+                                && (!data.filters.archived || matches!(binding, 'e' | 'y')))
                     })
                     .map(|(binding, hint)| {
-                        let hint = match (*binding, data.all_projects, data.show_test_sessions) {
-                            ('e', _, _) if data.archived => "unarchive",
-                            ('g', _, _) if data.archived => "show active conversations",
+                        let hint = match (
+                            *binding,
+                            data.filters.all_projects,
+                            data.filters.show_test_sessions,
+                        ) {
+                            ('e', _, _) if data.filters.archived => "unarchive",
+                            ('g', _, _) if data.filters.archived => "show active conversations",
                             ('a', true, _) => "show this project only",
                             ('t', _, true) => "hide test sessions",
                             _ => hint,
@@ -379,8 +495,8 @@ pub(super) fn on_command(
     }
     match command {
         SurfaceCommand::Shortcut('g') => {
-            data.archived = !data.archived;
-            data.catalog.reset(data.archived);
+            data.filters.archived = !data.filters.archived;
+            data.catalog.reset(data.filters.archived);
             surface.notice = None;
             surface.reset_selection();
             reload(surface);
@@ -388,10 +504,10 @@ pub(super) fn on_command(
             return SurfaceOutcome::Stay;
         }
         SurfaceCommand::Shortcut('a') => {
-            data.all_projects = !data.all_projects;
+            data.filters.all_projects = !data.filters.all_projects;
         }
         SurfaceCommand::Shortcut('t') => {
-            data.show_test_sessions = !data.show_test_sessions;
+            data.filters.show_test_sessions = !data.filters.show_test_sessions;
         }
         SurfaceCommand::SubmitForm => {
             let Some(session_id) = data.rename_target.clone() else {
@@ -418,7 +534,7 @@ pub(super) fn on_command(
             let Some(session) = rows.get(surface.selected).copied() else {
                 return SurfaceOutcome::Stay;
             };
-            if data.archived && !matches!(command, SurfaceCommand::Shortcut('y')) {
+            if data.filters.archived && !matches!(command, SurfaceCommand::Shortcut('y')) {
                 return if matches!(command, SurfaceCommand::Shortcut('e')) {
                     SurfaceOutcome::Dispatch(UserAction::UnarchiveSavedSession {
                         session_id: session_selector(session),
