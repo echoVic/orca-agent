@@ -18159,6 +18159,18 @@ impl ThreadActor {
             && !self.surface_holds_the_thread()
     }
 
+    fn try_idle_wakes(&mut self, #[cfg(test)] between_checks: impl FnOnce(&RuntimeThreadHandle)) {
+        // A surface can attach from another thread. If it does so after the
+        // alarm check, give due alarms first chance on the next pass.
+        let was_ready = self.can_wake_idle_thread();
+        self.try_wake_for_due_alarms();
+        #[cfg(test)]
+        between_checks(&self.handle);
+        if was_ready {
+            self.try_wake_for_finished_child_results();
+        }
+    }
+
     /// Deliver all owed child results in one turn when the main thread is idle.
     fn try_wake_for_finished_child_results(&mut self) {
         if !self.can_wake_idle_thread()
@@ -19183,8 +19195,10 @@ impl ThreadActor {
                 self.close_stopped_idle_task_queue();
                 self.resume_recovered_continuation_turns();
                 self.try_drain_prompt_queue();
-                self.try_wake_for_due_alarms();
-                self.try_wake_for_finished_child_results();
+                self.try_idle_wakes(
+                    #[cfg(test)]
+                    |_| {},
+                );
             }
             if self.one_shot_close_ready() {
                 match self.close_ephemeral_one_shot(&mut command_rx).await {
@@ -27702,6 +27716,67 @@ mod tests {
         ));
         assert_eq!(store.unattended_wakes(), 0);
         assert_eq!(store.due(), [alarm]);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_due_alarm_wakes_before_finished_agents_when_a_surface_attaches() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (host, mut actor) = alarm_gate_actor(cwd.path());
+        let store = actor.handle.alarms().unwrap();
+        store.set_clock(Arc::new(|| 0));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        store.set_clock(Arc::new(move || alarm.due_at_ms));
+        let registry = actor
+            .state
+            .as_ref()
+            .unwrap()
+            .thread
+            .session()
+            .task_registry();
+        let agent = registry.create_subagent("survey the crate".to_string(), None);
+        registry.mark_subagent_result_pending(&agent.id);
+        registry
+            .complete(&agent.id, "survey the crate: done".to_string())
+            .unwrap();
+        assert_eq!(
+            registry.root_subagent_results_that_wake_parent(),
+            [agent.id]
+        );
+        actor
+            .handle
+            .prompt_queue_dispatch_ready
+            .store(true, Ordering::Release);
+        assert!(!actor.can_wake_idle_thread());
+
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        actor.try_idle_wakes(|handle| {
+            handle.set_prompt_queue_event_observer(Arc::new(
+                |_: &orca_core::event_schema::EventEnvelope| Ok(()),
+            ));
+        });
+        assert_eq!(
+            actor
+                .active
+                .as_ref()
+                .map(|active| active.request.prompt.as_str()),
+            None,
+            "attaching between checks must defer the wake to the next pass"
+        );
+        assert_eq!(store.unattended_wakes(), 0);
+
+        actor.try_idle_wakes(|_| {});
+        assert_eq!(
+            actor.active.as_ref().unwrap().request.prompt,
+            ALARM_WAKE_PROMPT
+        );
+        assert_eq!(store.unattended_wakes(), 1);
+        assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
         host.shutdown().unwrap();
     }
 
