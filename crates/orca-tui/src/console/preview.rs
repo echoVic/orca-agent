@@ -16,7 +16,7 @@ use crate::session_picker_actions::{
 use crate::theme::Theme;
 use crate::transcript_state::ChatMessage;
 use crate::transcript_view::{TranscriptRenderCache, TranscriptRenderContext, viewport_paragraph};
-use crate::types::{AppState, AppStatus};
+use crate::types::AppState;
 
 const CACHE_CAPACITY: usize = 8;
 const MAX_MESSAGES: usize = 200;
@@ -453,10 +453,7 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     }
     let notice = if !current_project {
         Some(preview_banner(Some(&summary.cwd)))
-    } else if (state.conversation_target().task_id().is_some()
-        && state.main_behind_child != Some(crate::types::SideParentStatus::Idle))
-        || (state.conversation_target().task_id().is_none() && state.status != AppStatus::Idle)
-    {
+    } else if !state.main_can_take_action() {
         Some("Finish or stop the current turn first.".to_owned())
     } else if !available_session_actions_with_health(
         state.current_session_id(),

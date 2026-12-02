@@ -10,7 +10,7 @@ use super::threads::{ConsoleEntry, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use super::{catalog_loading, overview, preview, review};
 use crate::protocol::UserAction;
-use crate::types::{AppState, AppStatus, PanelMode};
+use crate::types::{AppState, PanelMode};
 
 pub(crate) fn side_has_focus(state: &AppState) -> bool {
     state.console_layout() != ConsoleLayout::Off
@@ -290,12 +290,7 @@ pub(crate) fn handle_console_key(
         preview::resume_selected(state, action_tx);
     }
     if new_thread {
-        let main_idle = if state.conversation_target().task_id().is_some() {
-            state.main_behind_child == Some(crate::types::SideParentStatus::Idle)
-        } else {
-            state.status == AppStatus::Idle
-        };
-        if main_idle {
+        if state.main_can_take_action() {
             state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
             state.enter_running();
             if state.conversation_target().task_id().is_some() {

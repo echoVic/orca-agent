@@ -799,6 +799,30 @@ impl AppState {
         &self.conversation_target
     }
 
+    pub(crate) fn main_can_take_action(&self) -> bool {
+        let parent_status = if self.conversation_target.task_id().is_some() {
+            self.main_behind_child
+        } else if self.status != AppStatus::Idle {
+            return false;
+        } else if self.side_conversation_visible {
+            self.side_conversation
+                .as_ref()
+                .map(|side| side.parent_status)
+        } else {
+            return true;
+        };
+        // A closed or unknown parent cannot accept an action from this view.
+        matches!(
+            parent_status,
+            Some(
+                SideParentStatus::Idle
+                    | SideParentStatus::Finished
+                    | SideParentStatus::Failed
+                    | SideParentStatus::Interrupted
+            )
+        )
+    }
+
     pub(crate) fn task_transcript(&self) -> Option<&TaskTranscriptViewState> {
         self.task_transcript.as_ref()
     }

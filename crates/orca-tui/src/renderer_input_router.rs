@@ -3195,22 +3195,104 @@ mod tests {
     }
 
     #[test]
-    fn starting_a_thread_from_child_returns_to_main_before_dispatch() {
-        let mut fixture = console_threads_fixture();
-        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
-        fixture.state.set_conversation_target(
-            orca_core::conversation::ConversationTarget::subagent("reviewer"),
-        );
-        fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Idle);
-        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(
-            fixture.action_rx.try_recv(),
-            Ok(UserAction::ReturnToParentThread)
-        ));
-        assert!(matches!(
-            fixture.action_rx.try_recv(),
-            Ok(UserAction::NewSession)
-        ));
+    fn console_thread_switch_from_agent_after_main_ends() {
+        use crate::types::SideParentStatus;
+
+        for (completion, expected) in [
+            ("success", SideParentStatus::Finished),
+            ("failed", SideParentStatus::Failed),
+            ("interrupted", SideParentStatus::Interrupted),
+            ("running", SideParentStatus::Running),
+        ] {
+            for preview in [false, true] {
+                let (mut fixture, results) = preview_fixture();
+                fixture.state.update(TuiEvent::FinishedChildProjection {
+                    task_id: "reviewer".into(),
+                    main_status: SideParentStatus::Running,
+                    projection: None,
+                    closed_queue: None,
+                });
+                if completion != "running" {
+                    let event = TuiEvent::SessionCompleted {
+                        status: completion.into(),
+                    };
+                    let parent_status =
+                        crate::attachment_routing::side_parent_status_for_event(&event).unwrap();
+                    fixture
+                        .state
+                        .update(TuiEvent::SideParentStatusChanged(parent_status));
+                }
+                assert_eq!(fixture.state.main_behind_child, Some(expected));
+                assert_eq!(fixture.state.status, AppStatus::Idle);
+
+                if preview {
+                    load_preview(&mut fixture, &results, "saved parser");
+                    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+                } else {
+                    click_console_row(&mut fixture, "+ New thread", 2);
+                }
+                if expected == SideParentStatus::Running {
+                    assert!(fixture.action_rx.is_empty());
+                    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                    let notice = if preview {
+                        "Finish or stop the current turn first."
+                    } else {
+                        "The current conversation is"
+                    };
+                    assert!(frame.contains(notice), "{frame}");
+                    continue;
+                }
+
+                assert!(
+                    matches!(
+                        fixture.action_rx.try_recv(),
+                        Ok(UserAction::ReturnToParentThread)
+                    ),
+                    "main={completion}, preview={preview}"
+                );
+                let session_id = if preview {
+                    assert!(matches!(
+                        fixture.action_rx.try_recv(),
+                        Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved"
+                    ));
+                    "saved"
+                } else {
+                    assert!(matches!(
+                        fixture.action_rx.try_recv(),
+                        Ok(UserAction::NewSession)
+                    ));
+                    "new"
+                };
+                assert_eq!(fixture.state.status, AppStatus::Running);
+                fixture
+                    .state
+                    .update(TuiEvent::SessionProjectionReset(Box::new(
+                        crate::surface_projection::SurfaceProjectionState {
+                            cursor: crate::surface_projection::test_surface_cursor(1),
+                            session_id: Some(session_id.into()),
+                            title: "Another conversation".into(),
+                            usage_revision: 1,
+                            usage: Default::default(),
+                            context_revision: 1,
+                            context_used_tokens: 0,
+                            context_limit_tokens: 128_000,
+                            workflow_tasks: vec![],
+                            current_goal: None,
+                            foreground_operation_id: None,
+                            recoverable_operation_id: None,
+                            goal_presentation: None,
+                            session_presentation: None,
+                            mcp_catalog: Default::default(),
+                        },
+                    )));
+                if !preview {
+                    fixture.state.update(TuiEvent::NewSessionStarted);
+                }
+                assert_eq!(fixture.state.current_session_id(), Some(session_id));
+                assert!(fixture.state.conversation_target().task_id().is_none());
+                assert_eq!(fixture.state.status, AppStatus::Idle);
+            }
+        }
     }
 
     #[test]

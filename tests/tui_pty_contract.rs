@@ -3854,42 +3854,38 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
         &process,
         &mut output,
         |screen| !screen.contains("← Main ·") && screen.contains("Subagents · 1"),
-        "Esc did not return to the main conversation",
+        "clicking the header did not return to main",
     );
-    std::fs::write(marker, b"release").unwrap();
-    assert_screen_shows(&process, &mut output, "· done", "agent did not finish");
-    let done_row = wait_for_screen(
-        &process,
-        &mut output,
-        |screen| {
-            screen
-                .lines()
-                .position(|line| {
-                    line.contains("mock_stream_release_marker") && line.contains("· done")
-                })
-                .is_some()
-        },
-        "finished agent row did not remain visible",
-    )
-    .lines()
-    .position(|line| line.contains("mock_stream_release_marker") && line.contains("· done"))
-    .unwrap()
-        + 1;
     process
-        .write(format!("\x1b[<0;116;{done_row}M\x1b[<0;116;{done_row}m").as_bytes())
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
         .unwrap();
     assert_screen_has_text(
         &process,
         &mut output,
         "← Main · mock_stream_release_marker",
-        "finished agent did not open",
+        "reopen the agent before main finishes",
     );
-    process.write(b"\x1b[<0;10;2M\x1b[<0;10;2m").unwrap();
-    assert_screen_shows(
+    std::fs::write(marker, b"release").unwrap();
+    wait_for_screen(
         &process,
         &mut output,
-        "Idle",
-        "new thread from agent did not return to idle",
+        |screen| {
+            screen.lines().any(|line| {
+                line.contains("← Main · mock_stream_release_marker") && line.contains("· done")
+            }) && screen.contains("Main is idle")
+        },
+        "the agent view did not settle after release",
+    );
+    process.write(b"\x1b[<0;10;3M\x1b[<0;10;3m").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("← Main ·")
+                && screen.contains("Started a new conversation.")
+                && screen.contains("Idle")
+        },
+        "new thread from agent did not start a conversation and return to idle",
     );
     arm_idle_exit(&mut process, &mut output);
     assert_eq!(
