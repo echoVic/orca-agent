@@ -552,7 +552,7 @@ fn route_action(
                 if !deliver_dispatcher_outcome(
                     event_tx,
                     pending,
-                    TuiEvent::CommandAccepted(std::mem::discriminant(&UserAction::GoalPause)),
+                    TuiEvent::CommandAccepted(crate::protocol::OptimisticCommand::GoalPause),
                 ) {
                     return false;
                 }

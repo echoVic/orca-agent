@@ -714,7 +714,7 @@ pub struct AppState {
     /// What the main conversation is doing while a child's is on screen;
     /// `None` when main itself is on screen.
     pub(crate) main_behind_child: Option<SideParentStatus>,
-    pub(crate) pending_console_command: Option<(std::mem::Discriminant<UserAction>, AppStatus)>,
+    pub(crate) pending_console_command: Option<(crate::protocol::OptimisticCommand, AppStatus)>,
     pub(crate) finished_child: bool,
     pub(crate) child_queue: QueuedSubmissionState,
     pub(crate) returned_child_edit: Option<crate::queued_input::QueuedComposerState>,
@@ -1854,7 +1854,7 @@ impl AppState {
         self.pending_console_command =
             if self.console.is_some() && previous_status != AppStatus::Running {
                 action
-                    .optimistic_command_kind()
+                    .optimistic_command()
                     .map(|kind| (kind, previous_status))
             } else {
                 pending

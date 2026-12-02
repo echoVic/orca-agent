@@ -685,10 +685,10 @@ pub enum TuiEvent {
     },
     OperationRejected(String),
     AlarmControlRejected(String),
-    CommandAccepted(std::mem::Discriminant<UserAction>),
+    CommandAccepted(OptimisticCommand),
     CommandRefused {
         text: String,
-        action: Option<std::mem::Discriminant<UserAction>>,
+        action: Option<OptimisticCommand>,
     },
     Diagnostic(TuiDiagnostic),
     Error(String),
@@ -1161,30 +1161,45 @@ pub enum UserAction {
     SetupFinished,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimisticCommand {
+    NewSession,
+    ResumeSavedSession,
+    ForkCurrentSession,
+    ForkSavedSession,
+    RenameCurrentSession,
+    Compact,
+    RunWorkflow,
+    GoalSet,
+    GoalEdit,
+    GoalClear,
+    GoalPause,
+    GoalResume,
+}
+
 impl UserAction {
-    pub(crate) fn optimistic_command_kind(&self) -> Option<std::mem::Discriminant<Self>> {
-        matches!(
-            self,
-            Self::NewSession
-                | Self::ResumeSavedSession { .. }
-                | Self::ForkCurrentSession { .. }
-                | Self::ForkSavedSession { .. }
-                | Self::RenameCurrentSession { .. }
-                | Self::Compact
-                | Self::RunWorkflow { .. }
-                | Self::GoalSet(_)
-                | Self::GoalEdit(_)
-                | Self::GoalClear
-                | Self::GoalPause
-                | Self::GoalResume
-        )
-        .then(|| std::mem::discriminant(self))
+    pub(crate) fn optimistic_command(&self) -> Option<OptimisticCommand> {
+        Some(match self {
+            Self::NewSession => OptimisticCommand::NewSession,
+            Self::ResumeSavedSession { .. } => OptimisticCommand::ResumeSavedSession,
+            Self::ForkCurrentSession { .. } => OptimisticCommand::ForkCurrentSession,
+            Self::ForkSavedSession { .. } => OptimisticCommand::ForkSavedSession,
+            Self::RenameCurrentSession { .. } => OptimisticCommand::RenameCurrentSession,
+            Self::Compact => OptimisticCommand::Compact,
+            Self::RunWorkflow { .. } => OptimisticCommand::RunWorkflow,
+            Self::GoalSet(_) => OptimisticCommand::GoalSet,
+            Self::GoalEdit(_) => OptimisticCommand::GoalEdit,
+            Self::GoalClear => OptimisticCommand::GoalClear,
+            Self::GoalPause => OptimisticCommand::GoalPause,
+            Self::GoalResume => OptimisticCommand::GoalResume,
+            _ => return None,
+        })
     }
 
     pub(crate) fn command_refused(&self, text: String) -> TuiEvent {
         TuiEvent::CommandRefused {
             text,
-            action: Some(std::mem::discriminant(self)),
+            action: self.optimistic_command(),
         }
     }
 

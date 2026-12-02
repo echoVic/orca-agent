@@ -2073,11 +2073,12 @@ mod tests {
         assert_eq!(fixture.state.status, AppStatus::Idle);
 
         click_console_row(&mut fixture, "+ New thread", 2);
-        fixture
-            .state
-            .update(TuiEvent::CommandAccepted(std::mem::discriminant(
-                &UserAction::NewSession,
-            )));
+        fixture.state.update(TuiEvent::TurnStarted {
+            turn: 1,
+            task: None,
+            started_at_ms: None,
+        });
+        assert!(fixture.state.pending_console_command.is_none());
         fixture
             .state
             .update(UserAction::NewSession.command_refused("A later request was refused".into()));
