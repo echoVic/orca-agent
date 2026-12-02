@@ -5183,6 +5183,153 @@ while IFS= read -r line; do
         assert_steer_reaches_waiting_parent(true, &["first steer", "second steer"]);
     }
 
+    fn assert_alarm_in_parent_wait(use_task_wait: bool, expected_hold: Option<crate::AlarmHold>) {
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().into());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = HistoryMode::Record;
+        config.alarms.interactive = true;
+        let mut thread = RuntimeThread::start(&config, "wait for a child").unwrap();
+        let path = thread.session_mut().writer_mut().unwrap().path().to_owned();
+        let store = crate::AlarmStore::restore(Some(&path));
+        thread.thread_extensions_handle().insert(Arc::clone(&store));
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let limit = expected_hold == Some(crate::AlarmHold::Limit);
+        if limit {
+            let earlier = store.set(60_000, "earlier wake").unwrap();
+            *now.lock().unwrap() = earlier.due_at_ms;
+            for _ in 0..crate::MAX_UNATTENDED_ALARM_WAKES {
+                assert!(store.try_count_due_wake());
+            }
+            store.delivered(&earlier.id).unwrap();
+        } else {
+            store.set_hold(expected_hold);
+        }
+        let due = store.now_ms() + 60_000;
+        let alarms = [
+            store.set(due, "check CI").unwrap(),
+            store.set(due, "check docs").unwrap(),
+        ];
+        let hold_updates = store.subscribe();
+
+        let registry = thread.session().task_registry().clone();
+        let root = registry.create_main_session("root".into());
+        let child = registry.create_subagent_with_parent(
+            "long-running child".into(),
+            None,
+            Some(root.id.clone()),
+        );
+        registry.mark_running(&child.id).unwrap();
+        let first_reply = if use_task_wait {
+            scripted_tool_call("task_wait", serde_json::json!({"task_ids": [&child.id]}))
+        } else {
+            scripted_reply()
+        };
+        let (requested, next_request) = std::sync::mpsc::channel();
+        let (child_finished, wait_child_finished) = std::sync::mpsc::channel();
+        let provider = serve_scripted_provider_with(
+            &mut config,
+            [first_reply, scripted_reply()],
+            move |index, _| {
+                if index == 1 {
+                    let _ = requested.send(());
+                    wait_child_finished
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            },
+        );
+        let steer = ThreadSteerHandle::default();
+        let (entered, wait_entered) = std::sync::mpsc::sync_channel(1);
+        let (resume, wait_resume) = std::sync::mpsc::channel();
+        steer.probe_next_wait(entered, wait_resume);
+        let worker = std::thread::spawn(move || {
+            wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            *now.lock().unwrap() = due;
+            resume.send(()).unwrap();
+            let requested_while_live = next_request.recv_timeout(Duration::from_secs(2)).is_ok();
+            let hold_while_live = hold_updates.borrow().hold;
+            registry.complete(&child.id, "child done".into()).unwrap();
+            child_finished.send(()).unwrap();
+            (requested_while_live, hold_while_live)
+        });
+        let request = ThreadTurnRequest::new("wait for a child")
+            .with_root_task_id(root.id)
+            .with_steer_handle(steer);
+        assert_eq!(
+            thread.run_request(&config, &request, io::sink()).unwrap(),
+            RunStatus::Success
+        );
+        let (requested_while_live, hold_while_live) = worker.join().unwrap();
+        let received = provider.join().unwrap();
+        let messages = received[1]["messages"].as_array().unwrap();
+        let notice = messages.iter().position(|message| {
+            message["role"] == "system"
+                && message["content"].as_str().is_some_and(|text| {
+                    text.starts_with("<alarm id=\"") && text.contains("check CI")
+                })
+        });
+        assert_eq!(
+            requested_while_live,
+            expected_hold.is_none(),
+            "the alarm should end the wait only when unheld"
+        );
+        assert_eq!(hold_while_live, expected_hold);
+        if expected_hold.is_some() {
+            assert_eq!(notice, None);
+            assert_eq!(store.due(), alarms);
+            assert_eq!(
+                store.unattended_wakes(),
+                if limit {
+                    crate::MAX_UNATTENDED_ALARM_WAKES
+                } else {
+                    0
+                }
+            );
+        } else {
+            let notice = notice.expect("next request carries the alarm notice");
+            assert!(
+                messages[notice + 1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("check docs")
+            );
+            assert!(crate::AlarmStore::restore(Some(&path)).list().is_empty());
+            assert_eq!(store.unattended_wakes(), 1);
+            if use_task_wait {
+                let result = &messages[notice - 1];
+                assert_eq!(result["role"], "tool");
+                let result: serde_json::Value =
+                    serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["return_reason"], "alarm_due");
+            }
+        }
+    }
+
+    #[test]
+    fn an_alarm_ends_the_parent_child_wait_after_the_last_answer() {
+        assert_alarm_in_parent_wait(false, None);
+    }
+
+    #[test]
+    fn an_interrupted_alarm_stays_pending_while_the_parent_waits_for_a_child() {
+        assert_alarm_in_parent_wait(false, Some(crate::AlarmHold::Interrupted));
+    }
+
+    #[test]
+    fn an_alarm_at_the_limit_leaves_the_parent_waiting_for_a_child() {
+        assert_alarm_in_parent_wait(false, Some(crate::AlarmHold::Limit));
+    }
+
+    #[test]
+    fn an_alarm_ends_the_parent_task_wait_before_its_notice_is_delivered() {
+        assert_alarm_in_parent_wait(true, None);
+    }
+
     #[test]
     fn a_steer_outside_a_wait_is_unchanged() {
         use orca_core::event_schema::{EventEnvelope, EventType};

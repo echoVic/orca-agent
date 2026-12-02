@@ -91,6 +91,7 @@ struct AlarmState {
     next_id: u64,
     alarms: Vec<Alarm>,
     hold: Option<AlarmHold>,
+    unattended_wakes: u32,
     read_only: bool,
 }
 
@@ -142,6 +143,7 @@ impl AlarmStore {
             next_id: record.next_id,
             alarms: record.alarms,
             hold: None,
+            unattended_wakes: 0,
             read_only: record.version != ALARMS_RECORD_VERSION,
         };
         state.order_alarms();
@@ -252,10 +254,60 @@ impl AlarmStore {
 
     pub fn set_hold(&self, hold: Option<AlarmHold>) {
         let mut state = self.state.lock().expect("alarm state lock");
+        self.update_hold(&mut state, hold);
+    }
+
+    fn update_hold(&self, state: &mut AlarmState, hold: Option<AlarmHold>) {
         if state.hold != hold {
             state.hold = hold;
             self.updates.send_replace(state.view());
         }
+    }
+
+    fn hold_if_wake_limit_reached(&self, state: &mut AlarmState) -> bool {
+        if state.unattended_wakes < MAX_UNATTENDED_ALARM_WAKES {
+            return false;
+        }
+        self.update_hold(state, Some(AlarmHold::Limit));
+        true
+    }
+
+    /// Publish the idle actor's limit hold even if another gate prevents a wake.
+    pub(crate) fn hold_at_wake_limit(&self) -> bool {
+        let mut state = self.state.lock().expect("alarm state lock");
+        self.hold_if_wake_limit_reached(&mut state)
+    }
+
+    /// Count one wake for the due batch if it can wake the conversation.
+    pub(crate) fn try_count_due_wake(&self) -> bool {
+        let now = self.now_ms();
+        let mut state = self.state.lock().expect("alarm state lock");
+        if state.read_only
+            || state.hold.is_some()
+            || !state
+                .alarms
+                .first()
+                .is_some_and(|alarm| alarm.due_at_ms <= now)
+            || self.hold_if_wake_limit_reached(&mut state)
+        {
+            return false;
+        }
+        state.unattended_wakes += 1;
+        true
+    }
+
+    pub(crate) fn reset_wakes(&self) {
+        let mut state = self.state.lock().expect("alarm state lock");
+        state.unattended_wakes = 0;
+        self.update_hold(&mut state, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unattended_wakes(&self) -> u32 {
+        self.state
+            .lock()
+            .expect("alarm state lock")
+            .unattended_wakes
     }
 
     pub fn view(&self) -> AlarmsView {
@@ -380,6 +432,7 @@ where
          An alarm you set for yourself is due. Your note:\n\
          {note}\n\
          This is your own note, not a new instruction from the user.\n\
+         Before you act on it, say in one line which alarm fired, so the user knows why you turned to it.\n\
          </alarm>",
         id = alarm.id,
         set = local(alarm.set_at_ms),
@@ -731,6 +784,7 @@ mod tests {
                 "An alarm you set for yourself is due. Your note:\n",
                 "look at CI run 123\n",
                 "This is your own note, not a new instruction from the user.\n",
+                "Before you act on it, say in one line which alarm fired, so the user knows why you turned to it.\n",
                 "</alarm>",
             )
         );

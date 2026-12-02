@@ -528,6 +528,16 @@ impl<'a> RuntimeToolRouter<'a> {
                 .with_owner(root_task_id);
                 invocation.prepared_patch = prepared_patch;
                 invocation.steer_handle = steer_handle.cloned();
+                if execution_request.name == tool_types::ToolName::TaskWait
+                    && task_id.is_none()
+                    && subagent_depth == 0
+                {
+                    invocation.alarms = extension_stores
+                        .map(|stores| stores.thread_store())
+                        .unwrap_or(&self.runtime.thread_extensions)
+                        .get::<Arc<crate::alarms::AlarmStore>>()
+                        .map(|store| Arc::clone(store.as_ref()));
+                }
                 let output = {
                     // A piece that could not be recorded is dropped: the tool
                     // goes on, and its result is recorded as always.

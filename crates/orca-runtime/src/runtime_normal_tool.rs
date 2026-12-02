@@ -894,7 +894,15 @@ fn observe_until(
         } else if !terminal_only && changed {
             Some("state_changed")
         } else {
-            interruption().or_else(|| (Instant::now() >= deadline).then_some("wait_elapsed"))
+            interruption()
+                .or_else(|| (Instant::now() >= deadline).then_some("wait_elapsed"))
+                .or_else(|| {
+                    invocation
+                        .alarms
+                        .as_ref()
+                        .is_some_and(|store| store.try_count_due_wake())
+                        .then_some("alarm_due")
+                })
         };
         if let Some(reason) = reason {
             return Ok((observations, reason));
@@ -1365,6 +1373,37 @@ mod tests {
             serde_json::from_str::<TaskWaitArgs>(r#"{"task_ids":["a"],"wait_ms":-1}"#).is_err()
         );
     }
+
+    #[test]
+    fn task_wait_in_a_child_still_schedules_at_the_tool_boundary() {
+        let mut invocation = invocation();
+        let registry = crate::tasks::TaskRegistry::new("child-wait".into());
+        let child = registry.create_subagent("parent agent".into(), None);
+        registry.mark_running(&child.id).unwrap();
+        let target = registry.create_subagent_with_parent(
+            "child agent".into(),
+            None,
+            Some(child.id.clone()),
+        );
+        registry.mark_running(&target.id).unwrap();
+        invocation.owner_task_id = Some(child.id);
+        invocation.task_registry = Some(registry);
+        invocation.request.name = orca_core::tool_types::ToolName::TaskWait;
+        invocation.request.raw_arguments =
+            Some(serde_json::json!({"task_ids": [target.id]}).to_string());
+        let mut overlay = invocation.permission_overlay.clone();
+        let context = super::RuntimeNormalToolWorkerContext {
+            cancel: &orca_core::cancel::CancelToken::new(),
+            permission_handler: None,
+            mcp_elicitation_handler: None,
+            output_handler: None,
+            permission_overlay: &mut overlay,
+        };
+        let result = super::wait_for_tasks(&invocation, &context);
+        assert_eq!(payload(&result)["wait"], "scheduled");
+        assert_eq!(result.status, ToolStatus::Running);
+    }
+
     #[test]
     fn task_wait_observes_completed_agents_without_a_terminal_service() {
         let mut invocation = invocation();

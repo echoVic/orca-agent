@@ -703,6 +703,14 @@ fn settle_children_before_return<W: io::Write>(
             // The root holds no child execution lease. Keeping its operation
             // alive also keeps the durable parent fence valid for queued work.
             let scope = registry.execution_scope(&input.policy.config.subagents.limits);
+            let alarms = input
+                .loop_state
+                .runtime
+                .extensions
+                .extension_context()
+                .stores()
+                .thread_store()
+                .get::<Arc<AlarmStore>>();
             loop {
                 let still_live = live_children()?;
                 if children.iter().any(|id| !still_live.contains(id)) {
@@ -715,6 +723,9 @@ fn settle_children_before_return<W: io::Write>(
                         .steer_handle
                         .is_some_and(ThreadSteerHandle::has_pending)
                     || input.operation.sync_wall_time()?.is_err()
+                    || alarms
+                        .as_ref()
+                        .is_some_and(|store| store.try_count_due_wake())
                 {
                     break;
                 }

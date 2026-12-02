@@ -30,7 +30,7 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc::{self as tokio_mpsc, error::TrySendError};
 use tokio::task::JoinHandle;
 
-use crate::alarms::{AlarmError, AlarmHold, AlarmStore, AlarmsView, MAX_UNATTENDED_ALARM_WAKES};
+use crate::alarms::{AlarmError, AlarmHold, AlarmStore, AlarmsView};
 use crate::background_turn::RuntimeTurnContinuation;
 use crate::child_agent_types::{
     SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload, SubagentActivityReceipt,
@@ -13086,7 +13086,6 @@ struct ThreadActor {
     last_child_results_wake_owed: Vec<String>,
     last_alarm_wake: Option<Instant>,
     last_alarm_wake_due: Vec<String>,
-    unattended_alarm_wakes: u32,
     recap_cancellations: HashMap<crate::recap::RecapRequestId, CancelToken>,
     recap_workers: HashMap<crate::recap::RecapRequestId, thread::JoinHandle<()>>,
     recap_inflight_keys: HashMap<String, crate::recap::RecapRequestId>,
@@ -17958,7 +17957,6 @@ impl ThreadActor {
             last_child_results_wake_owed: Vec::new(),
             last_alarm_wake: None,
             last_alarm_wake_due: Vec::new(),
-            unattended_alarm_wakes: 0,
             recap_cancellations: HashMap::new(),
             recap_workers: HashMap::new(),
             recap_inflight_keys: HashMap::new(),
@@ -18214,8 +18212,7 @@ impl ThreadActor {
             store.set_hold(Some(AlarmHold::Interrupted));
             return;
         }
-        if self.unattended_alarm_wakes >= MAX_UNATTENDED_ALARM_WAKES {
-            store.set_hold(Some(AlarmHold::Limit));
+        if store.hold_at_wake_limit() {
             return;
         }
         if store.view().hold.is_some()
@@ -18231,12 +18228,11 @@ impl ThreadActor {
             return;
         }
         let started = self.runtime_started_turn(None);
-        if started.observer.is_none() {
+        if started.observer.is_none() || !store.try_count_due_wake() {
             return;
         }
         self.last_alarm_wake = Some(Instant::now());
         self.last_alarm_wake_due = ids;
-        self.unattended_alarm_wakes += 1;
         self.start_idle_wake(
             ALARM_WAKE_PROMPT,
             started,
@@ -18246,9 +18242,8 @@ impl ThreadActor {
 
     fn reset_alarm_wakes(&mut self) {
         if let Some(store) = &self.handle.alarms {
-            self.unattended_alarm_wakes = 0;
             self.last_alarm_wake_due.clear();
-            store.set_hold(None);
+            store.reset_wakes();
         }
     }
 
@@ -27577,6 +27572,42 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_steer_resets_the_shared_alarm_wake_count() {
+        let cwd = tempfile::tempdir().unwrap();
+        let marker = cwd.path().join("release");
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+        config.alarms.interactive = true;
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "steer during a turn").unwrap();
+        let store = thread.alarms().unwrap();
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new(format!("mock_stream_release_marker {}", marker.display())),
+                io::sink(),
+            )
+            .unwrap();
+        let alarm = store.set(60_000, "check CI").unwrap();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        assert!(store.try_count_due_wake());
+        assert_eq!(store.unattended_wakes(), 1);
+        store.set_hold(Some(AlarmHold::Interrupted));
+        let steered = operation.steer("one more thing").unwrap();
+        let after_steer = (store.unattended_wakes(), store.view().hold);
+        std::fs::write(marker, "").unwrap();
+        let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        assert!(matches!(steered, SteerOperationResult::Accepted { .. }));
+        assert_eq!(after_steer, (0, None));
+        assert_eq!(
+            terminal.outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        host.shutdown().unwrap();
+    }
+
+    #[test]
     fn an_alarm_waits_for_a_blocking_goal() {
         let cwd = tempfile::tempdir().unwrap();
         let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
@@ -27612,7 +27643,7 @@ mod tests {
         *now.lock().unwrap() = alarm.due_at_ms;
         actor.try_wake_for_due_alarms();
         assert_eq!(store.due(), [alarm.clone()]);
-        assert_eq!(actor.unattended_alarm_wakes, 0);
+        assert_eq!(store.unattended_wakes(), 0);
         actor.goal_controller.finish_blocking();
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
@@ -27621,7 +27652,7 @@ mod tests {
             .unwrap();
         let _runtime = runtime.enter();
         actor.try_wake_for_due_alarms();
-        assert_eq!(actor.unattended_alarm_wakes, 1);
+        assert_eq!(store.unattended_wakes(), 1);
         assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
         assert!(actor.active.is_some());
         host.shutdown().unwrap();
