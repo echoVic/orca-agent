@@ -307,6 +307,9 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
     };
     let shell = matches!(row, Row::Task(task) if task.task_type == TaskType::Shell);
     let console = state.console.as_mut().unwrap();
+    if !shell {
+        console.overview.shell_output = None;
+    }
     console.overview.selected = Some(id.clone());
     match id {
         RowId::Detail(tab) => {
@@ -337,11 +340,15 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
                 console.overview.shell_output = Some(id);
             } else {
                 state.show_agents();
+                preview::close_saved_agent(state);
+                preview::sync_preview(state);
                 state.select_agent_workspace_task(&id);
             }
         }
         RowId::SeeAll => {
             console.focus = ConsoleFocus::Center;
+            preview::close_saved_agent(state);
+            preview::sync_preview(state);
             state.tasks_dock_expanded = true;
         }
     }
@@ -387,15 +394,10 @@ pub(crate) fn shell_output_open(state: &AppState) -> bool {
 }
 
 pub(crate) fn close_shell_output(state: &mut AppState) -> bool {
-    shell_output_open(state)
-        && state
-            .console
-            .as_mut()
-            .unwrap()
-            .overview
-            .shell_output
-            .take()
-            .is_some()
+    state
+        .console
+        .as_mut()
+        .is_some_and(|console| console.overview.shell_output.take().is_some())
 }
 
 pub(crate) fn render_shell_output(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {

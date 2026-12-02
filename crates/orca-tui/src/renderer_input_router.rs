@@ -3203,6 +3203,51 @@ mod tests {
     }
 
     #[test]
+    fn overview_items_and_conversation_changes_replace_shell_output() {
+        for label in [
+            "Review the test case · running",
+            "Usage ·",
+            "Background workflow · running",
+            "Saved helper",
+        ] {
+            let mut fixture = console_threads_fixture();
+            let mut tasks = fixture.state.workflow_tasks().to_vec();
+            tasks.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "workflow", "type": "workflow", "status": "running",
+                    "description": "Background workflow", "createdAtMs": 2,
+                }))
+                .unwrap(),
+            );
+            fixture.state.replace_workflow_tasks_for_test(tasks);
+            if label == "Saved helper" {
+                fixture
+                    .state
+                    .replace_session_identity_for_test(Some("saved".into()), None);
+            }
+            open_overview_shell(&mut fixture);
+            click_console_row(&mut fixture, label, 117);
+            assert!(
+                !crate::console::overview::shell_output_open(&fixture.state),
+                "{label}"
+            );
+            if label == "Saved helper" {
+                assert!(
+                    draw_surface_fixture(&mut fixture, 160, 40)
+                        .contains("Agent conversation, read only")
+                );
+            }
+        }
+
+        let mut fixture = console_threads_fixture();
+        open_overview_shell(&mut fixture);
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("reviewer".into()),
+        });
+        assert!(!crate::console::overview::shell_output_open(&fixture.state));
+    }
+
+    #[test]
     fn overview_returns_from_tasks_workspace_to_the_open_agent() {
         let mut fixture = console_threads_fixture();
         let mut tasks = fixture.state.workflow_tasks().to_vec();

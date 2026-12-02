@@ -305,6 +305,7 @@ fn open_preview(
     other_project: Option<String>,
     saved_agent: bool,
 ) {
+    super::overview::close_shell_output(state);
     let key = PreviewKey {
         session_id: session_catalog_identity(summary).to_owned(),
         updated_at: summary.updated_at,

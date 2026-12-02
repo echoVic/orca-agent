@@ -313,6 +313,7 @@ impl AppState {
                 parent_status,
             } => {
                 if active != self.side_conversation_visible {
+                    crate::console::overview::close_shell_output(self);
                     self.invalidate_recap();
                 }
                 if available {

@@ -846,6 +846,7 @@ impl AppState {
 
     pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
         if self.conversation_target != target {
+            crate::console::overview::close_shell_output(self);
             self.surface_metrics.discard_turn();
         }
         self.finished_child = false;
@@ -1619,6 +1620,7 @@ impl AppState {
     }
 
     pub(crate) fn reset_view_projection(&mut self) {
+        crate::console::overview::close_shell_output(self);
         self.clear_command_surface();
         self.settings_receipts.clear();
         self.pending_tool_image_call_id = None;

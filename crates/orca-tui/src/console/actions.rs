@@ -239,6 +239,7 @@ pub(crate) fn handle_console_key(
                     if key.code == KeyCode::Enter =>
                 {
                     console.focus = ConsoleFocus::Center;
+                    console.overview.shell_output = None;
                     return_to_main = state.conversation_target().task_id().is_some();
                 }
                 Some(ThreadRow::Session { current: false, .. })
@@ -296,6 +297,7 @@ pub(crate) fn handle_console_key(
     }
     if new_thread {
         if state.main_can_take_action() {
+            overview::close_shell_output(state);
             state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
             state.enter_running();
             if state.conversation_target().task_id().is_some() {
@@ -309,6 +311,7 @@ pub(crate) fn handle_console_key(
         }
     }
     if let Some(entry) = entry {
+        overview::close_shell_output(state);
         let console = state.console.as_mut().unwrap();
         console.focus = ConsoleFocus::Center;
         let command = match entry {
