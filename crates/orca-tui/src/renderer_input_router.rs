@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn console_center_hit_targets_follow_the_composer_surface_and_dock() {
-        let mut fixture = console_threads_fixture();
+        let mut fixture = console_conversation_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);
         console_key(&mut fixture, 't');
         draw_surface_fixture(&mut fixture, 160, 40);
