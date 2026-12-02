@@ -2141,6 +2141,21 @@ mod tests {
     }
 
     #[test]
+    fn threads_click_replaces_shell_output_with_the_saved_preview() {
+        let mut fixture = console_threads_fixture();
+        open_overview_shell(&mut fixture);
+        click_console_row(&mut fixture, "Saved parser tests", 2);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Preview · Enter to switch"), "{frame}");
+        assert!(!crate::console::overview::shell_output_open(&fixture.state));
+        click_console_row(&mut fixture, "Saved parser tests", 2);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved"
+        ));
+    }
+
+    #[test]
     fn threads_main_row_returns_from_an_agent_on_enter_or_second_click() {
         for click in [false, true] {
             let mut fixture = console_threads_fixture();
@@ -3106,6 +3121,20 @@ mod tests {
         while fixture.state.console.as_ref().unwrap().focus != Details {
             surface_key(fixture, KeyCode::Tab, KeyModifiers::NONE);
         }
+    }
+
+    fn open_overview_shell(fixture: &mut Fixture) {
+        let mut tasks = fixture.state.workflow_tasks().to_vec();
+        tasks.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "shell", "type": "shell", "status": "completed",
+                "description": "Shell command", "createdAtMs": 1,
+            }))
+            .unwrap(),
+        );
+        fixture.state.apply_workflow_tasks_for_test(tasks);
+        click_console_row(fixture, "Shell command · done", 117);
+        assert!(crate::console::overview::shell_output_open(&fixture.state));
     }
 
     #[test]

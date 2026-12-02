@@ -413,6 +413,7 @@ pub(crate) fn handle_column_click(
         let console = state.console.as_mut().unwrap();
         console.focus = ConsoleFocus::Threads;
         if let Some((id, index)) = hit {
+            console.overview.shell_output = None;
             let threads = &mut console.threads;
             threads.selection_moved = true;
             threads.selected_id = Some(id);
