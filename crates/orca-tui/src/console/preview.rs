@@ -122,7 +122,7 @@ struct PreviewKey {
 pub(crate) struct ConversationPreview {
     key: PreviewKey,
     other_project: Option<String>,
-    session_id: String,
+    overview_session_id: String,
     saved_agent: bool,
     token: u64,
     body: PreviewBody,
@@ -248,9 +248,9 @@ pub(crate) fn is_previewing(state: &AppState, summary: &SessionSummary) -> bool 
         })
 }
 
-pub(crate) fn displayed_session_id(state: &AppState) -> Option<&str> {
+pub(crate) fn overview_session_id(state: &AppState) -> Option<&str> {
     let active = state.console.as_ref()?.preview.active.as_ref()?;
-    Some(&active.session_id)
+    Some(&active.overview_session_id)
 }
 
 pub(crate) fn saved_agent_open(state: &AppState) -> bool {
@@ -328,7 +328,12 @@ fn open_preview(
     }
     previews.active = Some(ConversationPreview {
         key,
-        session_id: summary.session_id.clone(),
+        overview_session_id: if saved_agent {
+            summary.parent_id.as_ref().unwrap_or(&summary.session_id)
+        } else {
+            &summary.session_id
+        }
+        .clone(),
         other_project,
         saved_agent,
         token: NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed),
@@ -692,7 +697,7 @@ mod tests {
                 previews.clear();
                 previews.active = Some(ConversationPreview {
                     key,
-                    session_id: session_id.clone(),
+                    overview_session_id: session_id.clone(),
                     other_project: None,
                     saved_agent: false,
                     token: 1,

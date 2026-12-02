@@ -97,12 +97,12 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
         format!("{spend}{HINT_SEPARATOR}cache {cache:.0}%"),
     ));
 
-    let previewed_id = preview::displayed_session_id(state);
+    let previewed_id = preview::overview_session_id(state);
     let child_open = state.conversation_target().task_id();
-    let active_tasks = if child_open.is_some() {
-        &state.background_workflow_tasks
-    } else if previewed_id.is_some() {
+    let active_tasks = if previewed_id.is_some() {
         &[]
+    } else if child_open.is_some() {
+        &state.background_workflow_tasks
     } else {
         state.visible_conversation_tasks()
     };

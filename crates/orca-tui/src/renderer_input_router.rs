@@ -3496,8 +3496,29 @@ mod tests {
     #[test]
     fn overview_saved_agent_from_the_preview_is_read_only() {
         let (mut fixture, results) = preview_fixture();
+        let catalog = fixture
+            .state
+            .console
+            .as_mut()
+            .unwrap()
+            .threads
+            .catalog
+            .as_mut()
+            .unwrap();
+        let mut sessions = catalog.sessions().to_vec();
+        let mut sibling = paged_sessions(&[("saved-sibling", "/work/demo-app")], None, true)
+            .sessions
+            .remove(0);
+        sibling.parent_id = Some("saved".into());
+        sibling.title = "Saved reviewer".into();
+        sessions.push(sibling);
+        catalog.replace_page(orca_runtime::history::SessionSummaryPage {
+            sessions,
+            next_offset: None,
+            backfill_complete: true,
+        });
         load_preview(&mut fixture, &results, "saved parser");
-        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Subagents · 1"));
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Subagents · 2"));
         crate::console::preview::with_loader(
             |session| {
                 Ok(vec![crate::transcript_state::ChatMessage::Assistant(
@@ -3512,7 +3533,24 @@ mod tests {
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(
             frame.contains("Preview · Agent conversation, read only")
-                && frame.contains("Transcript for saved-child"),
+                && frame.contains("Transcript for saved-child")
+                && frame.contains("Saved reviewer"),
+            "{frame}"
+        );
+        crate::console::preview::with_loader(
+            |session| {
+                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
+                    format!("Transcript for {session}"),
+                )])
+            },
+            || click_console_row(&mut fixture, "Saved reviewer", 117),
+        );
+        fixture
+            .state
+            .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Transcript for saved-sibling") && frame.contains("Saved helper"),
             "{frame}"
         );
         let draft = textarea_text(&fixture.textarea);

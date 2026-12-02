@@ -104,7 +104,7 @@ pub(crate) fn render_console(
         }
         let mut center = center;
         if state.panel_mode == crate::types::PanelMode::Conversation
-            && super::preview::displayed_session_id(state).is_none()
+            && state.console.as_ref().unwrap().preview.active.is_none()
             && let Some(header) = super::overview::child_header(state, theme, center.width)
         {
             let area = Rect {
