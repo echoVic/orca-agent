@@ -2141,6 +2141,31 @@ mod tests {
     }
 
     #[test]
+    fn threads_main_row_returns_from_an_agent_on_enter_or_second_click() {
+        for click in [false, true] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.update(TuiEvent::ChildFocusChanged {
+                task_id: Some("reviewer".into()),
+            });
+            click_console_row(&mut fixture, "Current conversation", 2);
+            assert!(fixture.action_rx.is_empty());
+            if click {
+                click_console_row(&mut fixture, "Current conversation", 2);
+            } else {
+                surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert!(matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::ReturnToParentThread)
+            ));
+            assert_eq!(
+                fixture.state.console.as_ref().unwrap().focus,
+                crate::console::ConsoleFocus::Center
+            );
+        }
+    }
+
+    #[test]
     fn threads_keeps_the_main_row_while_viewing_a_child() {
         let mut fixture = console_threads_fixture();
         fixture.state.update(TuiEvent::ChildFocusChanged {

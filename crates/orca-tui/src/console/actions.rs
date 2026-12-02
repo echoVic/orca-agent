@@ -182,6 +182,7 @@ pub(crate) fn handle_console_key(
     let mut query = None;
     let mut entry = None;
     let mut new_thread = false;
+    let mut return_to_main = false;
     let mut resume = false;
     let mut fetch = false;
     if let Some(step) = step {
@@ -238,6 +239,7 @@ pub(crate) fn handle_console_key(
                     if key.code == KeyCode::Enter =>
                 {
                     console.focus = ConsoleFocus::Center;
+                    return_to_main = state.conversation_target().task_id().is_some();
                 }
                 Some(ThreadRow::Session { current: false, .. })
                     if key.code == KeyCode::Enter
@@ -286,6 +288,9 @@ pub(crate) fn handle_console_key(
         state.console.as_mut().unwrap().threads.query_cursor = cursor;
     }
     preview::sync_preview(state);
+    if return_to_main {
+        crate::agent_workspace_actions::return_to_main(state, action_tx);
+    }
     if resume {
         preview::resume_selected(state, action_tx);
     }
