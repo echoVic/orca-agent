@@ -3903,7 +3903,7 @@ mod tests {
         assert!(center.ends_with("Esc to return"), "{center}");
 
         let narrow =
-            crate::console::overview::child_header(&fixture.state, &fixture.theme, 42).unwrap();
+            crate::console::overview::child_header(&fixture.state, &fixture.theme, 39).unwrap();
         assert_eq!(
             narrow.to_string(),
             "← Main · Review the test case · running"

@@ -354,15 +354,15 @@ pub(crate) fn child_header(state: &AppState, theme: &Theme, width: u16) -> Optio
     let budget = usize::from(width).saturating_sub(prefix.width() + suffix.width());
     let name = crate::command_surface::single_line(task_name(task));
     let name = chrome::truncate_renderer_width(&name, budget);
-    Some(chrome::top_bar_line(
-        theme,
-        vec![Span::styled(
-            format!("{prefix}{name}{suffix}"),
-            theme.accent_style(),
-        )],
-        vec![(Span::styled("Esc to return", theme.muted_style()), Some(0))],
-        width,
-    ))
+    let heading = format!("{prefix}{name}{suffix}");
+    let hint = "Esc to return";
+    let gap = usize::from(width).saturating_sub(chrome::renderer_cell_width(&heading) + hint.len());
+    let mut line = Line::styled(heading, theme.accent_style());
+    if gap >= 2 {
+        line.spans.push(Span::raw(" ".repeat(gap)));
+        line.spans.push(Span::styled(hint, theme.muted_style()));
+    }
+    Some(line)
 }
 
 pub(crate) fn child_header_hit(state: &AppState, position: Position) -> bool {
