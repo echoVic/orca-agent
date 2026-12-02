@@ -215,8 +215,11 @@ check "wide console composer" expect_within 10 console expect text "Message Orca
 tt console key press Ctrl+t >/dev/null 2>&1
 check "Ctrl+T opens Threads at 160 columns" tt console expect text "Threads"
 tt console key press Tab >/dev/null 2>&1
-tt console key press Right >/dev/null 2>&1
-check "Tab lets Details select Plan" tt console expect text "No plan yet"
+tt console key press Down >/dev/null 2>&1
+tt console key press Enter >/dev/null 2>&1
+check "Enter opens Usage from Overview" tt console expect text "← Overview · Usage"
+tt console key press Left >/dev/null 2>&1
+check "Left returns to Overview" tt console expect text "Review · No changes"
 tt console key press Tab >/dev/null 2>&1
 tt console type 'console-filter' >/dev/null 2>&1
 check "Tab lets Threads search" tt console expect text "⌕ console-filter"

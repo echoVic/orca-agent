@@ -1,10 +1,10 @@
 demo-app                                                                             Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
-Threads                           │ ›  Read the todo tests and suggest a regression case.                       │Review  Plan  Usage
-› + New thread                    │                                                                             │
-⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │
-  ▾ /work/demo-app                │    │ def test_complete():                                                   │
-  ● Current conversation          │    │     assert complete(todo).done                                         │
-  5 min ago · deepseek-flash      │                                                                             │
+Threads                           │ ›  Read the todo tests and suggest a regression case.                       │Overview
+› + New thread                    │                                                                             │  Review · No changes
+⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │  Plan · 2 steps
+  ▾ /work/demo-app                │    │ def test_complete():                                                   │  Usage · $0.13 · cache 25%
+  ● Current conversation          │    │     assert complete(todo).done                                         │  ▾ Subagents · 1
+  5 min ago · deepseek-flash      │                                                                             │  ●   Review the test case · running
   Saved parser tests              │ ●  Completing a finished todo should keep it done.                          │
   5 min ago · deepseek-flash      │                                                                             │
   ▸ /work/tools · 1               │                                                                             │

@@ -122,6 +122,7 @@ struct PreviewKey {
 pub(crate) struct ConversationPreview {
     key: PreviewKey,
     other_project: Option<String>,
+    session_id: String,
     saved_agent: bool,
     token: u64,
     body: PreviewBody,
@@ -247,25 +248,68 @@ pub(crate) fn is_previewing(state: &AppState, summary: &SessionSummary) -> bool 
         })
 }
 
+pub(crate) fn displayed_session_id(state: &AppState) -> Option<&str> {
+    let active = state.console.as_ref()?.preview.active.as_ref()?;
+    Some(&active.session_id)
+}
+
+pub(crate) fn saved_agent_open(state: &AppState) -> bool {
+    state.console_layout() != ConsoleLayout::Off
+        && state
+            .console
+            .as_ref()
+            .and_then(|console| console.preview.active.as_ref())
+            .is_some_and(|preview| preview.saved_agent)
+}
+
+pub(crate) fn close_saved_agent(state: &mut AppState) -> bool {
+    if !saved_agent_open(state) {
+        return false;
+    }
+    let console = state.console.as_mut().unwrap();
+    console.preview.clear();
+    true
+}
+
 pub(crate) fn sync_preview(state: &mut AppState) {
-    let selected = selected_summary(state).map(|(summary, current)| {
-        (
-            PreviewKey {
-                session_id: session_catalog_identity(&summary).to_owned(),
-                updated_at: summary.updated_at,
-            },
+    let Some(console) = state.console.as_ref() else {
+        return;
+    };
+    if state.blocking_layer().is_none()
+        && (console.focus == ConsoleFocus::Details
+            || (console.focus == ConsoleFocus::Center && saved_agent_open(state)))
+        && console.preview.active.is_some()
+    {
+        start_pending(state);
+        return;
+    }
+    if let Some((summary, current)) = selected_summary(state) {
+        open_preview(
+            state,
+            &summary,
             (!current).then(|| summary.cwd.clone()),
-            summary.is_child_thread(),
-        )
-    });
-    let Some(console) = state.console.as_mut() else {
-        return;
+            false,
+        );
+    } else {
+        state.console.as_mut().unwrap().preview.clear();
+    }
+}
+
+pub(crate) fn open_saved_agent(state: &mut AppState, summary: &SessionSummary) {
+    open_preview(state, summary, None, true);
+}
+
+fn open_preview(
+    state: &mut AppState,
+    summary: &SessionSummary,
+    other_project: Option<String>,
+    saved_agent: bool,
+) {
+    let key = PreviewKey {
+        session_id: session_catalog_identity(summary).to_owned(),
+        updated_at: summary.updated_at,
     };
-    let previews = &mut console.preview;
-    let Some((key, other_project, saved_agent)) = selected else {
-        previews.clear();
-        return;
-    };
+    let previews = &mut state.console.as_mut().unwrap().preview;
     if previews
         .active
         .as_ref()
@@ -283,6 +327,7 @@ pub(crate) fn sync_preview(state: &mut AppState) {
     }
     previews.active = Some(ConversationPreview {
         key,
+        session_id: summary.session_id.clone(),
         other_project,
         saved_agent,
         token: NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed),
@@ -641,6 +686,7 @@ mod tests {
                 previews.clear();
                 previews.active = Some(ConversationPreview {
                     key,
+                    session_id: session_id.clone(),
                     other_project: None,
                     saved_agent: false,
                     token: 1,

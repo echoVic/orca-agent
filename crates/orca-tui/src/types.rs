@@ -570,6 +570,7 @@ pub struct AppState {
     /// The workspace's absolute path; `cwd` is how the status bar shows it.
     pub(crate) workspace_path: String,
     pub(crate) surface_session: SurfaceSessionProjectionState,
+    pub(crate) main_session_behind_child: SurfaceSessionProjectionState,
     pub(crate) side_conversation: Option<SideConversationUiState>,
     pub(crate) side_conversation_visible: bool,
     pub(crate) active_session_attachment: Option<SessionAttachmentId>,
@@ -1144,6 +1145,7 @@ impl AppState {
             workspace_path: cwd.clone(),
             cwd,
             surface_session: SurfaceSessionProjectionState::default(),
+            main_session_behind_child: SurfaceSessionProjectionState::default(),
             side_conversation: None,
             side_conversation_visible: false,
             active_session_attachment: None,

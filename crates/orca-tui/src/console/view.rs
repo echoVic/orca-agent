@@ -66,36 +66,57 @@ pub(crate) fn render_console(
         return;
     }
     if let Some(details) = details {
-        let tabs = Rect {
-            height: 1,
-            ..details
-        };
-        frame.render_widget(
-            chrome::tab_strip(
-                theme,
-                &super::DetailsTab::LABELS,
-                tab as usize,
-                focus == ConsoleFocus::Details,
-            ),
-            tabs,
-        );
-        let body = Rect {
-            y: details.y + 1,
-            height: details.height.saturating_sub(1),
-            ..details
-        };
-        if tab == super::DetailsTab::Review {
-            super::review::render_review(
-                frame,
-                body,
-                &mut state.console.as_mut().unwrap().review,
-                theme,
-            );
+        if tab == super::DetailsTab::Overview {
+            super::overview::render(frame, details, state, theme);
         } else {
-            super::details::render_details(frame, body, state, theme, now, tab);
+            frame.render_widget(
+                chrome::preview_banner(
+                    theme,
+                    &format!("← Overview · {}", tab.label()),
+                    details.width,
+                ),
+                Rect {
+                    height: 1,
+                    ..details
+                },
+            );
+            let body = Rect {
+                y: details.y + 1,
+                height: details.height.saturating_sub(1),
+                ..details
+            };
+            if tab == super::DetailsTab::Review {
+                super::review::render_review(
+                    frame,
+                    body,
+                    &mut state.console.as_mut().unwrap().review,
+                    theme,
+                );
+            } else {
+                super::details::render_details(frame, body, state, theme, now, tab);
+            }
         }
     }
     if !details_overlay {
+        if super::overview::shell_output_open(state) && state.blocking_layer().is_none() {
+            super::overview::render_shell_output(frame, center, state, theme);
+            return;
+        }
+        let mut center = center;
+        if state.panel_mode == crate::types::PanelMode::Conversation
+            && super::preview::displayed_session_id(state).is_none()
+            && let Some(header) = super::overview::child_header(state, theme, center.width)
+        {
+            frame.render_widget(
+                header,
+                Rect {
+                    height: 1,
+                    ..center
+                },
+            );
+            center.y += 1;
+            center.height = center.height.saturating_sub(1);
+        }
         render_conversation_stack(
             frame,
             center,

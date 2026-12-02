@@ -8,7 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::threads::{ConsoleEntry, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
-use super::{catalog_loading, preview, review};
+use super::{catalog_loading, overview, preview, review};
 use crate::protocol::UserAction;
 use crate::types::{AppState, AppStatus, PanelMode};
 
@@ -24,7 +24,7 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
     if !side_has_focus(state) {
         return false;
     }
-    if review::escape(state) {
+    if back_to_overview(state) {
         return true;
     }
     let console = state.console.as_mut().unwrap();
@@ -32,13 +32,22 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
         ConsoleFocus::Threads if !console.threads.query.is_empty() => {
             set_threads_query(state, String::new())
         }
-        ConsoleFocus::Details if !console.details_search.is_empty() => {
-            console.details_search.clear()
-        }
         _ => console.focus = ConsoleFocus::Center,
     }
     preview::sync_preview(state);
     true
+}
+
+fn back_to_overview(state: &mut AppState) -> bool {
+    if review::escape(state) {
+        return true;
+    }
+    let console = state.console.as_mut().unwrap();
+    if console.focus == ConsoleFocus::Details && console.details_tab != DetailsTab::Overview {
+        console.details_tab = DetailsTab::Overview;
+        return true;
+    }
+    false
 }
 
 pub(crate) fn focus_usage(state: &mut AppState) {
@@ -79,6 +88,7 @@ pub(crate) fn handle_console_key(
     }
     if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         && key.modifiers.is_empty()
+        && state.console.as_ref().unwrap().focus != ConsoleFocus::Details
         && preview::scroll_page(state, key.code == KeyCode::PageUp)
     {
         return true;
@@ -104,39 +114,46 @@ pub(crate) fn handle_console_key(
         return true;
     }
     if console.focus != ConsoleFocus::Threads {
-        let consumed = console.focus == ConsoleFocus::Details;
-        let previous = console.details_tab;
-        if consumed && key.modifiers.is_empty() {
-            let index = console.details_tab as usize;
-            console.details_tab = match key.code {
-                KeyCode::Left => DetailsTab::ALL[index.saturating_sub(1)],
-                KeyCode::Right => DetailsTab::ALL[(index + 1).min(DetailsTab::ALL.len() - 1)],
-                _ => console.details_tab,
-            };
-        }
-        let review = consumed && console.details_tab == DetailsTab::Review;
-        let changed = console.details_tab != previous;
+        let focused = console.focus == ConsoleFocus::Details;
+        let tab = console.details_tab;
         state.console = Some(console);
-        if review && changed {
-            review::refresh(state);
-        } else if review {
-            review::handle_key(state, key);
-        } else if consumed && key.modifiers.is_empty() {
-            let console = state.console.as_mut().unwrap();
-            let scroll = if console.details_tab == DetailsTab::Plan {
-                &mut console.plan_scroll
-            } else {
-                &mut console.usage_scroll
-            };
-            match key.code {
-                KeyCode::Up => scroll.scroll(-1),
-                KeyCode::Down => scroll.scroll(1),
-                KeyCode::PageUp => scroll.page(true),
-                KeyCode::PageDown => scroll.page(false),
-                _ => {}
+        if !focused {
+            return preview::saved_agent_open(state) || overview::shell_output_open(state);
+        }
+        if !key.modifiers.is_empty() {
+            return true;
+        }
+        if key.code == KeyCode::Left {
+            if !back_to_overview(state) {
+                escape_column(state);
+            }
+        } else {
+            match tab {
+                DetailsTab::Overview => match key.code {
+                    KeyCode::Up => overview::move_selection(state, -1),
+                    KeyCode::Down => overview::move_selection(state, 1),
+                    KeyCode::Enter => overview::open_selected(state, action_tx),
+                    _ => {}
+                },
+                DetailsTab::Review => review::handle_key(state, key),
+                DetailsTab::Plan | DetailsTab::Usage => {
+                    let console = state.console.as_mut().unwrap();
+                    let scroll = if tab == DetailsTab::Plan {
+                        &mut console.plan_scroll
+                    } else {
+                        &mut console.usage_scroll
+                    };
+                    match key.code {
+                        KeyCode::Up => scroll.scroll(-1),
+                        KeyCode::Down => scroll.scroll(1),
+                        KeyCode::PageUp => scroll.page(true),
+                        KeyCode::PageDown => scroll.page(false),
+                        _ => {}
+                    }
+                }
             }
         }
-        return consumed;
+        return true;
     }
 
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
@@ -324,8 +341,11 @@ fn previous_boundary(text: &str, cursor: usize) -> usize {
 }
 
 pub(crate) fn paste_into_column(state: &mut AppState, pasted: &str) -> bool {
-    if state.blocking_layer().is_some() || !side_has_focus(state) {
+    if state.blocking_layer().is_some() {
         return false;
+    }
+    if !side_has_focus(state) {
+        return preview::saved_agent_open(state) || overview::shell_output_open(state);
     }
     let console = state.console.as_ref().unwrap();
     if console.focus == ConsoleFocus::Threads {
@@ -405,20 +425,10 @@ pub(crate) fn handle_column_click(
     let console = state.console.as_mut().unwrap();
     if let Some(area) = console.details_area.filter(|area| area.contains(position)) {
         console.focus = ConsoleFocus::Details;
-        let previous = console.details_tab;
-        if position.y == area.y {
-            let mut start = area.x;
-            for (tab, label) in DetailsTab::ALL.into_iter().zip(DetailsTab::LABELS) {
-                let end = start + label.len() as u16;
-                if (start..end).contains(&position.x) {
-                    console.details_tab = tab;
-                    break;
-                }
-                start = end + 2;
-            }
-        }
-        if previous != console.details_tab && console.details_tab == DetailsTab::Review {
-            review::refresh(state);
+        if console.details_tab == DetailsTab::Overview {
+            overview::click(state, position, action_tx);
+        } else if position.y == area.y {
+            back_to_overview(state);
         }
         preview::sync_preview(state);
         return true;
@@ -447,6 +457,10 @@ pub(crate) fn scroll_column(state: &mut AppState, position: Position, lines: i32
         .is_some_and(|area| area.contains(position))
     {
         let scroll = match console.details_tab {
+            DetailsTab::Overview => {
+                overview::move_selection(state, (lines / 3) as isize);
+                return true;
+            }
             DetailsTab::Review => return false,
             DetailsTab::Plan => &mut console.plan_scroll,
             DetailsTab::Usage => &mut console.usage_scroll,

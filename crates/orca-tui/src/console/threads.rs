@@ -174,10 +174,20 @@ impl ThreadsState {
     }
 }
 
+pub(crate) fn main_session(
+    state: &AppState,
+) -> &crate::surface_projection::SurfaceSessionProjectionState {
+    if state.conversation_target().task_id().is_some() {
+        &state.main_session_behind_child
+    } else {
+        &state.surface_session
+    }
+}
+
 pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<ThreadRows> {
     let catalog = threads.catalog.as_ref().map(SessionCatalog::revision);
-    let current_id = state.current_session_id();
-    let title = state.current_session_title();
+    let current_id = main_session(state).session_id();
+    let title = main_session(state).title();
     let mut cache = threads.projection.borrow_mut();
     if let Some(previous) = cache.as_ref()
         && previous.catalog == catalog
@@ -233,9 +243,9 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
         .set(threads.projection_builds.get() + 1);
     let mut rows = vec![ThreadRow::NewThread];
     let needle = threads.query.to_lowercase();
-    let current_id = state.current_session_id();
-    let current_title = state
-        .current_session_title()
+    let current_id = main_session(state).session_id();
+    let current_title = main_session(state)
+        .title()
         .unwrap_or("Current conversation");
     let matches = |title: &str| title.to_lowercase().contains(&needle);
     let projects = threads
@@ -363,8 +373,8 @@ fn row_lines(
             theme,
             selected,
             Some(current_marker()),
-            state
-                .current_session_title()
+            main_session(state)
+                .title()
                 .unwrap_or("Current conversation"),
             &[MetaField {
                 text: state.model_name.clone(),

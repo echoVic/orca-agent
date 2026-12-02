@@ -355,6 +355,8 @@ impl AppState {
                 // state is never overwritten with a previous child's projection.
                 if task_id.is_some() && self.conversation_target.task_id().is_none() {
                     self.background_workflow_tasks = self.workflow_panel.task_list();
+                    self.main_session_behind_child
+                        .clone_from(&self.surface_session);
                 }
                 self.focused_workflow_tasks.clear();
                 self.agent_dock_selected_task_id.clone_from(&task_id);
@@ -1806,6 +1808,10 @@ impl AppState {
             self.returned_queue_notices.clear();
             Some(task_id.clone())
         };
+        if self.conversation_target().task_id().is_none() {
+            self.main_session_behind_child
+                .clone_from(&self.surface_session);
+        }
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
         self.clear_command_surface();
         self.reset_view_projection();

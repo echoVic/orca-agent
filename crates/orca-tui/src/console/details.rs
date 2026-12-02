@@ -44,13 +44,17 @@ pub(crate) fn render_details(
     tab: DetailsTab,
 ) {
     let lines = match tab {
-        DetailsTab::Review => unreachable!("Review owns its rendering"),
+        DetailsTab::Overview | DetailsTab::Review => {
+            unreachable!("Overview and Review have their own rendering")
+        }
         DetailsTab::Plan => plan_tab(state, theme, area.width),
         DetailsTab::Usage => usage_tab(state, theme, now, area.width),
     };
     let console = state.console.as_mut().expect("console is open");
     let scroll = match tab {
-        DetailsTab::Review => unreachable!("Review owns its scrolling"),
+        DetailsTab::Overview | DetailsTab::Review => {
+            unreachable!("Overview and Review have their own scrolling")
+        }
         DetailsTab::Plan => &mut console.plan_scroll,
         DetailsTab::Usage => &mut console.usage_scroll,
     };
@@ -69,8 +73,10 @@ pub(crate) fn render_details(
     );
 }
 
-fn plan_tab(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
-    let plan = state
+pub(crate) fn latest_plan(
+    state: &AppState,
+) -> Option<(Option<&str>, &[orca_core::plan_types::PlanItem], bool)> {
+    state
         .current_plan()
         .map(|(explanation, plan)| {
             (
@@ -91,8 +97,11 @@ fn plan_tab(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
                     }
                     _ => None,
                 })
-        });
-    if let Some((explanation, plan, failed)) = plan {
+        })
+}
+
+fn plan_tab(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    if let Some((explanation, plan, failed)) = latest_plan(state) {
         crate::ui::plan_lines(explanation, plan, failed, theme, width)
     } else {
         vec![Line::styled(
@@ -157,7 +166,7 @@ fn usage_tab(
     lines
 }
 
-fn cache_percent(cached: u64, input: u64) -> f64 {
+pub(crate) fn cache_percent(cached: u64, input: u64) -> f64 {
     if input == 0 {
         0.0
     } else {
