@@ -449,7 +449,14 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
     let now = Utc::now();
     let mut hits = Vec::new();
     frame.render_widget(
-        Line::styled("Threads", theme.accent_style()),
+        Line::styled(
+            if state.conversation_target().task_id().is_some() {
+                "Threads · Esc to return to main"
+            } else {
+                "Threads"
+            },
+            theme.accent_style(),
+        ),
         Rect::new(area.x, y, area.width, 1),
     );
     y += 1;

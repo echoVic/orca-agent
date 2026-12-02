@@ -1237,7 +1237,7 @@ mod tests {
 
     #[test]
     fn ctrl_t_after_shrinking_leaves_console_mode_with_an_open_help_panel() {
-        let mut fixture = console_conversation_fixture();
+        let mut fixture = console_threads_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);
         console_key(&mut fixture, 't');
         surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn console_center_hit_targets_follow_the_composer_surface_and_dock() {
-        let mut fixture = console_conversation_fixture();
+        let mut fixture = console_threads_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);
         console_key(&mut fixture, 't');
         draw_surface_fixture(&mut fixture, 160, 40);
@@ -3146,6 +3146,49 @@ mod tests {
                 matches!(fixture.action_rx.try_recv(), Ok(UserAction::FocusChildThread { task_id, expected_revision: 7 }) if task_id == "reviewer")
             );
         }
+    }
+
+    #[test]
+    fn overview_keeps_parent_agents_visible_while_a_child_is_open() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
+        fixture.state.background_workflow_tasks = fixture.state.workflow_tasks().to_vec();
+        fixture.state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent("reviewer"));
+        fixture.state.focused_workflow_tasks.clear();
+        fixture.state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Overview;
+        focus_overview(&mut fixture);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Subagents · 1") && frame.contains("Review the test case · running · open"), "{frame}");
+    }
+
+    #[test]
+    fn clicking_child_header_returns_to_main() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
+        fixture.state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent("reviewer"));
+        fixture.state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Overview;
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let mut config = fixture.config.clone();
+        let shared = fixture.shared_config.clone();
+        crate::console::actions::handle_column_click(
+            &mut fixture.state,
+            match mouse_down(36, 1) { Event::Mouse(mouse) => mouse, _ => unreachable!() },
+            &mut config,
+            &shared,
+            &fixture.action_tx,
+        );
+        assert!(matches!(fixture.action_rx.try_recv(), Ok(UserAction::ReturnToParentThread)));
+    }
+
+    #[test]
+    fn starting_a_thread_from_child_returns_to_main_before_dispatch() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
+        fixture.state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent("reviewer"));
+        fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Idle);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(fixture.action_rx.try_recv(), Ok(UserAction::ReturnToParentThread)));
+        assert!(matches!(fixture.action_rx.try_recv(), Ok(UserAction::NewSession)));
     }
 
     #[test]

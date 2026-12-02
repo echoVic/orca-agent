@@ -290,9 +290,19 @@ pub(crate) fn handle_console_key(
         preview::resume_selected(state, action_tx);
     }
     if new_thread {
-        if state.status == AppStatus::Idle {
+        let main_idle = if state.conversation_target().task_id().is_some() {
+            state.main_behind_child == Some(crate::types::SideParentStatus::Idle)
+        } else {
+            state.status == AppStatus::Idle
+        };
+        if main_idle {
             state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
             state.enter_running();
+            if state.conversation_target().task_id().is_some() {
+                let _ = action_tx.send(UserAction::ReturnToParentThread);
+            } else if state.side_conversation_visible {
+                let _ = action_tx.send(UserAction::CloseSideConversation);
+            }
             let _ = action_tx.send(UserAction::NewSession);
         } else {
             state.console.as_mut().unwrap().threads.new_thread_notice = true;
@@ -373,6 +383,10 @@ pub(crate) fn handle_column_click(
         return false;
     }
     let position = Position::new(mouse.column, mouse.row);
+    if overview::child_header_hit(state, position) {
+        crate::agent_workspace_actions::return_to_main(state, action_tx);
+        return true;
+    }
     let console = state.console.as_ref().unwrap();
     if console
         .threads_area

@@ -93,7 +93,10 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
     ));
 
     let previewed_id = preview::displayed_session_id(state);
-    let active_tasks = if previewed_id.is_some() {
+    let child_open = state.conversation_target().task_id();
+    let active_tasks = if child_open.is_some() {
+        &state.background_workflow_tasks
+    } else if previewed_id.is_some() {
         &[]
     } else {
         state.visible_conversation_tasks()
@@ -114,7 +117,7 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
         .threads
         .catalog
         .iter()
-        .zip(previewed_id.or_else(|| state.current_session_id()))
+        .zip(previewed_id.or_else(|| crate::console::threads::main_session(state).session_id()))
         .flat_map(|(catalog, id)| catalog.children_of(id))
         .filter(|summary| !live_children.contains(summary.session_id.as_str()))
         .collect();
@@ -141,7 +144,7 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
     let shell = state
         .command_tasks()
         .iter()
-        .filter(|_| previewed_id.is_none() && state.conversation_target().task_id().is_none());
+        .filter(|_| previewed_id.is_none() && (child_open.is_some() || state.conversation_target().task_id().is_none()));
     let mut background: Vec<_> = background.chain(shell).collect();
     background.sort_by(|left, right| {
         (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
@@ -203,6 +206,7 @@ impl OverviewState {
 
 pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let console = state.console.as_ref().unwrap();
+    let child_open = state.conversation_target().task_id();
     let rows = rows(state);
     let selected = console.overview.index(&rows);
     let focused = console.focus == ConsoleFocus::Details;
@@ -235,7 +239,12 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
                 marker = Some(chrome::surface_item_marker(
                     theme.task_status_style(task.status),
                 ));
-                task_line(task, area.width)
+                let line = task_line(task, area.width);
+                if child_open == Some(task.id.as_str()) {
+                    format!("{} · open", line)
+                } else {
+                    line
+                }
             }
             Row::SavedAgent(summary) => {
                 format!("  {}", crate::command_surface::single_line(&summary.title))
@@ -289,6 +298,9 @@ pub(crate) fn click(state: &mut AppState, position: Position, action_tx: &Sender
 }
 
 fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
+    if matches!(&id, RowId::LiveAgent(task_id) if state.conversation_target().task_id() == Some(task_id.as_str())) {
+        return;
+    }
     let rows = rows(state);
     let Some(row) = rows.into_iter().find(|row| row.id() == id) else {
         return;
@@ -346,6 +358,24 @@ pub(crate) fn child_header(state: &AppState, theme: &Theme, width: u16) -> Optio
         format!("{prefix}{name}{suffix}"),
         theme.accent_style(),
     ))
+}
+
+pub(crate) fn child_header_hit(state: &AppState, position: Position) -> bool {
+    state.conversation_target().task_id().is_some()
+        && state.console.as_ref().is_some_and(|console| {
+            console
+                .threads_area
+                .is_some_and(|area| {
+                    position.y == area.y
+                        && position.x > area.right()
+                        && console.details_area.is_none_or(|details| position.x < details.x - 1)
+                })
+                || state.viewport.stack_area.is_some_and(|area| {
+                    position.y == area.y
+                        && position.x >= area.x
+                        && position.x < area.right()
+                })
+        })
 }
 
 pub(crate) fn shell_output_open(state: &AppState) -> bool {
