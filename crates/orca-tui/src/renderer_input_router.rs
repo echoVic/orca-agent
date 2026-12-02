@@ -3203,6 +3203,38 @@ mod tests {
     }
 
     #[test]
+    fn overview_returns_from_tasks_workspace_to_the_open_agent() {
+        let mut fixture = console_threads_fixture();
+        let mut tasks = fixture.state.workflow_tasks().to_vec();
+        tasks.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "workflow", "type": "workflow", "status": "running",
+                "description": "Background workflow", "createdAtMs": 1,
+            }))
+            .unwrap(),
+        );
+        fixture.state.replace_workflow_tasks_for_test(tasks);
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("reviewer".into()),
+        });
+        click_console_row(&mut fixture, "Background workflow · running", 117);
+        assert_eq!(fixture.state.panel_mode, crate::types::PanelMode::Agents);
+        click_console_row(&mut fixture, "Review the test case · running · open", 117);
+        assert_eq!(
+            fixture.state.panel_mode,
+            crate::types::PanelMode::Conversation
+        );
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+        assert!(
+            draw_surface_fixture(&mut fixture, 160, 40).contains("← Main · Review the test case")
+        );
+        assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
     fn overview_keeps_parent_agents_visible_while_a_child_is_open() {
         let mut fixture = console_threads_fixture();
         fixture.state.main_session_behind_child = fixture.state.surface_session.clone();

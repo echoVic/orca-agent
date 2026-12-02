@@ -297,10 +297,6 @@ pub(crate) fn click(state: &mut AppState, position: Position, action_tx: &Sender
 }
 
 fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
-    if matches!(&id, RowId::LiveAgent(task_id) if state.conversation_target().task_id() == Some(task_id.as_str()))
-    {
-        return;
-    }
     let rows = rows(state);
     let Some(row) = rows.into_iter().find(|row| row.id() == id) else {
         return;
@@ -324,7 +320,12 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
         RowId::LiveAgent(id) => {
             console.focus = ConsoleFocus::Center;
             preview::sync_preview(state);
-            crate::agent_workspace_actions::open_agent_task(state, action_tx, &id);
+            if state.conversation_target().task_id() == Some(id.as_str()) {
+                state.clear_task_transcript();
+                state.show_conversation();
+            } else {
+                crate::agent_workspace_actions::open_agent_task(state, action_tx, &id);
+            }
         }
         RowId::SavedAgent(_) => {
             console.focus = ConsoleFocus::Center;
