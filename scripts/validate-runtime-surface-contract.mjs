@@ -1950,11 +1950,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 58 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 59 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 58,
-          "current_tui_user_actions must contain 58 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 59,
+          "current_tui_user_actions must contain 59 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,

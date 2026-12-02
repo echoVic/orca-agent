@@ -682,6 +682,7 @@ pub enum TuiEvent {
         message: String,
     },
     OperationRejected(String),
+    AlarmControlRejected(String),
     CommandRefused(String),
     Diagnostic(TuiDiagnostic),
     Error(String),
@@ -1034,6 +1035,7 @@ pub enum UserAction {
         orca_runtime::prompt_queue::PromptQueueAction,
         SubmissionTarget,
     ),
+    AlarmControl(orca_runtime::runtime_host::AlarmControl),
     SubmitQueued {
         target: SubmissionTarget,
         id: u64,

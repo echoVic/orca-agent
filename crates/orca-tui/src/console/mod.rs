@@ -134,18 +134,23 @@ impl AppState {
         matches!(self.console_layout(), ConsoleLayout::Three { .. })
     }
 
-    pub(crate) fn narrow_surface_detail(&self) -> bool {
+    pub(crate) fn narrow_surface_detail(&self, kind: crate::command_surface::SurfaceKind) -> bool {
         self.effective_transcript_width().is_some_and(|width| {
-            crate::surface_view::narrow_detail_placement(width, self.external_surface_detail())
+            crate::surface_view::narrow_detail_placement(
+                width,
+                self.external_surface_detail(),
+                kind,
+            )
         })
     }
 
     pub(crate) fn set_frame_area(&mut self, area: ratatui::layout::Rect) {
-        let was_narrow = self.narrow_surface_detail();
+        let kind = self.command_surface.as_ref().map(|surface| surface.kind);
+        let was_narrow = kind.is_some_and(|kind| self.narrow_surface_detail(kind));
         let previous_width = self.effective_transcript_width();
         self.viewport.frame_area = Some(area);
         if !was_narrow
-            && self.narrow_surface_detail()
+            && kind.is_some_and(|kind| self.narrow_surface_detail(kind))
             && let Some(surface) = &mut self.command_surface
         {
             surface.detail_open = false;

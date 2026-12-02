@@ -673,6 +673,8 @@ pub struct AppState {
     pub(crate) queued_submission: QueuedSubmissionState,
     pub(crate) alarms: Option<orca_runtime::AlarmsView>,
     pub(crate) alarm_now_ms: Option<Box<dyn Fn() -> Option<i64> + Send>>,
+    #[cfg(test)]
+    pub(crate) alarm_time_zone: Option<chrono::FixedOffset>,
     pub history_cursor: Option<usize>,
     pub draft_before_history: Option<String>,
     pub last_ctrl_c: Option<Instant>,
@@ -1195,6 +1197,8 @@ impl AppState {
             queued_submission: QueuedSubmissionState::default(),
             alarms: None,
             alarm_now_ms: None,
+            #[cfg(test)]
+            alarm_time_zone: None,
             history_cursor: None,
             draft_before_history: None,
             last_ctrl_c: None,

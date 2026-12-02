@@ -4230,6 +4230,129 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
 
+#[test]
+fn tui_schedule_lists_and_cancels_an_alarm() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    set_schedule_fixture_alarm(&mut process, &mut output);
+    resize_console_wide(&mut process, &mut output);
+
+    process.write(b"/schedule\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Search alarms") && screen.contains("a1 ·") && screen.contains("◷")
+        },
+        "Schedule panel lists a1 with the dock above it",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Threads")
+                && screen.contains("a1 ·")
+                && screen.contains("Check the build")
+                && !screen.contains("◷")
+        },
+        "Schedule page shows the alarm and its note with the dock hidden",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("a1 ·") && screen.contains("◷"),
+        "Ctrl+O restores the panel and dock",
+    );
+
+    process.write(b"\x04").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Cancel alarm a1?",
+        "alarm confirmation",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("No alarms are pending.")
+                && !screen.contains("a1 ·")
+                && !screen.contains("◷")
+        },
+        "confirming the cancellation removes the alarm from the list and the dock",
+    );
+    process.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_schedule_lists_a_saved_alarm_after_launch_resume() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    set_schedule_fixture_alarm(&mut process, &mut output);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .arg("--continue");
+    let mut resumed = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    assert_screen_has_text(
+        &resumed,
+        &mut output,
+        "◷",
+        "the saved alarm returns to the dock",
+    );
+    resumed.write(b"/schedule\r").unwrap();
+    wait_for_screen(
+        &resumed,
+        &mut output,
+        |screen| {
+            screen.contains("Search alarms")
+                && screen.contains("a1 ·")
+                && screen.contains("Check the build")
+        },
+        "Schedule lists the saved alarm after resume",
+    );
+    resumed.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut resumed, &mut output);
+    assert_eq!(
+        resumed.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+fn set_schedule_fixture_alarm(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    process
+        .write(
+            b"external alarm {\"action\":\"set\",\"in_minutes\":10,\"note\":\"Check the build\"}\r",
+        )
+        .unwrap();
+    wait_for_screen(
+        process,
+        output,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.contains("◷") && line.contains("Check the build"))
+                && screen.contains("Message Orca")
+        },
+        "the scripted alarm call adds a dock row and the turn ends",
+    );
+}
+
 fn complete_setup(home: &std::path::Path, cwd: &std::path::Path) {
     let mut process = PtyProcess::spawn_without_prompt(home, cwd).unwrap();
     let mut output = Vec::new();

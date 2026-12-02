@@ -249,6 +249,7 @@
       "QueuePrompt",
       "SubmitNow",
       "PromptQueueControl",
+      "AlarmControl",
       "SubmitQueued",
       "PasteImages",
       "ImplementApprovedPlan",
@@ -4415,6 +4416,29 @@
       "delete_tui_queue_ownership"
     ],
     [
+      "AlarmControl",
+      "current",
+      [
+        "crates/orca-tui/src/protocol.rs:1038",
+        "crates/orca-tui/src/surfaces/schedule.rs:180",
+        "crates/orca-tui/src/surfaces/schedule.rs:189",
+        "crates/orca-tui/src/action_dispatcher.rs:521",
+        "crates/orca-tui/src/hosted_controller.rs:787"
+      ],
+      "runtime_mutation",
+      "UserAction::AlarmControl(action)",
+      "AlarmControl(Cancel|Continue)",
+      "RuntimeThreadHandle::alarm_control",
+      [
+        "ReadSnapshot",
+        "SubmitOperation"
+      ],
+      [],
+      "AlarmsView or AlarmError",
+      "TUI consumes the runtime alarms watcher projection and displays AlarmError on refusal",
+      "uses_runtime_authority"
+    ],
+    [
       "SubmitQueued",
       "current",
       [
@@ -7981,7 +8005,7 @@
   ],
   "phase_0a_manifest_invariants": [
     "source_facts has exactly 59 unique variants matching EventType source facts",
-    "closed_inventory.current_tui_user_actions has exactly 58 unique variants matching UserAction at baseline",
+    "closed_inventory.current_tui_user_actions has exactly 59 unique variants matching UserAction at baseline",
     "thread_commands has exactly 22 unique names matching closed_inventory.surface_commands",
     "host_commands has exactly 24 unique names matching closed_inventory.surface_host_commands including ControlJsonlTurn",
     "every row length equals its declared column count and every inventory id is unique",

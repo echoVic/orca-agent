@@ -15,11 +15,12 @@ pub(crate) enum SurfaceKind {
     Rewind,
     GoalsWorkflows,
     Help,
+    Schedule,
 }
 
 impl SurfaceKind {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Sessions,
         Self::ModelMode,
         Self::Mcp,
@@ -28,6 +29,7 @@ impl SurfaceKind {
         Self::Rewind,
         Self::GoalsWorkflows,
         Self::Help,
+        Self::Schedule,
     ];
 
     pub(crate) fn title(self) -> &'static str {
@@ -40,6 +42,7 @@ impl SurfaceKind {
             Self::Rewind => "Rewind",
             Self::GoalsWorkflows => "Goals & workflows",
             Self::Help => "Help",
+            Self::Schedule => "Schedule",
         }
     }
 }
@@ -92,6 +95,7 @@ impl CommandSurface {
 
 pub(crate) enum SurfaceData {
     Help,
+    Schedule,
     GoalsWorkflows(crate::surfaces::goals_workflows::GoalsWorkflowsState),
     Rewind(crate::surfaces::rewind::RewindSurfaceState),
     UsageStatus(crate::surfaces::usage_status::UsageStatusState),

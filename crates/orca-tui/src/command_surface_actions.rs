@@ -33,7 +33,11 @@ pub(crate) fn handle_command_surface_key(
     let previous_query = surface.query.clone();
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
-        if surface.kind == crate::command_surface::SurfaceKind::ModelMode {
+        if matches!(
+            surface.kind,
+            crate::command_surface::SurfaceKind::ModelMode
+                | crate::command_surface::SurfaceKind::Schedule
+        ) {
             state.surface_geometry = None;
             return None;
         } else if surface.form.take().is_some() {
@@ -78,9 +82,9 @@ pub(crate) fn handle_command_surface_key(
                 Some(_) => {}
             }
         } else {
-            let was_narrow = state.narrow_surface_detail();
+            let was_narrow = state.narrow_surface_detail(surface.kind);
             let _ = state.toggle_console();
-            if !was_narrow && state.narrow_surface_detail() {
+            if !was_narrow && state.narrow_surface_detail(surface.kind) {
                 surface.detail_open = false;
                 surface.detail_scroll = 0;
             }
@@ -145,6 +149,8 @@ fn handle_list_key(
     width: u16,
 ) -> Option<SurfaceCommand> {
     let ctrl = key.modifiers == KeyModifiers::CONTROL;
+    let schedule_preview = surface.kind == crate::command_surface::SurfaceKind::Schedule
+        && (surface.detail_open && printable(key) || key.modifiers == KeyModifiers::ALT);
     let page = state
         .surface_geometry
         .as_ref()
@@ -177,8 +183,7 @@ fn handle_list_key(
             }
         }
         (KeyCode::Char(' '), false)
-            if printable(key)
-                && surface.query.is_empty()
+            if (printable(key) && surface.query.is_empty() || schedule_preview)
                 && can_open_narrow_detail(
                     width,
                     state.external_surface_detail(),

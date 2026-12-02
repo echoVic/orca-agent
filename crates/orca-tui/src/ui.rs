@@ -5108,16 +5108,8 @@ where
         ),
         Some(AlarmHold::Interrupted) => format!(" ◷ {count} {noun} waiting for your next message"),
         None => {
-            const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-            let format = if nearest.due_at_ms.abs_diff(now_ms) < DAY_MS {
-                "%H:%M"
-            } else {
-                "%b %-d %H:%M"
-            };
-            let time = chrono::DateTime::from_timestamp_millis(nearest.due_at_ms).map_or_else(
-                || nearest.due_at_ms.to_string(),
-                |due| due.with_timezone(tz).format(format).to_string(),
-            );
+            let time =
+                crate::surfaces::schedule::format_due_time(nearest.due_at_ms, Some(now_ms), tz);
             let prefix = format!(" ◷ {time} · ");
             let suffix = if count > 1 {
                 format!(" · {} more", count - 1)
@@ -5537,7 +5529,7 @@ impl PopupGeometry {
             return None;
         }
         self.rows.iter().find_map(|entry| match *entry {
-            surface_view::ListRow::Item { item, row }
+            surface_view::ListRow::Item { item, row, .. }
                 if (row..entry.bottom()).contains(&relative) =>
             {
                 Some(item)
@@ -5562,7 +5554,8 @@ fn popup_geometry(frame: Rect, input: Rect, popup: &ComposerPopup) -> Option<Pop
         .len()
         .min(usize::from(status_space - u16::from(show_status)));
     let list_height = available - u16::from(show_status) - hint_rows as u16;
-    let (_, rows) = surface_view::list_window(&popup.items, popup.selected, 0, list_height, 12);
+    let (_, rows) =
+        surface_view::list_window(&popup.items, popup.selected, 0, list_height, 12, false);
     let height =
         2 + rows.last().map_or(0, |row| row.bottom()) + u16::from(show_status) + hint_rows as u16;
     Some(PopupGeometry {
@@ -5687,7 +5680,7 @@ fn render_composer_popup(
                     popup.items[item].group.as_deref().unwrap_or_default(),
                 ));
             }
-            surface_view::ListRow::Item { item, row } => {
+            surface_view::ListRow::Item { item, row, .. } => {
                 lines.resize(usize::from(row) + 2, Line::default());
                 let [mut title, metadata] = surface_view::surface_item_lines(
                     theme,

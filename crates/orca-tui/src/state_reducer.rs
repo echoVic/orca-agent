@@ -564,11 +564,13 @@ impl AppState {
                 self.replace_runtime_queue_projection(snapshot);
             }
             TuiEvent::AlarmsUpdated(view) => {
+                let previous = self.alarms.take();
                 self.alarms = if self.tracks_main_turn_usage() {
                     view
                 } else {
                     None
                 };
+                crate::surfaces::schedule::update_selection(self, previous.as_ref());
             }
             TuiEvent::AlarmLimitReached => {}
             TuiEvent::ChildQueueUpdated {
@@ -1160,6 +1162,19 @@ impl AppState {
                     text,
                     expanded: false,
                 });
+            }
+            TuiEvent::AlarmControlRejected(message) => {
+                if let Some(surface) = self
+                    .command_surface
+                    .as_mut()
+                    .filter(|surface| surface.kind == crate::command_surface::SurfaceKind::Schedule)
+                {
+                    surface.notice = Some(message.clone());
+                }
+                self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                    DiagnosticContext::Operation,
+                    message,
+                )));
             }
             TuiEvent::OperationRejected(message) => {
                 self.surface_metrics.discard_turn();
