@@ -3490,6 +3490,9 @@ mod tests {
             draw_surface_fixture(&mut fixture, 160, 40);
             console_key(&mut fixture, 't');
             fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Review · No changes"));
+            click_console_row(&mut fixture, "Review · No changes", 117);
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
             assert!(
                 draw_surface_fixture(&mut fixture, 160, 40)
                     .contains("No changes in the working tree.")
@@ -3500,6 +3503,13 @@ mod tests {
             });
             fixture.state.update(results.recv_timeout(timeout).unwrap());
             assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new-file.txt"));
+            std::fs::remove_file(directory.path().join("new-file.txt")).unwrap();
+            surface_key(&mut fixture, KeyCode::Char('r'), KeyModifiers::NONE);
+            fixture.state.update(results.recv_timeout(timeout).unwrap());
+            assert!(
+                draw_surface_fixture(&mut fixture, 160, 40)
+                    .contains("No changes in the working tree.")
+            );
         });
     }
 

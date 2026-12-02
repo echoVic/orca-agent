@@ -45,7 +45,9 @@ pub(crate) fn list_page_with_parent_context(
     limit: usize,
     search_term: Option<&str>,
 ) -> io::Result<SessionSummaryPage> {
-    let mut page = list_page(offset, limit, false, search_term)?;
+    let home = orca_home();
+    let mut page = list_page_at(&home, offset, limit, false, search_term)?;
+    append_saved_children(&home, &mut page)?;
     if search_term.is_none() {
         return Ok(page);
     }
@@ -71,6 +73,55 @@ pub(crate) fn list_page_with_parent_context(
         }
     }
     Ok(page)
+}
+
+/// Include a conversation's saved agents even when their titles miss the
+/// query or their index rows fall outside the requested page.
+fn append_saved_children(home: &Path, page: &mut SessionSummaryPage) -> io::Result<()> {
+    let parent_ids: HashSet<_> = page
+        .sessions
+        .iter()
+        .map(|session| session.session_id.as_str())
+        .collect();
+    if parent_ids.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::to_string(&parent_ids).map_err(io::Error::other)?;
+    let connection = open_index(home)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT path, summary_json FROM sessions
+         WHERE archived = 0 AND CASE WHEN json_valid(summary_json) THEN
+           json_extract(summary_json, '$.parent_id') IN (SELECT value FROM json_each(?1))
+           AND json_extract(summary_json, '$.forked') = 0
+         END
+         ORDER BY updated_at_ms DESC, created_at_ms DESC, session_id DESC",
+        )
+        .map_err(io::Error::other)?;
+    let rows = statement
+        .query_map([ids], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(io::Error::other)?;
+    let present: HashSet<_> = page
+        .sessions
+        .iter()
+        .map(|session| session.path.as_path())
+        .collect();
+    let mut children = Vec::new();
+    for row in rows {
+        let (path, summary) = row.map_err(io::Error::other)?;
+        let path = PathBuf::from(path);
+        if !present.contains(path.as_path())
+            && is_regular_history_file(&path)
+            && let Ok(mut summary) = serde_json::from_str::<SessionSummary>(&summary)
+        {
+            summary.path = path;
+            children.push(summary);
+        }
+    }
+    page.sessions.extend(children);
+    Ok(())
 }
 
 /// Like [`list_page`] without archived sessions or a title search, counting
@@ -914,6 +965,37 @@ mod tests {
 
     thread_local! {
         pub(super) static REFRESH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn parent_search_includes_its_saved_agent_for_the_overview() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let connection = open_index(workspace).unwrap();
+        let parent = write_legacy_session(workspace, 0);
+        let child = write_session_fixture(workspace, 1, workspace, Some(&parent.session_id));
+        let unrelated = write_session_fixture(workspace, 2, workspace, Some("another-parent"));
+        for summary in [&parent, &child, &unrelated] {
+            upsert_summary_with_connection(&connection, summary).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        let page = history::with_test_orca_home(workspace, |_| {
+            list_page_with_parent_context(0, 1, Some(&parent.title))
+        })
+        .unwrap();
+        assert_eq!(
+            page.sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            [parent.session_id.as_str(), child.session_id.as_str()]
+        );
+        assert_eq!(page.next_offset, None);
     }
 
     #[test]
