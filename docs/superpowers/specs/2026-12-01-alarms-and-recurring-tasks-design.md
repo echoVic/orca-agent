@@ -468,6 +468,31 @@ that was deleted afterwards. One conversation carried items 1 to 8.
 Also checked: quitting straight after launch, with no turn, prints no resume
 hint in the new build and in 0.5.30 alike.
 
+### Run record (stage 1, after the three fixes)
+
+Three of the behaviours above were then changed (the plan's T14, T15, T16).
+Run again on 2026-12-02, the same way, with the debug build of `2a44e5eb`. One
+conversation carried the four items.
+
+- [x] The tool row says what was asked. Typed turn: `alarm  in 1 min · <note>`.
+  In the turn the alarm woke: `alarm  list`. After a quit and a resume the four
+  rows of the conversation were rebuilt with the same text.
+- [x] The reply names the alarm. Each of the three wakes began with a line like
+  ``Alarm `a1` (set 12:51 for 12:52) just fired``.
+- [x] An alarm due while the turn waits for a background agent arrives on
+  time. The turn started an agent that slept 150 seconds, set an alarm for 1
+  minute and waited for the agent with `task_wait`. The reply that named the
+  alarm and gave its note appeared 62 seconds after the alarm was set; the
+  agent finished 92 seconds after that, and the turn ended then. As before, a
+  delivery into a running turn shows no `Alarm due` row.
+- [x] Plan mode, asked plainly (`Remind me in 1 minute to stretch.`): the model
+  called the tool at once, wrote no plan and asked for no approval. The wake a
+  minute later ran with the mode still `plan`.
+
+Seen in the same run and not part of this change: the agent's one `sleep 150`
+command was ended after about 30 seconds each time it tried, and the main agent
+told it to sleep in shorter pieces.
+
 ## Testing
 
 - **Runtime**, with the settable clock and no real waiting:

@@ -11,6 +11,8 @@ Messages and `/stop` in a subagent's conversation are in the [v0.5.30 release no
 ## Alarms
 
 - Ask Orca to check something later and the main agent can set an alarm for itself, from 1 minute to 7 days ahead. A due alarm wakes the conversation with an `Alarm due` row, or reaches the running turn at its next step. Alarms fire only while the conversation is open in the terminal UI; an overdue one fires when the conversation is resumed.
+- A turn that is waiting for a background agent does not hold a due alarm back: the alarm reaches it on time, and the agent's reply says which alarm fired before acting on it.
+- The `alarm` tool's row says what was asked (`in 5 min · <note>`, `cancel a3`, `list`), and the tool can be called in plan mode.
 - The tasks dock shows the next alarm. Use `/schedule` to list and search pending alarms, and `Ctrl+D` to cancel one.
 - After 20 alarm wakes in a row without a message from you, alarms are held until you send a message or press `Enter` in `/schedule`.
 
