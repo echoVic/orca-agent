@@ -3849,7 +3849,7 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
         "← Main · mock_stream_release_marker",
         "click did not open the running agent conversation",
     );
-    process.write(b"\x1b[<0;116;2M\x1b[<0;116;2m").unwrap();
+    process.write(b"\x1b[<0;38;2M\x1b[<0;38;2m").unwrap();
     wait_for_screen(
         &process,
         &mut output,
