@@ -18,9 +18,9 @@ use orca_runtime::surface::{
     SurfaceGoalPauseReason, SurfaceGoalReceiptState, SurfaceGoalState, SurfaceInputPresentation,
     SurfaceItem, SurfaceMcpCatalogSnapshot, SurfaceMcpServerStatus, SurfaceOperationFence,
     SurfaceOperationId, SurfaceReduceMode, SurfaceReduceResult, SurfaceReducerErrorCode,
-    SurfaceReducerState, SurfaceStreamId, SurfaceTaskStatus, SurfaceToolResultKind,
-    SurfaceUserInputState, SurfaceWorkflow, SurfaceWorkflowAgentStatus, SurfaceWorkflowStatus,
-    ThreadPersistence, ToolPatch, UnixMillis,
+    SurfaceReducerState, SurfaceStreamId, SurfaceTaskStatus, SurfaceToolRequest,
+    SurfaceToolResultKind, SurfaceUserInputState, SurfaceWorkflow, SurfaceWorkflowAgentStatus,
+    SurfaceWorkflowStatus, ThreadPersistence, ToolPatch, UnixMillis,
 };
 
 use crate::protocol::{TuiEvent, TuiTaskLifecycle};
@@ -769,6 +769,19 @@ impl AppState {
     }
 }
 
+fn tool_row_target(request: &SurfaceToolRequest) -> Option<String> {
+    orca_core::alarm_display::alarm_row_target(
+        request.name.as_str(),
+        request.raw_arguments.as_str(),
+    )
+    .or_else(|| {
+        request
+            .target
+            .as_ref()
+            .map(|target| target.as_str().to_string())
+    })
+}
+
 pub(crate) fn history_messages_from_surface_snapshot(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
 ) -> Vec<crate::transcript_state::ChatMessage> {
@@ -1012,9 +1025,7 @@ fn history_message_from_surface_item(
                     .and_then(|result| result.file_change.as_ref()),
             );
             let status = tool_result_status(terminal.kind).to_string();
-            let mut target = tool
-                .and_then(|tool| tool.request.target.as_ref())
-                .map(|target| target.as_str().to_string());
+            let mut target = tool.and_then(|tool| tool_row_target(&tool.request));
             let mut output = output;
             // A script's row is arranged from its tool view: the script from
             // the request, its calls from what the runtime recorded with the
@@ -1658,10 +1669,7 @@ impl TuiSurfaceProjection {
                     projected.push(TuiEvent::ToolRequested {
                         id: request.tool_call_id.as_str().to_string(),
                         name: request.name.as_str().to_string(),
-                        target: request
-                            .target
-                            .as_ref()
-                            .map(|target| target.as_str().to_string()),
+                        target: tool_row_target(request),
                     });
                     if request.name.as_str() == crate::script_run::SCRIPT_TOOL
                         && let Some(script) =
@@ -4001,6 +4009,14 @@ mod tests {
     }
 
     fn tool_request_events(name: &str, raw_arguments: &str) -> Vec<TuiEvent> {
+        tool_request_with_target_events(name, raw_arguments, None)
+    }
+
+    fn tool_request_with_target_events(
+        name: &str,
+        raw_arguments: &str,
+        target: Option<&str>,
+    ) -> Vec<TuiEvent> {
         tool_patch_events(ToolPatch::Requested {
             request: orca_runtime::surface::SurfaceToolRequest {
                 tool_call_id: orca_runtime::surface::SurfaceToolCallId::try_new("call-1").unwrap(),
@@ -4008,7 +4024,7 @@ mod tests {
                 turn_id: SurfaceTurnId::new(),
                 name: NonEmptyText::try_new(name).unwrap(),
                 action: orca_runtime::surface::SurfaceToolAction::Read,
-                target: None,
+                target: target.map(DisplayText::new),
                 raw_arguments: DisplayText::new(raw_arguments),
                 arguments_digest: Sha256Digest::digest(raw_arguments),
             },
@@ -4134,6 +4150,33 @@ mod tests {
         content: &str,
     ) -> crate::transcript_state::ChatMessage {
         rebuilt_tool_row_that_wrote(name, target, raw_arguments, kind, content, "")
+    }
+
+    #[test]
+    fn alarm_rows_describe_arguments_in_live_surface_requests_and_surface_replay() {
+        use crate::transcript_state::ChatMessage;
+
+        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+            let expected = expected.or(Some("alarm"));
+            let events = tool_request_with_target_events("alarm", arguments, Some("alarm"));
+            assert!(
+                matches!(&events[0], TuiEvent::ToolRequested { name, target, .. }
+                if name == "alarm" && target.as_deref() == expected),
+                "live: {arguments} {events:?}"
+            );
+            let rebuilt = rebuilt_tool_row(
+                "alarm",
+                Some("alarm"),
+                arguments,
+                SurfaceToolResultKind::Success,
+                "ok",
+            );
+            assert!(
+                matches!(&rebuilt, ChatMessage::ToolCall { name, target, .. }
+                if name == "alarm" && target.as_deref() == expected),
+                "replay: {arguments} {rebuilt:?}"
+            );
+        }
     }
 
     #[test]

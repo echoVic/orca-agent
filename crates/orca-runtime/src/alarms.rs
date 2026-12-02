@@ -424,8 +424,7 @@ where
     let minutes = now_ms.saturating_sub(alarm.due_at_ms) / 60_000;
     let late = match minutes {
         ..=0 => "on time".to_owned(),
-        1..=119 => format!("{minutes} min"),
-        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+        _ => orca_core::alarm_display::format_alarm_minutes(minutes),
     };
     format!(
         "<alarm id=\"{id}\" set=\"{set}\" due=\"{due}\" late=\"{late}\">\n\

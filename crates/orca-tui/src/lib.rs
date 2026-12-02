@@ -161,6 +161,32 @@ pub(crate) mod test_support {
     };
     use orca_core::model::ModelSelection;
 
+    pub(crate) const ALARM_ROW_CASES: &[(&str, Option<&str>)] = &[
+        (
+            r#"{"action":"set","in_minutes":5,"note":"check\n  CI\t results"}"#,
+            Some("in 5 min · check CI results"),
+        ),
+        (
+            r#"{"action":"set","in_minutes":119,"note":"check CI"}"#,
+            Some("in 119 min · check CI"),
+        ),
+        (
+            r#"{"action":"set","in_minutes":120,"note":"check CI"}"#,
+            Some("in 2 h 0 min · check CI"),
+        ),
+        (
+            r#"{"action":"set","in_minutes":150,"note":"check CI"}"#,
+            Some("in 2 h 30 min · check CI"),
+        ),
+        (
+            r#"{"action":"set","at":"09:12","note":"check CI"}"#,
+            Some("at 09:12 · check CI"),
+        ),
+        (r#"{"action":"cancel","id":"a3"}"#, Some("cancel a3")),
+        (r#"{"action":"list"}"#, Some("list")),
+        (r#"{"action":"list","path":"alarm"}"#, None),
+    ];
+
     pub(crate) fn blocking_layer_states()
     -> impl Iterator<Item = (&'static str, crate::types::AppState)> {
         use crate::types::{

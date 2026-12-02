@@ -355,11 +355,17 @@ fn runtime_event_to_tui(event: &EventEnvelope) -> Option<TuiEvent> {
             id: string("id")?.to_string(),
             chunk: string("chunk")?.to_string(),
         }),
-        EventType::ToolCallRequested => Some(TuiEvent::ToolRequested {
-            id: string("id")?.to_string(),
-            name: string("name")?.to_string(),
-            target: string("target").map(str::to_string),
-        }),
+        EventType::ToolCallRequested => {
+            let name = string("name")?;
+            let target = string("raw_arguments")
+                .and_then(|arguments| orca_core::alarm_display::alarm_row_target(name, arguments))
+                .or_else(|| string("target").map(str::to_string));
+            Some(TuiEvent::ToolRequested {
+                id: string("id")?.to_string(),
+                name: name.to_string(),
+                target,
+            })
+        }
         EventType::ToolCallCompleted => Some(TuiEvent::ToolCompleted {
             id: string("id")?.to_string(),
             name: string("name")?.to_string(),
@@ -1082,6 +1088,9 @@ pub(crate) struct HistoryReplay {
 }
 
 fn tool_target_from_arguments(name: &str, arguments: &str) -> Option<String> {
+    if let Some(target) = orca_core::alarm_display::alarm_row_target(name, arguments) {
+        return Some(target);
+    }
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let key = match name {
         "bash" | "bash_wait" => "command",
@@ -1757,6 +1766,63 @@ mod tests {
             ..event
         };
         assert!(runtime_event_script(&not_json).is_none());
+    }
+
+    #[test]
+    fn alarm_rows_describe_arguments_in_wake_events() {
+        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+            let event = EventEnvelope {
+                version: "1".into(),
+                run_id: "wake".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event_type: EventType::ToolCallRequested,
+                payload: serde_json::json!({
+                    "id": "call-1",
+                    "name": "alarm",
+                    "target": "alarm",
+                    "raw_arguments": arguments,
+                }),
+            };
+            let projected = runtime_event_to_tui(&event);
+            assert!(
+                matches!(&projected, Some(TuiEvent::ToolRequested { name, target, .. })
+                if name == "alarm" && target.as_deref() == expected.or(Some("alarm"))),
+                "{arguments} {projected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alarm_rows_describe_arguments_in_saved_transcript_replay() {
+        use orca_core::conversation::RawToolCall;
+
+        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+            let mut replay = HistoryReplay::default();
+            replay.convert(Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "call-1".into(),
+                    function_name: "alarm".into(),
+                    arguments: arguments.into(),
+                }],
+                pinned: false,
+            });
+            let rows = replay.convert(Message::Tool {
+                tool_call_id: "call-1".into(),
+                content: "ok".into(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            });
+            assert!(
+                matches!(&rows[0], ChatMessage::ToolCall { name, target, .. }
+                if name == "alarm" && target.as_deref() == expected.or(Some("alarm"))),
+                "{arguments} {rows:?}"
+            );
+        }
     }
 
     #[test]

@@ -69,16 +69,16 @@ where
     };
     if due >= now {
         let minutes = due.saturating_sub(now).saturating_add(59_999) / 60_000;
-        match minutes {
-            0..=119 => format!("{time} (in {minutes} min)"),
-            _ => format!("{time} (in {} h {} min)", minutes / 60, minutes % 60),
-        }
+        let duration = orca_core::alarm_display::format_alarm_minutes(minutes);
+        format!("{time} (in {duration})")
     } else {
         let minutes = now.saturating_sub(due) / 60_000;
         match minutes {
             0 => format!("{time} (on time)"),
-            1..=119 => format!("{time} ({minutes} min late)"),
-            _ => format!("{time} ({} h {} min late)", minutes / 60, minutes % 60),
+            _ => {
+                let duration = orca_core::alarm_display::format_alarm_minutes(minutes);
+                format!("{time} ({duration} late)")
+            }
         }
     }
 }

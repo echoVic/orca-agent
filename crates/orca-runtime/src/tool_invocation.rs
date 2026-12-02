@@ -1113,11 +1113,13 @@ mod tests {
             ToolName::plain("alarm"),
             ActionKind::Write,
             None,
-            Some(r#"{"action":"list"}"#),
+            Some(r#"{"action":"set","in_minutes":5,"note":"check CI"}"#),
         );
         let invocation = prepare_tool_invocation(&requested, 0, &McpRegistry::default(), &config);
         let approval = approval_request_for_invocation(&invocation).unwrap();
         assert_eq!(approval.action, ActionKind::Read);
+        assert_eq!(approval.target, None);
+        assert!(!crate::agent_common::requires_approval(approval.action));
         for mode in [
             ApprovalMode::Plan,
             ApprovalMode::Suggest,
