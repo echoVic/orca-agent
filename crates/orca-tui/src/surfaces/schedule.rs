@@ -114,7 +114,10 @@ mod tests {
             (120, "02:00 (in 2 h 0 min)"),
             (2558, "Jan 2 18:38 (in 42 h 38 min)"),
         ] {
-            assert_eq!(alarm_time(minutes * 60_000, Some(0), &chrono::Utc), expected);
+            assert_eq!(
+                alarm_time(minutes * 60_000, Some(0), &chrono::Utc),
+                expected
+            );
         }
     }
 }

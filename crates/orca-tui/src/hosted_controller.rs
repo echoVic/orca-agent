@@ -1260,6 +1260,13 @@ pub(crate) fn hosted_tui_controller_loop(
         }
     }
 
+    control.record_exit_conversation(
+        side_parent
+            .as_ref()
+            .map(|side| &side.thread)
+            .or(thread.as_ref()),
+    );
+
     // The agents this TUI started run on its threads and end with it: stop
     // them so their tasks are recorded as stopped, not left as running.
     // The controller's shutdown already interrupts main, including a turn
