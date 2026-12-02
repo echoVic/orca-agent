@@ -428,22 +428,45 @@ Each stage ships alone.
 
 ### Run record (stage 1)
 
-- [ ] Ask the agent to check something in 1 minute. See the tool call, the dock
-  row, the `Alarm due` wake a minute later, and the reply whose first line
-  names the alarm that fired.
-- [ ] Set an alarm for 2 minutes, quit, see the quit line, wait 3 minutes, and
-  resume. See history, then `Alarm due`, then the reply. The notice to the
-  agent says how late the alarm is.
-- [ ] Press Esc during a turn with an alarm about to come due. The dock says
-  it waits. Send a message to release it.
-- [ ] Use `/schedule` to list and cancel an alarm.
-- [ ] Set an alarm in Plan mode. The wake's turn stays in Plan mode.
-- [ ] Let an alarm come due while a kept agent runs. The notice reaches only
-  the main conversation.
-- [ ] Open the same conversation with the released 0.5.30 binary. It opens
-  and shows no alarms. After a turn there, resume it in the new build and
-  check that the alarm is still pending.
-- [ ] Compare the prefix-hit figures for a wake turn and the preceding turn.
+Run on 2026-12-02 in a real terminal (a pty, 150 by 50) with the debug build of
+`9530a37b`, the real provider (`deepseek-flash`), and a throwaway `ORCA_HOME`
+that was deleted afterwards. One conversation carried items 1 to 8.
+
+- [x] Ask the agent to check something in 1 minute. The tool call showed
+  `Alarm a1 set for 2026-12-02 09:12 (in 1 min). 1 pending.`, the dock showed
+  `◷ 09:12 · <note>`, the row `Alarm due` appeared at 09:12, and the reply began
+  `Alarm a1 fired on time.` before running the command of the note. The dock
+  row was gone after the wake.
+- [x] Set an alarm for 2 minutes, quit: the terminal printed the resume hint and
+  `1 alarm pauses until this conversation is resumed.` Resumed 1 minute after
+  the due time: the history, `Resumed saved conversation.`, `Alarm due`, then
+  the reply, which began `Alarm a2 fired (1 minute late per the notice).`
+- [x] Esc during a turn, 40 seconds before an alarm was due. Until the due time
+  the dock kept `◷ 09:18 · <note>`; from then it read
+  `◷ 1 alarm waiting for your next message` and nothing woke. The next message
+  (`ok, carry on`) opened a turn whose reply began `Alarm a3 fired on time`.
+- [x] `/schedule` listed `a4 · 09:49 (in 30 min) · check the build` and
+  `a5 · Dec 5 09:19 (in 72 h 0 min) · review the release notes`. `Ctrl+D`
+  opened `Cancel alarm a4?` with the note; Enter removed the row and the dock
+  changed to `◷ Dec 5 09:19 · review the release notes`.
+- [x] Plan mode. Asked plainly, the model wrote a plan for setting the alarm
+  instead of setting it; told to call the tool, it did, with no approval asked.
+  The wake a minute later ran and ended with the mode still `plan`.
+- [x] An alarm due while a background agent ran. The agent's session file holds
+  no alarm notice and no alarms record; the main one holds all five notices.
+  Observed: the main turn stays open until the agent it started has finished,
+  and an alarm that comes due meanwhile is not delivered until then. It reached
+  the model with the agent's result, about 50 seconds after its due time, with
+  no `Alarm due` row (a delivery into a running turn shows none).
+- [x] The released 0.5.30 binary opened the conversation, showed no dock row,
+  refused `/schedule` as an unknown command, and took a turn. Reopened in the
+  new build, the dock showed `◷ Dec 5 09:19 · review the release notes`.
+- [x] Cache. The requests of the four wake turns hit 97.6%, 98.4%, 97.8% and
+  98.9% of their input tokens; the requests of typed turns in the same
+  conversation hit 96.2% to 98.9%.
+
+Also checked: quitting straight after launch, with no turn, prints no resume
+hint in the new build and in 0.5.30 alike.
 
 ## Testing
 
