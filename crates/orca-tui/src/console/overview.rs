@@ -141,10 +141,10 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
         _ => None,
     });
     // Main-conversation shell commands live alongside the task workspace's list.
-    let shell = state
-        .command_tasks()
-        .iter()
-        .filter(|_| previewed_id.is_none() && (child_open.is_some() || state.conversation_target().task_id().is_none()));
+    let shell = state.command_tasks().iter().filter(|_| {
+        previewed_id.is_none()
+            && (child_open.is_some() || state.conversation_target().task_id().is_none())
+    });
     let mut background: Vec<_> = background.chain(shell).collect();
     background.sort_by(|left, right| {
         (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
@@ -298,7 +298,8 @@ pub(crate) fn click(state: &mut AppState, position: Position, action_tx: &Sender
 }
 
 fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
-    if matches!(&id, RowId::LiveAgent(task_id) if state.conversation_target().task_id() == Some(task_id.as_str())) {
+    if matches!(&id, RowId::LiveAgent(task_id) if state.conversation_target().task_id() == Some(task_id.as_str()))
+    {
         return;
     }
     let rows = rows(state);
@@ -363,18 +364,15 @@ pub(crate) fn child_header(state: &AppState, theme: &Theme, width: u16) -> Optio
 pub(crate) fn child_header_hit(state: &AppState, position: Position) -> bool {
     state.conversation_target().task_id().is_some()
         && state.console.as_ref().is_some_and(|console| {
-            console
-                .threads_area
-                .is_some_and(|area| {
-                    position.y == area.y
-                        && position.x > area.right()
-                        && console.details_area.is_none_or(|details| position.x < details.x - 1)
-                })
-                || state.viewport.stack_area.is_some_and(|area| {
-                    position.y == area.y
-                        && position.x >= area.x
-                        && position.x < area.right()
-                })
+            console.threads_area.is_some_and(|area| {
+                position.y == area.y
+                    && position.x > area.right()
+                    && console
+                        .details_area
+                        .is_none_or(|details| position.x < details.x - 1)
+            }) || state.viewport.stack_area.is_some_and(|area| {
+                position.y == area.y && position.x >= area.x && position.x < area.right()
+            })
         })
 }
 

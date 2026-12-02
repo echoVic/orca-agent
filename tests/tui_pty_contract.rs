@@ -3849,7 +3849,7 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
         "← Main · mock_stream_release_marker",
         "click did not open the running agent conversation",
     );
-    process.write(b"\x1b").unwrap();
+    process.write(b"\x1b[<0;116;1M\x1b[<0;116;1m").unwrap();
     wait_for_screen(
         &process,
         &mut output,
@@ -3858,6 +3858,39 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
     );
     std::fs::write(marker, b"release").unwrap();
     assert_screen_shows(&process, &mut output, "· done", "agent did not finish");
+    let done_row = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen
+                .lines()
+                .position(|line| {
+                    line.contains("mock_stream_release_marker") && line.contains("· done")
+                })
+                .is_some()
+        },
+        "finished agent row did not remain visible",
+    )
+    .lines()
+    .position(|line| line.contains("mock_stream_release_marker") && line.contains("· done"))
+    .unwrap()
+        + 1;
+    process
+        .write(format!("\x1b[<0;116;{done_row}M\x1b[<0;116;{done_row}m").as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "← Main · mock_stream_release_marker",
+        "finished agent did not open",
+    );
+    process.write(b"\x1b[<0;10;2M\x1b[<0;10;2m").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Idle",
+        "new thread from agent did not return to idle",
+    );
     arm_idle_exit(&mut process, &mut output);
     assert_eq!(
         process.wait_for_exit(Duration::from_secs(5)).code(),
