@@ -311,7 +311,7 @@ pub(crate) fn handle_console_key(
         if state.main_can_take_action() {
             overview::close_shell_output(state);
             state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
-            state.enter_running();
+            state.enter_running_for_command(&UserAction::NewSession);
             if state.conversation_target().task_id().is_some() {
                 let _ = action_tx.send(UserAction::ReturnToParentThread);
             } else if state.side_conversation_visible {

@@ -2052,6 +2052,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_pending_console_command_can_restore_its_previous_status() {
+        let mut fixture = console_threads_fixture();
+        click_console_row(&mut fixture, "+ New thread", 2);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::NewSession)
+        ));
+        assert_eq!(fixture.state.status, AppStatus::Running);
+        let unrelated = UserAction::ForegroundTask {
+            task_id: "task".into(),
+        };
+        fixture
+            .state
+            .update(unrelated.command_refused("Other action refused".into()));
+        assert_eq!(fixture.state.status, AppStatus::Running);
+        fixture
+            .state
+            .update(UserAction::NewSession.command_refused("New thread refused".into()));
+        assert_eq!(fixture.state.status, AppStatus::Idle);
+
+        click_console_row(&mut fixture, "+ New thread", 2);
+        fixture
+            .state
+            .update(TuiEvent::CommandAccepted(std::mem::discriminant(
+                &UserAction::NewSession,
+            )));
+        fixture
+            .state
+            .update(UserAction::NewSession.command_refused("A later request was refused".into()));
+        assert_eq!(fixture.state.status, AppStatus::Running);
+    }
+
+    #[test]
     fn threads_default_new_thread_works_with_enter_and_click() {
         for click in [false, true] {
             let mut fixture = console_threads_fixture();

@@ -578,12 +578,13 @@ pub(super) fn on_command(
                             expanded: false,
                         });
                     }
-                    state.enter_running();
-                    SurfaceOutcome::CloseAndDispatch(if action == Resume {
+                    let action = if action == Resume {
                         UserAction::ResumeSavedSession { session_id }
                     } else {
                         UserAction::ForkSavedSession { session_id }
-                    })
+                    };
+                    state.enter_running_for_command(&action);
+                    SurfaceOutcome::CloseAndDispatch(action)
                 }
                 Rename => {
                     let placeholder = session.title.clone();

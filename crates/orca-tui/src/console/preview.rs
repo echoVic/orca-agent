@@ -476,13 +476,14 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
         }
         state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
         sync_preview(state);
-        state.enter_running();
+        let action = UserAction::ResumeSavedSession { session_id };
+        state.enter_running_for_command(&action);
         if state.conversation_target().task_id().is_some() {
             let _ = action_tx.send(UserAction::ReturnToParentThread);
         } else if state.side_conversation_visible {
             let _ = action_tx.send(UserAction::CloseSideConversation);
         }
-        let _ = action_tx.send(UserAction::ResumeSavedSession { session_id });
+        let _ = action_tx.send(action);
         None
     };
     if let Some(notice) = notice

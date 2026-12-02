@@ -409,16 +409,15 @@ pub(crate) fn hosted_tui_controller_loop(
             );
             continue;
         };
-        if let Some(reason) = action
-            .as_ref()
-            .ok()
-            .and_then(|action| restricted_command(action, side_parent.is_some(), view.has_focus()))
+        if let Ok(action) = &action
+            && let Some(reason) =
+                restricted_command(action, side_parent.is_some(), view.has_focus())
         {
             let _ = view
                 .focused_sender()
                 .as_ref()
                 .unwrap_or(&event_tx)
-                .send(TuiEvent::CommandRefused(reason.to_string()));
+                .send(action.command_refused(reason.to_string()));
             control.cancel_surface_activation_if_idle();
             continue;
         }
@@ -443,6 +442,15 @@ pub(crate) fn hosted_tui_controller_loop(
             }
             action => action,
         };
+        if let Ok(action) = &action
+            && let Some(kind) = action.optimistic_command_kind()
+        {
+            let _ = view
+                .focused_sender()
+                .as_ref()
+                .unwrap_or(&event_tx)
+                .send(TuiEvent::CommandAccepted(kind));
+        }
         // These handlers can start a turn before returning to this loop.
         // Keep direct settings unavailable throughout the attachment change.
         if matches!(
@@ -1103,13 +1111,14 @@ pub(crate) fn hosted_tui_controller_loop(
                     &control,
                 );
             }
-            Ok(UserAction::StopTask {
-                origin: orca_runtime::surface::StopOrigin::AgentConversation,
-                ..
-            }) => {
-                let _ = event_tx.send(TuiEvent::CommandRefused(
-                    "the conversation is unavailable".to_owned(),
-                ));
+            Ok(
+                action @ UserAction::StopTask {
+                    origin: orca_runtime::surface::StopOrigin::AgentConversation,
+                    ..
+                },
+            ) => {
+                let _ = event_tx
+                    .send(action.command_refused("the conversation is unavailable".to_owned()));
             }
             Ok(UserAction::StopTask { task_id, .. }) => {
                 let main = control.main_runtime();

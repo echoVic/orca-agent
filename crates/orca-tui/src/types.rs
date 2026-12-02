@@ -714,6 +714,7 @@ pub struct AppState {
     /// What the main conversation is doing while a child's is on screen;
     /// `None` when main itself is on screen.
     pub(crate) main_behind_child: Option<SideParentStatus>,
+    pub(crate) pending_console_command: Option<(std::mem::Discriminant<UserAction>, AppStatus)>,
     pub(crate) finished_child: bool,
     pub(crate) child_queue: QueuedSubmissionState,
     pub(crate) returned_child_edit: Option<crate::queued_input::QueuedComposerState>,
@@ -1253,6 +1254,7 @@ impl AppState {
             agent_workspace: AgentWorkspaceState::default(),
             agent_dock_selected_task_id: None,
             main_behind_child: None,
+            pending_console_command: None,
             finished_child: false,
             child_input: None,
             child_queue: QueuedSubmissionState::default(),
@@ -1845,7 +1847,22 @@ impl AppState {
         self.enter_running_at(None);
     }
 
+    pub(crate) fn enter_running_for_command(&mut self, action: &UserAction) {
+        let previous_status = self.status;
+        let pending = self.pending_console_command.take();
+        self.enter_running();
+        self.pending_console_command =
+            if self.console.is_some() && previous_status != AppStatus::Running {
+                action
+                    .optimistic_command_kind()
+                    .map(|kind| (kind, previous_status))
+            } else {
+                pending
+            };
+    }
+
     pub(crate) fn enter_running_at(&mut self, started_at_ms: Option<u64>) {
+        self.pending_console_command = None;
         self.plan_approval_dialog = None;
         self.rewind = None;
         if self.running_started_at.is_none() {
@@ -1865,6 +1882,7 @@ impl AppState {
     }
 
     pub fn set_status(&mut self, status: AppStatus) {
+        self.pending_console_command = None;
         let became_idle = self.status != AppStatus::Idle && status == AppStatus::Idle;
         if status == AppStatus::Running {
             self.enter_running();

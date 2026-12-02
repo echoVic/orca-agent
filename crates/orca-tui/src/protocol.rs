@@ -685,7 +685,11 @@ pub enum TuiEvent {
     },
     OperationRejected(String),
     AlarmControlRejected(String),
-    CommandRefused(String),
+    CommandAccepted(std::mem::Discriminant<UserAction>),
+    CommandRefused {
+        text: String,
+        action: Option<std::mem::Discriminant<UserAction>>,
+    },
     Diagnostic(TuiDiagnostic),
     Error(String),
     /// The ACP attachment behind the TUI ended for good: it could not attach,
@@ -1158,6 +1162,32 @@ pub enum UserAction {
 }
 
 impl UserAction {
+    pub(crate) fn optimistic_command_kind(&self) -> Option<std::mem::Discriminant<Self>> {
+        matches!(
+            self,
+            Self::NewSession
+                | Self::ResumeSavedSession { .. }
+                | Self::ForkCurrentSession { .. }
+                | Self::ForkSavedSession { .. }
+                | Self::RenameCurrentSession { .. }
+                | Self::Compact
+                | Self::RunWorkflow { .. }
+                | Self::GoalSet(_)
+                | Self::GoalEdit(_)
+                | Self::GoalClear
+                | Self::GoalPause
+                | Self::GoalResume
+        )
+        .then(|| std::mem::discriminant(self))
+    }
+
+    pub(crate) fn command_refused(&self, text: String) -> TuiEvent {
+        TuiEvent::CommandRefused {
+            text,
+            action: Some(std::mem::discriminant(self)),
+        }
+    }
+
     pub(crate) fn stop_task(task_id: String) -> Self {
         Self::StopTask {
             task_id,

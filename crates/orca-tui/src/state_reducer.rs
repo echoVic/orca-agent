@@ -1163,9 +1163,19 @@ impl AppState {
             }
             // The renderer owns the composer and consumes this delivery.
             TuiEvent::QueuedMessagesReturned { .. } => {}
-            TuiEvent::CommandRefused(text) => {
-                if self.console.is_some() && self.status == AppStatus::Running {
-                    self.set_status(AppStatus::Idle);
+            TuiEvent::CommandAccepted(action) => {
+                if self
+                    .pending_console_command
+                    .is_some_and(|(pending, _)| pending == action)
+                {
+                    self.pending_console_command = None;
+                }
+            }
+            TuiEvent::CommandRefused { text, action } => {
+                if let Some((pending, previous)) = self.pending_console_command
+                    && action == Some(pending)
+                {
+                    self.set_status(previous);
                 }
                 if let Some(console) = self.console.as_mut() {
                     console.threads.notice = Some(text.clone());
