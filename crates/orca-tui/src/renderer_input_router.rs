@@ -3316,6 +3316,16 @@ mod tests {
         );
         fixture.state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Overview;
         draw_surface_fixture(&mut fixture, 160, 40);
+        route_surface_event(&mut fixture, mouse_down(117, 1));
+        assert!(
+            fixture.action_rx.is_empty(),
+            "Overview is outside the child header"
+        );
+        route_surface_event(&mut fixture, mouse_down(2, 1));
+        assert!(
+            fixture.action_rx.is_empty(),
+            "Threads is outside the child header"
+        );
         let mut config = fixture.config.clone();
         let shared = fixture.shared_config.clone();
         crate::console::actions::handle_column_click(

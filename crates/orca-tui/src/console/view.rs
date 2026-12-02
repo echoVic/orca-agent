@@ -107,13 +107,12 @@ pub(crate) fn render_console(
             && super::preview::displayed_session_id(state).is_none()
             && let Some(header) = super::overview::child_header(state, theme, center.width)
         {
-            frame.render_widget(
-                header,
-                Rect {
-                    height: 1,
-                    ..center
-                },
-            );
+            let area = Rect {
+                height: 1,
+                ..center
+            };
+            frame.render_widget(header, area);
+            state.console.as_mut().unwrap().child_header_area = Some(area);
             center.y += 1;
             center.height = center.height.saturating_sub(1);
         }

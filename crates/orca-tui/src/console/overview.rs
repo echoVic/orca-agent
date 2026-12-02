@@ -377,8 +377,8 @@ pub(crate) fn child_header_hit(state: &AppState, position: Position) -> bool {
     state.conversation_target().task_id().is_some()
         && state.console.as_ref().is_some_and(|console| {
             console
-                .threads_area
-                .is_some_and(|area| position.y == area.y)
+                .child_header_area
+                .is_some_and(|area| area.contains(position))
         })
 }
 

@@ -76,6 +76,7 @@ pub(crate) struct ConsoleState {
     pub preview: preview::PreviewState,
     pub threads_area: Option<Rect>,
     pub details_area: Option<Rect>,
+    pub child_header_area: Option<Rect>,
     #[cfg(test)]
     pub(crate) clock: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -124,6 +125,7 @@ impl AppState {
         if let Some(console) = &mut self.console {
             console.threads_area = None;
             console.details_area = None;
+            console.child_header_area = None;
             console.threads.hits.clear();
             console.overview.clear_hits();
             console.preview.area = None;
