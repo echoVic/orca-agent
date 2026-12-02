@@ -27607,15 +27607,14 @@ mod tests {
         host.shutdown().unwrap();
     }
 
-    #[test]
-    fn an_alarm_waits_for_a_blocking_goal() {
-        let cwd = tempfile::tempdir().unwrap();
-        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+    fn alarm_gate_actor(cwd: &std::path::Path) -> (RuntimeHost, ThreadActor) {
+        let mut config = surface_test_config(cwd.to_path_buf(), HistoryMode::Disabled);
         config.alarms.interactive = true;
         let host = RuntimeHost::start().unwrap();
         let handle = host.start_thread(config.clone(), "fixture handle").unwrap();
-        let thread = RuntimeThread::start(&config, "goal gate").unwrap();
-        let mut actor = ThreadActor::new(
+        let thread = RuntimeThread::start(&config, "alarm gate").unwrap();
+        // This actor gets its own alarm store and is driven directly by the test.
+        let actor = ThreadActor::new(
             thread,
             config,
             handle,
@@ -27625,6 +27624,13 @@ mod tests {
             Duration::from_secs(30),
             0,
         );
+        (host, actor)
+    }
+
+    #[test]
+    fn an_alarm_waits_for_a_blocking_goal() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (host, mut actor) = alarm_gate_actor(cwd.path());
         let store = actor.handle.alarms().unwrap();
         let now = Arc::new(Mutex::new(0));
         let clock = Arc::clone(&now);
@@ -27655,6 +27661,47 @@ mod tests {
         assert_eq!(store.unattended_wakes(), 1);
         assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
         assert!(actor.active.is_some());
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_waits_for_a_queued_prompt() {
+        use crate::prompt_queue::{PromptQueueAction, PromptQueueInput};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let (host, mut actor) = alarm_gate_actor(cwd.path());
+        let store = actor.handle.alarms().unwrap();
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        actor
+            .handle
+            .prompt_queue_dispatch_ready
+            .store(true, Ordering::Release);
+        let (follows, received) = mpsc::channel();
+        actor.handle.set_prompt_queue_surface_observer(
+            Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+            follows,
+        );
+        assert!(actor.can_wake_idle_thread());
+        // Mutate this actor's queue directly, before its dispatch loop can run.
+        let queue = actor
+            .apply_prompt_queue_action(PromptQueueAction::Add {
+                input: PromptQueueInput::text("queued first"),
+            })
+            .unwrap();
+        assert!(!queue.paused);
+        assert_eq!(queue.items.len(), 1);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        actor.try_wake_for_due_alarms();
+        assert!(actor.active.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(store.unattended_wakes(), 0);
+        assert_eq!(store.due(), [alarm]);
         host.shutdown().unwrap();
     }
 

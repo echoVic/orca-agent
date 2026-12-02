@@ -2252,6 +2252,11 @@ mod alarm_firing {
     const MINUTE: i64 = 60_000;
     const PASS: Duration = Duration::from_millis(50);
     const LIVENESS: Duration = Duration::from_secs(8);
+    const AGENT_LIVENESS: Duration = if cfg!(windows) {
+        Duration::from_secs(30)
+    } else {
+        LIVENESS
+    };
 
     struct Provider {
         requests: Receiver<Request>,
@@ -2366,7 +2371,11 @@ mod alarm_firing {
         }
 
         fn next(&self) -> Request {
-            self.requests.recv_timeout(LIVENESS).expect("model request")
+            self.next_with_timeout(LIVENESS)
+        }
+
+        fn next_with_timeout(&self, timeout: Duration) -> Request {
+            self.requests.recv_timeout(timeout).expect("model request")
         }
 
         fn quiet_for(&self, passes: usize) {
@@ -2403,8 +2412,16 @@ mod alarm_firing {
         (store, time, alarm)
     }
 
-    fn wait_for(mut predicate: impl FnMut() -> bool, description: &str) {
-        let deadline = Instant::now() + LIVENESS;
+    fn wait_for(predicate: impl FnMut() -> bool, description: &str) {
+        wait_for_with_timeout(predicate, description, LIVENESS);
+    }
+
+    fn wait_for_with_timeout(
+        mut predicate: impl FnMut() -> bool,
+        description: &str,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
         while !predicate() {
             assert!(Instant::now() < deadline, "{description}");
             std::thread::sleep(PASS);
@@ -2416,6 +2433,26 @@ mod alarm_firing {
             || matches!(thread.state(), Ok(RuntimeThreadState::Idle)),
             "thread did not go idle",
         );
+    }
+
+    fn observe_due_alarm_pass(
+        thread: &RuntimeThreadHandle,
+        store: &AlarmStore,
+        due_at_ms: i64,
+        after: Instant,
+    ) {
+        let (observed, passes) = mpsc::channel();
+        store.set_clock(Arc::new(move || {
+            if Instant::now() >= after {
+                let _ = observed.send(());
+            }
+            due_at_ms
+        }));
+        passes
+            .recv_timeout(LIVENESS)
+            .expect("actor checked due alarms");
+        // The actor handles this command after the wake check has returned.
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
     }
 
     fn transcript(thread: &RuntimeThreadHandle) -> SessionTranscript {
@@ -2449,6 +2486,7 @@ mod alarm_firing {
 
     #[test]
     fn a_due_alarm_wakes_the_idle_main_thread() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -2476,6 +2514,7 @@ mod alarm_firing {
 
     #[test]
     fn an_alarm_due_during_a_turn_is_delivered_at_its_next_boundary() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -2511,6 +2550,7 @@ mod alarm_firing {
 
     #[test]
     fn alarms_and_finished_agents_share_one_turn() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -2520,7 +2560,7 @@ mod alarm_firing {
         finish_background_agent(&thread, "survey the crate");
         *now.lock().unwrap() = alarm.due_at_ms;
         attach_interactive_surface(&thread);
-        let request = provider.next();
+        let request = provider.next_with_timeout(AGENT_LIVENESS);
         assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
         assert!(request.messages().iter().any(|m| {
             m["content"]
@@ -2535,6 +2575,7 @@ mod alarm_firing {
 
     #[test]
     fn several_due_alarms_arrive_in_due_order_in_one_turn() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -2559,6 +2600,7 @@ mod alarm_firing {
 
     #[test]
     fn an_alarm_waits_for_each_gate() {
+        let _home = lock_orca_home();
         for paused in [true, false] {
             let cwd = tempfile::tempdir().unwrap();
             let mut config = config(&cwd);
@@ -2611,27 +2653,31 @@ mod alarm_firing {
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
         let host = RuntimeHost::start().unwrap();
-        let thread = host.start_thread(config, "queued before alarm").unwrap();
+        let thread = host
+            .start_thread(config, "alarm with a queued prompt")
+            .unwrap();
         let (store, now, alarm) = arm(&thread);
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        provider.quiet_for(1);
+        assert_eq!(store.due(), [alarm.clone()]);
         thread
             .prompt_queue(PromptQueueAction::Add {
                 input: PromptQueueInput::text("queued first"),
             })
             .unwrap();
-        *now.lock().unwrap() = alarm.due_at_ms;
-        provider.quiet_for(1);
-        assert_eq!(store.due(), [alarm.clone()]);
-        attach_interactive_surface(&thread);
         let request = provider.next();
         assert_opening(&request, &alarm, "queued first");
         request.finish();
         idle(&thread);
+        assert!(store.list().is_empty());
         provider.quiet_for(1);
         host.shutdown().unwrap();
     }
 
     #[test]
     fn continue_releases_an_interrupted_alarm() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -2665,6 +2711,7 @@ mod alarm_firing {
 
     #[test]
     fn an_alarm_waits_for_a_pending_approval_and_joins_the_next_request() {
+        let _home = lock_orca_home();
         use orca_runtime::surface::{
             InteractionPatch, SurfaceAllowDeny, SurfaceClientInteractionAnswer,
         };
@@ -2745,6 +2792,7 @@ mod alarm_firing {
 
     #[test]
     fn an_agents_thread_has_no_alarms() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let marker = cwd.path().join("release-agent");
         let mut config = config(&cwd);
@@ -2770,7 +2818,7 @@ mod alarm_firing {
             .unwrap();
         let handle = host.handle();
         let mut child_id = None;
-        wait_for(
+        wait_for_with_timeout(
             || {
                 child_id = handle
                     .agent_registry_snapshot(parent.thread_id())
@@ -2781,6 +2829,7 @@ mod alarm_firing {
                 child_id.is_some()
             },
             "agent never published its child thread",
+            AGENT_LIVENESS,
         );
         let child = handle.resolve_live_thread(&child_id.unwrap()).unwrap();
         assert!(child.alarms().is_none());
@@ -2788,7 +2837,9 @@ mod alarm_firing {
         *now.lock().unwrap() = alarm.due_at_ms;
         fs::write(marker, "release").unwrap();
         assert_eq!(
-            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            turn.wait_timeout(AGENT_LIVENESS)
+                .expect("parent turn after releasing the child")
+                .outcome(),
             &OperationOutcome::Completed(RunStatus::Success)
         );
         attach_interactive_surface(&parent);
@@ -2847,6 +2898,7 @@ mod alarm_firing {
 
     #[test]
     fn the_twenty_first_unattended_wake_is_held() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -2868,6 +2920,7 @@ mod alarm_firing {
 
     #[test]
     fn a_held_alarm_is_not_delivered_by_a_wake_for_finished_agents() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -2875,7 +2928,7 @@ mod alarm_firing {
         let thread = host.start_thread(config, "held alarm").unwrap();
         let (store, now, alarm) = reach_alarm_limit(&thread, &provider);
         finish_background_agent(&thread, "survey the crate");
-        let wake = provider.next();
+        let wake = provider.next_with_timeout(AGENT_LIVENESS);
         assert_eq!(wake.last_user(), CHILD_RESULTS_WAKE_PROMPT);
         assert!(wake.messages().iter().any(|m| {
             m["content"]
@@ -2923,18 +2976,18 @@ mod alarm_firing {
 
     #[test]
     fn a_wake_that_cannot_start_is_not_retried_for_the_same_alarms() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
         let host = RuntimeHost::start().unwrap();
         let thread = host.start_thread(config, "failed wake").unwrap();
-        let (store, now, first) = arm(&thread);
+        let (store, _, first) = arm(&thread);
         let (follows, dropped) = mpsc::channel();
         drop(dropped);
         thread.prompt_queue(PromptQueueAction::List).unwrap();
         thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
-        *now.lock().unwrap() = first.due_at_ms;
-        provider.quiet_for(60);
+        observe_due_alarm_pass(&thread, &store, first.due_at_ms, Instant::now());
         assert_eq!(store.list(), [first.clone()]);
         let AttachResult::FreshAttached { attachment } =
             thread.surface().attach_fresh(FreshAttachRequest {
@@ -2951,12 +3004,27 @@ mod alarm_firing {
         assert!(snapshot.operation_history[0].terminal.is_some());
         assert!(snapshot.foreground_operation.is_none());
         assert!(snapshot.queued_operations.is_empty());
-        // Reattach: the same due set still cannot start a turn. One newly
-        // due alarm makes the next attempt eligible.
-        attach_interactive_surface(&thread);
-        provider.quiet_for(1);
+        // With a working observer, check the same due set after the backoff.
+        let (follows, received) = mpsc::channel();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        observe_due_alarm_pass(
+            &thread,
+            &store,
+            first.due_at_ms,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(store.due(), [first.clone()]);
+
+        // One newly due alarm makes the next attempt eligible.
+        let now = clock(&store, first.due_at_ms);
         let second = store.set(first.due_at_ms + MINUTE, "check docs").unwrap();
         *now.lock().unwrap() = second.due_at_ms;
+        let follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::Alarm));
         let request = provider.next();
         assert_eq!(request.alarm_notices().len(), 2);
         request.finish();
@@ -2966,6 +3034,7 @@ mod alarm_firing {
 
     #[test]
     fn overdue_alarms_fire_once_a_surface_attaches_after_resume() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -3001,6 +3070,7 @@ mod alarm_firing {
 
     #[test]
     fn no_store_means_no_alarms() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -3049,6 +3119,7 @@ mod alarm_firing {
 
     #[test]
     fn a_fork_starts_with_no_alarms_and_a_rewind_keeps_them() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -3094,6 +3165,7 @@ mod alarm_firing {
 
     #[test]
     fn the_follow_names_the_wakes_reason() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -3131,9 +3203,9 @@ mod alarm_firing {
         );
         drop(follow);
         finish_background_agent(&thread, "survey the crate");
-        let follow = received.recv_timeout(LIVENESS).unwrap();
+        let follow = received.recv_timeout(AGENT_LIVENESS).unwrap();
         assert_eq!(follow.wake, Some(RuntimeWake::ChildResults));
-        provider.next().finish();
+        provider.next_with_timeout(AGENT_LIVENESS).finish();
         idle(&thread);
         drop(follow);
         thread
@@ -3150,6 +3222,7 @@ mod alarm_firing {
 
     #[test]
     fn an_alarm_due_during_the_last_answer_wakes_after_the_turn() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -3181,6 +3254,7 @@ mod alarm_firing {
 
     #[test]
     fn an_alarm_notice_stays_in_the_models_history_after_a_resume() {
+        let _home = lock_orca_home();
         let cwd = tempfile::tempdir().unwrap();
         let mut config = config(&cwd);
         let provider = Provider::new(&mut config);
@@ -3233,6 +3307,7 @@ mod alarm_firing {
 
     #[test]
     fn a_turn_that_stops_before_its_request_keeps_the_notice_for_the_next_one() {
+        let _home = lock_orca_home();
         use orca_platform::shell::{ShellKind, ShellResolver};
 
         let cwd = tempfile::tempdir().unwrap();
@@ -3314,18 +3389,12 @@ mod alarm_firing {
         assert_eq!(saved_alarms(&saved).last().unwrap()["alarms"], json!([]));
 
         // Observe an actual idle pass after the two-second wake backoff.
-        let after_backoff = Instant::now() + Duration::from_secs(2);
-        let (observed, passes) = mpsc::channel();
-        store.set_clock(Arc::new(move || {
-            if Instant::now() >= after_backoff {
-                let _ = observed.send(());
-            }
-            alarm.due_at_ms
-        }));
-        passes
-            .recv_timeout(LIVENESS)
-            .expect("actor pass after backoff");
-        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        observe_due_alarm_pass(
+            &thread,
+            &store,
+            alarm.due_at_ms,
+            Instant::now() + Duration::from_secs(2),
+        );
         assert!(
             matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "alarm woke again"
@@ -5085,13 +5154,17 @@ fn isolated_orca_home() -> &'static std::path::Path {
 }
 
 fn with_orca_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let _guard = lock_orca_home();
+    f(isolated_orca_home())
+}
+
+fn lock_orca_home() -> std::sync::MutexGuard<'static, ()> {
     // Serialize tests that intentionally share config/SQLite state. ORCA_HOME
     // itself remains stable for the lifetime of this test process so unrelated
     // parallel registries never retain a path that another test deletes.
-    let _guard = ORCA_HOME_TEST_LOCK
+    ORCA_HOME_TEST_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(isolated_orca_home())
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[test]
@@ -5151,6 +5224,7 @@ fn goal_store_wait_does_not_block_thread_actor() {
 
 #[test]
 fn capability_controller_trace_equivalence() {
+    let _home = lock_orca_home();
     let cwd = tempfile::tempdir().unwrap();
     let host = RuntimeHost::start().expect("start runtime host");
     let mut config = test_config(cwd.path().to_path_buf());

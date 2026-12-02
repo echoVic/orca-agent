@@ -4758,6 +4758,7 @@ while IFS= read -r line; do
         let capture_turn = capture.clone();
         let provider = serve_scripted_provider_with(
             &mut config,
+            Duration::from_secs(10),
             [
                 calls(vec![call(0, "parallel-a"), call(1, "parallel-b")]),
                 calls(vec![call(0, "repeat-c")]),
@@ -4876,10 +4877,14 @@ while IFS= read -r line; do
         drop(thread);
 
         config.history_mode = HistoryMode::Resume(id);
-        let provider =
-            serve_scripted_provider_with(&mut config, [scripted_reply()], move |_, body| {
+        let provider = serve_scripted_provider_with(
+            &mut config,
+            Duration::from_secs(10),
+            [scripted_reply()],
+            move |_, body| {
                 capture.send(body.to_vec()).unwrap();
-            });
+            },
+        );
         let mut resumed = RuntimeThread::start(&config, "verify the current runbook").unwrap();
         assert_eq!(
             resumed
@@ -5007,11 +5012,12 @@ while IFS= read -r line; do
         config: &mut RunConfig,
         responses: impl IntoIterator<Item = serde_json::Value>,
     ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
-        serve_scripted_provider_with(config, responses, |_, _| {})
+        serve_scripted_provider_with(config, Duration::from_secs(10), responses, |_, _| {})
     }
 
     fn serve_scripted_provider_with(
         config: &mut RunConfig,
+        request_timeout: Duration,
         responses: impl IntoIterator<Item = serde_json::Value>,
         mut before_reply: impl FnMut(usize, &[u8]) + Send + 'static,
     ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
@@ -5023,9 +5029,9 @@ while IFS= read -r line; do
         let address = listener.local_addr().unwrap();
         let responses = responses.into_iter().collect::<Vec<_>>();
         let provider = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let mut received = Vec::new();
             for (index, response) in responses.into_iter().enumerate() {
+                let deadline = std::time::Instant::now() + request_timeout;
                 let mut socket = loop {
                     match listener.accept() {
                         Ok((socket, _)) => break socket,
@@ -5184,6 +5190,13 @@ while IFS= read -r line; do
     }
 
     fn assert_alarm_in_parent_wait(use_task_wait: bool, expected_hold: Option<crate::AlarmHold>) {
+        let parent_timeout = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
+        let request_while_live_timeout =
+            Duration::from_secs(if cfg!(windows) && expected_hold.is_none() {
+                30
+            } else {
+                2
+            });
         let cwd = tempfile::tempdir().unwrap();
         let _home = crate::history::redirect_test_orca_home(cwd.path());
         let mut config = config(SubagentConfig::default());
@@ -5225,7 +5238,11 @@ while IFS= read -r line; do
         );
         registry.mark_running(&child.id).unwrap();
         let first_reply = if use_task_wait {
-            scripted_tool_call("task_wait", serde_json::json!({"task_ids": [&child.id]}))
+            // Leave room for the full observation deadline before task_wait expires.
+            scripted_tool_call(
+                "task_wait",
+                serde_json::json!({"task_ids": [&child.id], "wait_ms": 60_000}),
+            )
         } else {
             scripted_reply()
         };
@@ -5233,13 +5250,12 @@ while IFS= read -r line; do
         let (child_finished, wait_child_finished) = std::sync::mpsc::channel();
         let provider = serve_scripted_provider_with(
             &mut config,
+            Duration::from_secs(if cfg!(windows) { 30 } else { 10 }),
             [first_reply, scripted_reply()],
             move |index, _| {
                 if index == 1 {
                     let _ = requested.send(());
-                    wait_child_finished
-                        .recv_timeout(Duration::from_secs(5))
-                        .unwrap();
+                    wait_child_finished.recv_timeout(parent_timeout).unwrap();
                 }
             },
         );
@@ -5248,10 +5264,12 @@ while IFS= read -r line; do
         let (resume, wait_resume) = std::sync::mpsc::channel();
         steer.probe_next_wait(entered, wait_resume);
         let worker = std::thread::spawn(move || {
-            wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait_entered.recv_timeout(parent_timeout).unwrap();
             *now.lock().unwrap() = due;
             resume.send(()).unwrap();
-            let requested_while_live = next_request.recv_timeout(Duration::from_secs(2)).is_ok();
+            let requested_while_live = next_request
+                .recv_timeout(request_while_live_timeout)
+                .is_ok();
             let hold_while_live = hold_updates.borrow().hold;
             registry.complete(&child.id, "child done".into()).unwrap();
             child_finished.send(()).unwrap();
