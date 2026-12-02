@@ -506,6 +506,65 @@ What a person sees:
   7. The same conversation opened with the released 0.5.30 binary: it opens, shows no alarms, and after a turn there the alarm is still pending when the new build resumes it.
   8. Cache: the prefix-hit figures of a wake turn against the turn before it.
 
+## After the real-terminal run (2026-12-02): three fixes
+
+The run of Task 8 passed and left three things a person meets (the spec's run record, items 1, 5 and 6). The user asked for all three to be fixed before the merge. Rulings T14 to T16 are the controller's; Tasks 9 to 11 carry them out, one commit each.
+
+**T14. A due alarm ends the waits a typed message ends.** In the main conversation's turn two waits already end when a message is pending (`ThreadSteerHandle::has_pending`): the root's wait for its live agents after the last answer (`settle_children_before_return`, the branch without a task id, `crates/orca-runtime/src/runtime_turn_loop.rs`), and the root's blocking `task_wait` (`crates/orca-runtime/src/runtime_normal_tool.rs`, reason `steer_pending`). Both now also end when the thread's store has a deliverable alarm (`AlarmStore::deliverable()` is not empty); `task_wait` returns with the reason `alarm_due`.
+
+- Delivery itself does not move. After either wait the turn reaches the top of its loop, where `deliver_loop_notices(input, true)` appends and acknowledges the notice (T10, T12), and a request follows. The completion path still passes no store.
+- T10 holds where no agent is live: an alarm due after the last answer is not delivered, the turn ends, and the idle hook wakes for it with the `Alarm due` row.
+- T9 holds: a held alarm is not deliverable, so it ends no wait.
+- A wait ended by an alarm is a wake without the person. It counts against the same limit of 20 (`MAX_UNATTENDED_ALARM_WAKES`) as an idle wake and is reset at the same places (every place a person's words arrive, a typed message during the turn included). At the limit the hold `Limit` is set instead and the wait goes on. An alarm that reaches a turn which was working anyway is not counted, as before. For the turn to count, the counter moves from the thread actor into the store, in memory only (it is still not saved). One count per wait ended, however many alarms are due.
+- A child's turn has no store and its waits (`park_pending_task_wait`) do not change.
+
+**The notice asks for the one line.** A delivery into a running turn shows no row (T1), so the person's only sign is what the agent says. `alarm_notice` gains a last line before `</alarm>`: `Before you act on it, say in one line which alarm fired, so the user knows why you turned to it.` The wake prompt (`ALARM_WAKE_PROMPT`) does not change: `runtime_wake_for_prompt` matches it whole.
+
+**T15. The tool's row says what was asked (amends T8).** The row of an `alarm` call reads `alarm  alarm` today: nothing derives a target for it. The target is derived from the arguments, the same text on every path that shows the row (a typed turn, a woken turn, a resumed conversation):
+
+| Arguments | Target |
+| --- | --- |
+| `action: "set"`, `in_minutes: 5`, `note` | `in 5 min · <note>` |
+| `action: "set"`, `in_minutes: 150`, `note` | `in 2 h 30 min · <note>` (hours from 120 minutes, as `/schedule` and the notice word a wait) |
+| `action: "set"`, `at: "09:12"`, `note` | `at 09:12 · <note>` (the `at` string as given) |
+| `action: "cancel"`, `id: "a3"` | `cancel a3` |
+| `action: "list"` | `list` |
+| anything else | as today |
+
+The note is shown on one line (each run of whitespace becomes one space); the row's own truncation does the rest. T8 forbade tables keyed by the name alone because an external tool may carry the name; a derivation keyed by the name and this argument shape is allowed, since a foreign tool with other arguments keeps today's text. The target is display only: the tool asks for no approval in any mode, before and after.
+
+**T16. The tool says it may be called in plan mode.** In plan mode the model read "use only read-only operations" and wrote a plan for setting the alarm. The tool's description gains: `Alarms change nothing in the workspace and need no approval, so call this tool in every mode, plan mode included: when asked for a reminder or a later check, set the alarm rather than writing a plan for it.` The plan-mode instructions themselves do not change. Whether the sentence is enough is checked in the real terminal by the controller.
+
+### Task 9: A due alarm ends the waits a message ends
+
+**Files:** `crates/orca-runtime/src/alarms.rs` (the counter, the notice's line), `runtime_turn_loop.rs`, `runtime_normal_tool.rs` and what carries the store to it, `runtime_host.rs` (the actor uses the store's counter). Not `orca-provider`, not `thread_store`, no surface protocol, manifest or validator row, nothing in `orca-tui` beyond a test that held the notice's text.
+
+- [ ] **Step 1: Failing tests**, the store's clock set, no sleep for an alarm:
+  - the root's last answer leaves a live agent and an alarm comes due: the wait ends, the next request carries the notice, the alarm is acknowledged, the count is 1;
+  - the same under a hold (`Interrupted`): the wait does not end for the alarm; the agent's end ends it and the alarm is still pending;
+  - the same at a count of 20: the hold becomes `Limit`, the wait goes on;
+  - no live agent: the alarm is not delivered after the last answer (T10's test, unchanged);
+  - the root's `task_wait` returns `alarm_due`, and the notice follows the tool result; a child's `task_wait` is unchanged;
+  - a typed message during the turn resets the count; an idle wake still counts and still holds at 20 (the actor's tests, moved onto the store's counter);
+  - `alarm_notice` ends with the new line.
+- [ ] **Step 2: Implement.**
+- [ ] **Step 3: Commit** — `fix(runtime): a due alarm ends the waits a message ends`
+
+### Task 10: The alarm tool's row says what was asked
+
+**Files:** where the runtime derives a tool request's target, the TUI's `tool_target_from_arguments` (`crates/orca-tui/src/hosted_session.rs`), and any other place a row's target is derived; found by following the three paths, not assumed.
+
+- [ ] **Step 1: Failing tests**: each row of T15's table, on each path (the surface request of a typed turn, the event of a woken turn, the replay of a saved conversation); an external-shaped call named `alarm` with other arguments keeps today's text; no approval is asked for `alarm` in plan and in the default mode.
+- [ ] **Step 2: Implement**, one function for the wording, used by every path that can reach it.
+- [ ] **Step 3: Commit** — `fix: the alarm tool's row says what was asked`
+
+### Task 11: The tool says it may be called in plan mode
+
+- [ ] **Step 1:** the description gains T16's sentence; a test holds it; any snapshot or digest of the tool list is regenerated and listed.
+- [ ] **Step 2: Commit** — `fix(tools): the alarm tool says it may be called in plan mode`
+
+Then the controller: the whole runtime crate, the TUI lib and the PTY contract natively, and a real-terminal run of the three (an alarm due while an agent runs; the rows live, in a woken turn and after a resume; plan mode asked plainly), added to the spec's run record.
+
 ## Self-review of this plan against the spec
 
 | Spec | Where |
