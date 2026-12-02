@@ -46,7 +46,7 @@ Spec §12 left these open, or the code contradicts the spec. They are binding fo
    - `Tab` yields to the slash menu and `@` completion in the composer, and to tabs and fields inside a command page.
    - A click focuses a column and acts on its row. Threads entries open directly, project headers toggle, and a conversation previews on the first click and switches on the next click or Enter. A command page keeps mouse focus until it closes.
 4. **Two columns (100–139 columns, or fewer than 30 rows).** Overview stays a focus stop and draws over the center while focused. Review, Plan, and Usage open from Overview rows. `/cost` and the Threads Usage entry open the Usage view.
-5. **Threads lists conversations.** A running turn puts the New thread notice under its row. Overview shows live subagents and up to five background tasks for the conversation in the center. Live subagents open their own conversations. Saved child conversations preview read-only. `See all` opens the `/tasks` dock. Parallel conversations remain a separate project.
+5. **Threads lists conversations.** A running turn puts the New thread notice under its row. Overview lists live agents and up to five background tasks. While a live agent is open, Overview still lists Main’s agents and background tasks, including shell commands. Live agents open their own conversations. Saved child conversations preview read-only. `See all` opens the `/tasks` dock. Parallel conversations remain a separate project.
 6. **No `▾` on the project and branch.** Neither can be switched in phase 2 (spec §7.3), and a dropdown marker that opens nothing misleads.
 7. **No bottom status line in the console.**
    - The top bar carries the status, model, cost, cache hit rate, context and pricing window.
