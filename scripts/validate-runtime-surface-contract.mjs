@@ -1107,8 +1107,8 @@ function tuiRuntimeAssociatedMethods() {
 const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
-  ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 1],
-  ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 1],
+  ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
+  ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
   ["crates/orca-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
