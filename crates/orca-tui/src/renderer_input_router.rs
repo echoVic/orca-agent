@@ -3165,6 +3165,15 @@ mod tests {
                 && frame.contains("Review the test case · running · open"),
             "{frame}"
         );
+
+        fixture.state.background_workflow_tasks[0].description =
+            "mock_stream_release_marker with a long agent title".into();
+        let frame = draw_surface_fixture(&mut fixture, 148, 40);
+        let row = frame
+            .lines()
+            .find(|line| line.contains("●   mock_stream"))
+            .expect("the Overview shows the open agent");
+        assert!(row.ends_with("… · running · open"), "{row}");
     }
 
     #[test]

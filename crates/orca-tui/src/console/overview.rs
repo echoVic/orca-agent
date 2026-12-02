@@ -180,9 +180,13 @@ fn task_name(task: &BackgroundTaskSummary) -> &str {
     task.name.as_deref().unwrap_or(&task.description)
 }
 
-fn task_line(task: &BackgroundTaskSummary, width: u16) -> String {
+fn task_line(task: &BackgroundTaskSummary, width: u16, open: bool) -> String {
     let status = task_status(task.status);
-    let suffix = format!("{HINT_SEPARATOR}{status}");
+    let suffix = if open {
+        format!("{HINT_SEPARATOR}{status}{HINT_SEPARATOR}open")
+    } else {
+        format!("{HINT_SEPARATOR}{status}")
+    };
     let width = usize::from(width).saturating_sub(6 + suffix.width());
     let name = crate::command_surface::single_line(task_name(task));
     format!(
@@ -239,12 +243,7 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
                 marker = Some(chrome::surface_item_marker(
                     theme.task_status_style(task.status),
                 ));
-                let line = task_line(task, area.width);
-                if child_open == Some(task.id.as_str()) {
-                    format!("{} · open", line)
-                } else {
-                    line
-                }
+                task_line(task, area.width, child_open == Some(task.id.as_str()))
             }
             Row::SavedAgent(summary) => {
                 format!("  {}", crate::command_surface::single_line(&summary.title))
