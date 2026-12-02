@@ -1455,6 +1455,16 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert_eq!(user_lines_showing(&finished, second), 1, "{finished}");
         assert!(!finished.contains("↳ mock_stage3"), "{finished}");
         process.write(b"\x1b").unwrap();
+        // Wait for Escape to return to main before sending Ctrl+C. A legacy
+        // terminal can read back-to-back Escape and Ctrl+C as one modified key.
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                user_lines_showing(frame, "subagent async") == 1 && !frame.contains("Esc return")
+            },
+            "Esc did not return to main after the agent finished",
+        );
         arm_idle_exit(&mut process, &mut output);
         let status = process.wait_for_exit(Duration::from_secs(5));
         process.close_io_and_join();
@@ -3791,17 +3801,106 @@ fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
 }
 
 #[test]
+fn tui_console_overview_click_opens_a_running_agents_conversation() {
+    let (mut process, mut output, _home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    process.write(b"\x14").unwrap();
+    assert_screen_shows(&process, &mut output, "Threads", "open the console");
+
+    let marker = cwd.path().join("release-overview-agent");
+    process
+        .write(
+            format!(
+                "subagent async mock_stream_release_marker {}\r",
+                marker.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let frame = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("thinking,")
+                && screen.contains("Subagents · 1")
+                && screen.lines().any(|line| {
+                    line.chars()
+                        .skip(113)
+                        .collect::<String>()
+                        .contains("· running")
+                })
+        },
+        "Overview did not show the running agent",
+    );
+    let row = frame
+        .lines()
+        .position(|line| {
+            let right = line.chars().skip(113).collect::<String>();
+            right.contains("mock_stream_release_marker") && right.contains("· running")
+        })
+        .unwrap()
+        + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "← Main · mock_stream_release_marker",
+        "click did not open the running agent conversation",
+    );
+    process.write(b"\x1b[<0;38;2M\x1b[<0;38;2m").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("← Main ·") && screen.contains("Subagents · 1"),
+        "clicking the header did not return to main",
+    );
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "← Main · mock_stream_release_marker",
+        "reopen the agent before main finishes",
+    );
+    std::fs::write(marker, b"release").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.lines().any(|line| {
+                line.contains("← Main · mock_stream_release_marker") && line.contains("· done")
+            }) && screen.contains("Main is idle")
+        },
+        "the agent view did not settle after release",
+    );
+    process.write(b"\x1b[<0;10;3M\x1b[<0;10;3m").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("← Main ·")
+                && screen.contains("Started a new conversation.")
+                && screen.contains("Idle")
+        },
+        "new thread from agent did not start a conversation and return to idle",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
 fn tui_console_ctrl_t_opens_and_closes() {
     let (mut process, mut output, _home, _cwd) = surface_terminal(None);
     resize_console_wide(&mut process, &mut output);
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "Ctrl+T opens the console");
-    assert_screen_has_text(
-        &process,
-        &mut output,
-        "Review  Plan  Usage",
-        "details column",
-    );
+    assert_screen_has_text(&process, &mut output, "Overview", "right column");
     process.write(b"\x14").unwrap();
     wait_for_screen(
         &process,

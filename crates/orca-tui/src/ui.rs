@@ -136,7 +136,12 @@ pub(crate) fn render_conversation_stack(
             .as_ref()
             .is_some_and(|console| console.preview.active.is_some());
     let search_height = u16::from(!previewing && search_visible(state));
-    let input_region = input_region(state);
+    let input_region =
+        if crate::console::preview::saved_agent_open(state) && state.blocking_layer().is_none() {
+            InputRegion::Hidden
+        } else {
+            input_region(state)
+        };
     let show_composer_hardware_cursor =
         main_composer_hardware_cursor_visible(state) && search_height == 0;
     let composer_layout = (input_region == InputRegion::Composer)
@@ -3780,6 +3785,12 @@ fn task_status_color(status: TaskStatus, theme: &Theme) -> Color {
         TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Stopped | TaskStatus::Cancelled => {
             theme.muted
         }
+    }
+}
+
+impl Theme {
+    pub(crate) fn task_status_style(&self, status: TaskStatus) -> Style {
+        Style::default().fg(task_status_color(status, self))
     }
 }
 
@@ -16925,6 +16936,7 @@ mod tests {
             ("console/preview.rs", include_str!("console/preview.rs")),
             ("console/review.rs", include_str!("console/review.rs")),
             ("console/details.rs", include_str!("console/details.rs")),
+            ("console/overview.rs", include_str!("console/overview.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),

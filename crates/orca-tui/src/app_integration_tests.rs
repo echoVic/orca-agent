@@ -3235,7 +3235,7 @@ fn visiting_background_approval_denies_mains_request() {
             task_id: row.id.clone(),
         });
         assert!(
-            matches!(harness.recv_until(|event|matches!(event,TuiEvent::CommandRefused(_) | TuiEvent::Error(_))), TuiEvent::CommandRefused(text) if text=="this command is unavailable in an agent's conversation; return to main first")
+            matches!(harness.recv_until(|event|matches!(event,TuiEvent::CommandRefused { .. } | TuiEvent::Error(_))), TuiEvent::CommandRefused { text, .. } if text=="this command is unavailable in an agent's conversation; return to main first")
         );
         // Let the controller finish main's foreground turn without closing
         // the visited agent or settling the earlier background approval.
@@ -4002,6 +4002,73 @@ fn hosted_side_switches_project_recorded_parent_and_ephemeral_side_identity() {
                     && projection.title == parent_title
         ));
         harness.shutdown();
+    });
+}
+
+#[test]
+fn refused_side_command_leaves_the_running_console_turn_interruptible() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        let mut harness = AttachedHostedTuiHarness::start(config.clone());
+        harness.send(UserAction::Submit("Start Main".into(), Default::default()));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        harness.send(UserAction::StartSideConversation {
+            prompt: Some(format!(
+                "mock_stream_release_marker {}",
+                home.join("hold-side").display()
+            )),
+        });
+        harness.recv_until(|event| matches!(event, TuiEvent::MessageDelta(text) if text.contains("release-marker stream started")));
+        harness
+            .state
+            .set_frame_area(ratatui::layout::Rect::new(0, 0, 160, 40));
+        harness.state.toggle_console().unwrap();
+        assert_eq!(harness.state.status, AppStatus::Running);
+
+        harness.send(UserAction::stop_task("another-task".into()));
+        let refusal = harness.recv_until(|event| matches!(event, TuiEvent::CommandRefused { .. }));
+        assert!(
+            matches!(refusal, TuiEvent::CommandRefused { text, .. } if text.contains("side conversation"))
+        );
+        assert_eq!(harness.state.status, AppStatus::Running);
+
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut composer = TextArea::default();
+        let mut presentation = TerminalPresentation::new(
+            false,
+            TerminalPresentationProfile {
+                osc9_supported: false,
+                tmux_passthrough: false,
+            },
+        );
+        crate::renderer_input_router::RendererInputRouter::new(
+            &mut harness.state,
+            &mut config,
+            &Arc::new(Mutex::new(test_config(HistoryMode::Record))),
+            &harness.action_tx,
+            &Arc::new(Mutex::new(None)),
+            &mut composer,
+            &mut vim,
+            &theme,
+            &mut presentation,
+            &None,
+        )
+        .route(
+            crate::input_event_actions::BatchedInputEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            ))),
+            Instant::now(),
+            || Ok(()),
+        )
+        .unwrap();
+        let terminal =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        assert!(
+            matches!(&terminal, TuiEvent::SessionCompleted { status } if status == "cancelled"),
+            "{terminal:?}"
+        );
     });
 }
 

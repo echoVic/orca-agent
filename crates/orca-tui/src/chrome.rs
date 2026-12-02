@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::display_text::truncate_to_display_width;
 use crate::theme::Theme;
 
-fn renderer_cell_width(text: &str) -> usize {
+pub(crate) fn renderer_cell_width(text: &str) -> usize {
     text.graphemes(true)
         .map(|grapheme| {
             let mut chars = grapheme.chars();

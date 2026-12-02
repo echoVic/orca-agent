@@ -17,7 +17,7 @@ use crate::command_surface::{
 };
 use crate::mcp_dialog_actions::{self, McpServerAction};
 use crate::surface_projection::McpServerStatusView;
-use crate::types::{AppState, AppStatus, McpPanelServer, SideParentStatus};
+use crate::types::{AppState, McpPanelServer};
 
 pub(super) const SHORTCUTS: &[(char, &str)] = &[
     ('r', "reconnect"),
@@ -640,21 +640,6 @@ fn save_add(surface: &mut CommandSurface) -> SurfaceOutcome {
     }
 }
 
-fn busy(state: &AppState) -> bool {
-    if state.conversation_target().task_id().is_some() {
-        matches!(
-            state.main_behind_child,
-            Some(
-                SideParentStatus::Running
-                    | SideParentStatus::NeedsApproval
-                    | SideParentStatus::NeedsInput
-            )
-        )
-    } else {
-        state.status != AppStatus::Idle
-    }
-}
-
 pub(super) fn on_command(
     state: &mut AppState,
     surface: &mut CommandSurface,
@@ -708,7 +693,7 @@ pub(super) fn on_command(
             SurfaceOutcome::Stay
         }
         SurfaceCommand::Shortcut('r' | 'l' | 'x') => {
-            if busy(state) {
+            if !state.main_can_take_action() {
                 return SurfaceOutcome::Notice("Finish or stop the current turn first.".into());
             }
             let Some(server) = state

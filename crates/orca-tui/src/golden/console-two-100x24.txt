@@ -5,12 +5,12 @@ Threads                    │ ›  Read the todo tests and suggest a regression
   ▾ /tmp                   │    │ def test_complete():
   ● Release triage         │    │     assert complete(todo).done
   auto                     │
-    Review the t… · running│ ●  Completing a finished todo should keep it done.
-  Goals & workflows        │
+  Goals & workflows        │ ●  Completing a finished todo should keep it done.
   Skills                   │
-  MCP                      │╭ Plan ────────────────────────────────────────────────────────────────╮
-  Settings                 ││  ✓ Read the todo tests                                               │
-  Usage                    ││  → Add a regression case                                             │
+  MCP                      │
+  Settings                 │╭ Plan ────────────────────────────────────────────────────────────────╮
+  Usage                    ││  ✓ Read the todo tests                                               │
+                           ││  → Add a regression case                                             │
                            │╰──────────────────────────────────────────────────────────────────────╯
                            │
                            │ ● Agents 1 active · /agents view

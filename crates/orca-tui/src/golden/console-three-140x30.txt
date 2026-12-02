@@ -1,16 +1,16 @@
 tmp                                                              Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
-Threads                      │ ›  Read the todo tests and suggest a regression case.              │Review  Plan  Usage
-  + New thread               │                                                                    │
-⌕ Search threads             │    ✓ read  tests/test_todo.py                                      │
-  ▾ /tmp                     │    │ def test_complete():                                          │
-  ● Release triage           │    │     assert complete(todo).done                                │
-  auto                       │                                                                    │
-    Review the tes… · running│ ●  Completing a finished todo should keep it done.                 │
-  Goals & workflows          │                                                                    │
+Threads                      │ ›  Read the todo tests and suggest a regression case.              │Overview
+  + New thread               │                                                                    │  Review · No changes
+⌕ Search threads             │    ✓ read  tests/test_todo.py                                      │  Plan · 2 steps
+  ▾ /tmp                     │    │ def test_complete():                                          │  Usage · $0.13 · cache 25%
+  ● Release triage           │    │     assert complete(todo).done                                │  ▾ Subagents · 1
+  auto                       │                                                                    │  ●   Review the test case · running
+  Goals & workflows          │ ●  Completing a finished todo should keep it done.                 │
   Skills                     │                                                                    │
   MCP                        │                                                                    │
   Settings                   │                                                                    │
   Usage                      │                                                                    │
+                             │                                                                    │
                              │                                                                    │
                              │                                                                    │
                              │                                                                    │

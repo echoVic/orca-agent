@@ -307,7 +307,7 @@ fn route_action(
                     result: Err(reason.to_string()),
                 }
             } else {
-                TuiEvent::CommandRefused(reason.to_string())
+                action.command_refused(reason.to_string())
             },
         );
     }
@@ -548,7 +548,15 @@ fn route_action(
             }
         }
         UserAction::GoalPause => match controller.pause_current_goal() {
-            Ok(true) => {}
+            Ok(true) => {
+                if !deliver_dispatcher_outcome(
+                    event_tx,
+                    pending,
+                    TuiEvent::CommandAccepted(crate::protocol::OptimisticCommand::GoalPause),
+                ) {
+                    return false;
+                }
+            }
             Ok(false) => {
                 match enqueue_action(
                     UserAction::GoalPause,
@@ -590,7 +598,10 @@ fn route_action(
                             && disposition
                                 == crate::surface_client::TaskStopDisposition::AlreadyEnded
                         {
-                            TuiEvent::CommandRefused(crate::hosted_view::FINISHED_AGENT.to_owned())
+                            TuiEvent::CommandRefused {
+                                text: crate::hosted_view::FINISHED_AGENT.to_owned(),
+                                action: None,
+                            }
                         } else {
                             TuiEvent::Notice(disposition.notice(&label))
                         },

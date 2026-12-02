@@ -188,12 +188,7 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
                             .iter()
                             .enumerate()
                             .find(|(_, row)| {
-                                matches!(
-                                    row,
-                                    ThreadRow::Session { context: false, .. }
-                                        | ThreadRow::Current { .. }
-                                        | ThreadRow::SavedChild { .. }
-                                )
+                                matches!(row, ThreadRow::Session { .. } | ThreadRow::Current { .. })
                             })
                             .map(|(index, row)| (index, row.identity()))
                         {

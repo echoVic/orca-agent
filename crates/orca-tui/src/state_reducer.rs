@@ -250,6 +250,9 @@ impl AppState {
             TuiEvent::ThreadsCatalogLoaded(completion) => {
                 crate::console::catalog_loading::apply(self, *completion);
             }
+            TuiEvent::SavedCatalogLoaded(completion) => {
+                crate::surfaces::sessions::apply_catalog(self, *completion);
+            }
             TuiEvent::ConversationPreviewLoaded {
                 session_id,
                 token,
@@ -310,6 +313,7 @@ impl AppState {
                 parent_status,
             } => {
                 if active != self.side_conversation_visible {
+                    crate::console::overview::close_shell_output(self);
                     self.invalidate_recap();
                 }
                 if available {
@@ -352,6 +356,8 @@ impl AppState {
                 // state is never overwritten with a previous child's projection.
                 if task_id.is_some() && self.conversation_target.task_id().is_none() {
                     self.background_workflow_tasks = self.workflow_panel.task_list();
+                    self.main_session_behind_child
+                        .clone_from(&self.surface_session);
                 }
                 self.focused_workflow_tasks.clear();
                 self.agent_dock_selected_task_id.clone_from(&task_id);
@@ -1157,7 +1163,23 @@ impl AppState {
             }
             // The renderer owns the composer and consumes this delivery.
             TuiEvent::QueuedMessagesReturned { .. } => {}
-            TuiEvent::CommandRefused(text) => {
+            TuiEvent::CommandAccepted(action) => {
+                if self
+                    .pending_console_command
+                    .is_some_and(|(pending, _)| pending == action)
+                {
+                    self.pending_console_command = None;
+                }
+            }
+            TuiEvent::CommandRefused { text, action } => {
+                if let Some((pending, previous)) = self.pending_console_command
+                    && action == Some(pending)
+                {
+                    self.set_status(previous);
+                }
+                if let Some(console) = self.console.as_mut() {
+                    console.threads.notice = Some(text.clone());
+                }
                 self.push_message(ChatMessage::System {
                     text,
                     expanded: false,
@@ -1803,6 +1825,10 @@ impl AppState {
             self.returned_queue_notices.clear();
             Some(task_id.clone())
         };
+        if self.conversation_target().task_id().is_none() {
+            self.main_session_behind_child
+                .clone_from(&self.surface_session);
+        }
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
         self.clear_command_surface();
         self.reset_view_projection();

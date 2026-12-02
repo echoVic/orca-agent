@@ -722,7 +722,7 @@ impl TaskStopError {
     pub(crate) fn into_event(self) -> TuiEvent {
         match self {
             Self::RowKeptChanging(line) => TuiEvent::Notice(line),
-            Self::ConversationRefused(line) => TuiEvent::CommandRefused(line),
+            Self::ConversationRefused(text) => TuiEvent::CommandRefused { text, action: None },
             Self::Failed(error) => TuiEvent::Error(error),
         }
     }

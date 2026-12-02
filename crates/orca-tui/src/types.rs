@@ -570,6 +570,7 @@ pub struct AppState {
     /// The workspace's absolute path; `cwd` is how the status bar shows it.
     pub(crate) workspace_path: String,
     pub(crate) surface_session: SurfaceSessionProjectionState,
+    pub(crate) main_session_behind_child: SurfaceSessionProjectionState,
     pub(crate) side_conversation: Option<SideConversationUiState>,
     pub(crate) side_conversation_visible: bool,
     pub(crate) active_session_attachment: Option<SessionAttachmentId>,
@@ -713,6 +714,7 @@ pub struct AppState {
     /// What the main conversation is doing while a child's is on screen;
     /// `None` when main itself is on screen.
     pub(crate) main_behind_child: Option<SideParentStatus>,
+    pub(crate) pending_console_command: Option<(crate::protocol::OptimisticCommand, AppStatus)>,
     pub(crate) finished_child: bool,
     pub(crate) child_queue: QueuedSubmissionState,
     pub(crate) returned_child_edit: Option<crate::queued_input::QueuedComposerState>,
@@ -798,6 +800,30 @@ impl AppState {
         &self.conversation_target
     }
 
+    pub(crate) fn main_can_take_action(&self) -> bool {
+        let parent_status = if self.conversation_target.task_id().is_some() {
+            self.main_behind_child
+        } else if self.status != AppStatus::Idle {
+            return false;
+        } else if self.side_conversation_visible {
+            self.side_conversation
+                .as_ref()
+                .map(|side| side.parent_status)
+        } else {
+            return true;
+        };
+        // A closed or unknown parent cannot accept an action from this view.
+        matches!(
+            parent_status,
+            Some(
+                SideParentStatus::Idle
+                    | SideParentStatus::Finished
+                    | SideParentStatus::Failed
+                    | SideParentStatus::Interrupted
+            )
+        )
+    }
+
     pub(crate) fn task_transcript(&self) -> Option<&TaskTranscriptViewState> {
         self.task_transcript.as_ref()
     }
@@ -821,6 +847,7 @@ impl AppState {
 
     pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
         if self.conversation_target != target {
+            crate::console::overview::close_shell_output(self);
             self.surface_metrics.discard_turn();
         }
         self.finished_child = false;
@@ -1144,6 +1171,7 @@ impl AppState {
             workspace_path: cwd.clone(),
             cwd,
             surface_session: SurfaceSessionProjectionState::default(),
+            main_session_behind_child: SurfaceSessionProjectionState::default(),
             side_conversation: None,
             side_conversation_visible: false,
             active_session_attachment: None,
@@ -1226,6 +1254,7 @@ impl AppState {
             agent_workspace: AgentWorkspaceState::default(),
             agent_dock_selected_task_id: None,
             main_behind_child: None,
+            pending_console_command: None,
             finished_child: false,
             child_input: None,
             child_queue: QueuedSubmissionState::default(),
@@ -1593,6 +1622,7 @@ impl AppState {
     }
 
     pub(crate) fn reset_view_projection(&mut self) {
+        crate::console::overview::close_shell_output(self);
         self.clear_command_surface();
         self.settings_receipts.clear();
         self.pending_tool_image_call_id = None;
@@ -1817,7 +1847,22 @@ impl AppState {
         self.enter_running_at(None);
     }
 
+    pub(crate) fn enter_running_for_command(&mut self, action: &UserAction) {
+        let previous_status = self.status;
+        let pending = self.pending_console_command.take();
+        self.enter_running();
+        self.pending_console_command =
+            if self.console.is_some() && previous_status != AppStatus::Running {
+                action
+                    .optimistic_command()
+                    .map(|kind| (kind, previous_status))
+            } else {
+                pending
+            };
+    }
+
     pub(crate) fn enter_running_at(&mut self, started_at_ms: Option<u64>) {
+        self.pending_console_command = None;
         self.plan_approval_dialog = None;
         self.rewind = None;
         if self.running_started_at.is_none() {
@@ -1837,6 +1882,7 @@ impl AppState {
     }
 
     pub fn set_status(&mut self, status: AppStatus) {
+        self.pending_console_command = None;
         let became_idle = self.status != AppStatus::Idle && status == AppStatus::Idle;
         if status == AppStatus::Running {
             self.enter_running();

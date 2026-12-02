@@ -5555,7 +5555,7 @@ pub(crate) mod tests {
             .recv_timeout(super::Duration::from_secs(5))
             .unwrap();
         assert!(
-            matches!(events.try_recv().unwrap(), TuiEvent::CommandRefused(reason) if reason == "the conversation is unavailable")
+            matches!(events.try_recv().unwrap(), TuiEvent::CommandRefused { text, .. } if text == "the conversation is unavailable")
         );
         let registry = test.parent.thread.task_registry();
         for row in &rows {
@@ -5569,7 +5569,7 @@ pub(crate) mod tests {
         test.finish_main();
         actions.send(held).unwrap();
         assert!(
-            matches!(events.recv_timeout(super::Duration::from_secs(5)).unwrap(), TuiEvent::CommandRefused(reason) if reason == "the conversation is unavailable")
+            matches!(events.recv_timeout(super::Duration::from_secs(5)).unwrap(), TuiEvent::CommandRefused { text, .. } if text == "the conversation is unavailable")
         );
         assert!(
             rows.iter()

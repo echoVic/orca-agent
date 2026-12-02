@@ -1,6 +1,7 @@
 pub(crate) mod actions;
 pub(crate) mod catalog_loading;
 pub(crate) mod details;
+pub(crate) mod overview;
 pub(crate) mod preview;
 pub(crate) mod review;
 pub(crate) mod threads;
@@ -46,28 +47,36 @@ pub(crate) enum ConsoleFocus {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum DetailsTab {
     #[default]
+    Overview,
     Review,
     Plan,
     Usage,
 }
 
 impl DetailsTab {
-    pub(crate) const LABELS: [&str; 3] = ["Review", "Plan", "Usage"];
-    pub(crate) const ALL: [Self; 3] = [Self::Review, Self::Plan, Self::Usage];
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Review => "Review",
+            Self::Plan => "Plan",
+            Self::Usage => "Usage",
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct ConsoleState {
     pub focus: ConsoleFocus,
     pub details_tab: DetailsTab,
+    pub overview: overview::OverviewState,
     pub review: review::Review,
     pub plan_scroll: details::DetailsScroll,
     pub usage_scroll: details::DetailsScroll,
-    pub details_search: String,
     pub threads: threads::ThreadsState,
     pub preview: preview::PreviewState,
     pub threads_area: Option<Rect>,
     pub details_area: Option<Rect>,
+    pub child_header_area: Option<Rect>,
     #[cfg(test)]
     pub(crate) clock: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -116,7 +125,9 @@ impl AppState {
         if let Some(console) = &mut self.console {
             console.threads_area = None;
             console.details_area = None;
+            console.child_header_area = None;
             console.threads.hits.clear();
+            console.overview.clear_hits();
             console.preview.area = None;
         }
     }

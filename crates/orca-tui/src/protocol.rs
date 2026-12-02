@@ -383,6 +383,8 @@ pub enum TuiEvent {
     #[doc(hidden)]
     ThreadsCatalogLoaded(Box<crate::console::catalog_loading::CatalogCompletion>),
     #[doc(hidden)]
+    SavedCatalogLoaded(Box<crate::surfaces::sessions::SavedCatalogCompletion>),
+    #[doc(hidden)]
     ConversationPreviewLoaded {
         session_id: String,
         token: u64,
@@ -683,7 +685,11 @@ pub enum TuiEvent {
     },
     OperationRejected(String),
     AlarmControlRejected(String),
-    CommandRefused(String),
+    CommandAccepted(OptimisticCommand),
+    CommandRefused {
+        text: String,
+        action: Option<OptimisticCommand>,
+    },
     Diagnostic(TuiDiagnostic),
     Error(String),
     /// The ACP attachment behind the TUI ended for good: it could not attach,
@@ -1155,7 +1161,48 @@ pub enum UserAction {
     SetupFinished,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimisticCommand {
+    NewSession,
+    ResumeSavedSession,
+    ForkCurrentSession,
+    ForkSavedSession,
+    RenameCurrentSession,
+    Compact,
+    RunWorkflow,
+    GoalSet,
+    GoalEdit,
+    GoalClear,
+    GoalPause,
+    GoalResume,
+}
+
 impl UserAction {
+    pub(crate) fn optimistic_command(&self) -> Option<OptimisticCommand> {
+        Some(match self {
+            Self::NewSession => OptimisticCommand::NewSession,
+            Self::ResumeSavedSession { .. } => OptimisticCommand::ResumeSavedSession,
+            Self::ForkCurrentSession { .. } => OptimisticCommand::ForkCurrentSession,
+            Self::ForkSavedSession { .. } => OptimisticCommand::ForkSavedSession,
+            Self::RenameCurrentSession { .. } => OptimisticCommand::RenameCurrentSession,
+            Self::Compact => OptimisticCommand::Compact,
+            Self::RunWorkflow { .. } => OptimisticCommand::RunWorkflow,
+            Self::GoalSet(_) => OptimisticCommand::GoalSet,
+            Self::GoalEdit(_) => OptimisticCommand::GoalEdit,
+            Self::GoalClear => OptimisticCommand::GoalClear,
+            Self::GoalPause => OptimisticCommand::GoalPause,
+            Self::GoalResume => OptimisticCommand::GoalResume,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn command_refused(&self, text: String) -> TuiEvent {
+        TuiEvent::CommandRefused {
+            text,
+            action: self.optimistic_command(),
+        }
+    }
+
     pub(crate) fn stop_task(task_id: String) -> Self {
         Self::StopTask {
             task_id,

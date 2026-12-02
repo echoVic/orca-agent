@@ -1107,8 +1107,8 @@ function tuiRuntimeAssociatedMethods() {
 const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
-  ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 1],
-  ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 1],
+  ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
+  ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
   ["crates/orca-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
@@ -1245,12 +1245,16 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
 const RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS = new Map([]);
 
 const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
-  ["crates/orca-tui/src/console/actions.rs:escape_column:console.details_search.clear", 1],
+  ["crates/orca-tui/src/console/actions.rs:set_threads_query:threads.search_collapsed.clear", 1],
+  ["crates/orca-tui/src/console/actions.rs:handle_console_key:threads.search_collapsed.insert", 1],
   ["crates/orca-tui/src/console/actions.rs:handle_console_key:threads.expanded.insert", 1],
   ["crates/orca-tui/src/console/actions.rs:handle_console_key:text.insert", 1],
   ["crates/orca-tui/src/console/mod.rs:clear_painted_hit_targets:self.agent_hit_areas.clear", 1],
   ["crates/orca-tui/src/console/mod.rs:clear_painted_hit_targets:console.threads.hits.clear", 1],
-  ["crates/orca-tui/src/console/preview.rs:sync_preview:previews.clear", 2],
+  ["crates/orca-tui/src/console/overview.rs:clear_hits:self.hits.clear", 1],
+  ["crates/orca-tui/src/console/preview.rs:close_saved_agent:console.preview.clear", 1],
+  ["crates/orca-tui/src/console/preview.rs:sync_preview:state.console.as_mut().unwrap().preview.clear", 1],
+  ["crates/orca-tui/src/console/preview.rs:open_preview:previews.clear", 1],
   ["crates/orca-tui/src/console/review.rs:render_review:hints.insert", 1],
   ["crates/orca-tui/src/console/review/git.rs:numstat:stats.insert", 1],
   ["crates/orca-tui/src/session_catalog.rs:rebuild_child_index:self.children.clear", 1],
