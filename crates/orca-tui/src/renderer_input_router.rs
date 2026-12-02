@@ -3896,6 +3896,18 @@ mod tests {
         fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Details;
         fixture.state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Overview;
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let mut columns = frame.lines().nth(1).unwrap().split('│');
+        assert_eq!(columns.next().unwrap().trim_end(), "Threads");
+        let center = columns.next().unwrap();
+        assert!(center.starts_with("← Main · Review the test case · running"));
+        assert!(center.ends_with("Esc to return"), "{center}");
+
+        let narrow =
+            crate::console::overview::child_header(&fixture.state, &fixture.theme, 42).unwrap();
+        assert_eq!(
+            narrow.to_string(),
+            "← Main · Review the test case · running"
+        );
         crate::test_support::assert_golden("console-overview-agent-open-160x40", &frame);
     }
 

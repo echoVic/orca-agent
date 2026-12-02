@@ -1,5 +1,5 @@
 demo-app                                                                             Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
-Threads · Esc to return to main   │← Main · Review the test case · running                                      │Overview
+Threads                           │← Main · Review the test case · running                         Esc to return│Overview
   + New thread                    │ ›  Read the todo tests and suggest a regression case.                       │› Review · No changes
 ⌕ Search threads                  │                                                                             │  Plan · 2 steps
   ▾ /work/demo-app                │    ✓ read  tests/test_todo.py                                               │  Usage · $0.13 · cache 25%

@@ -6,7 +6,7 @@ use orca_runtime::history::SessionSummary;
 use ratatui::{
     Frame,
     layout::{Position, Rect},
-    text::Line,
+    text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -354,9 +354,14 @@ pub(crate) fn child_header(state: &AppState, theme: &Theme, width: u16) -> Optio
     let budget = usize::from(width).saturating_sub(prefix.width() + suffix.width());
     let name = crate::command_surface::single_line(task_name(task));
     let name = chrome::truncate_renderer_width(&name, budget);
-    Some(Line::styled(
-        format!("{prefix}{name}{suffix}"),
-        theme.accent_style(),
+    Some(chrome::top_bar_line(
+        theme,
+        vec![Span::styled(
+            format!("{prefix}{name}{suffix}"),
+            theme.accent_style(),
+        )],
+        vec![(Span::styled("Esc to return", theme.muted_style()), Some(0))],
+        width,
     ))
 }
 
