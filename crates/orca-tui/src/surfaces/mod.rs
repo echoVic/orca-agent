@@ -3,6 +3,7 @@ pub(crate) mod help;
 pub(crate) mod mcp;
 pub(crate) mod model_mode;
 pub(crate) mod rewind;
+pub(crate) mod schedule;
 pub(crate) mod sessions;
 pub(crate) mod skills;
 pub(crate) mod usage_status;
@@ -28,6 +29,7 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
         SurfaceKind::GoalsWorkflows => goals_workflows::SHORTCUTS,
         SurfaceKind::Rewind => rewind::SHORTCUTS,
         SurfaceKind::Help => help::SHORTCUTS,
+        SurfaceKind::Schedule => schedule::SHORTCUTS,
     }
 }
 
@@ -49,6 +51,7 @@ pub(crate) fn view_with_theme(
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
         SurfaceData::Help => help::view(state, surface),
+        SurfaceData::Schedule => schedule::view(state, surface),
         SurfaceData::Rewind(data) => rewind::view(
             state,
             surface,
@@ -68,6 +71,7 @@ pub(crate) fn view_with_theme(
     if !selected {
         view.hints.retain(|hint| {
             hint == "Tab to switch tabs"
+                || surface.kind == SurfaceKind::Schedule && hint == "Enter to continue"
                 || surface.kind == SurfaceKind::Sessions
                     && ["Ctrl+A to ", "Ctrl+T to ", "Ctrl+G to "]
                         .iter()
@@ -87,7 +91,7 @@ pub(crate) fn view_with_theme(
                 .map(|(key, verb)| format!("Ctrl+{} to {verb}", key.to_ascii_uppercase())),
         );
     }
-    if surface.query.is_empty()
+    if (surface.query.is_empty() || surface.kind == SurfaceKind::Schedule)
         && crate::surface_view::can_open_narrow_detail(
             width,
             state.external_surface_detail(),
@@ -98,6 +102,8 @@ pub(crate) fn view_with_theme(
         view.hints.push(
             if surface.detail_open {
                 "Space to return"
+            } else if !surface.query.is_empty() {
+                "Alt+Space to preview"
             } else {
                 "Space to preview"
             }
@@ -144,6 +150,7 @@ pub(crate) fn on_command(
         SurfaceData::GoalsWorkflows(_) => goals_workflows::on_command(state, surface, command),
         SurfaceData::Rewind(_) => rewind::on_command(state, surface, command),
         SurfaceData::Help => SurfaceOutcome::Stay,
+        SurfaceData::Schedule => schedule::on_command(state, surface, command),
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::on_command(surface, items, command),
     }

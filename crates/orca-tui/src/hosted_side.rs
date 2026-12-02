@@ -690,6 +690,7 @@ mod tests {
             main,
             TuiEvent::RuntimeTurnStarted {
                 turn_id: "stale".into(),
+                wake: None,
             }
             .at_operation_cursor(true, &cursor, &op()),
         );

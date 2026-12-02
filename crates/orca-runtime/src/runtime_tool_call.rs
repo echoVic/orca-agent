@@ -70,6 +70,7 @@ pub(crate) struct RuntimeNormalToolInvocation {
         Option<Arc<crate::git_write_command::GitMetadataWriteSession>>,
     pub(crate) owner_task_id: Option<String>,
     pub(crate) steer_handle: Option<crate::lifecycle::ThreadSteerHandle>,
+    pub(crate) alarms: Option<Arc<crate::alarms::AlarmStore>>,
     pub(crate) permission_overlay: TurnPermissionOverlay,
     pub(crate) control: ToolControlSemantics,
 }
@@ -92,6 +93,7 @@ impl RuntimeNormalToolInvocation {
             Some(mcp_registry),
             external_tools,
             config.tools.apply_patch,
+            config.alarms.interactive,
         );
         let control = registry
             .control_semantics(&request.name)
@@ -114,6 +116,7 @@ impl RuntimeNormalToolInvocation {
             git_metadata_write_session: None,
             owner_task_id: None,
             steer_handle: None,
+            alarms: None,
             permission_overlay,
             control,
         }
@@ -137,6 +140,7 @@ impl RuntimeNormalToolInvocation {
             git_metadata_write_session: self.git_metadata_write_session.clone(),
             owner_task_id: self.owner_task_id.clone(),
             steer_handle: self.steer_handle.clone(),
+            alarms: self.alarms.clone(),
             permission_overlay: self.permission_overlay.clone(),
             control: self.control,
         };
@@ -1298,6 +1302,7 @@ pub(crate) mod tests {
             git_metadata_write_session: None,
             owner_task_id: None,
             steer_handle: None,
+            alarms: None,
             permission_overlay: TurnPermissionOverlay::default(),
             control: ToolControlSemantics {
                 interrupt,

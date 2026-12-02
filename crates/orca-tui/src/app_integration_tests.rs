@@ -632,6 +632,7 @@ fn test_config(history_mode: HistoryMode) -> RunConfig {
         budget: Default::default(),
         subagents: Default::default(),
         computer_use: orca_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
         tools: ToolConfig {
             shell_enforcement_decision: Some(
                 orca_core::capability::SandboxEnforcementDecision::new(
@@ -1262,7 +1263,7 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
         let events = event_rx.try_iter().collect::<Vec<_>>();
         assert_eq!(
             events.len(),
-            4 + startup_warnings.len(),
+            5 + startup_warnings.len(),
             "runtime-ready events: {events:?}"
         );
         assert!(
@@ -1275,17 +1276,18 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
             "second runtime-ready event: {:?}",
             events[1]
         );
+        assert!(matches!(events[2], TuiEvent::AlarmsUpdated(None)));
         assert!(
-            matches!(events[2], TuiEvent::SettingsUpdated { .. }),
-            "third runtime-ready event: {:?}",
-            events[2]
-        );
-        assert!(
-            matches!(events[3], TuiEvent::SurfaceProjectionSynced(_)),
+            matches!(events[3], TuiEvent::SettingsUpdated { .. }),
             "fourth runtime-ready event: {:?}",
             events[3]
         );
-        for (event, warning) in events[4..].iter().zip(&startup_warnings) {
+        assert!(
+            matches!(events[4], TuiEvent::SurfaceProjectionSynced(_)),
+            "fifth runtime-ready event: {:?}",
+            events[4]
+        );
+        for (event, warning) in events[5..].iter().zip(&startup_warnings) {
             assert!(
                 matches!(event, TuiEvent::StartupWarning(actual) if actual == warning),
                 "startup warning event: {event:?}"
@@ -1295,6 +1297,59 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
         thread.shutdown().expect("runtime thread shutdown");
         control.shutdown();
         host.shutdown().expect("runtime host shutdown");
+    });
+}
+
+#[test]
+fn the_first_alarm_view_arrives_on_attach() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        config.alarms.interactive = true;
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "main with alarms").unwrap();
+        let store = thread.alarms().unwrap();
+        store.set_clock(Arc::new(|| 0));
+        store.set(60_000, "check CI").unwrap();
+        let expected = store.view();
+        let (event_tx, events) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        announce_runtime_ready(&thread, &event_tx, &control);
+        assert!(
+            events.try_iter().any(
+                |event| matches!(event, TuiEvent::AlarmsUpdated(Some(view)) if view == expected)
+            )
+        );
+        control.shutdown();
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn a_conversation_without_a_store_clears_the_alarm_state() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "without alarms").unwrap();
+        assert!(thread.alarms().is_none());
+        let (event_tx, events) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        let mut state = crate::test_support::test_state();
+        state.update(TuiEvent::AlarmsUpdated(Some(
+            orca_runtime::AlarmsView::default(),
+        )));
+        announce_runtime_ready(&thread, &event_tx, &control);
+        for event in events.try_iter() {
+            if matches!(event, TuiEvent::AlarmsUpdated(_)) {
+                state.update(event);
+            }
+        }
+        assert_eq!(state.alarms, None);
+        control.shutdown();
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
     });
 }
 

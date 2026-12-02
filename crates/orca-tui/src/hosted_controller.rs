@@ -784,6 +784,15 @@ pub(crate) fn hosted_tui_controller_loop(
                     }
                 }
             }
+            Ok(UserAction::AlarmControl(action)) => {
+                let result = thread
+                    .as_ref()
+                    .ok_or(orca_runtime::AlarmError::RuntimeUnavailable)
+                    .and_then(|thread| thread.alarm_control(action));
+                if let Err(error) = result {
+                    let _ = event_tx.send(TuiEvent::AlarmControlRejected(error.to_string()));
+                }
+            }
             Ok(UserAction::SubmitQueued {
                 id,
                 prompt,
@@ -1251,6 +1260,13 @@ pub(crate) fn hosted_tui_controller_loop(
         }
     }
 
+    control.record_exit_conversation(
+        side_parent
+            .as_ref()
+            .map(|side| &side.thread)
+            .or(thread.as_ref()),
+    );
+
     // The agents this TUI started run on its threads and end with it: stop
     // them so their tasks are recorded as stopped, not left as running.
     // The controller's shutdown already interrupts main, including a turn
@@ -1310,6 +1326,7 @@ pub(crate) fn restricted_command(
                 | UserAction::ListRewindCheckpoints
                 | UserAction::RewindToCheckpoint { .. }
                 | UserAction::Backtrack
+                | UserAction::AlarmControl(_)
         );
     restricted.then_some(if side {
         "this command is unavailable in a side conversation; return to main first"
@@ -1325,12 +1342,34 @@ mod tests {
 
     use crossbeam_channel as mpsc;
     use orca_core::config::HistoryMode;
+    use orca_runtime::runtime_host::AlarmControl;
 
     use super::{clear_completed_recap_request, hosted_tui_controller_loop};
     use crate::agent_runtime::TuiAgentRuntime;
     use crate::bridge;
     use crate::operation_controller::TuiSurfaceTaskControl;
     use crate::protocol::{SubmitToken, TaskTranscriptResult, TuiEvent, UserAction};
+
+    #[test]
+    fn schedule_alarm_control_is_restricted_to_main() {
+        for control in [
+            AlarmControl::Cancel { id: "a1".into() },
+            AlarmControl::Continue,
+        ] {
+            let action = UserAction::AlarmControl(control);
+            assert_eq!(super::restricted_command(&action, false, false), None);
+            assert_eq!(
+                super::restricted_command(&action, true, false),
+                Some("this command is unavailable in a side conversation; return to main first")
+            );
+            assert_eq!(
+                super::restricted_command(&action, false, true),
+                Some(
+                    "this command is unavailable in an agent's conversation; return to main first"
+                )
+            );
+        }
+    }
 
     fn next_controller_event(event_rx: &mpsc::Receiver<TuiEvent>) -> TuiEvent {
         loop {

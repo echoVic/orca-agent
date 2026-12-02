@@ -196,6 +196,7 @@ pub fn assemble_run_config(
         external_tools: orca_tools::external::load_default_external_tools(),
         subagents: file.subagents.normalized(),
         computer_use: file.computer_use,
+        alarms: Default::default(),
         tools: file.tools.normalized(),
         workflows: orca_core::config::WorkflowConfig {
             user_directory: user_workflow_directory(),

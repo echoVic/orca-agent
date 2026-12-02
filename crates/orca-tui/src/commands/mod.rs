@@ -28,6 +28,7 @@ pub enum SlashCommand {
     },
     AgentDashboard,
     TaskWorkspace,
+    Schedule,
     TaskFollowUp {
         task_id: String,
         prompt: String,
@@ -216,6 +217,7 @@ fn parse_static(input: &str) -> Option<SlashCommand> {
         "workflows" => no_arguments(parts).then_some(SlashCommand::WorkflowList),
         "agents" => no_arguments(parts).then_some(SlashCommand::AgentDashboard),
         "tasks" => no_arguments(parts).then_some(SlashCommand::TaskWorkspace),
+        "schedule" => no_arguments(parts).then_some(SlashCommand::Schedule),
         "task-follow-up" => {
             let task_id = parts.next()?.to_string();
             let prompt = parts.collect::<Vec<_>>().join(" ");
@@ -269,6 +271,7 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
         ("/workflows", "Show workflow tasks"),
         ("/agents", "Open Agent Workspace"),
         ("/tasks", "Toggle the tasks dock"),
+        ("/schedule", "Show alarms set in this conversation"),
         ("/skills", "Browse and insert a skill"),
         ("/remember", "Save a note to memory"),
         ("/trust", "Manage folder trust for the OS sandbox"),
@@ -290,7 +293,7 @@ pub(crate) fn command_group(name: &str) -> &'static str {
             "Session"
         }
         "model" | "mode" | "config" | "base-url" | "plan" => "Model",
-        "agents" | "stop" | "tasks" | "queue" | "side" | "cancel-operation" => "Tasks",
+        "agents" | "stop" | "tasks" | "schedule" | "queue" | "side" | "cancel-operation" => "Tasks",
         "status" | "cost" | "copy" | "remember" | "trust" => "Info",
         _ => "Tools",
     }
@@ -694,6 +697,14 @@ mod tests {
             Some("Start a new conversation")
         );
         assert!(!commands.iter().any(|(command, _)| *command == "/clear"));
+    }
+
+    #[test]
+    fn schedule_is_a_slash_menu_command_under_tasks() {
+        assert_eq!(parse("/schedule"), Some(SlashCommand::Schedule));
+        assert_eq!(parse("/schedule extra"), None);
+        assert!(all_commands().contains(&("/schedule", "Show alarms set in this conversation")));
+        assert_eq!(command_group("/schedule"), "Tasks");
     }
 
     #[test]

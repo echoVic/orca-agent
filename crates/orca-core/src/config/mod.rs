@@ -38,6 +38,13 @@ impl Default for ComputerUseConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AlarmsConfig {
+    /// Set by the terminal UI launch for the main conversation.
+    #[serde(skip)]
+    pub interactive: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -579,6 +586,7 @@ pub struct RunConfig {
     pub subagents: SubagentConfig,
     pub tools: ToolConfig,
     pub computer_use: ComputerUseConfig,
+    pub alarms: AlarmsConfig,
     pub workflows: WorkflowConfig,
     pub theme: ThemeName,
     pub vim_mode: bool,
@@ -628,6 +636,7 @@ impl Default for RunConfig {
             subagents: SubagentConfig::default(),
             tools: ToolConfig::default(),
             computer_use: ComputerUseConfig::default(),
+            alarms: Default::default(),
             workflows: WorkflowConfig::default(),
             theme: ThemeName::default(),
             vim_mode: false,
@@ -1266,6 +1275,7 @@ mod tests {
             },
             subagents: SubagentConfig::default(),
             computer_use: ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig::default(),
             workflows: WorkflowConfig::default(),
             theme: ThemeName::Auto,
@@ -1359,6 +1369,7 @@ mod tests {
                 ..SubagentConfig::default()
             },
             computer_use: ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig::default(),
             workflows: WorkflowConfig::default(),
             theme: ThemeName::default(),
@@ -1447,6 +1458,7 @@ mod tests {
             budget: BudgetConfig::default(),
             subagents: SubagentConfig::default(),
             computer_use: ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig::default(),
             workflows: WorkflowConfig::default(),
             theme: ThemeName::default(),

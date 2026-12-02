@@ -18,9 +18,9 @@ use orca_runtime::surface::{
     SurfaceGoalPauseReason, SurfaceGoalReceiptState, SurfaceGoalState, SurfaceInputPresentation,
     SurfaceItem, SurfaceMcpCatalogSnapshot, SurfaceMcpServerStatus, SurfaceOperationFence,
     SurfaceOperationId, SurfaceReduceMode, SurfaceReduceResult, SurfaceReducerErrorCode,
-    SurfaceReducerState, SurfaceStreamId, SurfaceTaskStatus, SurfaceToolResultKind,
-    SurfaceUserInputState, SurfaceWorkflow, SurfaceWorkflowAgentStatus, SurfaceWorkflowStatus,
-    ThreadPersistence, ToolPatch, UnixMillis,
+    SurfaceReducerState, SurfaceStreamId, SurfaceTaskStatus, SurfaceToolRequest,
+    SurfaceToolResultKind, SurfaceUserInputState, SurfaceWorkflow, SurfaceWorkflowAgentStatus,
+    SurfaceWorkflowStatus, ThreadPersistence, ToolPatch, UnixMillis,
 };
 
 use crate::protocol::{TuiEvent, TuiTaskLifecycle};
@@ -769,6 +769,19 @@ impl AppState {
     }
 }
 
+fn tool_row_target(request: &SurfaceToolRequest) -> Option<String> {
+    orca_core::alarm_display::alarm_row_target(
+        request.name.as_str(),
+        request.raw_arguments.as_str(),
+    )
+    .or_else(|| {
+        request
+            .target
+            .as_ref()
+            .map(|target| target.as_str().to_string())
+    })
+}
+
 pub(crate) fn history_messages_from_surface_snapshot(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
 ) -> Vec<crate::transcript_state::ChatMessage> {
@@ -958,11 +971,8 @@ fn history_message_from_surface_item(
         .map(|text| {
             // Nobody typed the prompt of a turn the thread woke for: it is
             // shown as the note the turn was announced with while it ran.
-            if text == orca_runtime::runtime_host::CHILD_RESULTS_WAKE_PROMPT {
-                crate::transcript_state::ChatMessage::System {
-                    text: crate::state_reducer::CHILD_RESULTS_WAKE_NOTE.to_string(),
-                    expanded: false,
-                }
+            if let Some(wake) = orca_runtime::runtime_host::runtime_wake_for_prompt(&text) {
+                crate::state_reducer::runtime_wake_message(wake)
             } else {
                 crate::transcript_state::ChatMessage::User(text)
             }
@@ -1015,9 +1025,7 @@ fn history_message_from_surface_item(
                     .and_then(|result| result.file_change.as_ref()),
             );
             let status = tool_result_status(terminal.kind).to_string();
-            let mut target = tool
-                .and_then(|tool| tool.request.target.as_ref())
-                .map(|target| target.as_str().to_string());
+            let mut target = tool.and_then(|tool| tool_row_target(&tool.request));
             let mut output = output;
             // A script's row is arranged from its tool view: the script from
             // the request, its calls from what the runtime recorded with the
@@ -1661,10 +1669,7 @@ impl TuiSurfaceProjection {
                     projected.push(TuiEvent::ToolRequested {
                         id: request.tool_call_id.as_str().to_string(),
                         name: request.name.as_str().to_string(),
-                        target: request
-                            .target
-                            .as_ref()
-                            .map(|target| target.as_str().to_string()),
+                        target: tool_row_target(request),
                     });
                     if request.name.as_str() == crate::script_run::SCRIPT_TOOL
                         && let Some(script) =
@@ -4004,6 +4009,14 @@ mod tests {
     }
 
     fn tool_request_events(name: &str, raw_arguments: &str) -> Vec<TuiEvent> {
+        tool_request_with_target_events(name, raw_arguments, None)
+    }
+
+    fn tool_request_with_target_events(
+        name: &str,
+        raw_arguments: &str,
+        target: Option<&str>,
+    ) -> Vec<TuiEvent> {
         tool_patch_events(ToolPatch::Requested {
             request: orca_runtime::surface::SurfaceToolRequest {
                 tool_call_id: orca_runtime::surface::SurfaceToolCallId::try_new("call-1").unwrap(),
@@ -4011,7 +4024,7 @@ mod tests {
                 turn_id: SurfaceTurnId::new(),
                 name: NonEmptyText::try_new(name).unwrap(),
                 action: orca_runtime::surface::SurfaceToolAction::Read,
-                target: None,
+                target: target.map(DisplayText::new),
                 raw_arguments: DisplayText::new(raw_arguments),
                 arguments_digest: Sha256Digest::digest(raw_arguments),
             },
@@ -4137,6 +4150,73 @@ mod tests {
         content: &str,
     ) -> crate::transcript_state::ChatMessage {
         rebuilt_tool_row_that_wrote(name, target, raw_arguments, kind, content, "")
+    }
+
+    #[test]
+    fn alarm_rows_describe_arguments_in_live_surface_requests_and_surface_replay() {
+        use crate::transcript_state::ChatMessage;
+
+        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+            let expected = expected.or(Some("alarm"));
+            let events = tool_request_with_target_events("alarm", arguments, Some("alarm"));
+            assert!(
+                matches!(&events[0], TuiEvent::ToolRequested { name, target, .. }
+                if name == "alarm" && target.as_deref() == expected),
+                "live: {arguments} {events:?}"
+            );
+            let rebuilt = rebuilt_tool_row(
+                "alarm",
+                Some("alarm"),
+                arguments,
+                SurfaceToolResultKind::Success,
+                "ok",
+            );
+            assert!(
+                matches!(&rebuilt, ChatMessage::ToolCall { name, target, .. }
+                if name == "alarm" && target.as_deref() == expected),
+                "replay: {arguments} {rebuilt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alarm_keeps_its_name_and_refusal_in_live_and_rebuilt_rows() {
+        use crate::transcript_state::ChatMessage;
+        use crate::types::AppState;
+
+        let args = r#"{"action":"list"}"#;
+        let refusal = "Alarms are available only in the main conversation of the terminal UI.";
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+        let mut result = completed_tool_view("call-1", "alarm", "", None)
+            .result
+            .unwrap();
+        result.terminal.kind = SurfaceToolResultKind::Failed;
+        result.output = None;
+        result.error = Some(DisplayText::new(refusal));
+        for event in tool_request_events("alarm", args)
+            .into_iter()
+            .chain(tool_patch_events(ToolPatch::Completed { result }))
+        {
+            state.update(event);
+        }
+        let live = state.transcript.messages.last().expect("live tool row");
+        let rebuilt = rebuilt_tool_row("alarm", None, args, SurfaceToolResultKind::Failed, refusal);
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        for row in [live, &rebuilt] {
+            assert!(
+                matches!(row, ChatMessage::ToolCall { name, status, output, .. }
+                if name == "alarm" && status == "failed" && output.as_deref() == Some(refusal))
+            );
+            let lines = crate::ui::build_lines_for_message(row, &theme, 100, 0, true, None);
+            let text = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("alarm"), "{text}");
+            assert!(text.contains(refusal), "{text}");
+        }
     }
 
     /// A row rebuilt for a tool whose record holds `streamed`, what it wrote
@@ -4410,6 +4490,49 @@ mod tests {
             ),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn a_rebuilt_alarm_wake_shows_the_same_row_as_the_live_one() {
+        use orca_runtime::runtime_host::{ALARM_WAKE_PROMPT, RuntimeWake};
+
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.items = vec![SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(ALARM_WAKE_PROMPT),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(9))
+                    .unwrap(),
+            },
+            pinned: true,
+            origin: orca_runtime::surface::SurfaceItemOrigin::UserInput,
+        }];
+        let mut rebuilt = kept_reply_test_state();
+        for message in history_messages_from_surface_snapshot(&snapshot) {
+            rebuilt.push_message(message);
+        }
+        let mut live = kept_reply_test_state();
+        live.update(TuiEvent::RuntimeTurnStarted {
+            turn_id: "wake".into(),
+            wake: Some(RuntimeWake::Alarm),
+        });
+        let alarm_rows = |state: &mut crate::types::AppState| {
+            crate::test_support::frame_string(state, 120, 40)
+                .lines()
+                .filter(|line| {
+                    line.contains("Alarm due")
+                        || line.contains("Background agents finished")
+                        || line.contains(ALARM_WAKE_PROMPT)
+                })
+                .map(|line| line.trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(alarm_rows(&mut live), ["    ℹ Alarm due"]);
+        assert_eq!(alarm_rows(&mut rebuilt), alarm_rows(&mut live));
+        assert_eq!(rebuilt.transcript.messages.len(), 1);
     }
 
     /// A turn that went on after a reply holds two responses with nothing

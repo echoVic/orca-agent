@@ -134,11 +134,12 @@ pub fn is_internal_image_analysis(content: &str) -> bool {
 // notices, parent guidance to a subagent, task wait results, and budget
 // soft-landing reminders. Every turn holding one was kept whole by
 // compaction, so a long session could no longer shrink.
-const DELIVERED_NOTICE_PREFIXES: [&str; 4] = [
+const DELIVERED_NOTICE_PREFIXES: [&str; 5] = [
     "<task-notification>",
     "[Parent guidance id=",
     "[Task wait result id=",
     "[Budget soft landing]",
+    "<alarm id=\"",
 ];
 
 pub const REPEAT_TOOL_REMINDER_PREFIX: &str = "You have called ";
@@ -2277,6 +2278,9 @@ mod tests {
             "[Budget soft landing]\nwrap up soon".to_string(),
         ));
         conv.messages.push(Message::pinned_system(
+            "<alarm id=\"a1\">check CI</alarm>".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
             "[Plan mode on]\nPlan mode applies".to_string(),
         ));
 
@@ -2312,6 +2316,7 @@ mod tests {
                 "[Parent guidance id=7] look at the tests",
                 "[Task wait result id=3] build finished",
                 "[Budget soft landing]\nwrap up soon",
+                "<alarm id=\"a1\">check CI</alarm>",
             ]
         );
     }

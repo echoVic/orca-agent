@@ -103,6 +103,7 @@ struct HostedOperationInner {
     /// What is on screen, once the controller has started. The dispatcher
     /// changes it without waiting for the controller.
     view: Option<crate::hosted_view::HostedView>,
+    exit_conversation: crate::exit_policy::ExitConversation,
     shutdown: bool,
 }
 
@@ -464,6 +465,16 @@ impl TuiSurfaceTaskControl {
         self.lock_hosted().settings_config = Some(config);
     }
 
+    pub(crate) fn desktop_notifications_enabled(&self) -> bool {
+        let config = self.lock_hosted().settings_config.clone();
+        config.is_some_and(|config| {
+            config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .desktop_notifications
+        })
+    }
+
     pub(crate) fn restrict_hosted_settings(&self, restricted: bool) {
         let _order = self
             .hosted
@@ -633,6 +644,21 @@ impl TuiSurfaceTaskControl {
         };
         drop(hosted);
         view.main_runtime(self)
+    }
+
+    pub(crate) fn record_exit_conversation(
+        &self,
+        main: Option<&orca_runtime::runtime_host::RuntimeThreadHandle>,
+    ) {
+        let exit = crate::exit_policy::ExitConversation {
+            session_id: main.and_then(|thread| thread.session_id().map(str::to_owned)),
+            pending_alarms: crate::exit_policy::pending_alarm_count(main),
+        };
+        self.lock_hosted().exit_conversation = exit;
+    }
+
+    pub(crate) fn take_exit_conversation(&self) -> crate::exit_policy::ExitConversation {
+        std::mem::take(&mut self.lock_hosted().exit_conversation)
     }
 
     /// A side conversation owns its own work; visiting an agent still targets main's work.

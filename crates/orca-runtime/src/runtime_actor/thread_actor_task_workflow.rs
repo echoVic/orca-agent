@@ -634,6 +634,7 @@ impl ThreadActor {
                             Some(&self.handle.mcp_registry),
                             &typed.external_tools,
                             typed.apply_patch,
+                            typed.alarms_interactive,
                         ),
                     )
             })

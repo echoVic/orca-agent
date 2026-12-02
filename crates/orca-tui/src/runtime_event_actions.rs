@@ -109,6 +109,13 @@ pub(crate) fn terminal_notification_for_event(
         TuiEvent::PermissionApprovalNeeded { .. } => "Permission approval required",
         TuiEvent::UserInputRequested { .. } => "Input required",
         TuiEvent::McpElicitationRequested { .. } => "MCP input required",
+        TuiEvent::AlarmLimitReached
+            if state.main_alarm_view_visible()
+                && state.alarms.as_ref().and_then(|view| view.hold)
+                    == Some(orca_runtime::AlarmHold::Limit) =>
+        {
+            crate::state_reducer::ALARM_LIMIT_NOTIFICATION
+        }
         TuiEvent::SessionCompleted { status } if status == "success" => "Task completed",
         TuiEvent::SessionCompleted { status } => {
             return Some(TerminalNotification::new(format!("Task {status}")));
@@ -1384,6 +1391,32 @@ mod tests {
 
         assert_eq!(textarea_text(&textarea), "more");
         assert_eq!(state.status, AppStatus::Running);
+    }
+
+    #[test]
+    fn alarm_limit_notifies_the_terminal_on_a_visible_transition() {
+        use orca_runtime::{AlarmHold, AlarmsView};
+        let mut state = crate::test_support::test_state();
+        let limit = TuiEvent::AlarmsUpdated(Some(AlarmsView {
+            hold: Some(AlarmHold::Limit),
+            ..AlarmsView::default()
+        }));
+        assert!(terminal_notification_for_event(&limit, &state).is_none());
+        state.update(limit);
+        let reached = TuiEvent::AlarmLimitReached;
+        assert_eq!(
+            terminal_notification_for_event(&reached, &state)
+                .unwrap()
+                .message(),
+            "Alarms are held after 20 wakes without you."
+        );
+        state.panel_mode = crate::types::PanelMode::Agents;
+        assert!(terminal_notification_for_event(&reached, &state).is_none());
+        state.panel_mode = crate::types::PanelMode::Conversation;
+        state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent(
+            "agent",
+        ));
+        assert!(terminal_notification_for_event(&reached, &state).is_none());
     }
 
     #[test]

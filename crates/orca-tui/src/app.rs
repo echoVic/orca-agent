@@ -36,7 +36,9 @@ use crate::channels::{tui_event_channel, user_action_channel};
 use crate::clipboard;
 use crate::composer_textarea::{make_setup_textarea, make_textarea};
 use crate::exit_policy::TuiExit;
-use crate::exit_policy::{exit_resume_hint, exit_session_id};
+use crate::exit_policy::{
+    ExitConversation, exit_alarm_pause_notice, exit_resume_hint, exit_session_id,
+};
 #[cfg(test)]
 use crate::frame_scheduler::{FrameScheduler, IterationEvent, run_event_loop_iteration};
 use crate::hosted_controller::hosted_tui_controller_loop;
@@ -146,10 +148,14 @@ fn run_tui_backend(config: RunConfig, remote: Option<crate::acp_client::AttachOp
             if let Some(message) = exit.message.as_deref() {
                 let _ = writeln!(io::stderr(), "orca: {message}");
             }
-            if !exit.terminal_lost
-                && let Some(hint) = exit_resume_hint(exit.session_id.as_deref())
-            {
-                let _ = io::stdout().lock().write_all(hint.as_bytes());
+            if !exit.terminal_lost {
+                let mut stdout = io::stdout().lock();
+                if let Some(hint) = exit_resume_hint(exit.session_id.as_deref()) {
+                    let _ = stdout.write_all(hint.as_bytes());
+                }
+                if let Some(notice) = exit_alarm_pause_notice(exit.pending_alarms) {
+                    let _ = writeln!(stdout, "{notice}");
+                }
             }
             exit.code
         }
@@ -270,6 +276,11 @@ fn run_tui_inner(
     let agent_workflow_notifications = pending_workflow_notifications.clone();
     let agent_controller =
         TuiSurfaceTaskControl::new().with_user_config_dir(orca_core::config::file::config_dir());
+    let alarm_runtime = agent_controller.clone();
+    let exit_runtime = agent_controller.clone();
+    state.alarm_now_ms = Some(Box::new(move || {
+        Some(alarm_runtime.runtime_thread()?.alarms()?.now_ms())
+    }));
     // Nothing the workspace's config runs starts before the user has
     // accepted the workspace: on a first run, its MCP servers start once
     // setup is done.
@@ -400,12 +411,19 @@ fn run_tui_inner(
     )?;
     finished.store(true, Ordering::SeqCst);
 
+    let ExitConversation {
+        session_id: main_session_id,
+        pending_alarms,
+    } = exit_runtime.take_exit_conversation();
     Ok(TuiExit {
         code: exit_code,
-        session_id: exit_session_id(
-            state.current_session_id().map(ToOwned::to_owned),
-            &config.history_mode,
-        ),
+        session_id: main_session_id.or_else(|| {
+            exit_session_id(
+                state.current_session_id().map(ToOwned::to_owned),
+                &config.history_mode,
+            )
+        }),
+        pending_alarms,
         message: state.exit_message.take(),
         terminal_lost: state.terminal_lost,
     })

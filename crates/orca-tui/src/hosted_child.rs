@@ -1520,6 +1520,12 @@ pub(crate) fn project_returned_main_with_label(
         send_attached_event(sender, attachment, TuiEvent::PromptQueueUpdated(queue))
             .map_err(|error| error.to_string())?;
     }
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::AlarmsUpdated(thread.alarms().map(|store| store.view())),
+    )
+    .map_err(|error| error.to_string())?;
     if let Some((owner, message)) = recovery {
         send_attached_event(
             sender,
@@ -3804,7 +3810,7 @@ pub(crate) mod live_child_for_test {
                 })
                 .unwrap();
         }
-        while !matches!(visible.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), TuiEvent::RuntimeTurnStarted {turn_id} if turn_id == fresh_turn.as_str())
+        while !matches!(visible.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), TuiEvent::RuntimeTurnStarted {turn_id, ..} if turn_id == fresh_turn.as_str())
         {
         }
         while !matches!(visible.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), TuiEvent::SessionCompleted {status} if status=="success")
@@ -8134,6 +8140,37 @@ pub(crate) mod tests {
             assert_eq!(ends.len(), 2);
             assert!(ends.contains(&"success") && ends.contains(&"failure"));
         }
+    }
+
+    #[test]
+    fn the_alarm_view_is_sent_again_on_return_to_main() {
+        use std::sync::{Arc, Mutex};
+
+        let parent = ChildThread::configured(|config| config.alarms.interactive = true);
+        let store = parent.thread.alarms().unwrap();
+        store.set_clock(Arc::new(|| 0));
+        store.set(60_000, "check CI").unwrap();
+        let snapshot = super::read_parent_snapshot(&parent.thread).unwrap();
+        let visit = AgentVisit::new(&parent);
+        let attachment = visit.state.active_session_attachment.unwrap();
+        let (sender, events) = crossbeam_channel::unbounded();
+        super::project_returned_main(
+            &parent.thread,
+            &snapshot,
+            attachment,
+            &sender,
+            &visit.control,
+            &Arc::new(Mutex::new(super::AttachmentRouting::new(attachment))),
+        )
+        .unwrap();
+        let mut state = visit.state;
+        for event in events.try_iter() {
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut state, event) {
+                state.update(payload);
+            }
+        }
+        assert_eq!(state.alarms, Some(store.view()));
+        parent.shutdown();
     }
 
     fn returned_and_resumed_main(

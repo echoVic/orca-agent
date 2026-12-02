@@ -1355,6 +1355,7 @@ mod tests {
             budget: Default::default(),
             subagents: SubagentConfig::default(),
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig::default(),
             workflows: WorkflowConfig::default(),
             theme: ThemeName::Dark,

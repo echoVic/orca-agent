@@ -4188,6 +4188,7 @@ impl ThreadActor {
             let (failure, terminal_failure) = mpsc::channel();
             let gapped = subscription.gap_signal();
             let follow = QueueSurfaceFollow {
+                wake: runtime_wake_for_prompt(prompt),
                 operation: operation_id.clone(),
                 client: attachment.client,
                 baseline: attachment.baseline,
@@ -4867,6 +4868,9 @@ impl ThreadActor {
             return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
         }
 
+        if backtrack_target {
+            self.reset_alarm_wakes();
+        }
         // Record the registry root under the admitted generation before execution.
         // StartTurn consumes this same task; the loop task remains a separate ID.
         // A hosted child's delegated task is its execution identity. A
@@ -8705,6 +8709,7 @@ impl ThreadActor {
                 {
                     return Ok(jsonl_idle_turn_control(request_id, legacy_turn_id, &action));
                 }
+                self.reset_alarm_wakes();
                 Ok(Self::committed_jsonl_turn_control(
                     request_id,
                     operation.operation_id,

@@ -1950,11 +1950,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 58 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 59 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 58,
-          "current_tui_user_actions must contain 58 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 59,
+          "current_tui_user_actions must contain 59 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,
@@ -2825,6 +2825,12 @@ export function validateManifestStructure(manifest, { reviewedManifest } = {}) {
   requireNonemptyString(manifest.normative_document, "normative_document");
   validateTables(manifest);
   validateClosedInventories(manifest);
+  const privateCommands = requireArray(
+    manifest.closed_inventory.private_thread_command_additions,
+    "private_thread_command_additions",
+  );
+  assertCondition(privateCommands.length === 1, "private_thread_command_additions must contain 1 variant");
+  assertUnique(privateCommands, "private_thread_command_additions");
   validateRuntimeSurfacePublicExportManifest(manifest);
   validateCommands(manifest, "thread_commands", "surface_commands", "thread_command_dispositions");
   validateCommands(manifest, "host_commands", "surface_host_commands", "host_dispositions");
@@ -4534,6 +4540,19 @@ function validateTuiMutationScan(repoRoot, sourceOverrides) {
 export function validateCurrentInventories(manifest, { repoRoot, sourceOverrides }) {
   validateNoUnstableSurfaceReferences(repoRoot, sourceOverrides);
   assertNoTuiOwnerTypeImportsFromTypes({ repoRoot, sourceOverrides });
+
+  const host = readRepoSource(repoRoot, "crates/orca-runtime/src/runtime_host.rs", sourceOverrides);
+  const actorCommands = parseRustEnum(host, "enum ThreadCommand {");
+  for (const command of manifest.closed_inventory.private_thread_command_additions) {
+    assertCondition(actorCommands.includes(command), `ThreadCommand is missing ${command}`);
+    assertCondition(!manifest.closed_inventory.surface_commands.includes(command),
+      `${command} belongs to the private thread actor`);
+  }
+  const queueFollow = stripRustComments(host).match(/pub struct QueueSurfaceFollow \{([^}]*)\}/)?.[1];
+  for (const field of manifest.closed_inventory.queue_surface_follow_field_additions) {
+    assertCondition(queueFollow?.split("\n").some((line) => line.trim() === `pub ${field},`),
+      `QueueSurfaceFollow is missing ${field}`);
+  }
 
   assertExactArray(
     parseSurfaceFacadeExports(

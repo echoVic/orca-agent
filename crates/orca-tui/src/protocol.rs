@@ -459,6 +459,8 @@ pub enum TuiEvent {
         token: Option<SubmitToken>,
     },
     PromptQueueUpdated(orca_runtime::prompt_queue::PromptQueueSnapshot),
+    AlarmsUpdated(Option<orca_runtime::AlarmsView>),
+    AlarmLimitReached,
     /// The running turn accepted a `SubmitNow` follow-up; the model sees it
     /// before its next request.
     PromptSteered {
@@ -626,6 +628,7 @@ pub enum TuiEvent {
     /// names the turn, the same for each of its rounds.
     RuntimeTurnStarted {
         turn_id: String,
+        wake: Option<orca_runtime::runtime_host::RuntimeWake>,
     },
     /// A turn moved to the background parked on a tool call that needs an
     /// answer before it can continue.
@@ -679,6 +682,7 @@ pub enum TuiEvent {
         message: String,
     },
     OperationRejected(String),
+    AlarmControlRejected(String),
     CommandRefused(String),
     Diagnostic(TuiDiagnostic),
     Error(String),
@@ -1031,6 +1035,7 @@ pub enum UserAction {
         orca_runtime::prompt_queue::PromptQueueAction,
         SubmissionTarget,
     ),
+    AlarmControl(orca_runtime::runtime_host::AlarmControl),
     SubmitQueued {
         target: SubmissionTarget,
         id: u64,

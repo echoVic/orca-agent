@@ -2387,6 +2387,7 @@ fn drain_turn_start_notices(
     {
         return Ok(());
     }
+    let alarms = thread_extensions.and_then(ExtensionData::get::<Arc<crate::AlarmStore>>);
     let service = thread_extensions.and_then(ExtensionData::get::<TerminalService>);
     let parts = session.runtime_parts();
     crate::runtime_turn_loop::deliver_boundary_notices(
@@ -2394,6 +2395,7 @@ fn drain_turn_start_notices(
         parts.writer,
         parts.task_registry,
         None,
+        alarms.as_deref().map(Arc::as_ref),
         service.as_deref(),
         |_| Ok(()),
     )?;
@@ -2736,6 +2738,7 @@ mod tests {
             external_tools: Vec::new(),
             subagents,
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: orca_core::config::ToolConfig {
                 shell_enforcement_decision: Some(
                     orca_core::capability::SandboxEnforcementDecision::new(
@@ -4613,6 +4616,74 @@ while IFS= read -r line; do
     }
 
     #[test]
+    fn an_in_band_child_cannot_call_alarm_from_the_parent_config() {
+        use crate::agent_child::{ChildAgentRequest, ChildAgentRuntime, ChildAgentRuntimeContext};
+        use orca_core::subagent_types::SubagentType;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(SubagentConfig::default());
+        config.alarms.interactive = true;
+        let provider = serve_scripted_provider(
+            &mut config,
+            [
+                scripted_tool_call("alarm", serde_json::json!({"action": "list"})),
+                scripted_reply(),
+            ],
+        );
+        let request =
+            ChildAgentRequest::new("inspect".into(), SubagentType::General, None, 1, false);
+        let mut events = EventFactory::new("in-band-alarm".into());
+        let mut sink = EventSink::new(io::sink(), OutputFormat::Jsonl);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
+            cwd: cwd.path(),
+            events: &mut events,
+            sink: &mut sink,
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &mcp_registry,
+            hooks: &hooks,
+            cancel: &cancel,
+            lifecycle: None,
+            task_registry: None,
+            root_task_id: None,
+            child_task_id: Some("in-band-child"),
+            checkpoint_observer: None,
+            permission_handler: None,
+            turn_id: None,
+            executor: execute_child_agent_loop,
+        });
+        let child =
+            execute_child_agent_loop(&config, &request, &mut runtime, &mut CostTracker::new(None))
+                .expect("child loop");
+        assert_eq!(child.status, RunStatus::Success);
+        let requests = provider.join().unwrap();
+        assert!(
+            requests[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["function"]["name"] != "alarm")
+        );
+        let reply = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("alarm tool result");
+        assert!(
+            reply["content"]
+                .as_str()
+                .unwrap()
+                .contains("Alarms are available only in the main conversation of the terminal UI.")
+        );
+    }
+
+    #[test]
     fn a_redacted_prompt_is_sent_without_a_saved_cache_digest() {
         let cwd = tempfile::tempdir().unwrap();
         let home = crate::history::isolated_test_orca_home_subdir("redacted-cache-digest");
@@ -4687,6 +4758,7 @@ while IFS= read -r line; do
         let capture_turn = capture.clone();
         let provider = serve_scripted_provider_with(
             &mut config,
+            Duration::from_secs(10),
             [
                 calls(vec![call(0, "parallel-a"), call(1, "parallel-b")]),
                 calls(vec![call(0, "repeat-c")]),
@@ -4805,10 +4877,14 @@ while IFS= read -r line; do
         drop(thread);
 
         config.history_mode = HistoryMode::Resume(id);
-        let provider =
-            serve_scripted_provider_with(&mut config, [scripted_reply()], move |_, body| {
+        let provider = serve_scripted_provider_with(
+            &mut config,
+            Duration::from_secs(10),
+            [scripted_reply()],
+            move |_, body| {
                 capture.send(body.to_vec()).unwrap();
-            });
+            },
+        );
         let mut resumed = RuntimeThread::start(&config, "verify the current runbook").unwrap();
         assert_eq!(
             resumed
@@ -4936,11 +5012,12 @@ while IFS= read -r line; do
         config: &mut RunConfig,
         responses: impl IntoIterator<Item = serde_json::Value>,
     ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
-        serve_scripted_provider_with(config, responses, |_, _| {})
+        serve_scripted_provider_with(config, Duration::from_secs(10), responses, |_, _| {})
     }
 
     fn serve_scripted_provider_with(
         config: &mut RunConfig,
+        request_timeout: Duration,
         responses: impl IntoIterator<Item = serde_json::Value>,
         mut before_reply: impl FnMut(usize, &[u8]) + Send + 'static,
     ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
@@ -4952,9 +5029,9 @@ while IFS= read -r line; do
         let address = listener.local_addr().unwrap();
         let responses = responses.into_iter().collect::<Vec<_>>();
         let provider = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let mut received = Vec::new();
             for (index, response) in responses.into_iter().enumerate() {
+                let deadline = std::time::Instant::now() + request_timeout;
                 let mut socket = loop {
                     match listener.accept() {
                         Ok((socket, _)) => break socket,
@@ -5112,6 +5189,165 @@ while IFS= read -r line; do
         assert_steer_reaches_waiting_parent(true, &["first steer", "second steer"]);
     }
 
+    fn assert_alarm_in_parent_wait(use_task_wait: bool, expected_hold: Option<crate::AlarmHold>) {
+        let parent_timeout = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
+        let request_while_live_timeout =
+            Duration::from_secs(if cfg!(windows) && expected_hold.is_none() {
+                30
+            } else {
+                2
+            });
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().into());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = HistoryMode::Record;
+        config.alarms.interactive = true;
+        let mut thread = RuntimeThread::start(&config, "wait for a child").unwrap();
+        let path = thread.session_mut().writer_mut().unwrap().path().to_owned();
+        let store = crate::AlarmStore::restore(Some(&path));
+        thread.thread_extensions_handle().insert(Arc::clone(&store));
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let limit = expected_hold == Some(crate::AlarmHold::Limit);
+        if limit {
+            let earlier = store.set(60_000, "earlier wake").unwrap();
+            *now.lock().unwrap() = earlier.due_at_ms;
+            for _ in 0..crate::MAX_UNATTENDED_ALARM_WAKES {
+                assert!(store.try_count_due_wake());
+            }
+            store.delivered(&earlier.id).unwrap();
+        } else {
+            store.set_hold(expected_hold);
+        }
+        let due = store.now_ms() + 60_000;
+        let alarms = [
+            store.set(due, "check CI").unwrap(),
+            store.set(due, "check docs").unwrap(),
+        ];
+        let hold_updates = store.subscribe();
+
+        let registry = thread.session().task_registry().clone();
+        let root = registry.create_main_session("root".into());
+        let child = registry.create_subagent_with_parent(
+            "long-running child".into(),
+            None,
+            Some(root.id.clone()),
+        );
+        registry.mark_running(&child.id).unwrap();
+        let first_reply = if use_task_wait {
+            // Leave room for the full observation deadline before task_wait expires.
+            scripted_tool_call(
+                "task_wait",
+                serde_json::json!({"task_ids": [&child.id], "wait_ms": 60_000}),
+            )
+        } else {
+            scripted_reply()
+        };
+        let (requested, next_request) = std::sync::mpsc::channel();
+        let (child_finished, wait_child_finished) = std::sync::mpsc::channel();
+        let provider = serve_scripted_provider_with(
+            &mut config,
+            Duration::from_secs(if cfg!(windows) { 30 } else { 10 }),
+            [first_reply, scripted_reply()],
+            move |index, _| {
+                if index == 1 {
+                    let _ = requested.send(());
+                    wait_child_finished.recv_timeout(parent_timeout).unwrap();
+                }
+            },
+        );
+        let steer = ThreadSteerHandle::default();
+        let (entered, wait_entered) = std::sync::mpsc::sync_channel(1);
+        let (resume, wait_resume) = std::sync::mpsc::channel();
+        steer.probe_next_wait(entered, wait_resume);
+        let worker = std::thread::spawn(move || {
+            wait_entered.recv_timeout(parent_timeout).unwrap();
+            *now.lock().unwrap() = due;
+            resume.send(()).unwrap();
+            let requested_while_live = next_request
+                .recv_timeout(request_while_live_timeout)
+                .is_ok();
+            let hold_while_live = hold_updates.borrow().hold;
+            registry.complete(&child.id, "child done".into()).unwrap();
+            child_finished.send(()).unwrap();
+            (requested_while_live, hold_while_live)
+        });
+        let request = ThreadTurnRequest::new("wait for a child")
+            .with_root_task_id(root.id)
+            .with_steer_handle(steer);
+        assert_eq!(
+            thread.run_request(&config, &request, io::sink()).unwrap(),
+            RunStatus::Success
+        );
+        let (requested_while_live, hold_while_live) = worker.join().unwrap();
+        let received = provider.join().unwrap();
+        let messages = received[1]["messages"].as_array().unwrap();
+        let notice = messages.iter().position(|message| {
+            message["role"] == "system"
+                && message["content"].as_str().is_some_and(|text| {
+                    text.starts_with("<alarm id=\"") && text.contains("check CI")
+                })
+        });
+        assert_eq!(
+            requested_while_live,
+            expected_hold.is_none(),
+            "the alarm should end the wait only when unheld"
+        );
+        assert_eq!(hold_while_live, expected_hold);
+        if expected_hold.is_some() {
+            assert_eq!(notice, None);
+            assert_eq!(store.due(), alarms);
+            assert_eq!(
+                store.unattended_wakes(),
+                if limit {
+                    crate::MAX_UNATTENDED_ALARM_WAKES
+                } else {
+                    0
+                }
+            );
+        } else {
+            let notice = notice.expect("next request carries the alarm notice");
+            assert!(
+                messages[notice + 1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("check docs")
+            );
+            assert!(crate::AlarmStore::restore(Some(&path)).list().is_empty());
+            assert_eq!(store.unattended_wakes(), 1);
+            if use_task_wait {
+                let result = &messages[notice - 1];
+                assert_eq!(result["role"], "tool");
+                let result: serde_json::Value =
+                    serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["return_reason"], "alarm_due");
+            }
+        }
+    }
+
+    #[test]
+    fn an_alarm_ends_the_parent_child_wait_after_the_last_answer() {
+        assert_alarm_in_parent_wait(false, None);
+    }
+
+    #[test]
+    fn an_interrupted_alarm_stays_pending_while_the_parent_waits_for_a_child() {
+        assert_alarm_in_parent_wait(false, Some(crate::AlarmHold::Interrupted));
+    }
+
+    #[test]
+    fn an_alarm_at_the_limit_leaves_the_parent_waiting_for_a_child() {
+        assert_alarm_in_parent_wait(false, Some(crate::AlarmHold::Limit));
+    }
+
+    #[test]
+    fn an_alarm_ends_the_parent_task_wait_before_its_notice_is_delivered() {
+        assert_alarm_in_parent_wait(true, None);
+    }
+
     #[test]
     fn a_steer_outside_a_wait_is_unchanged() {
         use orca_core::event_schema::{EventEnvelope, EventType};
@@ -5256,6 +5492,90 @@ while IFS= read -r line; do
         assert!(notices[0].contains(&tasks[0]));
         assert!(notices[0].contains("first-output"));
         assert_eq!(result.unwrap(), RunStatus::Success);
+    }
+
+    #[test]
+    fn an_alarm_and_shell_completion_follow_the_saved_tool_result_in_one_request() {
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().into());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = HistoryMode::Record;
+        config.alarms.interactive = true;
+        let provider = serve_scripted_provider(
+            &mut config,
+            [
+                scripted_tool_call(
+                    "bash",
+                    serde_json::json!({
+                        "command": command_after_release("release-first", "first-output"),
+                        "yield_time_ms": 10
+                    }),
+                ),
+                scripted_reply(),
+            ],
+        );
+        let mut thread = RuntimeThread::start(&config, "alarm and shell notices").unwrap();
+        let path = thread
+            .session_mut()
+            .writer_mut()
+            .unwrap()
+            .path()
+            .to_path_buf();
+        let store = crate::AlarmStore::restore(Some(&path));
+        thread.thread_extensions_handle().insert(Arc::clone(&store));
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        let before_boundary = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&before_boundary);
+        let session_path = path.clone();
+        let due = alarm.due_at_ms;
+        let (result, tasks) =
+            run_turn_with_shell_completions(&mut thread, &config, cwd.path(), false, move || {
+                *captured.lock().unwrap() = std::fs::read(&session_path)?;
+                *now.lock().unwrap() = due;
+                Ok(())
+            });
+        assert_eq!(result.unwrap(), RunStatus::Success);
+        assert!(store.list().is_empty());
+        let received = provider.join().unwrap();
+        let notice = crate::alarm_notice(&alarm, due, &chrono::Local);
+        assert!(
+            !received[0]["messages"].as_array().unwrap().iter().any(|m| {
+                m["content"] == notice
+                    || m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("<task-notification>"))
+            })
+        );
+        let messages = received[1]["messages"].as_array().unwrap();
+        let tool = messages.iter().position(|m| m["role"] == "tool").unwrap();
+        assert_eq!(messages[tool + 1]["role"], "system");
+        assert_eq!(messages[tool + 1]["content"], notice);
+        assert_eq!(messages[tool + 2]["role"], "system");
+        let shell = messages[tool + 2]["content"].as_str().unwrap();
+        assert!(shell.starts_with("<task-notification>") && shell.contains(&tasks[0]));
+
+        let before = before_boundary.lock().unwrap();
+        assert!(!before.is_empty());
+        let after = std::fs::read(&path).unwrap();
+        let appended = after
+            .strip_prefix(before.as_slice())
+            .expect("transcript prefix changed");
+        let records = std::str::from_utf8(appended)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["type"] == "conversation.message")
+            .collect::<Vec<_>>();
+        assert_eq!(records[0]["message"]["role"], "tool");
+        assert_eq!(records[1]["message"]["role"], "system");
+        assert_eq!(records[1]["message"]["content"], notice);
+        assert_eq!(records[2]["message"]["role"], "system");
+        assert_eq!(records[2]["message"]["content"], shell);
     }
 
     #[test]
@@ -7429,6 +7749,7 @@ while IFS= read -r line; do
                 tool_output_ingress: None,
                 wait_for_background_workflows: true,
                 root_task_id: None,
+                task_id: None,
                 child_budget: None,
             })
             .unwrap();
@@ -7507,6 +7828,7 @@ while IFS= read -r line; do
                     tool_output_ingress: None,
                     wait_for_background_workflows: true,
                     root_task_id: None,
+                    task_id: None,
                     child_budget: None,
                 })
                 .expect("dispatch normal call");

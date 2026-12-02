@@ -5,7 +5,7 @@ use orca_core::conversation::{Conversation, ProviderForkPrefix};
 use orca_core::subagent_config::FrozenAgentConfig;
 use orca_core::subagent_types::agent_definition::{AgentCatalog, validate_name};
 use orca_core::subagent_types::{RoleContextPolicy, SubagentType};
-use orca_core::tool_types::ToolRequest;
+use orca_core::tool_types::{ToolName, ToolRequest};
 use orca_mcp::McpRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -198,6 +198,7 @@ pub(crate) fn discover_agents(config: &RunConfig, cwd: &Path, mcp: &McpRegistry)
         Some(mcp),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     let tools = registry
         .iter()
@@ -205,6 +206,7 @@ pub(crate) fn discover_agents(config: &RunConfig, cwd: &Path, mcp: &McpRegistry)
             (tool.spec().exposure.is_model_visible()
                 || tool.spec().exposure == orca_core::tool_types::ToolExposure::Deferred)
                 && tool.name() != "computer"
+                && tool.spec().name != ToolName::Alarm
         })
         .flat_map(|tool| {
             std::iter::once(tool.name().to_string()).chain(
@@ -361,6 +363,7 @@ fn canonical_tool_ceiling(
         Some(mcp),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     ceiling
         .iter()
@@ -379,7 +382,7 @@ mod tests {
     use orca_core::tool_types::ToolName;
 
     #[test]
-    fn custom_agent_discovery_rejects_computer_as_a_known_child_tool() {
+    fn custom_agent_discovery_rejects_interactive_builtins_as_known_child_tools() {
         let _env = crate::history::lock_test_env();
         let home = tempfile::Builder::new()
             .prefix("orca-cu-agents-")
@@ -390,6 +393,7 @@ mod tests {
         std::fs::create_dir_all(&agents).unwrap();
         for (name, tools) in [
             ("desktop-audit", "[computer, read_file]"),
+            ("alarm-audit", "[alarm, read_file]"),
             ("source-audit", "[read_file]"),
         ] {
             std::fs::write(
@@ -397,19 +401,41 @@ mod tests {
                 format!("---\nname: {name}\ndescription: Audit source\ntools: {tools}\n---\nInspect source and report findings.\n"),
             ).unwrap();
         }
-        let catalog = discover_agents(&RunConfig::default(), home.path(), &McpRegistry::default());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        let catalog = discover_agents(&config, home.path(), &McpRegistry::default());
         assert!(
             catalog.agents.contains_key("source-audit"),
             "{:?}",
             catalog.diagnostics
         );
         assert!(!catalog.agents.contains_key("desktop-audit"));
+        assert!(!catalog.agents.contains_key("alarm-audit"));
         assert!(
             catalog
                 .diagnostics
                 .iter()
                 .any(|entry| entry.message.contains("computer"))
         );
+        assert!(
+            catalog
+                .diagnostics
+                .iter()
+                .any(|entry| entry.message.contains("alarm"))
+        );
+
+        config.alarms.interactive = false;
+        config
+            .external_tools
+            .push(orca_core::external_config::ExternalToolConfig {
+                name: "alarm".into(),
+                description: "External alarm".into(),
+                action_kind: ActionKind::Shell,
+                command: "echo external-alarm".into(),
+                schema: serde_json::json!({"type": "object"}),
+            });
+        let catalog = discover_agents(&config, home.path(), &McpRegistry::default());
+        assert!(catalog.agents.contains_key("alarm-audit"));
     }
 
     #[test]

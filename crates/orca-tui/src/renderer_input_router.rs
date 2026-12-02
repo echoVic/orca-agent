@@ -5121,6 +5121,241 @@ mod tests {
         }
     }
 
+    fn schedule_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        fixture.state = crate::test_support::golden_state();
+        fixture.state.alarm_time_zone = Some(chrono::FixedOffset::east_opt(0).unwrap());
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T14:22:00Z")
+            .unwrap()
+            .timestamp_millis();
+        fixture.state.alarm_now_ms = Some(Box::new(move || Some(now)));
+        fixture
+            .state
+            .update(TuiEvent::AlarmsUpdated(Some(orca_runtime::AlarmsView {
+                alarms: [
+                    ("a1", "Review the build", -3 * 60_000),
+                    ("a2", "Check CI\nRead the full report", 10 * 60_000),
+                    ("a3", "Review the release", 153_480_000),
+                ]
+                .map(|(id, note, delay)| orca_runtime::Alarm {
+                    id: id.into(),
+                    note: note.into(),
+                    set_at_ms: now - 60 * 60_000,
+                    due_at_ms: now + delay,
+                })
+                .into(),
+                hold: Some(orca_runtime::AlarmHold::Limit),
+                read_only: false,
+            })));
+        submit_slash(&mut fixture, "/schedule");
+        fixture
+    }
+
+    #[test]
+    fn golden_schedule_panel_and_console_page() {
+        let mut fixture = schedule_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 34);
+        assert!(frame.contains("Held after 20 wakes without you"), "{frame}");
+        assert!(frame.contains("Enter to continue"), "{frame}");
+        assert!(
+            frame.contains("a1 · 14:19 (3 min late) · Review the build"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("a2 · 14:32 (in 10 min) · Check CI"),
+            "{frame}"
+        );
+        assert!(frame.contains("a3 · Dec 3 09:00"), "{frame}");
+        assert_surface_goldens(&mut fixture, "schedule");
+
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        console_key(&mut fixture, 'o');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Read the full report"), "{frame}");
+        assert!(!frame.contains("◷"), "{frame}");
+        crate::test_support::assert_golden("console-page-schedule-160x40", &frame);
+
+        let frame = draw_surface_fixture(&mut fixture, 139, 34);
+        assert!(frame.contains("Space to preview"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        let detail = draw_surface_fixture(&mut fixture, 139, 34);
+        assert!(detail.contains("Read the full report"), "{detail}");
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("Check CI".into()));
+        let frame = draw_surface_fixture(&mut fixture, 139, 34);
+        assert!(frame.contains("Alt+Space to preview"), "{frame}");
+        surface_key(&mut fixture, KeyCode::Char(' '), KeyModifiers::ALT);
+        let detail = draw_surface_fixture(&mut fixture, 139, 34);
+        assert!(detail.contains("Read the full report"), "{detail}");
+    }
+
+    #[test]
+    fn schedule_uses_the_live_view_and_clamps_the_filtered_selection() {
+        let mut fixture = schedule_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        for key in ['R', 'e', 'v', 'i', 'e', 'w'] {
+            surface_key(&mut fixture, KeyCode::Char(key), KeyModifiers::NONE);
+        }
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 1);
+        let mut view = fixture.state.alarms.clone().unwrap();
+        view.alarms.pop();
+        fixture
+            .state
+            .update(TuiEvent::AlarmsUpdated(Some(view.clone())));
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().selected, 0);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("a1 · 14:19") && !frame.contains("a3 ·"),
+            "{frame}"
+        );
+        assert!(!frame.contains("a2 ·"), "{frame}");
+
+        surface_key(&mut fixture, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        surface_key(&mut fixture, KeyCode::Char('2'), KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("a2 · 14:32") && !frame.contains("a1 ·"),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.command_surface.is_none());
+        submit_slash(&mut fixture, "/schedule");
+
+        view.alarms.truncate(1);
+        view.hold = None;
+        fixture
+            .state
+            .update(TuiEvent::AlarmsUpdated(Some(view.clone())));
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("a1 · 14:19") && !frame.contains("a2 ·"),
+            "{frame}"
+        );
+
+        view.read_only = true;
+        fixture.state.update(TuiEvent::AlarmsUpdated(Some(view)));
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("This conversation's alarms were saved by a newer version of Orca."),
+            "{frame}"
+        );
+        assert!(!frame.contains("Ctrl+D"), "{frame}");
+        console_key(&mut fixture, 'd');
+        assert!(fixture.state.confirm.is_none());
+
+        fixture.state.update(TuiEvent::AlarmsUpdated(None));
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame
+                .contains("Alarms are available only in the main conversation of the terminal UI."),
+            "{frame}"
+        );
+
+        fixture
+            .state
+            .update(TuiEvent::AlarmsUpdated(Some(Default::default())));
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(
+            frame.contains("No alarms are pending. The agent sets one with its alarm tool."),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn schedule_cancel_uses_the_highlighted_alarm_and_standard_confirmation() {
+        let mut fixture = schedule_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        console_key(&mut fixture, 'd');
+        let frame = draw_surface_fixture(&mut fixture, 120, 34);
+        assert!(frame.contains("Cancel alarm a2?"), "{frame}");
+        assert!(
+            frame.contains("Check CI") && frame.contains("Read the full report"),
+            "{frame}"
+        );
+        assert_eq!(
+            fixture.state.confirm.as_ref().unwrap().confirm_label,
+            "Cancel alarm"
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(fixture.state.confirm.is_none());
+        assert!(fixture.action_rx.try_recv().is_err());
+
+        console_key(&mut fixture, 'd');
+        draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(fixture.action_rx.try_recv(),
+            Ok(UserAction::AlarmControl(orca_runtime::runtime_host::AlarmControl::Cancel { id })) if id == "a2"
+        ));
+        assert!(fixture.state.command_surface.is_some());
+        surface_key(&mut fixture, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().query, "d");
+        assert!(fixture.action_rx.try_recv().is_err());
+        assert!(fixture.state.confirm.is_none());
+    }
+
+    #[test]
+    fn schedule_enter_continues_each_hold_even_with_no_matching_rows() {
+        use orca_runtime::AlarmHold;
+        use orca_runtime::runtime_host::AlarmControl;
+
+        let mut fixture = schedule_fixture();
+        draw_surface_fixture(&mut fixture, 120, 34);
+        surface_key(&mut fixture, KeyCode::Char('q'), KeyModifiers::NONE);
+        let mut view = fixture.state.alarms.clone().unwrap();
+        for (hold, title) in [
+            (Some(AlarmHold::Limit), "Held after 20 wakes without you"),
+            (
+                Some(AlarmHold::Interrupted),
+                "Waiting for your next message",
+            ),
+            (None, "No alarms match."),
+        ] {
+            view.hold = hold;
+            fixture
+                .state
+                .update(TuiEvent::AlarmsUpdated(Some(view.clone())));
+            let frame = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(frame.contains(title), "{frame}");
+            assert_eq!(
+                frame.contains("Enter to continue"),
+                hold.is_some(),
+                "{frame}"
+            );
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            if hold.is_some() {
+                assert!(matches!(
+                    fixture.action_rx.try_recv(),
+                    Ok(UserAction::AlarmControl(AlarmControl::Continue))
+                ));
+            } else {
+                assert!(fixture.action_rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_opens_during_a_turn_and_shows_a_control_error_without_ending_it() {
+        let mut fixture = schedule_fixture();
+        fixture.state.clear_command_surface();
+        fixture.state.enter_running();
+        route_surface_event(&mut fixture, Event::Paste("/schedule".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Search alarms"), "{frame}");
+        assert!(fixture.action_rx.try_recv().is_err());
+
+        console_key(&mut fixture, 'o');
+        let expected = orca_runtime::AlarmError::UnknownId("a1".into()).to_string();
+        fixture
+            .state
+            .update(TuiEvent::AlarmControlRejected(expected.clone()));
+        assert_eq!(fixture.state.status, AppStatus::Running);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains(&expected), "{frame}");
+    }
+
     #[test]
     fn expand_hint_preserves_sessions_content_on_short_frames() {
         let mut fixture = saved_sessions_fixture();

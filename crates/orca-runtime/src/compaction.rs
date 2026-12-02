@@ -1706,6 +1706,9 @@ mod tests {
                 .to_string();
             assert!(writer.append_system_delivery_once(&notice).unwrap());
             conversation.add_system(notice.clone());
+            let alarm = "<alarm id=\"a1\">check CI</alarm>".to_string();
+            assert!(writer.append_system_delivery_once(&alarm).unwrap());
+            conversation.add_system(alarm.clone());
             // Ephemeral runtime context is rebuilt on resume, not restored.
             let ephemeral = Message::system("ephemeral runtime note".to_string());
             writer.append_legacy_message(&ephemeral).unwrap();
@@ -1742,6 +1745,8 @@ mod tests {
             assert!(adopted, "the compaction must write a snapshot");
             assert!(conversation.messages.iter().any(|message| matches!(message,
                 Message::System { content, pinned: false, .. } if content == &notice)));
+            assert!(conversation.messages.iter().any(|message| matches!(message,
+                Message::System { content, pinned: false, .. } if content == &alarm)));
 
             let transcript = crate::thread_store::JsonlThreadStore::new()
                 .load_session("notice-resume")
@@ -1757,7 +1762,14 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(system, vec![("fresh", false), (notice.as_str(), false)]);
+            assert_eq!(
+                system,
+                vec![
+                    ("fresh", false),
+                    (notice.as_str(), false),
+                    (alarm.as_str(), false)
+                ]
+            );
         });
     }
 

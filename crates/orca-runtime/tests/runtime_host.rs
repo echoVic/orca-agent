@@ -750,6 +750,7 @@ fn test_config(cwd: PathBuf) -> RunConfig {
         budget: Default::default(),
         subagents: SubagentConfig::default(),
         computer_use: orca_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
         tools: ToolConfig {
             shell_enforcement_decision: Some(
                 orca_core::capability::SandboxEnforcementDecision::new(
@@ -2232,6 +2233,1197 @@ fn a_finished_background_agent_wakes_the_idle_main_thread() {
     gate.release();
 
     host.shutdown().expect("shutdown runtime host");
+}
+
+mod alarm_firing {
+    use super::*;
+    use orca_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput};
+    use orca_runtime::runtime_host::{
+        ALARM_WAKE_PROMPT, AlarmControl, CHILD_RESULTS_WAKE_PROMPT, RuntimeThreadHandle,
+        RuntimeWake,
+    };
+    use orca_runtime::{Alarm, AlarmHold, AlarmStore, alarm_notice};
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+
+    const START: i64 = 1_800_000_000_000;
+    const MINUTE: i64 = 60_000;
+    const PASS: Duration = Duration::from_millis(50);
+    const LIVENESS: Duration = Duration::from_secs(8);
+    const AGENT_LIVENESS: Duration = if cfg!(windows) {
+        Duration::from_secs(30)
+    } else {
+        LIVENESS
+    };
+
+    struct Provider {
+        requests: Receiver<Request>,
+        _stop: mpsc::Sender<()>,
+    }
+
+    struct Request {
+        body: Value,
+        socket: TcpStream,
+    }
+
+    impl Request {
+        fn messages(&self) -> &[Value] {
+            self.body["messages"].as_array().unwrap()
+        }
+
+        fn alarm_notices(&self) -> Vec<&str> {
+            self.messages()
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .filter_map(|message| message["content"].as_str())
+                .filter(|text| text.starts_with("<alarm id=\""))
+                .collect()
+        }
+
+        fn last_user(&self) -> &str {
+            self.messages()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+        }
+
+        fn reply(mut self, response: Value) {
+            let body = format!("data: {response}\n\ndata: [DONE]\n\n");
+            write!(self.socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+
+        fn finish(self) {
+            self.reply(
+                json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}),
+            );
+        }
+
+        fn call(self, id: &str, name: &str, arguments: Value) {
+            self.reply(json!({"choices": [{
+                "delta": {"reasoning_content": "Call the tool.", "tool_calls": [{
+                    "index": 0, "id": id, "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                }]}, "finish_reason": "tool_calls"
+            }]}));
+        }
+    }
+
+    impl Provider {
+        fn new(config: &mut RunConfig) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            config.provider = ProviderKind::DeepSeek;
+            config.api_key = Some("test-only".into());
+            config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+            listener.set_nonblocking(true).unwrap();
+            let (requests, received) = mpsc::channel();
+            let (stop, stopped) = mpsc::channel();
+            std::thread::spawn(move || {
+                loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            socket.set_nonblocking(false).unwrap();
+                            socket.set_read_timeout(Some(LIVENESS)).unwrap();
+                            let mut reader = BufReader::new(&socket);
+                            let mut length = None;
+                            loop {
+                                let mut line = String::new();
+                                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((key, value)) = line.split_once(':')
+                                    && key.eq_ignore_ascii_case("content-length")
+                                {
+                                    length = Some(value.trim().parse().unwrap());
+                                }
+                            }
+                            let mut body = vec![0; length.unwrap()];
+                            reader.read_exact(&mut body).unwrap();
+                            if requests
+                                .send(Request {
+                                    body: serde_json::from_slice(&body).unwrap(),
+                                    socket,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if !matches!(stopped.recv_timeout(PASS), Err(RecvTimeoutError::Timeout))
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) => panic!("accept provider request: {error}"),
+                    }
+                }
+            });
+            Self {
+                requests: received,
+                _stop: stop,
+            }
+        }
+
+        fn next(&self) -> Request {
+            self.next_with_timeout(LIVENESS)
+        }
+
+        fn next_with_timeout(&self, timeout: Duration) -> Request {
+            self.requests.recv_timeout(timeout).expect("model request")
+        }
+
+        fn quiet_for(&self, passes: usize) {
+            for _ in 0..passes {
+                assert!(
+                    matches!(
+                        self.requests.recv_timeout(PASS),
+                        Err(RecvTimeoutError::Timeout)
+                    ),
+                    "unexpected model request"
+                );
+            }
+        }
+    }
+
+    fn config(cwd: &tempfile::TempDir) -> RunConfig {
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.alarms.interactive = true;
+        config.history_mode = HistoryMode::Record;
+        config
+    }
+
+    fn clock(store: &AlarmStore, now: i64) -> Arc<Mutex<i64>> {
+        let time = Arc::new(Mutex::new(now));
+        let provider_time = Arc::clone(&time);
+        store.set_clock(Arc::new(move || *provider_time.lock().unwrap()));
+        time
+    }
+
+    fn arm(thread: &RuntimeThreadHandle) -> (Arc<AlarmStore>, Arc<Mutex<i64>>, Alarm) {
+        let store = thread.alarms().unwrap();
+        let time = clock(&store, START);
+        let alarm = store.set(START + 10 * MINUTE, "check CI").unwrap();
+        (store, time, alarm)
+    }
+
+    fn wait_for(predicate: impl FnMut() -> bool, description: &str) {
+        wait_for_with_timeout(predicate, description, LIVENESS);
+    }
+
+    fn wait_for_with_timeout(
+        mut predicate: impl FnMut() -> bool,
+        description: &str,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        while !predicate() {
+            assert!(Instant::now() < deadline, "{description}");
+            std::thread::sleep(PASS);
+        }
+    }
+
+    fn idle(thread: &RuntimeThreadHandle) {
+        wait_for(
+            || matches!(thread.state(), Ok(RuntimeThreadState::Idle)),
+            "thread did not go idle",
+        );
+    }
+
+    fn observe_due_alarm_pass(
+        thread: &RuntimeThreadHandle,
+        store: &AlarmStore,
+        due_at_ms: i64,
+        after: Instant,
+    ) {
+        let (observed, passes) = mpsc::channel();
+        store.set_clock(Arc::new(move || {
+            if Instant::now() >= after {
+                let _ = observed.send(());
+            }
+            due_at_ms
+        }));
+        passes
+            .recv_timeout(LIVENESS)
+            .expect("actor checked due alarms");
+        // The actor handles this command after the wake check has returned.
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+    }
+
+    fn transcript(thread: &RuntimeThreadHandle) -> SessionTranscript {
+        history::load_session(thread.session_id().unwrap()).unwrap()
+    }
+
+    fn saved_alarms(transcript: &SessionTranscript) -> Vec<Value> {
+        fs::read_to_string(&transcript.path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["type"] == "runtime.alarms.snapshot")
+            .collect()
+    }
+
+    fn assert_opening(request: &Request, alarm: &Alarm, prompt: &str) {
+        assert_eq!(request.last_user(), prompt);
+        let notice = alarm_notice(alarm, alarm.due_at_ms, &chrono::Local);
+        assert_eq!(request.alarm_notices().last(), Some(&notice.as_str()));
+        let messages = request.messages();
+        let notice_index = messages
+            .iter()
+            .position(|m| m["content"] == notice)
+            .unwrap();
+        let prompt_index = messages
+            .iter()
+            .rposition(|m| m["content"] == prompt)
+            .unwrap();
+        assert!(notice_index < prompt_index, "alarm did not open the turn");
+    }
+
+    #[test]
+    fn a_due_alarm_wakes_the_idle_main_thread() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "alarm wake").unwrap();
+        attach_interactive_surface(&thread);
+        let (store, now, alarm) = arm(&thread);
+        provider.quiet_for(6);
+        let path = transcript(&thread).path;
+        let before_wake = fs::read(&path).unwrap();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let request = provider.next();
+        assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
+        request.finish();
+        idle(&thread);
+        assert!(fs::read(&path).unwrap().starts_with(&before_wake));
+        assert!(store.list().is_empty());
+        assert_eq!(
+            saved_alarms(&transcript(&thread)).last().unwrap()["alarms"],
+            json!([])
+        );
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_due_during_a_turn_is_delivered_at_its_next_boundary() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "in-turn alarm").unwrap();
+        attach_interactive_surface(&thread);
+        let (store, now, alarm) = arm(&thread);
+        let turn = thread
+            .start_turn(HostedTurnRequest::new("two tool rounds"), io::sink())
+            .unwrap();
+        let first = provider.next();
+        assert!(first.alarm_notices().is_empty());
+        *now.lock().unwrap() = alarm.due_at_ms;
+        first.call("first", "alarm", json!({"action": "list"}));
+        let second = provider.next();
+        assert_eq!(second.last_user(), "two tool rounds");
+        assert_eq!(
+            second.alarm_notices(),
+            [alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local)]
+        );
+        second.call("second", "alarm", json!({"action": "list"}));
+        let final_request = provider.next();
+        assert_eq!(final_request.alarm_notices().len(), 1);
+        final_request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        provider.quiet_for(1);
+        assert!(store.list().is_empty());
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn alarms_and_finished_agents_share_one_turn() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "shared wake").unwrap();
+        let (_, now, alarm) = arm(&thread);
+        finish_background_agent(&thread, "survey the crate");
+        *now.lock().unwrap() = alarm.due_at_ms;
+        attach_interactive_surface(&thread);
+        let request = provider.next_with_timeout(AGENT_LIVENESS);
+        assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
+        assert!(request.messages().iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("survey the crate: done"))
+        }));
+        request.finish();
+        idle(&thread);
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn several_due_alarms_arrive_in_due_order_in_one_turn() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "ordered alarms").unwrap();
+        let (store, now, later) = arm(&thread);
+        let first = store.set(START + MINUTE, "first").unwrap();
+        let second = store.set(START + MINUTE, "second").unwrap();
+        *now.lock().unwrap() = later.due_at_ms;
+        attach_interactive_surface(&thread);
+        let request = provider.next();
+        assert_eq!(
+            request.alarm_notices(),
+            [&first, &second, &later].map(|a| alarm_notice(a, later.due_at_ms, &chrono::Local))
+        );
+        request.finish();
+        idle(&thread);
+        assert!(store.list().is_empty());
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_waits_for_each_gate() {
+        let _home = lock_orca_home();
+        for paused in [true, false] {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config, "blocked alarm").unwrap();
+            let (store, now, alarm) = arm(&thread);
+            if paused {
+                attach_interactive_surface(&thread);
+                let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+                thread
+                    .prompt_queue(PromptQueueAction::Pause {
+                        expected_revision: queue.revision,
+                    })
+                    .unwrap();
+            }
+            *now.lock().unwrap() = alarm.due_at_ms;
+            provider.quiet_for(1);
+            assert_eq!(store.due(), [alarm.clone()]);
+            if paused {
+                wait_for(
+                    || store.view().hold == Some(AlarmHold::Interrupted),
+                    "paused queue did not hold the alarm",
+                );
+                let turn = thread
+                    .start_turn(
+                        HostedTurnRequest::new("my next message").with_backtrack_target(true),
+                        io::sink(),
+                    )
+                    .unwrap();
+                let request = provider.next();
+                assert_opening(&request, &alarm, "my next message");
+                request.finish();
+                assert_eq!(
+                    turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                    &OperationOutcome::Completed(RunStatus::Success)
+                );
+            } else {
+                attach_interactive_surface(&thread);
+                let request = provider.next();
+                assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
+                request.finish();
+                idle(&thread);
+            }
+            assert!(store.list().is_empty());
+            provider.quiet_for(1);
+            host.shutdown().unwrap();
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config, "alarm with a queued prompt")
+            .unwrap();
+        let (store, now, alarm) = arm(&thread);
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        provider.quiet_for(1);
+        assert_eq!(store.due(), [alarm.clone()]);
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: PromptQueueInput::text("queued first"),
+            })
+            .unwrap();
+        let request = provider.next();
+        assert_opening(&request, &alarm, "queued first");
+        request.finish();
+        idle(&thread);
+        assert!(store.list().is_empty());
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn continue_releases_an_interrupted_alarm() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "interrupted alarm").unwrap();
+        let (store, now, alarm) = arm(&thread);
+        let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread
+            .prompt_queue(PromptQueueAction::Pause {
+                expected_revision: queue.revision,
+            })
+            .unwrap();
+        attach_interactive_surface(&thread);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        wait_for(
+            || store.view().hold == Some(AlarmHold::Interrupted),
+            "paused queue did not hold the alarm",
+        );
+        assert_eq!(
+            thread.alarm_control(AlarmControl::Continue).unwrap().hold,
+            None
+        );
+        let request = provider.next();
+        assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
+        request.finish();
+        idle(&thread);
+        assert!(store.list().is_empty());
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_waits_for_a_pending_approval_and_joins_the_next_request() {
+        let _home = lock_orca_home();
+        use orca_runtime::surface::{
+            InteractionPatch, SurfaceAllowDeny, SurfaceClientInteractionAnswer,
+        };
+
+        let cwd = tempfile::tempdir().unwrap();
+        fs::write(cwd.path().join("witness.txt"), "before").unwrap();
+        let mut config = config(&cwd);
+        config.approval_mode = ApprovalMode::Suggest;
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config, "approval holds the request")
+            .unwrap();
+        let (store, now, alarm) = arm(&thread);
+        let (sender, follows) = mpsc::channel();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), sender);
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: PromptQueueInput::text("write with approval"),
+            })
+            .unwrap();
+        let mut follow = follows.recv_timeout(LIVENESS).unwrap();
+        provider.next().call(
+            "the-edit",
+            "edit",
+            json!({"path": "witness.txt", "old_text": "before", "new_text": "after"}),
+        );
+        let deadline = Instant::now() + LIVENESS;
+        let interaction = loop {
+            let item = follow
+                .subscription
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("pending approval");
+            if let SurfaceSubscriptionItem::Batch { batch } = item
+                && let Some(id) =
+                    batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .find_map(|envelope| match &envelope.event {
+                            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                                interaction,
+                            }) if interaction.kind == SurfaceInteractionKind::ToolApproval => {
+                                Some(interaction.interaction_id.clone())
+                            }
+                            _ => None,
+                        })
+            {
+                break id;
+            }
+        };
+        *now.lock().unwrap() = alarm.due_at_ms;
+        provider.quiet_for(1);
+        assert_eq!(store.due(), [alarm.clone()]);
+        assert!(matches!(
+            follow
+                .client
+                .respond_interaction_by_id(
+                    SurfaceRequestId::new(),
+                    interaction,
+                    SurfaceClientInteractionAnswer::ToolApproval {
+                        decision: SurfaceAllowDeny::Deny
+                    },
+                )
+                .unwrap(),
+            MutationReply::Committed { .. }
+        ));
+        let request = provider.next();
+        assert_eq!(
+            request.alarm_notices(),
+            [alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local)]
+        );
+        request.finish();
+        idle(&thread);
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_agents_thread_has_no_alarms() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let marker = cwd.path().join("release-agent");
+        let mut config = config(&cwd);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().unwrap();
+        let parent = host.start_thread(config, "parent with alarms").unwrap();
+        let first = parent
+            .start_turn(HostedTurnRequest::new("mock_usage"), io::sink())
+            .unwrap();
+        assert_eq!(
+            first.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        let (store, now, alarm) = arm(&parent);
+        let turn = parent
+            .start_turn(
+                HostedTurnRequest::new(format!(
+                    "subagent async mock_stream_release_marker {}",
+                    marker.display()
+                )),
+                io::sink(),
+            )
+            .unwrap();
+        let handle = host.handle();
+        let mut child_id = None;
+        wait_for_with_timeout(
+            || {
+                child_id = handle
+                    .agent_registry_snapshot(parent.thread_id())
+                    .agents
+                    .into_iter()
+                    .map(|agent| agent.thread_id)
+                    .find(|id| !id.is_empty());
+                child_id.is_some()
+            },
+            "agent never published its child thread",
+            AGENT_LIVENESS,
+        );
+        let child = handle.resolve_live_thread(&child_id.unwrap()).unwrap();
+        assert!(child.alarms().is_none());
+        assert!(child.subscribe_alarms().is_none());
+        *now.lock().unwrap() = alarm.due_at_ms;
+        fs::write(marker, "release").unwrap();
+        assert_eq!(
+            turn.wait_timeout(AGENT_LIVENESS)
+                .expect("parent turn after releasing the child")
+                .outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        attach_interactive_surface(&parent);
+        wait_for(
+            || store.list().is_empty(),
+            "parent did not deliver the alarm",
+        );
+        idle(&parent);
+        let notice = alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local);
+        let contains_notice = |thread| {
+            history::resume_conversation(&transcript(thread), String::new())
+                .messages
+                .iter()
+                .any(|message| {
+                    matches!(message,
+                Message::System { content, .. } if content == &notice)
+                })
+        };
+        assert!(contains_notice(&parent));
+        assert!(!contains_notice(&child));
+        host.shutdown().unwrap();
+    }
+
+    fn reach_alarm_limit(
+        thread: &RuntimeThreadHandle,
+        provider: &Provider,
+    ) -> (Arc<AlarmStore>, Arc<Mutex<i64>>, Alarm) {
+        let (store, now, mut alarm) = arm(thread);
+        attach_interactive_surface(thread);
+        for index in 0..20 {
+            *now.lock().unwrap() = alarm.due_at_ms;
+            let request = provider.next();
+            assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
+            request.call(
+                &format!("set-{index}"),
+                "alarm",
+                json!({"action": "set", "in_minutes": 1, "note": "check again"}),
+            );
+            let final_request = provider.next();
+            alarm = store
+                .list()
+                .into_iter()
+                .next()
+                .expect("tool set the next alarm");
+            final_request.finish();
+            idle(thread);
+        }
+        *now.lock().unwrap() = alarm.due_at_ms;
+        wait_for(
+            || store.view().hold == Some(AlarmHold::Limit),
+            "twenty-first wake was not held",
+        );
+        provider.quiet_for(1);
+        (store, now, alarm)
+    }
+
+    #[test]
+    fn the_twenty_first_unattended_wake_is_held() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "alarm limit").unwrap();
+        let (store, _, alarm) = reach_alarm_limit(&thread, &provider);
+        assert_eq!(store.list(), [alarm.clone()]);
+        assert_eq!(
+            thread.alarm_control(AlarmControl::Continue).unwrap().hold,
+            None
+        );
+        let request = provider.next();
+        assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
+        request.finish();
+        idle(&thread);
+        assert!(store.list().is_empty());
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_held_alarm_is_not_delivered_by_a_wake_for_finished_agents() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "held alarm").unwrap();
+        let (store, now, alarm) = reach_alarm_limit(&thread, &provider);
+        finish_background_agent(&thread, "survey the crate");
+        let wake = provider.next_with_timeout(AGENT_LIVENESS);
+        assert_eq!(wake.last_user(), CHILD_RESULTS_WAKE_PROMPT);
+        assert!(wake.messages().iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("survey the crate: done"))
+        }));
+        assert_eq!(wake.alarm_notices().len(), 20);
+        wake.call("held-in-turn", "alarm", json!({"action": "list"}));
+        let boundary = provider.next();
+        assert_eq!(boundary.alarm_notices().len(), 20);
+        boundary.finish();
+        idle(&thread);
+        assert_eq!(store.view().hold, Some(AlarmHold::Limit));
+        assert_eq!(store.list(), [alarm.clone()]);
+        let turn = thread
+            .start_turn(
+                HostedTurnRequest::new("I'm back").with_backtrack_target(true),
+                io::sink(),
+            )
+            .unwrap();
+        let request = provider.next();
+        assert_eq!(request.last_user(), "I'm back");
+        assert_eq!(
+            request.alarm_notices().last().unwrap(),
+            &alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local)
+        );
+        request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert_eq!(store.view().hold, None);
+        let next = store.set(alarm.due_at_ms + MINUTE, "next").unwrap();
+        *now.lock().unwrap() = next.due_at_ms;
+        let next_request = provider.next();
+        assert_eq!(next_request.last_user(), ALARM_WAKE_PROMPT);
+        assert_eq!(
+            next_request.alarm_notices().last().unwrap(),
+            &alarm_notice(&next, next.due_at_ms, &chrono::Local)
+        );
+        next_request.finish();
+        idle(&thread);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_wake_that_cannot_start_is_not_retried_for_the_same_alarms() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "failed wake").unwrap();
+        let (store, _, first) = arm(&thread);
+        let (follows, dropped) = mpsc::channel();
+        drop(dropped);
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        observe_due_alarm_pass(&thread, &store, first.due_at_ms, Instant::now());
+        assert_eq!(store.list(), [first.clone()]);
+        let AttachResult::FreshAttached { attachment } =
+            thread.surface().attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+                interaction_capabilities: BTreeSet::new(),
+            })
+        else {
+            panic!("attach to inspect failed wake");
+        };
+        let snapshot = &attachment.baseline.snapshot;
+        assert_eq!(snapshot.operation_history.len(), 1);
+        assert!(snapshot.operation_history[0].terminal.is_some());
+        assert!(snapshot.foreground_operation.is_none());
+        assert!(snapshot.queued_operations.is_empty());
+        // With a working observer, check the same due set after the backoff.
+        let (follows, received) = mpsc::channel();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        observe_due_alarm_pass(
+            &thread,
+            &store,
+            first.due_at_ms,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(store.due(), [first.clone()]);
+
+        // One newly due alarm makes the next attempt eligible.
+        let now = clock(&store, first.due_at_ms);
+        let second = store.set(first.due_at_ms + MINUTE, "check docs").unwrap();
+        *now.lock().unwrap() = second.due_at_ms;
+        let follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::Alarm));
+        let request = provider.next();
+        assert_eq!(request.alarm_notices().len(), 2);
+        request.finish();
+        idle(&thread);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn overdue_alarms_fire_once_a_surface_attaches_after_resume() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "save alarms").unwrap();
+        let (store, _, first) = arm(&thread);
+        let second = store.set(first.due_at_ms + MINUTE, "check docs").unwrap();
+        let id = thread.session_id().unwrap().to_owned();
+        host.shutdown().unwrap();
+        let resumed_now = START + 24 * 60 * MINUTE;
+        config.history_mode = HistoryMode::Resume(id);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "resume alarms").unwrap();
+        let store = thread.alarms().unwrap();
+        clock(&store, resumed_now);
+        assert_eq!(store.list(), [first.clone(), second.clone()]);
+        provider.quiet_for(1);
+        attach_interactive_surface(&thread);
+        let request = provider.next();
+        assert_eq!(request.last_user(), ALARM_WAKE_PROMPT);
+        assert_eq!(
+            request.alarm_notices(),
+            [&first, &second].map(|a| alarm_notice(a, resumed_now, &chrono::Local))
+        );
+        assert!(request.alarm_notices()[0].contains("late=\"23 h 50 min\""));
+        assert!(request.alarm_notices()[1].contains("late=\"23 h 49 min\""));
+        request.finish();
+        idle(&thread);
+        provider.quiet_for(1);
+        assert!(store.list().is_empty());
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn no_store_means_no_alarms() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config.clone(), "save disabled alarm")
+            .unwrap();
+        let store = thread.alarms().unwrap();
+        let past = chrono::Utc::now().timestamp_millis() - 2 * MINUTE;
+        clock(&store, past);
+        store
+            .set(past + MINUTE, "do not deliver on flag-off host")
+            .unwrap();
+        let transcript = transcript(&thread);
+        let saved = saved_alarms(&transcript);
+        let id = thread.session_id().unwrap().to_owned();
+        host.shutdown().unwrap();
+        config.history_mode = HistoryMode::Resume(id);
+        config.alarms.interactive = false;
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "no alarm store").unwrap();
+        assert!(thread.alarms().is_none());
+        assert!(thread.subscribe_alarms().is_none());
+        attach_interactive_surface(&thread);
+        provider.quiet_for(1);
+        let turn = thread
+            .start_turn(HostedTurnRequest::new("ordinary turn"), io::sink())
+            .unwrap();
+        let request = provider.next();
+        assert!(request.alarm_notices().is_empty());
+        assert!(
+            !request.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "alarm")
+        );
+        request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert_eq!(saved_alarms(&transcript), saved);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_fork_starts_with_no_alarms_and_a_rewind_keeps_them() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "fork source").unwrap();
+        let (store, _, alarm) = arm(&thread);
+        for prompt in ["first prompt", "rewind this"] {
+            let turn = thread
+                .start_turn(
+                    HostedTurnRequest::new(prompt).with_backtrack_target(true),
+                    io::sink(),
+                )
+                .unwrap();
+            provider.next().finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+        }
+        config.history_mode = HistoryMode::Fork(thread.session_id().unwrap().to_owned());
+        let fork = host.start_thread(config, "the fork").unwrap();
+        assert!(fork.alarms().unwrap().list().is_empty());
+        let target = thread
+            .list_rewind_checkpoints()
+            .unwrap()
+            .into_iter()
+            .find(|target| target.prompt_preview == "rewind this")
+            .unwrap();
+        thread
+            .rewind_checkpoint(
+                &target.message_id,
+                orca_core::rewind::RewindMode::Conversation,
+                false,
+            )
+            .unwrap();
+        assert_eq!(store.list(), [alarm]);
+        assert_eq!(
+            AlarmStore::restore(Some(&transcript(&thread).path)).list(),
+            store.list()
+        );
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn the_follow_names_the_wakes_reason() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "follow reason").unwrap();
+        let (_, now, alarm) = arm(&thread);
+        let (follows, received) = mpsc::channel();
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::Alarm));
+        provider.next().finish();
+        idle(&thread);
+        let surface = thread.surface();
+        let AttachResult::FreshAttached { attachment } = surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) else {
+            panic!("attach snapshot");
+        };
+        use orca_runtime::surface::{SurfaceItem, SurfaceResolvedInputFact, SurfaceUserInputState};
+        assert!(attachment.baseline.snapshot.items.iter().any(|item| matches!(item, SurfaceItem::UserMessage {
+            input: SurfaceUserInputState::Resolved { fact: SurfaceResolvedInputFact::Replayable { input, .. } }, ..
+        } if input.canonical_text.as_str() == ALARM_WAKE_PROMPT)));
+        assert!(
+            !attachment
+                .baseline
+                .snapshot
+                .items
+                .iter()
+                .any(|item| matches!(item, SurfaceItem::SystemMessage { .. }))
+        );
+        drop(follow);
+        finish_background_agent(&thread, "survey the crate");
+        let follow = received.recv_timeout(AGENT_LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::ChildResults));
+        provider.next_with_timeout(AGENT_LIVENESS).finish();
+        idle(&thread);
+        drop(follow);
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: PromptQueueInput::text("queued message"),
+            })
+            .unwrap();
+        let follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, None);
+        provider.next().finish();
+        idle(&thread);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_due_during_the_last_answer_wakes_after_the_turn() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "last answer").unwrap();
+        let (store, now, alarm) = arm(&thread);
+        let turn = thread
+            .start_turn(HostedTurnRequest::new("last answer"), io::sink())
+            .unwrap();
+        let request = provider.next();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert!(!thread.snapshot().unwrap().messages().iter().any(
+            |m| matches!(m, Message::System { content, .. } if content.starts_with("<alarm id=\""))
+        ));
+        assert_eq!(store.due(), [alarm.clone()]);
+        attach_interactive_surface(&thread);
+        let wake = provider.next();
+        assert_opening(&wake, &alarm, ALARM_WAKE_PROMPT);
+        wake.finish();
+        idle(&thread);
+        provider.quiet_for(1);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_notice_stays_in_the_models_history_after_a_resume() {
+        let _home = lock_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config.clone(), "keep alarm notice")
+            .unwrap();
+        let (_, now, alarm) = arm(&thread);
+        attach_interactive_surface(&thread);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let wake = provider.next();
+        assert_opening(&wake, &alarm, ALARM_WAKE_PROMPT);
+        wake.finish();
+        idle(&thread);
+        let id = thread.session_id().unwrap().to_owned();
+        host.shutdown().unwrap();
+        for interactive in [false, true] {
+            config.history_mode = HistoryMode::Resume(id.clone());
+            config.alarms.interactive = interactive;
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config.clone(), "read saved notice")
+                .unwrap();
+            let turn = thread
+                .start_turn(HostedTurnRequest::new("what happened?"), io::sink())
+                .unwrap();
+            let request = provider.next();
+            assert_eq!(request.last_user(), "what happened?");
+            let notice = alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local);
+            assert_eq!(request.alarm_notices(), [notice.as_str()]);
+            let alarm_index = request
+                .messages()
+                .iter()
+                .position(|m| m["content"] == notice)
+                .unwrap();
+            let wake_index = request
+                .messages()
+                .iter()
+                .position(|m| m["content"] == ALARM_WAKE_PROMPT)
+                .unwrap();
+            assert!(alarm_index < wake_index);
+            request.finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            host.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_turn_that_stops_before_its_request_keeps_the_notice_for_the_next_one() {
+        let _home = lock_orca_home();
+        use orca_platform::shell::{ShellKind, ShellResolver};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(&cwd);
+        let shell = ShellResolver::for_current_host()
+            .resolve_from_environment()
+            .unwrap();
+        config.hooks.push(HookConfig {
+            event: HookEvent::PreModelCall,
+            command: match shell.kind() {
+                ShellKind::Posix | ShellKind::GitBash => {
+                    "if [ ! -f allow-model ]; then echo stopped > wake-hook-ran; exit 1; fi"
+                }
+                ShellKind::PowerShell(_) => {
+                    "if (-not (Test-Path allow-model)) { 'stopped' > wake-hook-ran; exit 1 }"
+                }
+                ShellKind::Cmd => {
+                    "if not exist allow-model (echo stopped > wake-hook-ran & exit /b 1)"
+                }
+            }
+            .into(),
+            tool: None,
+        });
+        let provider = Provider::new(&mut config);
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "stop the alarm wake").unwrap();
+        let (store, now, alarm) = arm(&thread);
+        let (follows, received) = mpsc::channel();
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), follows);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        let mut follow = received.recv_timeout(LIVENESS).unwrap();
+        assert_eq!(follow.wake, Some(RuntimeWake::Alarm));
+        let deadline = Instant::now() + LIVENESS;
+        let terminal = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let item = follow
+                .subscription
+                .recv_timeout(remaining)
+                .expect("wake terminal");
+            if let SurfaceSubscriptionItem::Batch { batch } = item
+                && let Some(terminal) =
+                    batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .find_map(|event| match &event.event {
+                            SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                                if record.operation_id == follow.operation =>
+                            {
+                                Some(record.terminal.clone())
+                            }
+                            _ => None,
+                        })
+            {
+                break terminal;
+            }
+        };
+        assert!(
+            matches!(terminal, SurfaceOperationTerminal::Failed { .. }),
+            "{terminal:?}"
+        );
+        assert!(cwd.path().join("wake-hook-ran").is_file());
+        idle(&thread);
+        provider.quiet_for(1);
+        assert!(store.list().is_empty(), "drained alarm is still pending");
+        let saved = transcript(&thread);
+        let notice = alarm_notice(&alarm, alarm.due_at_ms, &chrono::Local);
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, Message::System { content, .. } if content == &notice)
+                })
+                .count(),
+            1
+        );
+        assert_eq!(saved_alarms(&saved).last().unwrap()["alarms"], json!([]));
+
+        // Observe an actual idle pass after the two-second wake backoff.
+        observe_due_alarm_pass(
+            &thread,
+            &store,
+            alarm.due_at_ms,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(
+            matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "alarm woke again"
+        );
+
+        fs::write(cwd.path().join("allow-model"), "").unwrap();
+        let turn = thread
+            .start_turn(HostedTurnRequest::new("what happened?"), io::sink())
+            .unwrap();
+        let request = provider.next();
+        assert_eq!(request.last_user(), "what happened?");
+        assert_eq!(request.alarm_notices(), [notice.as_str()]);
+        let messages = request.messages();
+        let notice_index = messages
+            .iter()
+            .position(|m| m["content"] == notice)
+            .unwrap();
+        let wake_index = messages
+            .iter()
+            .position(|m| m["content"] == ALARM_WAKE_PROMPT)
+            .unwrap();
+        assert!(notice_index < wake_index);
+        request.finish();
+        assert_eq!(
+            turn.wait_timeout(LIVENESS).unwrap().outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        host.shutdown().unwrap();
+    }
 }
 
 #[test]
@@ -3962,13 +5154,17 @@ fn isolated_orca_home() -> &'static std::path::Path {
 }
 
 fn with_orca_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let _guard = lock_orca_home();
+    f(isolated_orca_home())
+}
+
+fn lock_orca_home() -> std::sync::MutexGuard<'static, ()> {
     // Serialize tests that intentionally share config/SQLite state. ORCA_HOME
     // itself remains stable for the lifetime of this test process so unrelated
     // parallel registries never retain a path that another test deletes.
-    let _guard = ORCA_HOME_TEST_LOCK
+    ORCA_HOME_TEST_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(isolated_orca_home())
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[test]
@@ -4028,6 +5224,7 @@ fn goal_store_wait_does_not_block_thread_actor() {
 
 #[test]
 fn capability_controller_trace_equivalence() {
+    let _home = lock_orca_home();
     let cwd = tempfile::tempdir().unwrap();
     let host = RuntimeHost::start().expect("start runtime host");
     let mut config = test_config(cwd.path().to_path_buf());

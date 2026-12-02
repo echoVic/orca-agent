@@ -14,6 +14,7 @@ use orca_runtime::surface::RuntimeSurfaceHostHandle;
 use crate::attachment_routing::{AttachmentRouting, rotate_attached_event_sender};
 use crate::background_tasks::notify_recovered_background_approvals_for_tui;
 use crate::bridge;
+use crate::exit_policy::{leaving_alarm_pause_notice, pending_alarm_count};
 use crate::hosted_goal::{goal_continuation_prompt, send_goal_history_error};
 use crate::hosted_runtime::emit_hosted_operation_error;
 use crate::hosted_session::{announce_runtime_ready, emit_typed_history_snapshot};
@@ -438,6 +439,22 @@ pub(crate) fn handle_hosted_session_action(
     attachment_routing: &Arc<Mutex<AttachmentRouting>>,
     control: &TuiSurfaceTaskControl,
 ) {
+    let leaving_notice = if matches!(
+        action,
+        HostedSessionAction::New
+            | HostedSessionAction::ForkCurrent { .. }
+            | HostedSessionAction::ResumeSaved { .. }
+            | HostedSessionAction::ForkSaved { .. }
+    ) {
+        leaving_alarm_pause_notice(pending_alarm_count(thread.as_ref()))
+    } else {
+        None
+    };
+    let announce_leaving = |event_tx: &mpsc::Sender<TuiEvent>| {
+        if let Some(notice) = leaving_notice {
+            let _ = event_tx.send(TuiEvent::Notice(notice));
+        }
+    };
     match action {
         HostedSessionAction::New => match start_new_hosted_session(
             thread,
@@ -461,6 +478,7 @@ pub(crate) fn handle_hosted_session_action(
                     control,
                 );
                 let _ = event_tx.send(TuiEvent::NewSessionStarted);
+                announce_leaving(event_tx);
             }
             Err(error) => {
                 let _ = event_tx.send(TuiEvent::OperationRejected(error));
@@ -488,17 +506,19 @@ pub(crate) fn handle_hosted_session_action(
                     event_tx,
                     control,
                 );
-                if let Some(runtime_thread) = thread.as_ref()
-                    && let Err(error) = emit_typed_history_snapshot(
+                if let Some(runtime_thread) = thread.as_ref() {
+                    if let Err(error) = emit_typed_history_snapshot(
                         runtime_thread,
                         &mode,
                         Some(SessionProjectionPresentation::Forked),
                         event_tx,
-                    )
-                {
-                    let _ = event_tx.send(TuiEvent::OperationRejected(format!(
-                        "failed to project forked conversation: {error}"
-                    )));
+                    ) {
+                        let _ = event_tx.send(TuiEvent::OperationRejected(format!(
+                            "failed to project forked conversation: {error}"
+                        )));
+                    } else {
+                        announce_leaving(event_tx);
+                    }
                 }
             }
             Err(error) => {
@@ -559,15 +579,17 @@ pub(crate) fn handle_hosted_session_action(
                     if let Some(runtime_thread) = thread.as_ref() {
                         let _ =
                             event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
-                        announce_runtime_ready(runtime_thread, event_tx, control);
-                    }
-                    if let Some(runtime_thread) = thread.as_ref()
-                        && let Err(error) =
+                        if let Err(error) =
                             emit_typed_history_snapshot(runtime_thread, &mode, None, event_tx)
-                    {
-                        let _ = event_tx.send(TuiEvent::OperationRejected(format!(
-                            "failed to project resumed conversation: {error}"
-                        )));
+                        {
+                            let _ = event_tx.send(TuiEvent::OperationRejected(format!(
+                                "failed to project resumed conversation: {error}"
+                            )));
+                        } else {
+                            announce_leaving(event_tx);
+                        }
+                        // Binding the observer can start an overdue alarm's wake.
+                        announce_runtime_ready(runtime_thread, event_tx, control);
                     }
                 }
                 Err(error) => {
@@ -606,6 +628,8 @@ pub(crate) fn handle_hosted_session_action(
                             let _ = event_tx.send(TuiEvent::OperationRejected(format!(
                                 "failed to project forked conversation: {error}"
                             )));
+                        } else {
+                            announce_leaving(event_tx);
                         }
                     }
                 }
