@@ -565,6 +565,20 @@ The note is shown on one line (each run of whitespace becomes one space); the ro
 
 Then the controller: the whole runtime crate, the TUI lib and the PTY contract natively, and a real-terminal run of the three (an alarm due while an agent runs; the rows live, in a woken turn and after a resume; plan mode asked plainly), added to the spec's run record.
 
+## After the second push: one more race (T17, Task 13)
+
+CI on `cba2ae32` (linux-full, the `cargo test` pass of `runtime_host`, after nextest had passed the same file) failed once in `alarm_firing::alarms_and_finished_agents_share_one_turn`: with an alarm due and an agent's result owed, the woken turn opened with `CHILD_RESULTS_WAKE_PROMPT` instead of `ALARM_WAKE_PROMPT`.
+
+The cause is in the product, not the test. The actor's loop runs `try_wake_for_due_alarms()` and then `try_wake_for_finished_child_results()`, and each reads `can_wake_idle_thread()`, which includes `prompt_queue_surface_attached`. That flag is written by the caller's thread in `set_queue_observers`, not by the actor. When a surface attaches right after a command the actor has just answered (the test binds the queue with `List`, then sets the observer; the terminal UI does the same when it attaches, and again when it comes back from a side conversation), the flag can turn true between the two reads: the alarm check sees no surface, the check for finished agents sees one, and the agents' wake starts first. The alarm notice still reaches that turn at its opening, but the prompt does not ask the agent to name the alarm, and the wake is not counted against the limit of unattended wakes.
+
+**T17. The two idle wakes read readiness once.** The loop reads `can_wake_idle_thread()` once, before the alarm check. The wake for finished agents runs only if that reading was true (it still checks again itself, since an alarm wake may have started a turn). Since the flag can only have turned on after the reading, a wake for finished agents can no longer start in a pass whose alarm check saw no surface; the next pass sees both, and the alarm goes first, with its prompt that also covers the task notifications.
+
+### Task 13: The alarm wake goes first when a surface attaches
+
+- [ ] **Step 1: Failing test**, at the actor's level, that reproduces the order without timing: an alarm due and an agent's result owed, the surface flag false when the alarm check reads it and true by the time the check for finished agents runs. A test-only hook between the two checks is acceptable if nothing else can place the flip there.
+- [ ] **Step 2: Implement** T17.
+- [ ] **Step 3: Commit** — `fix(runtime): a due alarm wakes before finished agents when a surface attaches`
+
 ## Self-review of this plan against the spec
 
 | Spec | Where |
