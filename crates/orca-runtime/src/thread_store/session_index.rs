@@ -117,6 +117,7 @@ fn append_saved_children(home: &Path, page: &mut SessionSummaryPage) -> io::Resu
             && let Ok(mut summary) = serde_json::from_str::<SessionSummary>(&summary)
         {
             summary.path = path;
+            summary.archived = false;
             children.push(summary);
         }
     }
@@ -996,6 +997,40 @@ mod tests {
             [parent.session_id.as_str(), child.session_id.as_str()]
         );
         assert_eq!(page.next_offset, None);
+    }
+
+    #[test]
+    fn parent_search_shows_an_unarchived_saved_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let connection = open_index(home).unwrap();
+        let parent = write_legacy_session(home, 0);
+        let child = write_session_fixture(home, 1, home, Some(&parent.session_id));
+        let archived_path = home.join("archive").join(child.path.file_name().unwrap());
+        fs::create_dir_all(archived_path.parent().unwrap()).unwrap();
+        fs::rename(&child.path, &archived_path).unwrap();
+        let archived = summarize_session_with_archive_flag(&archived_path, true).unwrap();
+        upsert_summary_with_connection(&connection, &parent).unwrap();
+        upsert_summary_with_connection(&connection, &archived).unwrap();
+        connection
+            .execute(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let search = || list_page_with_parent_context(0, 1, Some(&parent.title)).unwrap();
+        history::with_test_orca_home(home, |_| {
+            assert_eq!(search().sessions.len(), 1);
+            fs::rename(&archived_path, &child.path).unwrap();
+            move_path(&archived_path, &child.path, false).unwrap();
+
+            let page = search();
+            let restored = &page.sessions[1];
+            assert_eq!(restored.session_id, child.session_id);
+            assert_eq!(restored.path, child.path);
+            assert!(!restored.archived);
+        });
     }
 
     #[test]
