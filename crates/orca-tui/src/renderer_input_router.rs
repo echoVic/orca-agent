@@ -3772,6 +3772,19 @@ mod tests {
     }
 
     #[test]
+    fn golden_console_overview_agent_open() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
+        fixture.state.background_workflow_tasks = fixture.state.workflow_tasks().to_vec();
+        fixture.state.set_conversation_target(orca_core::conversation::ConversationTarget::subagent("reviewer"));
+        fixture.state.focused_workflow_tasks.clear();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Details;
+        fixture.state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Overview;
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        crate::test_support::assert_golden("console-overview-agent-open-160x40", &frame);
+    }
+
+    #[test]
     fn two_columns_draw_overview_over_the_center_when_focused() {
         let mut fixture = console_conversation_fixture();
         draw_surface_fixture(&mut fixture, 120, 34);

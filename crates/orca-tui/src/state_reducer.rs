@@ -1163,6 +1163,12 @@ impl AppState {
             // The renderer owns the composer and consumes this delivery.
             TuiEvent::QueuedMessagesReturned { .. } => {}
             TuiEvent::CommandRefused(text) => {
+                if self.status == AppStatus::Running {
+                    self.set_status(AppStatus::Idle);
+                }
+                if let Some(console) = self.console.as_mut() {
+                    console.threads.notice = Some(text.clone());
+                }
                 self.push_message(ChatMessage::System {
                     text,
                     expanded: false,

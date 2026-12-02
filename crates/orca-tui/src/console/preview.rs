@@ -453,7 +453,10 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     }
     let notice = if !current_project {
         Some(preview_banner(Some(&summary.cwd)))
-    } else if state.status != AppStatus::Idle {
+    } else if (state.conversation_target().task_id().is_some()
+        && state.main_behind_child != Some(crate::types::SideParentStatus::Idle))
+        || (state.conversation_target().task_id().is_none() && state.status != AppStatus::Idle)
+    {
         Some("Finish or stop the current turn first.".to_owned())
     } else if !available_session_actions_with_health(
         state.current_session_id(),
@@ -471,6 +474,11 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
         state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
         sync_preview(state);
         state.enter_running();
+        if state.conversation_target().task_id().is_some() {
+            let _ = action_tx.send(UserAction::ReturnToParentThread);
+        } else if state.side_conversation_visible {
+            let _ = action_tx.send(UserAction::CloseSideConversation);
+        }
         let _ = action_tx.send(UserAction::ResumeSavedSession { session_id });
         None
     };
