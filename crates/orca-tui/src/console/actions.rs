@@ -54,10 +54,17 @@ pub(crate) fn set_threads_query(state: &mut AppState, query: String) {
     threads.query = query;
     threads.selected = 0;
     threads.selection_moved = false;
+    threads.resume_query = false;
+    threads.search_collapsed.clear();
     threads.selected_id = None;
     threads.scroll = 0;
     catalog_loading::request(state, false);
     preview::sync_preview(state);
+}
+
+pub(crate) fn start_resume_search(state: &mut AppState, query: String) {
+    set_threads_query(state, query);
+    state.console.as_mut().unwrap().threads.resume_query = true;
 }
 
 pub(crate) fn handle_console_key(
@@ -134,10 +141,6 @@ pub(crate) fn handle_console_key(
 
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     let threads = &mut console.threads;
-    if key.code == KeyCode::Enter && catalog_loading::search_pending(state, threads) {
-        state.console = Some(console);
-        return true;
-    }
     let rows = thread_rows(state, threads);
     let selected = threads.selected_index(&rows);
     let page = threads.page_height as isize / 2;
@@ -161,7 +164,6 @@ pub(crate) fn handle_console_key(
     }
     let mut query = None;
     let mut entry = None;
-    let mut agent = None;
     let mut new_thread = false;
     let mut resume = false;
     let mut fetch = false;
@@ -172,6 +174,9 @@ pub(crate) fn handle_console_key(
         fetch = near_catalog_end(&rows, selected.unwrap_or(next), next);
         let id = rows[next].identity();
         threads.selection_moved = true;
+        if selected != Some(next) {
+            threads.new_thread_notice = false;
+        }
         threads.selected = next;
         threads.selected_id = Some(id);
         threads.reveal_selection = true;
@@ -184,14 +189,20 @@ pub(crate) fn handle_console_key(
                     expanded,
                     current,
                     ..
-                }) if threads.query.is_empty() => {
+                }) if threads.query.is_empty() || key.code == KeyCode::Enter => {
                     let project = project.clone();
                     let expand = match key.code {
                         KeyCode::Right => true,
                         KeyCode::Left => false,
                         _ => !expanded,
                     };
-                    if *current {
+                    if !threads.query.is_empty() {
+                        if expand {
+                            threads.search_collapsed.remove(&project);
+                        } else {
+                            threads.search_collapsed.insert(project);
+                        }
+                    } else if *current {
                         threads.current_project_collapsed = !expand;
                     } else if expand {
                         threads.expanded.insert(project);
@@ -200,7 +211,9 @@ pub(crate) fn handle_console_key(
                     }
                 }
                 Some(ThreadRow::NewThread)
-                    if key.code == KeyCode::Enter && threads.selection_moved =>
+                    if key.code == KeyCode::Enter
+                        && !(threads.resume_query
+                            && catalog_loading::search_pending(state, threads)) =>
                 {
                     new_thread = true;
                 }
@@ -209,12 +222,9 @@ pub(crate) fn handle_console_key(
                 {
                     console.focus = ConsoleFocus::Center;
                 }
-                Some(ThreadRow::Agent { id, .. }) if key.code == KeyCode::Enter => {
-                    agent = Some(id.clone());
-                    console.focus = ConsoleFocus::Center;
-                }
-                Some(ThreadRow::Session { current: false, .. } | ThreadRow::SavedChild { .. })
-                    if key.code == KeyCode::Enter =>
+                Some(ThreadRow::Session { current: false, .. })
+                    if key.code == KeyCode::Enter
+                        && !catalog_loading::search_pending(state, threads) =>
                 {
                     resume = true
                 }
@@ -268,11 +278,8 @@ pub(crate) fn handle_console_key(
             state.enter_running();
             let _ = action_tx.send(UserAction::NewSession);
         } else {
-            state.push_action_receipt("Finish or stop the current turn first.");
+            state.console.as_mut().unwrap().threads.new_thread_notice = true;
         }
-    }
-    if let Some(agent) = agent {
-        crate::agent_workspace_actions::open_agent_task(state, action_tx, &agent);
     }
     if let Some(entry) = entry {
         let console = state.console.as_mut().unwrap();
@@ -332,7 +339,13 @@ pub(crate) fn paste_into_column(state: &mut AppState, pasted: &str) -> bool {
     true
 }
 
-pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bool {
+pub(crate) fn handle_column_click(
+    state: &mut AppState,
+    mouse: MouseEvent,
+    config: &mut RunConfig,
+    shared_config: &Arc<Mutex<RunConfig>>,
+    action_tx: &Sender<UserAction>,
+) -> bool {
     if state.console_layout() == ConsoleLayout::Off
         || state.blocking_layer().is_some()
         || mouse.kind != MouseEventKind::Down(MouseButton::Left)
@@ -340,32 +353,56 @@ pub(crate) fn handle_column_click(state: &mut AppState, mouse: MouseEvent) -> bo
         return false;
     }
     let position = Position::new(mouse.column, mouse.row);
-    let console = state.console.as_mut().unwrap();
+    let console = state.console.as_ref().unwrap();
     if console
         .threads_area
         .is_some_and(|area| area.contains(position))
     {
-        console.focus = ConsoleFocus::Threads;
-        let id = console
-            .threads
+        let threads = &console.threads;
+        let rows = thread_rows(state, threads);
+        let selected = threads.selected_index(&rows);
+        let hit = threads
             .hits
             .iter()
             .find(|(area, _)| area.contains(position))
-            .map(|(_, id)| id.clone());
-        if let Some(id) = id {
-            console.threads.selection_moved = true;
-            console.threads.selected_id = Some(id);
-            let threads = &state.console.as_ref().unwrap().threads;
-            let rows = thread_rows(state, threads);
-            if let Some(selected) = threads.selected_index(&rows)
-                && near_catalog_end(&rows, selected, selected)
-            {
+            .and_then(|(_, id)| rows.position(id).map(|index| (id.clone(), index)));
+        let activate = hit.as_ref().is_some_and(|(_, index)| match &rows[*index] {
+            ThreadRow::Session {
+                summary,
+                current: false,
+            } => selected == Some(*index) && preview::is_previewing(state, summary),
+            ThreadRow::Current { .. } | ThreadRow::Session { current: true, .. } => {
+                console.focus == ConsoleFocus::Threads && selected == Some(*index)
+            }
+            _ => true,
+        });
+        let console = state.console.as_mut().unwrap();
+        console.focus = ConsoleFocus::Threads;
+        if let Some((id, index)) = hit {
+            let threads = &mut console.threads;
+            threads.selection_moved = true;
+            threads.selected_id = Some(id);
+            if selected != Some(index) {
+                threads.new_thread_notice = false;
+            }
+            if !activate && near_catalog_end(&rows, index, index) {
                 catalog_loading::request(state, true);
             }
         }
-        preview::sync_preview(state);
+        if activate {
+            handle_console_key(
+                state,
+                KeyEvent::from(KeyCode::Enter),
+                config,
+                shared_config,
+                action_tx,
+            );
+        } else {
+            preview::sync_preview(state);
+        }
         return true;
     }
+    let console = state.console.as_mut().unwrap();
     if let Some(area) = console.details_area.filter(|area| area.contains(position)) {
         console.focus = ConsoleFocus::Details;
         let previous = console.details_tab;

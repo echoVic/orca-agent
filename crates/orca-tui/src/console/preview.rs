@@ -225,8 +225,7 @@ fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>,
             summary,
             current: false,
             ..
-        }
-        | ThreadRow::SavedChild { summary } => summary.clone(),
+        } => summary.clone(),
         _ => return None,
     };
     let current_project = console
@@ -235,6 +234,17 @@ fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>,
         .as_ref()?
         .is_project(&summary, &state.workspace_path);
     Some((summary, current_project))
+}
+
+pub(crate) fn is_previewing(state: &AppState, summary: &SessionSummary) -> bool {
+    state
+        .console
+        .as_ref()
+        .and_then(|console| console.preview.active.as_ref())
+        .is_some_and(|preview| {
+            preview.key.session_id == session_catalog_identity(summary)
+                && preview.key.updated_at == summary.updated_at
+        })
 }
 
 pub(crate) fn sync_preview(state: &mut AppState) {

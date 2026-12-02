@@ -1503,15 +1503,20 @@ mod tests {
         let threads = state.console.as_ref().unwrap().threads_area.unwrap();
         let scroll_offset = state.viewport.scroll_offset;
         assert!(scroll_offset > 0);
-        let Event::Mouse(press) = mouse_at(
-            MouseEventKind::Down(MouseButton::Left),
-            threads.x + 1,
-            threads.y + 3,
-        ) else {
-            unreachable!();
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: threads.x + 1,
+            row: threads.y + 2,
+            modifiers: KeyModifiers::NONE,
         };
+        let mut config = crate::test_support::test_run_config();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(config.clone()));
         assert!(crate::console::actions::handle_column_click(
-            &mut state, press
+            &mut state,
+            press,
+            &mut config,
+            &shared,
+            &crossbeam_channel::unbounded().0,
         ));
         assert!(state.viewport.selection.is_none());
 

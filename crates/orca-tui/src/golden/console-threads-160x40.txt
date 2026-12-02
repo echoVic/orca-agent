@@ -7,13 +7,13 @@ Threads                           │ ›  Read the todo tests and suggest a reg
   5 min ago · deepseek-flash      │                                                                             │
   Saved parser tests              │ ●  Completing a finished todo should keep it done.                          │
   5 min ago · deepseek-flash      │                                                                             │
-    Saved helper · 5 min ago      │                                                                             │
   ▸ /work/tools · 1               │                                                                             │
   Goals & workflows               │                                                                             │
   Skills                          │                                                                             │
   MCP                             │                                                                             │
   Settings                        │                                                                             │
   Usage                           │                                                                             │
+                                  │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │

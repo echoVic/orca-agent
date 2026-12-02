@@ -227,7 +227,13 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                     );
                 }
                 if let Event::Mouse(mouse) = event
-                    && crate::console::actions::handle_column_click(self.state, mouse)
+                    && crate::console::actions::handle_column_click(
+                        self.state,
+                        mouse,
+                        self.config,
+                        self.shared_config,
+                        self.action_tx,
+                    )
                 {
                     self.vim_state.cancel_pending_command();
                     return Ok(None);
@@ -1930,7 +1936,7 @@ mod tests {
     }
 
     #[test]
-    fn threads_selection_survives_an_agent_inserted_above_it() {
+    fn threads_selection_survives_an_agent_task_update() {
         let mut fixture = console_threads_fixture();
         fixture.state.replace_workflow_tasks_for_test(vec![]);
         select_saved_preview(&mut fixture, "");
@@ -1974,7 +1980,6 @@ mod tests {
             "/work/demo-app",
             "Current conversation",
             "Saved parser tests",
-            "Saved helper",
             "/work/tools · 1",
             "Goals & workflows",
             "Skills",
@@ -2002,7 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn threads_child_only_search_shows_muted_parent_context() {
+    fn threads_search_matches_conversation_titles_only() {
         let mut fixture = console_threads_fixture();
         let (events, results) = mpsc::unbounded();
         fixture.state.console_event_tx = Some(events);
@@ -2030,60 +2035,125 @@ mod tests {
                 fixture
                     .state
                     .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
-                let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
                 let frame = draw_surface_fixture(&mut fixture, 160, 40);
-                let context = frame
-                    .find("Saved parser tests")
-                    .expect("matching child's parent");
-                let child = frame[context..]
-                    .find("Saved helper")
-                    .expect("matching child");
-                assert!(child > 0 && !frame.contains("Unrelated child"), "{frame}");
-                let row = frame[..context].lines().count().saturating_sub(1) as u16;
-                let column = frame
-                    .lines()
-                    .nth(row as usize)
-                    .unwrap()
-                    .find("Saved parser tests")
-                    .unwrap() as u16;
-                assert_eq!(buffer[(column, row)].fg, fixture.theme.muted);
+                assert!(!frame.contains("Saved parser tests"), "{frame}");
+                assert_eq!(frame.matches("Saved helper").count(), 1, "{frame}");
             },
         );
     }
 
+    fn click_console_row(fixture: &mut Fixture, text: &str, column: u16) {
+        let frame = draw_surface_fixture(fixture, 160, 40);
+        let row = frame
+            .lines()
+            .position(|line| line.contains(text))
+            .unwrap_or_else(|| panic!("missing {text} in {frame}"));
+        route_surface_event(fixture, mouse_down(column, row as u16));
+    }
+
     #[test]
-    fn enter_on_new_thread_starts_one_when_idle_and_refuses_while_running() {
-        for status in [AppStatus::Idle, AppStatus::Running] {
+    fn threads_default_new_thread_works_with_enter_and_click() {
+        for click in [false, true] {
             let mut fixture = console_threads_fixture();
-            fixture.state.status = status;
-            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(fixture.action_rx.is_empty());
-            surface_key(&mut fixture, KeyCode::Home, KeyModifiers::NONE);
-            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
-            if status == AppStatus::Idle {
-                assert!(matches!(
-                    fixture.action_rx.try_recv(),
-                    Ok(UserAction::NewSession)
-                ));
+            if click {
+                click_console_row(&mut fixture, "+ New thread", 2);
             } else {
-                assert!(fixture.action_rx.is_empty());
-                assert_eq!(
-                    crate::test_support::last_notice(&fixture.state),
-                    Some("Finish or stop the current turn first.")
-                );
+                surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
             }
+            assert!(
+                matches!(fixture.action_rx.try_recv(), Ok(UserAction::NewSession)),
+                "click={click}"
+            );
         }
     }
 
     #[test]
-    fn enter_on_an_agent_row_opens_its_conversation() {
-        let mut fixture = console_threads_fixture();
-        for _ in 0..3 {
+    fn threads_running_notice_is_under_new_thread_until_selection_moves() {
+        for click in [false, true] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.enter_running();
+            let before = fixture.state.transcript.messages.len();
+            if click {
+                click_console_row(&mut fixture, "+ New thread", 2);
+            } else {
+                surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert!(fixture.action_rx.is_empty());
+            assert_eq!(fixture.state.transcript.messages.len(), before);
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            let left = |line: &str| line.chars().take(34).collect::<String>().trim().to_owned();
+            let lines: Vec<_> = frame.lines().map(left).collect();
+            let new = lines
+                .iter()
+                .position(|line| line.contains("+ New thread"))
+                .unwrap();
+            let search = lines
+                .iter()
+                .position(|line| line.contains("Search threads"))
+                .unwrap();
+            assert_eq!(
+                lines[new + 1..search].join(" "),
+                "The current conversation is still running. Finish or stop it to start a new thread."
+            );
+            surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+            assert!(
+                draw_surface_fixture(&mut fixture, 160, 40).contains("The current conversation is")
+            );
             surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+            assert!(
+                !draw_surface_fixture(&mut fixture, 160, 40)
+                    .contains("The current conversation is")
+            );
         }
-        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn threads_click_toggles_projects_and_opens_entries() {
+        for (label, kind) in [
+            ("Goals & workflows", SurfaceKind::GoalsWorkflows),
+            ("Skills", SurfaceKind::Skills),
+            ("MCP", SurfaceKind::Mcp),
+            ("Settings", SurfaceKind::ModelMode),
+        ] {
+            let mut fixture = console_threads_fixture();
+            click_console_row(&mut fixture, "▸ /work/tools", 2);
+            assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Other project task"));
+            click_console_row(&mut fixture, "▾ /work/tools", 2);
+            assert!(!draw_surface_fixture(&mut fixture, 160, 40).contains("Other project task"));
+            click_console_row(&mut fixture, label, 2);
+            assert_eq!(
+                fixture.state.command_surface.as_ref().map(|page| page.kind),
+                Some(kind)
+            );
+        }
+    }
+
+    #[test]
+    fn threads_click_previews_then_switches_the_selected_conversation() {
+        let mut fixture = console_threads_fixture();
+        click_console_row(&mut fixture, "Saved parser tests", 2);
+        assert!(fixture.action_rx.is_empty());
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Preview · Enter to switch"));
+        click_console_row(&mut fixture, "Saved parser tests", 2);
         assert!(
-            matches!(fixture.action_rx.try_recv(), Ok(UserAction::FocusChildThread { task_id, expected_revision: 7 }) if task_id == "reviewer")
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+    }
+
+    #[test]
+    fn threads_shows_conversations_without_agent_rows() {
+        let mut fixture = console_threads_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let lines: Vec<_> = frame
+            .lines()
+            .map(|line| line.chars().take(34).collect::<String>())
+            .collect();
+        assert!(lines.iter().any(|line| line.contains("Saved parser tests")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("Saved helper") || line.contains("Review the test case")),
+            "{lines:?}"
         );
     }
 
@@ -2636,37 +2706,6 @@ mod tests {
         assert!(
             matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
         );
-    }
-
-    #[test]
-    fn saved_agent_preview_is_read_only() {
-        let (mut fixture, results) = preview_fixture();
-        select_saved_preview(&mut fixture, "saved helper");
-        crate::console::preview::with_loader(
-            |session| {
-                Ok(vec![crate::transcript_state::ChatMessage::Assistant(
-                    format!("Transcript for {session}"),
-                )])
-            },
-            || {
-                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
-            },
-        );
-        fixture
-            .state
-            .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
-        let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(frame.contains("Transcript for saved-child"), "{frame}");
-        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(
-            fixture.action_rx.is_empty(),
-            "saved agents must stay read only"
-        );
-        assert!(
-            frame.contains("Preview · Agent conversation, read only"),
-            "{frame}"
-        );
-        assert!(!frame.contains("Enter to switch"), "{frame}");
     }
 
     #[test]

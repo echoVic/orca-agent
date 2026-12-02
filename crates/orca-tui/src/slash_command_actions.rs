@@ -470,7 +470,7 @@ fn dispatch_slash_command(
             if state.console_layout() != crate::console::ConsoleLayout::Off =>
         {
             state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
-            crate::console::actions::set_threads_query(
+            crate::console::actions::start_resume_search(
                 state,
                 crate::command_surface::single_line(&query),
             );

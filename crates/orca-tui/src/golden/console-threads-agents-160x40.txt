@@ -5,16 +5,16 @@ Threads                           │ ›  Read the todo tests and suggest a reg
   ▾ /work/demo-app                │    │ def test_complete():                                                   │
   ● Current conversation          │    │     assert complete(todo).done                                         │
   5 min ago · deepseek-flash      │                                                                             │
-    Review the test case · running│ ●  Completing a finished todo should keep it done.                          │
-  Saved parser tests              │                                                                             │
+  Saved parser tests              │ ●  Completing a finished todo should keep it done.                          │
   5 min ago · deepseek-flash      │                                                                             │
-    Saved helper · 5 min ago      │                                                                             │
   ▸ /work/tools · 1               │                                                                             │
   Goals & workflows               │                                                                             │
   Skills                          │                                                                             │
   MCP                             │                                                                             │
   Settings                        │                                                                             │
   Usage                           │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
