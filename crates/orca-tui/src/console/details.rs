@@ -22,6 +22,13 @@ pub(crate) struct DetailsScroll {
 }
 
 impl DetailsScroll {
+    pub(crate) fn fit(&mut self, rows: usize, height: u16) -> usize {
+        self.page_height = usize::from(height);
+        self.maximum = rows.saturating_sub(self.page_height);
+        self.offset = self.offset.min(self.maximum);
+        self.offset
+    }
+
     pub(crate) fn scroll(&mut self, step: isize) {
         self.offset = self.offset.saturating_add_signed(step).min(self.maximum);
     }
@@ -58,17 +65,15 @@ pub(crate) fn render_details(
         DetailsTab::Plan => &mut console.plan_scroll,
         DetailsTab::Usage => &mut console.usage_scroll,
     };
-    scroll.page_height = usize::from(area.height);
     let row_count = lines
         .iter()
         .map(|line| crate::transcript_view::wrapped_row_count(line, usize::from(area.width)))
         .sum::<usize>();
-    scroll.maximum = row_count.saturating_sub(scroll.page_height);
-    scroll.offset = scroll.offset.min(scroll.maximum);
+    let offset = scroll.fit(row_count, area.height);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((scroll.offset as u16, 0)),
+            .scroll((offset as u16, 0)),
         area,
     );
 }

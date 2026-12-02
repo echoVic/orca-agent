@@ -3138,6 +3138,54 @@ mod tests {
     }
 
     #[test]
+    fn overview_shell_output_scrolls_and_reopens_at_the_top() {
+        use crate::transcript_state::ChatMessage;
+        let mut fixture = console_threads_fixture();
+        fixture.state.push_message(ChatMessage::ToolCall {
+            id: "command".into(),
+            name: "bash".into(),
+            status: "completed".into(),
+            target: None,
+            output: Some(
+                serde_json::json!({
+                    "task_id": "shell", "state": "completed", "return_reason": "completed",
+                    "output": (0..64).map(|n| format!("Output line {n:02}\n")).collect::<String>(),
+                })
+                .to_string(),
+            ),
+            diff: None,
+            kind: None,
+            expanded: true,
+        });
+        open_overview_shell(&mut fixture);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Output line 00") && !frame.contains("Output line 63"),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::PageDown, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Output line 63") && !frame.contains("Output line 00"),
+            "{frame}"
+        );
+        fixture
+            .route(
+                BatchedInputEvent::ScrollAt {
+                    lines: -3,
+                    column: 60,
+                    row: 5,
+                },
+                Instant::now(),
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(!draw_surface_fixture(&mut fixture, 160, 40).contains("Output line 63"));
+        click_console_row(&mut fixture, "Shell command · done", 117);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Output line 00"));
+    }
+
+    #[test]
     fn overview_drills_into_review_plan_and_usage_by_keyboard_or_click() {
         for click in [false, true] {
             for (steps, label, detail, back) in [

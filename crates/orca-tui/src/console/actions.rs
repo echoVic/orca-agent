@@ -118,7 +118,19 @@ pub(crate) fn handle_console_key(
         let tab = console.details_tab;
         state.console = Some(console);
         if !focused {
-            return preview::saved_agent_open(state) || overview::shell_output_open(state);
+            if let Some(output) = &mut state.console.as_mut().unwrap().overview.shell_output {
+                if key.modifiers.is_empty() {
+                    match key.code {
+                        KeyCode::Up => output.scroll.scroll(-1),
+                        KeyCode::Down => output.scroll.scroll(1),
+                        KeyCode::PageUp => output.scroll.page(true),
+                        KeyCode::PageDown => output.scroll.page(false),
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+            return preview::saved_agent_open(state);
         }
         if !key.modifiers.is_empty() {
             return true;
@@ -470,6 +482,15 @@ pub(crate) fn scroll_column(state: &mut AppState, position: Position, lines: i32
         return true;
     }
     let console = state.console.as_mut().unwrap();
+    if state
+        .viewport
+        .stack_area
+        .is_some_and(|area| area.contains(position))
+        && let Some(output) = &mut console.overview.shell_output
+    {
+        output.scroll.scroll(lines as isize);
+        return true;
+    }
     if console
         .details_area
         .is_some_and(|area| area.contains(position))

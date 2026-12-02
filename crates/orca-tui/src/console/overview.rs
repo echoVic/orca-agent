@@ -38,7 +38,12 @@ pub(crate) struct OverviewState {
     subagents_collapsed: bool,
     background_collapsed: bool,
     hits: Vec<(Rect, RowId)>,
-    pub(crate) shell_output: Option<String>,
+    pub(crate) shell_output: Option<ShellOutput>,
+}
+
+pub(crate) struct ShellOutput {
+    id: String,
+    pub(crate) scroll: super::details::DetailsScroll,
 }
 
 enum Row<'a> {
@@ -337,7 +342,10 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
         RowId::Task(id) => {
             console.focus = ConsoleFocus::Center;
             if shell {
-                console.overview.shell_output = Some(id);
+                console.overview.shell_output = Some(ShellOutput {
+                    id,
+                    scroll: Default::default(),
+                });
             } else {
                 state.show_agents();
                 preview::close_saved_agent(state);
@@ -400,15 +408,23 @@ pub(crate) fn close_shell_output(state: &mut AppState) -> bool {
         .is_some_and(|console| console.overview.shell_output.take().is_some())
 }
 
-pub(crate) fn render_shell_output(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+pub(crate) fn render_shell_output(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    theme: &Theme,
+) {
+    state.viewport.stack_area = Some(area);
     let id = state
         .console
         .as_ref()
         .unwrap()
         .overview
         .shell_output
-        .as_deref()
-        .unwrap();
+        .as_ref()
+        .unwrap()
+        .id
+        .as_str();
     let task = state.command_tasks().iter().find(|task| task.id == id);
     let title = task.map_or(id, task_name);
     let heading = format!("← Main · {}", crate::command_surface::single_line(title));
@@ -447,5 +463,19 @@ pub(crate) fn render_shell_output(frame: &mut Frame, area: Rect, state: &AppStat
     } else {
         vec![chrome::group_line(theme, "No command output yet.")]
     };
-    frame.render_widget(ratatui::widgets::Paragraph::new(lines), body);
+    let output = state
+        .console
+        .as_mut()
+        .unwrap()
+        .overview
+        .shell_output
+        .as_mut()
+        .unwrap();
+    let offset = output.scroll.fit(lines.len(), body.height);
+    let visible = lines
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(body.height))
+        .collect::<Vec<_>>();
+    frame.render_widget(ratatui::widgets::Paragraph::new(visible), body);
 }
