@@ -364,15 +364,9 @@ pub(crate) fn child_header(state: &AppState, theme: &Theme, width: u16) -> Optio
 pub(crate) fn child_header_hit(state: &AppState, position: Position) -> bool {
     state.conversation_target().task_id().is_some()
         && state.console.as_ref().is_some_and(|console| {
-            console.threads_area.is_some_and(|area| {
-                position.y == area.y
-                    && position.x > area.right()
-                    && console
-                        .details_area
-                        .is_none_or(|details| position.x < details.x - 1)
-            }) || state.viewport.stack_area.is_some_and(|area| {
-                position.y == area.y && position.x >= area.x && position.x < area.right()
-            })
+            console
+                .threads_area
+                .is_some_and(|area| position.y == area.y)
         })
 }
 
