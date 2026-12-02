@@ -1455,6 +1455,16 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert_eq!(user_lines_showing(&finished, second), 1, "{finished}");
         assert!(!finished.contains("↳ mock_stage3"), "{finished}");
         process.write(b"\x1b").unwrap();
+        // Wait for Escape to return to main before sending Ctrl+C. A legacy
+        // terminal can read back-to-back Escape and Ctrl+C as one modified key.
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                user_lines_showing(frame, "subagent async") == 1 && !frame.contains("Esc return")
+            },
+            "Esc did not return to main after the agent finished",
+        );
         arm_idle_exit(&mut process, &mut output);
         let status = process.wait_for_exit(Duration::from_secs(5));
         process.close_io_and_join();
