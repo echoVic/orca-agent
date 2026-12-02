@@ -106,6 +106,28 @@ Orca 还提供可选的[共享 ACP 会话](docs/acp-daemon.md)（Unix 上的 `or
 已记录的会话默认开启项目自动记忆；需要明确记住用户或项目事实时，使用 `/remember`。
 采集、召回、存储、隐私和删除见 [Memory](docs/memory.md)。
 
+### 闹钟
+
+想让 Orca 稍后检查一件事，直接发消息即可，例如“10 分钟后看看这次 CI 有没有跑完”。
+主代理会用 `alarm` 工具给自己设一次性闹钟，记下要做的事和时间。闹钟可设在 1 分钟到
+7 天后，每个会话最多有 20 个待触发的闹钟。
+
+闹钟唤醒空闲的会话时，界面会显示一行 `Alarm due`，并提示代理先说明是哪个闹钟响了。
+如果当前轮次还在运行，代理会在下一步收到闹钟提醒。闹钟只在终端界面中打开的会话里运行。
+如果还有闹钟待触发，退出或切换会话时，Orca 会提示暂停了几个。恢复会话时，已到期的闹钟
+会在历史记录显示后唤醒会话。如果启动时按标题打开会话，闹钟会等你发出第一条消息。
+
+任务 dock 显示下一个闹钟，例如 `◷ 14:32 · note · 2 more`。用 `/schedule` 查看列表，
+输入文字搜索，按 `Ctrl+D` 并确认即可取消选中的闹钟。如果闹钟连续唤醒会话 20 次，期间你
+没有发消息，Orca 会暂停闹钟，直到你发消息或在 `/schedule` 中按 `Enter` 继续。用 `Esc`
+中断轮次也会让到期的闹钟等到下一条消息，也可以在 `/schedule` 中按 `Enter` 解除这次暂停。
+达到 20 次唤醒上限时，通知沿用你的现有设置。
+
+子代理和侧边对话不能设置闹钟。侧边对话打开时，闹钟不会在主会话中启动新轮次，主会话中
+已在运行的轮次仍可收到提醒。
+`orca exec`、app server、ACP 和 daemon 均不提供闹钟。Orca 0.5.25 到 0.5.30 可以打开
+保存过闹钟的会话，并忽略闹钟。更早的版本无法打开含有这种新记录的会话。
+
 ### 在 Pilion Browser 中使用 Orca
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) 是一个作为 ACP 客户端的桌面浏览器。在它的 Agent 面板中选择 **Orca**，Pilion 会以 `orca --mode=acp` 启动 Orca、转发 `DEEPSEEK_API_KEY`，并把自己的标签页作为 MCP 工具（`browser_snapshot`、`browser_screenshot`、导航、点击、输入）交给 Orca 操作，支持操作前确认和人工接管。macOS、Windows、Linux 安装包见 [Pilion Releases](https://github.com/echoVic/pilion-browser/releases)。

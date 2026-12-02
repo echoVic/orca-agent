@@ -413,10 +413,10 @@ inventory changes with it.
 
 Each stage ships alone.
 
-1. **Alarms.** The `alarm` tool, the wake and its gates, the origin of its
-   own, the dock row, saving and resume, the limit on unattended wakes, the
-   settable clock, and a `/schedule` list that shows alarms and cancels
-   them.
+1. **Alarms. Implemented on `feat/alarms`.** The `alarm` tool, wake gates,
+   the `Alarm due` row, the dock row, saving and resume, the limit on
+   unattended wakes, the settable clock, and `/schedule` for listing,
+   searching, cancelling, and releasing a hold.
 2. **Recurring tasks.** Starting an agent with no turn, timetables, the
    `schedule` tool and the confirmation card, a run's mode and tools, notes,
    outcomes, the report item, history, missed runs, the pause after
@@ -425,6 +425,25 @@ Each stage ships alone.
    paging through history, opening a run's conversation, clearing history,
    disk use, notifications, `orca storage --include-scheduled-runs`, and the
    documentation.
+
+### Run record (stage 1)
+
+- [ ] Ask the agent to check something in 1 minute. See the tool call, the dock
+  row, the `Alarm due` wake a minute later, and the reply whose first line
+  names the alarm that fired.
+- [ ] Set an alarm for 2 minutes, quit, see the quit line, wait 3 minutes, and
+  resume. See history, then `Alarm due`, then the reply. The notice to the
+  agent says how late the alarm is.
+- [ ] Press Esc during a turn with an alarm about to come due. The dock says
+  it waits. Send a message to release it.
+- [ ] Use `/schedule` to list and cancel an alarm.
+- [ ] Set an alarm in Plan mode. The wake's turn stays in Plan mode.
+- [ ] Let an alarm come due while a kept agent runs. The notice reaches only
+  the main conversation.
+- [ ] Open the same conversation with the released 0.5.30 binary. It opens
+  and shows no alarms. After a turn there, resume it in the new build and
+  check that the alarm is still pending.
+- [ ] Compare the prefix-hit figures for a wake turn and the preceding turn.
 
 ## Testing
 

@@ -187,6 +187,35 @@ Automatic project memory is on for recorded sessions; use `/remember` for
 explicit user or project facts. See [Memory](docs/memory.md) for capture,
 recall, storage, privacy, and deletion.
 
+### Alarms
+
+Send Orca a message like “Check this CI run in 10 minutes.” The main agent uses
+its `alarm` tool to set a one-time reminder for itself with a note and a time
+from 1 minute to 7 days ahead. A conversation can have up to 20 pending alarms.
+
+When an alarm wakes an idle conversation, you see an `Alarm due` row and the
+agent is asked to say first which alarm fired. During a running turn, the agent
+gets the alarm at its next step. Alarms run only in conversations open in the
+terminal UI. If you quit or switch conversations with alarms pending, Orca shows
+how many it paused. When you resume, an overdue alarm wakes the conversation
+after its history appears. If you open it by title at startup, it waits for your
+first message.
+
+The tasks dock shows the next alarm, for example `◷ 14:32 · note · 2 more`.
+Open `/schedule` to list alarms, type to search, or use `Ctrl+D` to cancel one
+with confirmation. After 20 alarm wakes in a row without a message from you,
+Orca holds alarms until you send a message or press `Enter` in `/schedule`.
+Interrupting a turn with `Esc` also makes due alarms wait for your next message.
+Pressing `Enter` in `/schedule` can release that hold too. Notifications for the
+20-wake limit follow your existing settings.
+
+Subagents and side conversations cannot set alarms. While a side conversation
+is open, alarms cannot start a new main turn. A main turn already running can
+still receive them. Alarms are unavailable in `orca exec`, the app server, ACP,
+and the daemon. Orca 0.5.25 through 0.5.30 can open conversations saved with
+alarms and ignore the alarms. Older versions refuse to open them because they
+were saved by a newer version.
+
 ### Use Orca from Pilion Browser
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) is a desktop browser that works as an ACP client. Choose **Orca** in its Agent panel: Pilion launches `orca --mode=acp`, forwards `DEEPSEEK_API_KEY`, and exposes its own tabs to Orca as MCP tools (`browser_snapshot`, `browser_screenshot`, navigate, click, type) with approval-before-action and human takeover. Installers for macOS, Windows and Linux are on the [Pilion releases page](https://github.com/echoVic/pilion-browser/releases).
