@@ -19,6 +19,6 @@ Schedule                                                                        
 ⌕ Search alarms
 › a1 · 14:19 (3 min late) · Review the build
   a2 · 14:32 (in 10 min) · Check CI Read the full report
-  a3 · Dec 3 09:00 (in 2558 min) · Review the release
+  a3 · Dec 3 09:00 (in 42 h 38 min) · Review the release
 Enter to continue · Ctrl+D to cancel the alarm · Space to preview · Esc to close · Ctrl+O to expand
  auto-edit                                            /Users/dev/Documents/GitHub/blade-deepseek                                            deepseek-flash · max

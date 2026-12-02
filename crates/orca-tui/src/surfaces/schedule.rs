@@ -69,7 +69,10 @@ where
     };
     if due >= now {
         let minutes = due.saturating_sub(now).saturating_add(59_999) / 60_000;
-        format!("{time} (in {minutes} min)")
+        match minutes {
+            0..=119 => format!("{time} (in {minutes} min)"),
+            _ => format!("{time} (in {} h {} min)", minutes / 60, minutes % 60),
+        }
     } else {
         let minutes = now.saturating_sub(due) / 60_000;
         match minutes {
@@ -98,6 +101,22 @@ where
         || due_ms.to_string(),
         |due| due.with_timezone(zone).format(format).to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alarm_time;
+
+    #[test]
+    fn schedule_words_waits_of_two_hours_or_more_in_hours() {
+        for (minutes, expected) in [
+            (119, "01:59 (in 119 min)"),
+            (120, "02:00 (in 2 h 0 min)"),
+            (2558, "Jan 2 18:38 (in 42 h 38 min)"),
+        ] {
+            assert_eq!(alarm_time(minutes * 60_000, Some(0), &chrono::Utc), expected);
+        }
+    }
 }
 
 pub(super) fn view(state: &AppState, surface: &CommandSurface) -> SurfaceView {
