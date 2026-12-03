@@ -26,14 +26,14 @@ Global
   ctrl+f
   find in transcript when input is empty
 
+  ctrl+s
+  search conversations
+
   ? / F1 / ctrl+k
   show this help (input must be empty)
 
   ctrl+c
   cancel and quit
-
-  ctrl+home/end
-  jump to top or bottom
 
 
 Tab to switch tabs · Esc to close · Ctrl+O to expand

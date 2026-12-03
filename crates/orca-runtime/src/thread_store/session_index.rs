@@ -7,6 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
+use orca_core::thread_title_search::ThreadTitleSearch;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use super::local::{
@@ -46,7 +48,14 @@ pub(crate) fn list_page_with_parent_context(
     search_term: Option<&str>,
 ) -> io::Result<SessionSummaryPage> {
     let home = orca_home();
-    let mut page = list_page_at(&home, offset, limit, false, search_term)?;
+    let mut page = list_page_filtered(
+        &home,
+        offset,
+        limit,
+        false,
+        search_term.map(TitleFilter::Threads),
+        None,
+    )?;
     append_saved_children(&home, &mut page)?;
     if search_term.is_none() {
         return Ok(page);
@@ -143,7 +152,19 @@ fn list_page_at(
     include_archived: bool,
     search_term: Option<&str>,
 ) -> io::Result<SessionSummaryPage> {
-    list_page_filtered(home, offset, limit, include_archived, search_term, None)
+    list_page_filtered(
+        home,
+        offset,
+        limit,
+        include_archived,
+        search_term.map(TitleFilter::Sessions),
+        None,
+    )
+}
+
+enum TitleFilter<'a> {
+    Sessions(&'a str),
+    Threads(&'a str),
 }
 
 fn list_page_filtered(
@@ -151,7 +172,7 @@ fn list_page_filtered(
     offset: usize,
     limit: usize,
     include_archived: bool,
-    search_term: Option<&str>,
+    title_filter: Option<TitleFilter<'_>>,
     cwd: Option<&str>,
 ) -> io::Result<SessionSummaryPage> {
     let mut connection = open_index(home)?;
@@ -162,16 +183,34 @@ fn list_page_filtered(
 
     let page_size = limit.max(1);
     let wanted = page_size.saturating_add(1);
+    let (search_term, title_predicate) = match title_filter {
+        Some(TitleFilter::Threads(query)) => {
+            let search = ThreadTitleSearch::new(query);
+            connection
+                .create_scalar_function(
+                    "threads_title_matches",
+                    1,
+                    FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+                    move |context| Ok(search.matches(context.get_raw(0).as_str()?)),
+                )
+                .map_err(io::Error::other)?;
+            (query, "threads_title_matches(title)")
+        }
+        Some(TitleFilter::Sessions(query)) => (query, "instr(lower(title), lower(?2)) > 0"),
+        None => ("", "instr(lower(title), lower(?2)) > 0"),
+    };
     // A cached summary that is not JSON matches no cwd rather than failing
     // the page.
-    let sql = "SELECT summary_json, path, archived, updated_at_ms
+    let sql = format!(
+        "SELECT summary_json, path, archived, updated_at_ms
          FROM sessions
          WHERE (?1 = 1 OR archived = 0)
-           AND (?2 = '' OR instr(lower(title), lower(?2)) > 0)
+           AND (?2 = '' OR {title_predicate})
            AND (?5 IS NULL OR CASE WHEN json_valid(summary_json)
                 THEN json_extract(summary_json, '$.cwd') END = ?5)
          ORDER BY updated_at_ms DESC, created_at_ms DESC, session_id DESC
-         LIMIT ?3 OFFSET ?4";
+         LIMIT ?3 OFFSET ?4"
+    );
 
     let mut sessions = Vec::with_capacity(wanted.min(1024));
     let mut repaired_summaries = Vec::new();
@@ -184,12 +223,12 @@ fn list_page_filtered(
         let need = wanted - sessions.len();
         let mut read = 0;
         let mut stale_paths = Vec::new();
-        let mut statement = connection.prepare(sql).map_err(io::Error::other)?;
+        let mut statement = connection.prepare(&sql).map_err(io::Error::other)?;
         let rows = statement
             .query_map(
                 params![
                     include_archived,
-                    search_term.unwrap_or_default(),
+                    search_term,
                     i64::try_from(need).unwrap_or(i64::MAX),
                     i64::try_from(window).unwrap_or(i64::MAX),
                     cwd
@@ -997,6 +1036,44 @@ mod tests {
             [parent.session_id.as_str(), child.session_id.as_str()]
         );
         assert_eq!(page.next_offset, None);
+    }
+
+    #[test]
+    fn threads_search_finds_a_saved_title_with_a_partial_lowercase_match() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let connection = open_index(home).unwrap();
+        let path = home.join("istanbul.jsonl");
+        let mut meta = history::create_meta(home, "mock", None, "İstanbul");
+        meta.session_id = "istanbul".into();
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&SessionRecord::Meta(meta)).unwrap()
+            ),
+        )
+        .unwrap();
+        let session = summarize_session_with_archive_flag(&path, false).unwrap();
+        assert_eq!(session.title, "İstanbul");
+        upsert_summary_with_connection(&connection, &session).unwrap();
+        connection
+            .execute(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let page = history::with_test_orca_home(home, |_| {
+            list_page_with_parent_context(0, 1, Some("i")).unwrap()
+        });
+        assert_eq!(
+            page.sessions
+                .iter()
+                .map(|s| s.title.as_str())
+                .collect::<Vec<_>>(),
+            ["İstanbul"]
+        );
     }
 
     #[test]

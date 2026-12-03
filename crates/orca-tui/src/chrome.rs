@@ -435,6 +435,17 @@ pub(crate) fn search_line(
     focused: bool,
     width: u16,
 ) -> Line<'static> {
+    search_line_with_cursor(theme, query, placeholder, cursor, focused, width).0
+}
+
+pub(crate) fn search_line_with_cursor(
+    theme: &Theme,
+    query: &str,
+    placeholder: &str,
+    cursor: usize,
+    focused: bool,
+    width: u16,
+) -> (Line<'static>, Option<u16>) {
     const SEARCH_PREFIX: &str = "⌕ ";
     let width = usize::from(width);
     let available = width.saturating_sub(UnicodeWidthStr::width(SEARCH_PREFIX));
@@ -453,11 +464,13 @@ pub(crate) fn search_line(
         } else {
             (query, Style::default().fg(theme.text))
         };
-        spans.push(Span::styled(
-            truncate_to_display_width(text, available),
-            style,
-        ));
-        return Line::from(spans);
+        let visible = truncate_to_display_width(text, available);
+        let cursor = (focused && query.is_empty()).then_some(UnicodeWidthStr::width(SEARCH_PREFIX));
+        spans.push(Span::styled(visible, style));
+        return (
+            Line::from(spans),
+            cursor.and_then(|cursor| u16::try_from(cursor).ok()),
+        );
     }
 
     let style = Style::default().fg(theme.text);
@@ -497,7 +510,8 @@ pub(crate) fn search_line(
         truncate_to_display_width(after, after_budget),
         style,
     ));
-    Line::from(spans)
+    let cursor_x = UnicodeWidthStr::width(SEARCH_PREFIX) + UnicodeWidthStr::width(before);
+    (Line::from(spans), u16::try_from(cursor_x).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

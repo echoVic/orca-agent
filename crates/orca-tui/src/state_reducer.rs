@@ -1604,6 +1604,7 @@ impl AppState {
                 });
                 self.set_status(AppStatus::Idle);
             }
+            TuiEvent::NothingToBacktrack => {}
             TuiEvent::RewindCheckpoints(checkpoints) => {
                 use crate::surfaces::rewind::{CheckpointList, receive_list};
                 receive_list(self, CheckpointList::Loaded(checkpoints));

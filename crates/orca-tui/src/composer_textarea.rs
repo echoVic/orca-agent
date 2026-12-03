@@ -69,8 +69,21 @@ pub(crate) fn make_textarea_with_returned_text<'a>(
     textarea
 }
 
+const COMPOSER_PLACEHOLDER: &str = "Message Orca…  / commands · @ files · $ skills";
+pub(crate) const DRAFT_CLEARED_HINT: &str = "Draft cleared · ↑ brings it back";
+pub(crate) const NOTHING_TO_BACKTRACK_HINT: &str = "Nothing earlier to go back to.";
+
+pub(crate) fn clear_composer_hint(textarea: &mut TextArea) {
+    if matches!(
+        textarea.placeholder_text(),
+        DRAFT_CLEARED_HINT | NOTHING_TO_BACKTRACK_HINT
+    ) {
+        textarea.set_placeholder_text(COMPOSER_PLACEHOLDER);
+    }
+}
+
 fn configure_textarea(textarea: &mut TextArea, vim_state: &VimState, theme: &Theme) {
-    textarea.set_placeholder_text("Message Orca…  / commands · @ files · $ skills");
+    textarea.set_placeholder_text(COMPOSER_PLACEHOLDER);
     textarea.set_cursor_line_style(ratatui::style::Style::default());
     vim_state.configure_textarea(textarea, theme);
 }

@@ -3,7 +3,7 @@ use crossbeam_channel as mpsc;
 use crossterm::event::Event;
 use ratatui_textarea::{Input, TextArea};
 
-use crate::composer_textarea::composer_input;
+use crate::composer_textarea::{NOTHING_TO_BACKTRACK_HINT, composer_input};
 use crate::protocol::UserAction;
 use crate::shortcuts::IdleShortcut;
 use crate::types::AppState;
@@ -47,14 +47,16 @@ pub(crate) fn handle_idle_navigation_shortcut(
             state.scroll_down(page);
         }
         IdleShortcut::Backtrack => {
-            // With no message sent there is nothing to take back, and Esc is
-            // often pressed just to dismiss something.
+            // A displayed prompt can still be ineligible, so the runtime can
+            // also return an empty result.
             let has_prompt =
                 state.transcript.messages.iter().any(|message| {
                     matches!(message, crate::transcript_state::ChatMessage::User(_))
                 });
             if has_prompt {
                 let _ = action_tx.send(UserAction::Backtrack);
+            } else {
+                textarea.set_placeholder_text(NOTHING_TO_BACKTRACK_HINT);
             }
         }
         IdleShortcut::ExpandToolOutput => {

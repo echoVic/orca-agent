@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossbeam_channel as mpsc;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui_textarea::TextArea;
 
 use orca_core::config::RunConfig;
 use orca_runtime::history::SessionTranscript;
 
+use crate::composer_textarea::clear_composer_hint;
 use crate::input_event_actions::{
     BatchedInputEvent, MouseFlow, consume_focus_event, handle_mouse_event, handle_paste_event,
     handle_resize_event, handle_scroll_lines,
@@ -72,6 +73,7 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
         position: Option<ratatui::layout::Position>,
         now: Instant,
     ) {
+        clear_composer_hint(self.textarea);
         let layer = self.state.blocking_layer();
         if layer.is_none() {
             flush_pending_insert_escape_before_non_key(
@@ -165,6 +167,12 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 Ok(None)
             }
             BatchedInputEvent::Event(event) => {
+                if matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release)
+                    || matches!(event, Event::Paste(_))
+                    || matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)))
+                {
+                    clear_composer_hint(self.textarea);
+                }
                 if consume_focus_event(&event, self.presentation) {
                     if matches!(event, Event::FocusGained) && self.state.can_request_auto_recap(now)
                     {
@@ -441,6 +449,35 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         })
+    }
+
+    #[test]
+    fn esc_with_nothing_to_backtrack_shows_a_temporary_composer_hint() {
+        for console in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.state.status = AppStatus::Idle;
+            fixture.state.console = console.then(|| crate::console::ConsoleState {
+                focus: crate::console::ConsoleFocus::Center,
+                ..Default::default()
+            });
+            fixture.textarea =
+                crate::composer_textarea::make_textarea(&fixture.vim, &fixture.theme);
+            draw_surface_fixture(&mut fixture, 120, 30);
+
+            surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+
+            assert!(fixture.action_rx.try_recv().is_err());
+            assert!(fixture.state.transcript.messages.is_empty());
+            let screen = draw_surface_fixture(&mut fixture, 120, 30);
+            assert!(
+                screen.contains("Nothing earlier to go back to."),
+                "{screen}"
+            );
+
+            surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+            let screen = draw_surface_fixture(&mut fixture, 120, 30);
+            assert!(screen.contains("Message Orca"), "{screen}");
+        }
     }
 
     #[test]
@@ -1685,6 +1722,71 @@ mod tests {
     }
 
     #[test]
+    fn threads_discards_a_browse_page_received_during_empty_search() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console = Some(Default::default());
+        fixture.state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(2);
+        let titles = std::sync::Mutex::new(
+            ["First browse page", "Search page", "Restored browse page"].into_iter(),
+        );
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, _, query| {
+                assert_eq!(query, None);
+                let title = titles.lock().unwrap().next().unwrap();
+                Ok(paged_sessions(&[(title, workspace)], None, true))
+            },
+            || {
+                crate::console::catalog_loading::request(&mut fixture.state, false);
+                crate::console::actions::begin_threads_search(&mut fixture.state);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let threads = &fixture.state.console.as_ref().unwrap().threads;
+                assert!(threads.catalog.is_none());
+                assert!(threads.search.as_ref().unwrap().catalog.is_none());
+
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Search page"));
+                crate::console::actions::leave_search_mode(&mut fixture.state);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert!(
+                    draw_surface_fixture(&mut fixture, 160, 40).contains("Restored browse page")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn threads_discards_a_page_from_a_closed_search_with_the_same_query() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console = Some(Default::default());
+        fixture.state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(2);
+        let titles =
+            std::sync::Mutex::new(["login before closing", "login after reopening"].into_iter());
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, _, query| {
+                assert_eq!(query, Some("login"));
+                let title = titles.lock().unwrap().next().unwrap();
+                Ok(paged_sessions(&[(title, workspace)], None, true))
+            },
+            || {
+                crate::console::actions::set_threads_query(&mut fixture.state, "login".into());
+                crate::console::actions::leave_search_mode(&mut fixture.state);
+                crate::console::actions::set_threads_query(&mut fixture.state, "login".into());
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let threads = &fixture.state.console.as_ref().unwrap().threads;
+                assert!(threads.search.as_ref().unwrap().catalog.is_none());
+
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("login after reopening"), "{frame}");
+            },
+        );
+    }
+
+    #[test]
     fn threads_refreshes_an_empty_query_result_after_backfill() {
         let mut fixture = Fixture::new();
         let (events, results) = mpsc::unbounded();
@@ -1708,8 +1810,7 @@ mod tests {
             },
             || {
                 fixture.state.console = Some(Default::default());
-                fixture.state.console.as_mut().unwrap().threads.query = "needle".into();
-                crate::console::catalog_loading::request(&mut fixture.state, false);
+                crate::console::actions::start_resume_search(&mut fixture.state, "needle".into());
                 let timeout = std::time::Duration::from_secs(2);
                 fixture.state.update(results.recv_timeout(timeout).unwrap());
                 assert_eq!(
@@ -1723,8 +1824,7 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .threads
-                        .catalog
-                        .as_ref()
+                        .visible_catalog()
                         .unwrap()
                         .backfill_complete()
                 );
@@ -1742,14 +1842,15 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .threads
-                    .catalog
-                    .as_ref()
+                    .visible_catalog()
                     .unwrap();
                 assert!(catalog.backfill_complete());
                 assert_eq!(catalog.sessions()[0].title, "needle in history");
                 let selection = &fixture.state.console.as_ref().unwrap().threads.selected_id;
+                let identity =
+                    crate::session_picker_actions::session_catalog_identity(&catalog.sessions()[0]);
                 assert!(
-                    matches!(selection, Some(crate::console::threads::RowIdentity::Saved(id)) if id == "needle in history")
+                    matches!(selection, Some(crate::console::threads::RowIdentity::Saved(id)) if id == identity)
                 );
             },
         );
@@ -1996,6 +2097,495 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_starts_from_the_search_row() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        click_console_row(&mut fixture, "Search threads", 2);
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .search
+                .is_some()
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Search conversations"), "{frame}");
+        assert!(!frame.contains("+ New thread"), "{frame}");
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Threads
+        );
+    }
+
+    #[test]
+    fn threads_search_starts_with_slash_or_printable_input() {
+        for (key, modifiers, query) in [
+            ('/', KeyModifiers::NONE, ""),
+            ('登', KeyModifiers::NONE, "登"),
+            ('L', KeyModifiers::SHIFT, "L"),
+        ] {
+            let mut fixture = console_threads_fixture();
+            surface_key(&mut fixture, KeyCode::Char(key), modifiers);
+            assert_eq!(fixture.state.console.as_ref().unwrap().threads.query, query);
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(!frame.contains("+ New thread"), "{frame}");
+        }
+    }
+
+    #[test]
+    fn threads_search_navigation_previews_the_selected_conversation() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("saved".into()));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .preview
+                .active
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn threads_search_loads_more_matching_conversations_from_the_catalog_worker() {
+        let (mut fixture, results) = preview_fixture();
+        let timeout = Duration::from_secs(2);
+        let (release_page, wait_for_preview) = mpsc::bounded(1);
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, offset, query| {
+                assert_eq!(query, Some("login"));
+                match offset {
+                    0 => Ok(paged_sessions(&[("login first", workspace)], Some(1), true)),
+                    1 => {
+                        wait_for_preview.recv_timeout(timeout).unwrap();
+                        Ok(paged_sessions(&[("login second", workspace)], None, true))
+                    }
+                    _ => panic!("unexpected catalog offset {offset}"),
+                }
+            },
+            || {
+                route_surface_event(&mut fixture, Event::Paste("login".into()));
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("1 matches"));
+                crate::console::preview::with_loader(
+                    |_| Ok(Vec::new()),
+                    || surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE),
+                );
+                let deadline = std::time::Instant::now() + timeout;
+                let preview = results
+                    .recv_deadline(deadline)
+                    .expect("preview completes first");
+                assert!(matches!(
+                    preview,
+                    TuiEvent::ConversationPreviewLoaded { .. }
+                ));
+                release_page.send(()).unwrap();
+                fixture.state.update(preview);
+                loop {
+                    let event = results
+                        .recv_deadline(deadline)
+                        .expect("second catalog page");
+                    fixture.state.update(event);
+                    let threads = &fixture.state.console.as_ref().unwrap().threads;
+                    if threads.visible_catalog().unwrap().sessions().len() == 2 {
+                        break;
+                    }
+                }
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("2 matches"), "{frame}");
+            },
+        );
+    }
+
+    #[test]
+    fn threads_search_shortcut_moves_focus_from_the_composer() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        let draft = textarea_text(&fixture.textarea);
+        console_key(&mut fixture, 's');
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Threads
+        );
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+    }
+
+    #[test]
+    fn threads_search_enter_opens_the_match_and_restores_the_list() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("parser".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved")
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("+ New thread") && frame.contains("Search threads"),
+            "{frame}"
+        );
+        assert!(
+            matches!(fixture.state.console.as_ref().unwrap().threads.selected_id.as_ref(), Some(crate::console::threads::RowIdentity::Saved(id)) if id == "saved")
+        );
+    }
+
+    #[test]
+    fn threads_search_opens_main_from_a_live_child() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("reviewer".into()),
+        });
+        fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Idle);
+        route_surface_event(&mut fixture, Event::Paste("Current conversation".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ReturnToParentThread)
+        ));
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Center);
+        assert!(console.threads.search.is_none());
+    }
+
+    #[test]
+    fn threads_search_stays_open_when_main_is_busy_behind_a_child() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("reviewer".into()),
+        });
+        fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Running);
+        route_surface_event(&mut fixture, Event::Paste("Current conversation".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
+        assert!(console.threads.search.is_some());
+        assert_eq!(
+            console.threads.notice.as_deref(),
+            Some("Finish or stop the current turn first.")
+        );
+    }
+
+    #[test]
+    fn threads_search_restores_the_parent_row_of_an_opened_child() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        route_surface_event(&mut fixture, Event::Paste("helper".into()));
+        let mut page = paged_sessions(
+            &[("Saved parent", &workspace), ("Saved helper", &workspace)],
+            None,
+            true,
+        );
+        page.sessions[0].storage_identity = "parent-on-disk".into();
+        page.sessions[1].parent_id = Some("Saved parent".into());
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.search.as_mut().unwrap().catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Saved parent"), "{frame}");
+        let console = fixture.state.console.as_ref().unwrap();
+        assert!(matches!(
+            console.threads.selected_id.as_ref(),
+            Some(crate::console::threads::RowIdentity::Saved(id)) if id == "parent-on-disk"
+        ));
+        assert!(frame.contains("Agent conversation, read only"), "{frame}");
+    }
+
+    #[test]
+    fn threads_search_keeps_mains_saved_subagent_in_overview() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let mut page = paged_sessions(&[("Main’s saved helper", &workspace)], None, true);
+        page.sessions[0].parent_id = Some("current".into());
+        fixture
+            .state
+            .console
+            .as_mut()
+            .unwrap()
+            .threads
+            .catalog
+            .as_mut()
+            .unwrap()
+            .insert_threads_summary(&page.sessions[0]);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Main’s saved helper"));
+        route_surface_event(&mut fixture, Event::Paste("unrelated".into()));
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        let page = paged_sessions(&[("unrelated", &workspace)], None, true);
+        threads.search.as_mut().unwrap().catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Main’s saved helper"), "{frame}");
+    }
+
+    #[test]
+    fn center_closes_a_selection_preview_after_opening_a_search_result() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("other".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let opened = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            opened.contains("Open Orca in /work/tools to work there"),
+            "{opened}"
+        );
+
+        click_console_row(&mut fixture, "Saved parser tests", 2);
+        let selected = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(selected.contains("Preview · Enter to switch"), "{selected}");
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let center = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!center.contains("Preview · Enter to switch"), "{center}");
+    }
+
+    #[test]
+    fn threads_can_collapse_a_project_after_opening_its_search_result() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("other".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let opened = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(opened.contains("▾ /work/tools"), "{opened}");
+        assert!(opened.contains("Other project task"), "{opened}");
+
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+        let collapsed = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(collapsed.contains("▸ /work/tools"), "{collapsed}");
+        assert!(!collapsed.contains("Other project task"), "{collapsed}");
+    }
+
+    #[test]
+    fn threads_search_escape_restores_the_earlier_selection() {
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("parser".into()));
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("› Usage"), "{frame}");
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Threads
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+    }
+
+    #[test]
+    fn threads_search_backspace_on_empty_restores_the_list() {
+        let mut fixture = console_threads_fixture();
+        click_console_row(&mut fixture, "Search threads", 2);
+        let active = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(active.contains("Search conversations"), "{active}");
+        surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+        let full = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            full.contains("+ New thread") && full.contains("Search threads"),
+            "{full}"
+        );
+    }
+
+    #[test]
+    fn threads_search_clear_keeps_search_open() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("parser".into()));
+        console_key(&mut fixture, 'u');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Search conversations") && frame.contains("4 matches"),
+            "{frame}"
+        );
+        assert!(!frame.contains("+ New thread"), "{frame}");
+    }
+
+    #[test]
+    fn threads_search_highlights_case_insensitive_wide_matches_and_counts_rows() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let mut page = paged_sessions(&[("login", &workspace)], None, true);
+        page.sessions[0].title = "検証 Login登場".into();
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        route_surface_event(&mut fixture, Event::Paste("LOGIN登".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("1 matches"), "{frame}");
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let y = frame
+            .lines()
+            .position(|line| line.contains("Login登"))
+            .unwrap_or_else(|| panic!("{frame}")) as u16;
+        for x in [7, 8, 9, 10, 11, 12] {
+            assert_eq!(buffer[(x, y)].fg, fixture.theme.warning, "cell {x},{y}");
+        }
+        assert_ne!(buffer[(14, y)].fg, fixture.theme.warning);
+    }
+
+    #[test]
+    fn threads_search_highlights_the_whole_letter_for_a_partial_lowercase_match() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let page = paged_sessions(&[("İstanbul", &workspace)], None, true);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        route_surface_event(&mut fixture, Event::Paste("i".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let y = frame
+            .lines()
+            .position(|line| line.contains("İstanbul"))
+            .unwrap() as u16;
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        assert_eq!(buffer[(2, y)].symbol(), "İ");
+        assert_eq!(buffer[(2, y)].fg, fixture.theme.warning);
+        assert_ne!(buffer[(3, y)].fg, fixture.theme.warning);
+    }
+
+    #[test]
+    fn ctrl_s_in_the_conversation_opens_sessions_ready_to_type() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = Fixture::new();
+        console_key(&mut fixture, 's');
+        assert_eq!(
+            fixture
+                .state
+                .command_surface
+                .as_ref()
+                .map(|surface| surface.kind),
+            Some(SurfaceKind::Sessions)
+        );
+        surface_key(&mut fixture, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().query, "l");
+        assert!(textarea_text(&fixture.textarea).is_empty());
+    }
+
+    #[test]
+    fn ctrl_s_opens_sessions_when_the_console_is_hidden_after_resize() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = console_threads_fixture();
+        draw_surface_fixture(&mut fixture, 90, 30);
+        assert_eq!(
+            fixture.state.console_layout(),
+            crate::console::ConsoleLayout::Off
+        );
+        assert!(fixture.state.console.is_some());
+
+        console_key(&mut fixture, 's');
+        assert_eq!(
+            fixture.state.command_surface.as_ref().map(|page| page.kind),
+            Some(SurfaceKind::Sessions)
+        );
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .search
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ctrl_s_in_goals_and_workflows_stops_the_selected_run() {
+        let mut fixture = console_threads_fixture();
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut fixture.state);
+        console_key(&mut fixture, 's');
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::StopTask { .. })
+        ));
+    }
+
+    #[test]
+    fn threads_search_click_previews_then_opens_read_only_results() {
+        for (query, title, banner) in [
+            ("helper", "Saved helper", "Agent conversation, read only"),
+            (
+                "other",
+                "Other project task",
+                "Open Orca in /work/tools to work there",
+            ),
+        ] {
+            let mut fixture = console_threads_fixture();
+            route_surface_event(&mut fixture, Event::Paste(query.into()));
+            click_console_row(&mut fixture, title, 2);
+            assert!(
+                fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .preview
+                    .active
+                    .is_some()
+            );
+            let preview = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(
+                preview.contains(banner) && preview.contains("1 matches"),
+                "{preview}"
+            );
+            click_console_row(&mut fixture, title, 2);
+            let after_click = fixture.state.console.as_ref().unwrap();
+            assert!(
+                after_click
+                    .preview
+                    .active
+                    .as_ref()
+                    .is_some_and(|preview| preview.saved_agent == (query == "helper")),
+                "focus={:?} search={} preview={:?}",
+                after_click.focus,
+                after_click.threads.search.is_some(),
+                after_click
+                    .preview
+                    .active
+                    .as_ref()
+                    .map(|preview| preview.saved_agent),
+            );
+            let opened = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(
+                opened.contains(banner) && opened.contains("+ New thread"),
+                "{opened}"
+            );
+            assert!(opened.contains(title), "{opened}");
+            assert_eq!(
+                fixture.state.console.as_ref().unwrap().focus,
+                crate::console::ConsoleFocus::Center
+            );
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn threads_search_shortcut_leaves_composer_menus_open() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        fixture.textarea = TextArea::default();
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+        assert!(fixture.state.slash_menu.is_some());
+        console_key(&mut fixture, 's');
+        assert!(fixture.state.slash_menu.is_some());
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+    }
+
+    #[test]
     fn threads_search_filters_titles_across_projects() {
         let mut fixture = console_threads_fixture();
         for character in "other".chars() {
@@ -2036,8 +2626,16 @@ mod tests {
                     .state
                     .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
                 let frame = draw_surface_fixture(&mut fixture, 160, 40);
-                assert!(!frame.contains("Saved parser tests"), "{frame}");
-                assert_eq!(frame.matches("Saved helper").count(), 1, "{frame}");
+                assert!(frame.contains("agent of Saved parser tests"), "{frame}");
+                assert!(frame.contains("1 matches"), "{frame}");
+                assert_eq!(
+                    frame
+                        .lines()
+                        .filter(|line| line.contains("Saved helper") && !line.starts_with('⌕'))
+                        .count(),
+                    1,
+                    "{frame}"
+                );
             },
         );
     }
@@ -2046,7 +2644,10 @@ mod tests {
         let frame = draw_surface_fixture(fixture, 160, 40);
         let row = frame
             .lines()
-            .position(|line| line.contains(text))
+            .position(|line| {
+                line.contains(text)
+                    && (column >= 100 || text == "Search threads" || !line.starts_with('⌕'))
+            })
             .unwrap_or_else(|| panic!("missing {text} in {frame}"));
         route_surface_event(fixture, mouse_down(column, row as u16));
     }
@@ -2454,9 +3055,13 @@ mod tests {
     }
 
     fn select_saved_preview(fixture: &mut Fixture, query: &str) {
-        for character in query.chars() {
-            surface_key(fixture, KeyCode::Char(character), KeyModifiers::NONE);
-        }
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.query = query.to_owned();
+        threads.query_cursor = query.len();
+        threads.search = None;
+        threads.selected = 0;
+        threads.selected_id = None;
+        threads.scroll = 0;
         for _ in 0..2 {
             surface_key(fixture, KeyCode::Down, KeyModifiers::NONE);
         }
@@ -3109,6 +3714,11 @@ mod tests {
         assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
         assert_eq!(console.threads.query, "todo");
         assert!(fixture.state.command_surface.is_none());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("No matches") && !frame.contains("+ New thread"),
+            "{frame}"
+        );
     }
 
     #[test]
@@ -3128,6 +3738,8 @@ mod tests {
                 },
                 || {
                     submit_slash(&mut fixture, "/resume parser");
+                    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                    assert!(frame.contains("Searching…"), "{frame}");
                     surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
                     assert!(fixture.action_rx.is_empty(), "Enter must wait for search");
                     if navigate {
@@ -3138,13 +3750,9 @@ mod tests {
                     draw_surface_fixture(&mut fixture, 160, 40);
                     surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
                     let action = fixture.action_rx.try_recv().unwrap();
-                    if navigate {
-                        assert!(matches!(action, UserAction::NewSession));
-                    } else {
-                        assert!(
-                            matches!(action, UserAction::ResumeSavedSession { session_id } if session_id == "parser")
-                        );
-                    }
+                    assert!(
+                        matches!(action, UserAction::ResumeSavedSession { session_id } if session_id == "parser")
+                    );
                 },
             );
         }
@@ -4146,6 +4754,24 @@ mod tests {
     }
 
     #[test]
+    fn golden_console_threads_search() {
+        for (name, query, width, height) in [
+            ("console-threads-search-160x40", "saved", 160, 40),
+            ("console-threads-search-empty-160x40", "", 160, 40),
+            ("console-threads-search-120x34", "saved", 120, 34),
+        ] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.replace_workflow_tasks_for_test(vec![]);
+            surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+            if !query.is_empty() {
+                route_surface_event(&mut fixture, Event::Paste(query.into()));
+            }
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(name, &frame);
+        }
+    }
+
+    #[test]
     fn golden_console_overview_agent_open() {
         let mut fixture = console_threads_fixture();
         fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
@@ -5011,6 +5637,13 @@ mod tests {
                     .meta
                     .iter()
                     .any(|meta| meta.text == "open or close the console")
+        }));
+        assert!(view.items.iter().any(|item| {
+            item.title == "ctrl+s"
+                && item
+                    .meta
+                    .iter()
+                    .any(|meta| meta.text == "search conversations")
         }));
         for item in view.items {
             let hint = crate::shortcuts::shortcut_hints()

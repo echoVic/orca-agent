@@ -2030,6 +2030,19 @@ where
     }
 
     if layer.is_none()
+        && resolve_shortcut(ShortcutContext::Global, key)
+            == Some(ShortcutAction::Global(GlobalShortcut::SearchConversations))
+        && state.slash_menu.is_none()
+        && state.mention.phase.is_none()
+        && state.mention.candidates.is_empty()
+        && state.console_layout() != crate::console::ConsoleLayout::Off
+    {
+        crate::console::actions::begin_threads_search(state);
+        vim_state.cancel_pending_command();
+        return Ok(KeyEventFlow::Continue);
+    }
+
+    if layer.is_none()
         && crate::console::actions::side_has_focus(state)
         && key.code != KeyCode::BackTab
     {
@@ -2055,6 +2068,13 @@ where
     }
 
     if let Some(ShortcutAction::Global(shortcut)) = resolve_shortcut(ShortcutContext::Global, key) {
+        if shortcut == GlobalShortcut::SearchConversations
+            && (state.slash_menu.is_some()
+                || state.mention.phase.is_some()
+                || !state.mention.candidates.is_empty())
+        {
+            return Ok(KeyEventFlow::Unhandled);
+        }
         if composer_editor_shortcut_is_active(key, composer_has_text, vim_state) {
             return Ok(KeyEventFlow::Unhandled);
         }
