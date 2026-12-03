@@ -116,6 +116,8 @@ pub(crate) enum ReviewState {
 #[derive(Default)]
 pub(crate) struct Review {
     pub state: ReviewState,
+    instance: ReviewInstance,
+    conversation: u64,
     pub last_stats: Option<(usize, usize, bool)>,
     selected: usize,
     list_scroll: usize,
@@ -269,6 +271,18 @@ enum ReviewWrite {
     },
 }
 
+impl ReviewWrite {
+    fn root(&self) -> Option<&git::WorkspaceRoot> {
+        match self {
+            Self::Stage { file }
+            | Self::Unstage { file }
+            | Self::StageHunk { file, .. }
+            | Self::UnstageHunk { file, .. } => file.workspace_root.as_deref(),
+            Self::Commit { root, .. } => root.as_deref(),
+        }
+    }
+}
+
 struct DiffView {
     file: ReviewFile,
     result: Option<Result<ReviewDiff, String>>,
@@ -327,6 +341,32 @@ impl DiffView {
 }
 
 static NEXT_REVIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(PartialEq, Eq)]
+struct ReviewInstance(u64);
+
+impl Default for ReviewInstance {
+    fn default() -> Self {
+        Self(NEXT_REVIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+pub(crate) struct PendingWrite {
+    token: u64,
+    instance: u64,
+    conversation: u64,
+    workspace: String,
+    git_dir: Option<std::path::PathBuf>,
+}
+
+pub(crate) fn conversation_changed(state: &mut AppState) {
+    if let Some(console) = &mut state.console {
+        let review = &mut console.review;
+        review.conversation = review.conversation.wrapping_add(1);
+        review.commit = None;
+        review.clear_notice();
+    }
+}
 
 pub(crate) fn refresh(state: &mut AppState) {
     if let Some(console) = state.console.as_mut() {
@@ -499,13 +539,24 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
     };
     let token = NEXT_REVIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workspace = state.workspace_path.clone();
+    let review = &state.console.as_ref().unwrap().review;
+    let pending = PendingWrite {
+        token,
+        instance: review.instance.0,
+        conversation: review.conversation,
+        workspace: workspace.clone(),
+        git_dir: action
+            .root()
+            .and_then(git::WorkspaceRoot::git_dir)
+            .map(Path::to_owned),
+    };
     match std::thread::Builder::new()
         .name("orca-tui-review-write".into())
         .spawn(move || {
             let result = git::write(Path::new(&workspace), action);
             let _ = events.send(TuiEvent::ReviewWriteFinished { token, result });
         }) {
-        Ok(_) => state.review_write = Some(token),
+        Ok(_) => state.review_write = Some(pending),
         Err(error) => {
             state
                 .console
@@ -518,17 +569,35 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
 }
 
 pub(crate) fn apply_write(state: &mut AppState, token: u64, result: Result<String, String>) {
-    if state.review_write != Some(token) {
+    let Some(pending) = state.review_write.take_if(|pending| pending.token == token) else {
         return;
+    };
+    let Some(console) = &mut state.console else {
+        return;
+    };
+    let review = &mut console.review;
+    if review.instance.0 == pending.instance && review.conversation == pending.conversation {
+        review.finish_write(result);
     }
-    state.review_write = None;
-    if let Some(console) = &mut state.console {
-        console.review.finish_write(result);
-        console.review.refreshing_after_write = true;
+    let git_dir = match &review.state {
+        ReviewState::Ready(snapshot) => snapshot
+            .workspace_root
+            .as_deref()
+            .and_then(git::WorkspaceRoot::git_dir),
+        _ => None,
+    };
+    let same_repository = match (git_dir, pending.git_dir.as_deref()) {
+        (Some(current), Some(previous)) => current == previous,
+        _ => state.workspace_path == pending.workspace,
+    };
+    if same_repository {
+        review.refreshing_after_write = true;
         // The single in-flight read started before this write finished.
-        console.review.pending = None;
+        review.pending = None;
+        refresh_diff(state);
+    } else {
+        start_work(state);
     }
-    refresh_diff(state);
 }
 
 impl Review {

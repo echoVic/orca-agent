@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ pub(super) const TRUNCATED: &str = "\n… diff truncated";
 pub(super) struct WorkspaceRoot {
     directory: VerifiedDirectory,
     identity: FileIdentity,
+    git_dir: Option<PathBuf>,
 }
 
 impl WorkspaceRoot {
@@ -31,7 +32,12 @@ impl WorkspaceRoot {
         Ok(Self {
             directory,
             identity,
+            git_dir: None,
         })
+    }
+
+    pub(super) fn git_dir(&self) -> Option<&Path> {
+        self.git_dir.as_deref()
     }
 
     fn verify(&self, workspace: &Path) -> io::Result<()> {
@@ -87,11 +93,25 @@ fn repository_prefix(
     Ok(text.strip_suffix('\n').unwrap_or(text).to_owned())
 }
 
+fn resolve_git_dir(
+    workspace: &Path,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Option<PathBuf> {
+    let output = run(workspace, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    if !output.success || output.stdout_omitted {
+        return None;
+    }
+    let path = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
+    Path::new(path).canonicalize().ok()
+}
+
 pub(super) fn read_snapshot(
     workspace: &Path,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Result<Option<ReviewSnapshot>, String> {
-    let root = WorkspaceRoot::open(workspace).ok().map(Arc::new);
+    let root = WorkspaceRoot::open(workspace).ok();
     let inside = checked(
         run(workspace, &["rev-parse", "--is-inside-work-tree"]),
         "find the working tree",
@@ -99,6 +119,10 @@ pub(super) fn read_snapshot(
     if !inside.success || inside.stdout.trim_ascii() != b"true" {
         return Ok(None);
     }
+    let root = root.map(|mut root| {
+        root.git_dir = resolve_git_dir(workspace, &mut run);
+        Arc::new(root)
+    });
     let prefix = repository_prefix(workspace, &mut run)?;
     let operation = "list working-tree changes";
     let status = require_success(

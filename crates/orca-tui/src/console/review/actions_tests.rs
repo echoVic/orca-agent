@@ -553,3 +553,71 @@ fn writes_wait_for_a_snapshot_started_after_the_previous_write() {
         );
     });
 }
+
+#[test]
+fn a_write_refreshes_review_without_leaking_into_a_reopened_console() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.set_file("notes.txt", "stage this\n");
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('s'));
+        fixture.state.console = Some(Default::default());
+        refresh(&mut fixture.state);
+        assert!(fixture.state.review_write.is_some());
+        fixture.receive();
+        assert_eq!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .title_status(false),
+            None
+        );
+        fixture.receive();
+        assert!(fixture.screen().contains("c to commit"));
+    });
+}
+
+#[test]
+fn switching_conversations_drops_the_old_commit_form_and_its_result() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.set_file("notes.txt", "commit this\n");
+    fixture.git(&["add", "notes.txt"]);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "First conversation");
+        fixture.press(KeyCode::Enter);
+        fixture.state.reset_view_projection();
+        assert!(
+            !fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .has_commit_form()
+        );
+        assert!(fixture.state.review_write.is_some());
+        fixture.receive();
+        assert_eq!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .title_status(false),
+            None
+        );
+        fixture.receive();
+        assert!(!fixture.screen().contains("c to commit"));
+    });
+}
