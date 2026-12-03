@@ -5,6 +5,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use orca_core::thread_title_search::ThreadTitleSearch;
 use orca_runtime::history::SessionSummary;
 use ratatui::{
     Frame,
@@ -376,8 +377,7 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
 }
 
 fn search_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
-    let needle = threads.query.to_lowercase();
-    let matches = |title: &str| title.to_lowercase().contains(&needle);
+    let search = ThreadTitleSearch::new(&threads.query);
     let live = main_session(state);
     let current_id = live.session_id();
     let catalog = threads.visible_catalog();
@@ -392,7 +392,7 @@ fn search_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
     });
     let mut matches_in_order: Vec<_> = sessions
         .iter()
-        .filter(|session| matches(&session.title))
+        .filter(|session| search.matches(&session.title))
         .collect();
     if let Some(catalog) = catalog {
         matches_in_order.sort_by_key(|session| {
@@ -403,7 +403,7 @@ fn search_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             )
         });
     }
-    let live_matches = matches(live.title().unwrap_or("Current conversation"));
+    let live_matches = search.matches(live.title().unwrap_or("Current conversation"));
     let saved_live_matches = matches_in_order
         .iter()
         .any(|session| Some(session.session_id.as_str()) == unique_current_id);
@@ -479,7 +479,7 @@ fn search_result_lines(
         }
         _ => unreachable!("search results contain conversations"),
     };
-    let title = crate::command_surface::single_line(title);
+    let title = ThreadTitleSearch::display_title(title);
     let mut lines = chrome::item_lines(
         theme,
         selected,
@@ -492,15 +492,13 @@ fn search_result_lines(
         width,
     );
     if !threads.query.is_empty() {
-        let ranges = crate::transcript_search::case_insensitive_ranges(
-            &title,
-            &threads.query.to_lowercase(),
-        );
+        let ranges = ThreadTitleSearch::new(&threads.query).ranges(&title);
         let mut indices = Vec::new();
         for range in ranges {
             let start = title[..range.start].chars().count() as u32;
             indices.extend(start..start + title[range].chars().count() as u32);
         }
+        indices.sort_unstable();
         chrome::highlight_item_matches(theme, &mut lines[0], &indices);
     }
     lines

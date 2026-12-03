@@ -2418,6 +2418,26 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_highlights_the_whole_letter_for_a_partial_lowercase_match() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let page = paged_sessions(&[("İstanbul", &workspace)], None, true);
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        route_surface_event(&mut fixture, Event::Paste("i".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let y = frame
+            .lines()
+            .position(|line| line.contains("İstanbul"))
+            .unwrap() as u16;
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        assert_eq!(buffer[(2, y)].symbol(), "İ");
+        assert_eq!(buffer[(2, y)].fg, fixture.theme.warning);
+        assert_ne!(buffer[(3, y)].fg, fixture.theme.warning);
+    }
+
+    #[test]
     fn ctrl_s_in_the_conversation_opens_sessions_ready_to_type() {
         let _home = crate::test_support::isolate_orca_home();
         let mut fixture = Fixture::new();
