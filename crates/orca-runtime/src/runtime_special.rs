@@ -469,6 +469,9 @@ impl RuntimeToolActorContext {
         let tasks = task_registry
             .list()
             .into_iter()
+            .filter(|task| {
+                task.status.is_active() || !crate::tasks::TaskRecord::is_scheduled_run_id(&task.id)
+            })
             .map(task_summary_json)
             .collect::<Vec<_>>();
         ToolResult::completed(request, json!({ "tasks": tasks }).to_string(), false)

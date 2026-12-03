@@ -1,5 +1,5 @@
-use super::{ScheduleControl, ThreadActor};
-use crate::agent_controller::{AgentLaunchRequest, AgentRunMode};
+use super::{RuntimeHostError, ScheduleControl, ThreadActor};
+use crate::agent_controller::{AgentController, AgentLaunchRequest, AgentRunMode};
 use crate::child_refusal::{RefusingApprovalHandler, RefusingPermissionHandler};
 use crate::schedules::run::{LaunchEnd, StopCause, run_config, run_end, run_prompt};
 use crate::schedules::{
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 const MAX_SETTLED_RUNS: usize = 64;
 
@@ -41,6 +42,8 @@ pub(super) struct ScheduleRuns {
     ended_tx: mpsc::UnboundedSender<WorkerEnd>,
     ended_rx: mpsc::UnboundedReceiver<WorkerEnd>,
     settled: VecDeque<SettledRun>,
+    ended_threads: HashMap<String, String>,
+    closing_threads: Vec<JoinHandle<()>>,
     local_offset: Option<i32>,
     leaving: bool,
 }
@@ -53,6 +56,8 @@ impl ScheduleRuns {
             ended_tx,
             ended_rx,
             settled: VecDeque::new(),
+            ended_threads: HashMap::new(),
+            closing_threads: Vec::new(),
             local_offset: None,
             leaving: false,
         }
@@ -74,6 +79,12 @@ impl ScheduleRuns {
         if let Some(run) = self.live.get_mut(&id)
             && run.pending_end.is_none()
         {
+            if let Ok(end) = &launch
+                && let Some(thread_id) = &end.run_session
+            {
+                self.ended_threads
+                    .insert(run.view.task_id.clone(), thread_id.clone());
+            }
             run.pending_end = Some(run_end(
                 launch,
                 run.cause.as_ref(),
@@ -113,6 +124,28 @@ impl ScheduleRuns {
                 }
             }
             store.clear_live(id);
+            false
+        });
+    }
+
+    fn close_ended_threads(&mut self, store: &ScheduleStore, controller: &AgentController) {
+        self.closing_threads.retain(|close| !close.is_finished());
+        if self.ended_threads.is_empty() {
+            return;
+        }
+        let view = store.view();
+        self.ended_threads.retain(|task_id, thread_id| {
+            if !self.leaving && view.tasks.iter().any(|task| task.id == *task_id) {
+                return true;
+            }
+            let controller = controller.clone();
+            let thread_id = thread_id.clone();
+            // The host may already be shutting down its actors. Keep the
+            // lookup and shutdown acknowledgements off the owner actor.
+            self.closing_threads
+                .push(tokio::task::spawn_blocking(move || {
+                    close_ended_thread(&controller, thread_id);
+                }));
             false
         });
     }
@@ -158,6 +191,9 @@ impl ThreadActor {
             }
         }
         self.schedule_runs.settle_ends(&store);
+        if let Some(controller) = &self.agent_controller {
+            self.schedule_runs.close_ended_threads(&store, controller);
+        }
         if let Some(now) = Local.timestamp_millis_opt(store.now_ms()).single() {
             let offset = now.offset().fix().local_minus_utc();
             if self
@@ -246,6 +282,7 @@ impl ThreadActor {
                 logged_settle_error: false,
             },
         );
+        let previous_thread = self.schedule_runs.ended_threads.get(&run.task.id).cloned();
         let started = prepared.and_then(|(owner_session, notes, controller)| {
             let agent = agent.as_ref().expect("prepared admitted run");
             let launch = AgentLaunchRequest {
@@ -280,6 +317,9 @@ impl ThreadActor {
             std::thread::Builder::new()
                 .name(format!("orca-scheduled-{}", run.task.id))
                 .spawn(move || {
+                    if let Some(thread_id) = previous_thread {
+                        close_ended_thread(&controller, thread_id);
+                    }
                     let registry = launch.task_registry.clone();
                     let task_id = launch.agent_id.clone();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -309,6 +349,8 @@ impl ThreadActor {
             }
             self.schedule_runs.receive_end(store, (run.run_id, failed));
             self.schedule_runs.settle_ends(store);
+        } else {
+            self.schedule_runs.ended_threads.remove(&run.task.id);
         }
     }
 
@@ -334,7 +376,12 @@ impl ThreadActor {
                     run.cancel.cancel();
                 }
             }
-            ScheduleControl::Leave => self.schedule_runs.leave(),
+            ScheduleControl::Leave => {
+                self.schedule_runs.leave();
+                if let Some(controller) = &self.agent_controller {
+                    self.schedule_runs.close_ended_threads(&store, controller);
+                }
+            }
         }
         Ok(store.view())
     }
@@ -346,6 +393,9 @@ impl ThreadActor {
         self.schedule_runs.leave();
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
             self.schedule_runs.settle_ends(&store);
+            if let Some(controller) = &self.agent_controller {
+                self.schedule_runs.close_ended_threads(&store, controller);
+            }
             while self
                 .schedule_runs
                 .live
@@ -357,9 +407,27 @@ impl ThreadActor {
                 };
                 self.schedule_runs.receive_end(&store, end);
                 self.schedule_runs.settle_ends(&store);
+                if let Some(controller) = &self.agent_controller {
+                    self.schedule_runs.close_ended_threads(&store, controller);
+                }
+            }
+            for close in self.schedule_runs.closing_threads.drain(..) {
+                let _ = close.await;
             }
         })
         .await;
+    }
+}
+
+fn close_ended_thread(controller: &AgentController, thread_id: String) {
+    let result = controller
+        .resolve_live_thread_from_worker(thread_id.clone())
+        .and_then(|thread| thread.shutdown());
+    match result {
+        Ok(())
+        | Err(RuntimeHostError::ThreadUnavailable | RuntimeHostError::HostUnavailable)
+        | Err(RuntimeHostError::ResponseChannelClosed { .. }) => {}
+        Err(error) => eprintln!("orca: could not close ended recurring run {thread_id}: {error}"),
     }
 }
 
@@ -370,8 +438,17 @@ fn settle_registry(registry: &TaskRegistry, id: &str, result: &Result<LaunchEnd,
             end.final_message.clone().unwrap_or_default(),
             Some(end.usage),
         ),
-        Ok(end) => registry.stop_with_usage(id, format!("{:?}", end.status), Some(end.usage)),
-        Err(error) => registry.fail(id, error.clone()),
+        Ok(end) if end.status == RunStatus::Cancelled => {
+            registry.stop_with_usage(id, "the run was stopped".into(), Some(end.usage))
+        }
+        Ok(end) => registry.fail_with_usage(
+            id,
+            end.error
+                .clone()
+                .unwrap_or_else(|| "The run failed.".into()),
+            Some(end.usage),
+        ),
+        Err(error) => registry.fail_with_usage(id, error.clone(), Some(Default::default())),
     };
     if let Err(error) = settled {
         eprintln!("orca: could not settle recurring agent {id}: {error}");

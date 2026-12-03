@@ -312,6 +312,13 @@ impl AgentController {
         self.registry.keeps_subagents_in_process()
     }
 
+    pub(crate) fn resolve_live_thread_from_worker(
+        &self,
+        thread_id: String,
+    ) -> Result<RuntimeThreadHandle, crate::runtime_host::RuntimeHostError> {
+        self.host.resolve_live_thread_from_worker(thread_id)
+    }
+
     pub(crate) fn launch(&self, request: AgentLaunchRequest) -> io::Result<AgentLaunchResult> {
         let surface_activity = request.surface_activity;
         let batch_id = surface_activity

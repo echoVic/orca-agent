@@ -2313,6 +2313,10 @@ mod alarm_firing {
             );
         }
 
+        pub(super) fn reject(mut self, message: &str) {
+            write!(self.socket, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}", message.len()).unwrap();
+        }
+
         pub(super) fn call(self, id: &str, name: &str, arguments: Value) {
             self.reply(json!({"choices": [{
                 "delta": {"reasoning_content": "Call the tool.", "tool_calls": [{
@@ -3633,6 +3637,10 @@ mod scheduled_runs {
             assert_eq!(report.outcome, Outcome::Report);
             assert_eq!(report.tokens, 120);
             assert!(report.cost > 0.0);
+            let record = thread.task_registry().get(&live.agent_task_id).unwrap();
+            assert_eq!(record.status, TaskStatus::Completed);
+            assert_eq!(record.result.as_deref(), Some("Done"));
+            assert_eq!(record.usage.unwrap().total_tokens(), 120);
             assert_eq!(report.run_session.as_deref(), Some(child_id.as_str()));
             assert_eq!(report.duration_ms, 100);
             let bytes = fs::read(&path).unwrap();
@@ -3839,6 +3847,140 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn provider_failure_settles_the_registry_as_failed() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "provider failure").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            let view = thread
+                .schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone(),
+                })
+                .unwrap();
+            let error = "This provider rejected the scheduled prompt.";
+            provider.next_with_timeout(AGENT_LIVENESS).reject(error);
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Failed);
+            let record = thread
+                .task_registry()
+                .get(&view.live[0].agent_task_id)
+                .unwrap();
+            assert_eq!(record.status, TaskStatus::Failed);
+            assert!(record.error.as_deref().unwrap().contains(error));
+            assert!(record.usage.is_some());
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn ended_run_threads_are_kept_per_task_until_replaced_deleted_or_leaving() {
+        with_orca_home(|_| {
+            for leave in [false, true] {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let handle = host.handle();
+                handle.keep_subagents_in_process();
+                let thread = host.start_thread(config, "keep latest per task").unwrap();
+                let store = thread.schedules().unwrap();
+                let (first, _) = task(&store);
+                let (second, _) = task(&store);
+                attach_interactive_surface(&thread);
+                let registry = thread.task_registry();
+                let launch = |task: &Task| {
+                    let view = thread
+                        .schedule_control(ScheduleControl::RunNow {
+                            id: task.id.clone(),
+                        })
+                        .unwrap();
+                    let id = view
+                        .live
+                        .into_iter()
+                        .find(|run| run.task_id == task.id)
+                        .unwrap()
+                        .agent_task_id;
+                    let request = provider.next_with_timeout(AGENT_LIVENESS);
+                    let child_id = registry.get(&id).unwrap().subagent_child_thread_id.unwrap();
+                    (handle.resolve_live_thread(&child_id).unwrap(), id, request)
+                };
+                let before_close = |child: &RuntimeThreadHandle, id: &str| {
+                    let before = fs::read(transcript(child).path).unwrap();
+                    let record = registry.get(id).unwrap();
+                    (before, record)
+                };
+                let assert_closed = |child: &RuntimeThreadHandle,
+                                     (before, record): (
+                    Vec<u8>,
+                    orca_runtime::tasks::TaskRecord,
+                )| {
+                    wait_for(
+                        || handle.resolve_live_thread(child.thread_id()).is_err(),
+                        "ended run thread was not reaped",
+                    );
+                    assert_eq!(fs::read(transcript(child).path).unwrap(), before);
+                    let after = registry.get(&record.id).unwrap();
+                    assert_eq!(after.status, record.status);
+                    assert_eq!(after.result, record.result);
+                    assert_eq!(after.error, record.error);
+                    assert_eq!(after.completed_at_ms, record.completed_at_ms);
+                    assert_eq!(
+                        after.subagent_child_thread_id,
+                        record.subagent_child_thread_id
+                    );
+                };
+
+                let (original, original_id, request) = launch(&first);
+                request.finish();
+                end(&store, &first, 1);
+                let (other, other_id, request) = launch(&second);
+                request.finish();
+                end(&store, &second, 1);
+                assert!(handle.resolve_live_thread(original.thread_id()).is_ok());
+                assert!(handle.resolve_live_thread(other.thread_id()).is_ok());
+
+                let personal = original
+                    .start_turn(HostedTurnRequest::new("personal follow-up"), io::sink())
+                    .unwrap();
+                assert!(matches!(
+                    personal.wait_timeout(LIVENESS).unwrap().outcome(),
+                    OperationOutcome::ExecutionFailed { message, .. }
+                        if message == "the agent has finished"
+                ));
+                provider.quiet_for(1);
+                let original_before = before_close(&original, &original_id);
+                let other_before = before_close(&other, &other_id);
+                let main_before = surface_snapshot(&thread);
+                let (replacement, replacement_id, request) = launch(&first);
+                assert!(handle.resolve_live_thread(replacement.thread_id()).is_ok());
+                assert!(handle.resolve_live_thread(other.thread_id()).is_ok());
+                assert_closed(&original, original_before);
+                assert!(*surface_snapshot(&thread) == *main_before);
+                request.finish();
+                end(&store, &first, 2);
+
+                let replacement_before = before_close(&replacement, &replacement_id);
+                store.delete(&first.id).unwrap();
+                assert_closed(&replacement, replacement_before);
+                assert!(handle.resolve_live_thread(other.thread_id()).is_ok());
+                if leave {
+                    thread.schedule_control(ScheduleControl::Leave).unwrap();
+                } else {
+                    thread.shutdown().unwrap();
+                }
+                assert_closed(&other, other_before);
+                assert_eq!(handle.stop_kept_subagents(LIVENESS), 0);
+                host.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[test]
     fn model_can_inspect_and_stop_a_run_but_cannot_steer_or_continue_it() {
         with_orca_home(|_| {
             let cwd = tempfile::tempdir().unwrap();
@@ -3927,6 +4069,16 @@ mod scheduled_runs {
             registry
                 .complete(&ordinary.id, "ordinary result".into())
                 .unwrap();
+            let next = call(next, "task_list", json!({}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            let tasks = output["tasks"].as_array().unwrap();
+            assert!(!tasks.iter().any(|row| row["id"] == id.as_str()));
+            assert!(tasks.iter().any(|row| row["id"] == ordinary.id));
+            let next = call(next, "task_read_output", json!({"task_id": id}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert_eq!(output["task_id"], id.as_str());
+            assert_eq!(output["status"], "stopped");
+            assert!(tool_text(&next).contains("the run was stopped"));
             next.finish();
             turn.wait_timeout(LIVENESS).unwrap();
             assert!(approvals.load(Ordering::Acquire) > 0);
@@ -4064,6 +4216,12 @@ mod scheduled_runs {
                 config.history_mode = HistoryMode::Resume(thread.session_id().unwrap().to_owned());
                 if reason != "shutdown" {
                     assert_eq!(end(&store, &task, 1).reason.as_deref(), Some(expected));
+                }
+                if reason == "token" {
+                    let stopped = thread.task_registry().get(&record.id).unwrap();
+                    assert_eq!(stopped.status, TaskStatus::Stopped);
+                    assert_eq!(stopped.result.as_deref(), Some("the run was stopped"));
+                    assert!(stopped.usage.is_some());
                 }
                 host.shutdown().unwrap();
                 assert!(!matches!(

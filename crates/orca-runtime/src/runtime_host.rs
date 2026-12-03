@@ -4945,6 +4945,17 @@ impl RuntimeHostHandle {
         receive_reply(receive, "runtime host")?
     }
 
+    pub(crate) fn resolve_live_thread_from_worker(
+        &self,
+        thread_id: String,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .blocking_send(HostCommand::ResolveLiveThread { thread_id, reply })
+            .map_err(|_| RuntimeHostError::HostUnavailable)?;
+        receive_reply(receive, "runtime host")?
+    }
+
     /// Create a temporary child from the parent's live conversation snapshot.
     /// The host owns the cutover snapshot and the child is never catalogued.
     pub fn start_side_thread(
