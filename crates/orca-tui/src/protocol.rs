@@ -766,6 +766,7 @@ pub enum TuiEvent {
     Backtracked {
         prompt: String,
     },
+    NothingToBacktrack,
     /// The rewindable checkpoints of the conversation in view, listed when
     /// `/rewind` opens: the rewind dialog shows them, or says there are none.
     RewindCheckpoints(Vec<RewindCheckpointView>),

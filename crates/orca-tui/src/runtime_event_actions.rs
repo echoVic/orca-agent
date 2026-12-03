@@ -8,8 +8,8 @@ use crate::bridge;
 use crate::composer_images::ComposerImageAttachment;
 use crate::composer_input_actions::sync_vim_mode_label;
 use crate::composer_textarea::{
-    expand_pending_pastes_with_bindings, make_textarea_with_returned_text, make_textarea_with_text,
-    textarea_text,
+    NOTHING_TO_BACKTRACK_HINT, expand_pending_pastes_with_bindings,
+    make_textarea_with_returned_text, make_textarea_with_text, textarea_text,
 };
 use crate::protocol::{TuiEvent, UserAction};
 use crate::terminal_presentation::{TerminalNotification, TerminalPresentation};
@@ -236,6 +236,12 @@ pub(crate) fn handle_runtime_event(
     theme: &Theme,
     presentation: &mut TerminalPresentation,
 ) {
+    if matches!(tui_event, TuiEvent::NothingToBacktrack) {
+        if state.status == AppStatus::Idle && textarea.is_empty() {
+            textarea.set_placeholder_text(NOTHING_TO_BACKTRACK_HINT);
+        }
+        return;
+    }
     let initial_status = state.status;
     let terminal_notification = terminal_notification_for_event(&tui_event, state);
     if let TuiEvent::ApprovalNeeded {

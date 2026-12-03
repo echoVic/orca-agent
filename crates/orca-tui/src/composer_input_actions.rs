@@ -5,13 +5,12 @@ use orca_core::config::RunConfig;
 use orca_runtime::mentions;
 
 use crate::composer_textarea::{
-    composer_input, make_textarea, make_textarea_with_text, make_textarea_with_text_at_cursor,
-    textarea_cursor_byte_index, textarea_text,
+    DRAFT_CLEARED_HINT, composer_input, make_textarea, make_textarea_with_text,
+    make_textarea_with_text_at_cursor, textarea_cursor_byte_index, textarea_text,
 };
 use crate::shortcuts::{EditorShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
 use crate::slash_menu_actions::update_slash_menu;
 use crate::theme::Theme;
-use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, AppStatus};
 use crate::vim::VimState;
 
@@ -55,14 +54,7 @@ pub(crate) fn clear_composer_input(
     state.reset_history_navigation();
     vim_state.cancel_pending_command();
     *textarea = make_textarea(vim_state, theme);
-    // Say it in the transcript rather than on the composer placeholder: the
-    // placeholder is the composer's permanent affordance line ("/ commands ·
-    // @ files · $ skills"), and parking a recovery hint there buried it for
-    // the rest of the session — through help, dialogs and resizes.
-    state.push_message(ChatMessage::System {
-        text: "Draft cleared · ↑ brings it back".to_string(),
-        expanded: false,
-    });
+    textarea.set_placeholder_text(DRAFT_CLEARED_HINT);
     true
 }
 

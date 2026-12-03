@@ -4321,6 +4321,91 @@ fn tui_console_falls_back_below_100_columns_and_returns() {
 }
 
 #[test]
+fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    let master = process.writer.as_ref().unwrap();
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    assert_eq!(
+        unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(
+        unsafe { settings.assume_init() }.c_iflag & libc::IXON,
+        0,
+        "Ctrl+S must reach Orca"
+    );
+
+    let catalog = home.path().join("sessions");
+    std::fs::create_dir_all(&catalog).unwrap();
+    let workspace = cwd.path().canonicalize().unwrap();
+    let mut expected = String::new();
+    for title in ["Login checkpoint", "Release checklist", "Parser follow-up"] {
+        let meta = orca_runtime::history::create_meta(&workspace, "mock", None, title);
+        let id = meta.session_id.clone();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = serde_json::json!("session.meta");
+        std::fs::write(catalog.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+        if title == "Login checkpoint" {
+            expected = id;
+        }
+    }
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"\x13").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Search conversations",
+        "Ctrl+S focuses Threads search",
+    );
+    process.write(b"login").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("1 matches")
+                && !screen.contains("Searching…")
+                && screen.contains("Login checkpoint")
+                && !screen.contains("Release checklist")
+        },
+        "the login query filters the Threads list",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Resumed saved conversation.")
+                && screen.contains("+ New thread")
+                && screen.contains("Search threads")
+                && screen.contains("Release checklist")
+                && !screen.contains("⌕ login")
+        },
+        "opening restores the full Threads list and clears the query",
+    );
+    process.write(b"/status\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        &expected,
+        "the login conversation ID was resumed",
+    );
+    process.write(b"\x1b").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface closed",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
 fn tui_console_preview_then_enter_resumes_that_session() {
     let (mut process, mut output, home, cwd) = surface_terminal(None);
     resize_console_wide(&mut process, &mut output);
@@ -4345,9 +4430,18 @@ fn tui_console_preview_then_enter_resumes_that_session() {
         &process,
         &mut output,
         |screen| {
-            screen.contains("Preview · Enter to switch") && screen.contains("Parser checkpoint")
+            screen.contains("1 matches")
+                && !screen.contains("Searching…")
+                && screen.contains("Parser checkpoint")
         },
-        "the search previews the matching conversation",
+        "the search selects the matching conversation",
+    );
+    process.write(b"\x1b[B").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Preview · Enter to switch",
+        "the selected conversation preview loads",
     );
     process.write(b"\r").unwrap();
     assert_screen_shows(
@@ -4406,6 +4500,13 @@ fn tui_console_rejects_a_preview_that_exceeds_the_decoded_budget() {
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "console opened");
     process.write(b"/resume compressed\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the compressed conversation search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
     assert_screen_has_text(
         &process,
         &mut output,
@@ -5623,6 +5724,13 @@ fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "console opened");
     process.write(b"/resume Preview parent\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the parent conversation search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
     let agent_in_overview = |line: &str| {
         line.chars()
             .skip(113)
@@ -5846,6 +5954,13 @@ fn tui_leaving_a_conversation_through_threads_says_its_alarms_pause() {
     process
         .write(format!("/resume {TITLE}\r").as_bytes())
         .unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the alarm destination search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
     let preview = wait_for_screen(
         &process,
         &mut output,

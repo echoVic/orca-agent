@@ -22,7 +22,7 @@ Press `Ctrl+T` from the conversation to open the console. Press it again to retu
 
 `Tab` cycles from Threads to the conversation to Overview and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. A command page handles mouse clicks and scrolling until you close it.
 
-Threads groups conversations by project. Click a project header to expand or collapse it. Click a conversation to preview it, then click it again or press `Enter` to switch when the current workspace and conversation allow it. Other-project conversations open as read-only previews. `/resume parser` focuses Threads and selects the first match when the search finishes. Conversations over 32 MiB can still be opened when eligible.
+Threads groups conversations by project. Click a project header to expand or collapse it. Click a conversation to preview it, then click it again or press `Enter` to switch when the current workspace and conversation allow it. Other-project conversations open as read-only previews. To search conversations, press `Ctrl+S` while the console is visible, press `/` while Threads is focused, or click `⌕ Search threads`. An open composer menu keeps focus, and command pages that bind `Ctrl+S` use it for their own action. Type to filter, use `↑` / `↓`, `Ctrl+P` / `Ctrl+N`, or `PgUp` / `PgDn` to preview matches, then press `Enter` to open one. `Esc` closes search and restores the previous selection. `Ctrl+U` clears the query, and `Backspace` on an empty query closes search. `/resume parser` opens the same search with `parser` entered. When the console is hidden, `Ctrl+S` opens Sessions with its search active. Conversations over 32 MiB can still be opened when eligible.
 
 Click `+ New thread` or select it and press `Enter`. While a turn is running, Threads shows a notice beneath the row. Click a shortcut such as Skills or MCP to open it.
 
@@ -30,7 +30,7 @@ Overview summarizes the working tree, plan steps when available, and session spe
 
 Expand **Subagents** to see the agents for the conversation in the center. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** shows up to five tasks with their status. Open a task to inspect it, or choose **See all** to open the `/tasks` dock.
 
-`←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads, `Esc` clears search before moving focus. In command pages, it closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
+`←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads search, `Esc` closes search and restores the previous selection. Press it again to move focus to the conversation. In command pages, `Esc` closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
 
 ### Review changes
 
@@ -139,10 +139,11 @@ A running turn shows an activity line above the input:
  ↳ then run the whole test suite
 ~~~
 
-- `Esc` closes an open slash menu first and keeps the draft. With the menu
-  closed, `Esc` (or `Ctrl+G`) interrupts the turn. If the reply already shows
-  text, Orca keeps what it received and adds `(interrupted)`. If the reply reaches
-  the model's output limit, Orca keeps it with `(stopped at the output limit)`.
+- `Esc` first closes an open slash menu or `@` mention popup and keeps the
+  draft. When neither is open, `Esc` interrupts the turn. `Ctrl+G` also interrupts
+  the turn. If the reply already shows text, Orca keeps what it received and
+  adds `(interrupted)`. If the reply reaches the model's output limit, Orca
+  keeps it with `(stopped at the output limit)`.
   You can ask Orca to continue, including after you reopen the session.
 - Before its first model request, a turn waits for any MCP server still
   connecting, so the model is offered its tools; the activity line says
@@ -371,8 +372,9 @@ conversation says so. Until the server answers, `Esc` cancels the prompt:
 the conversation says `MCP prompt /mcp__<server>__<prompt> cancelled`, and
 what the server returns is dropped. The server's own request still runs to
 its end. This `Esc` comes before the ones that clear a draft or take back a
-message, and the draft stays. During a turn, `Esc` closes an open slash menu
-first. With the menu closed, it interrupts the turn and the prompt runs on. The text
+message, and the draft stays. During a turn, `Esc` first closes an open
+slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
+turn and the prompt runs on. The text
 goes out as the server wrote it: an `@path` in it is not a mention, and Orca
 reads no file for it. When the server reports an error, or its answer is
 empty or more than one message can carry (over 1,048,576 characters of
@@ -398,7 +400,7 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 ## Sessions
 
-In conversation view, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
+In conversation view, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. `Ctrl+S` opens Sessions with its search field active. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
 
 ## Model, skills, usage, and goals
 

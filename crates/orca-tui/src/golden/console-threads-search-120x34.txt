@@ -1,0 +1,34 @@
+demo-app                                     Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
+Threads                    │ ›  Read the todo tests and suggest a regression case.
+⌕ saved           2 matches│
+› Saved parser tests       │    ✓ read  tests/test_todo.py
+  /…/demo-app · 5 min ago  │    │ def test_complete():
+  Saved helper             │    │     assert complete(todo).done
+  agent of Saved parser te…│
+                           │ ●  Completing a finished todo should keep it done.
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │
+                           │╭ Plan ────────────────────────────────────────────────────────────────────────────────────╮
+                           ││  ✓ Read the todo tests                                                                   │
+                           ││  → Add a regression case                                                                 │
+                           │╰──────────────────────────────────────────────────────────────────────────────────────────╯
+                           │────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ to choose               │ › Add the regression case and check that it passes when the todo is already complete.
+Enter to open              │────────────────────────────────────────────────────────────────────────────────────────────
+Esc to close               │deepseek-flash · max · ⇧Tab auto-edit · local

@@ -36,7 +36,7 @@ pub(crate) struct SessionCatalog {
 }
 
 impl SessionCatalog {
-    fn empty(workspace_path: &str, archived: bool) -> Self {
+    pub(crate) fn empty(workspace_path: &str, archived: bool) -> Self {
         let mut catalog = Self {
             workspace_path: workspace_path.into(),
             query: None,
@@ -140,7 +140,7 @@ impl SessionCatalog {
         self.page.backfill_complete
     }
 
-    fn key(&self, cwd: &str) -> Cow<'_, ProjectKey> {
+    pub(crate) fn key(&self, cwd: &str) -> Cow<'_, ProjectKey> {
         self.project_keys.get(cwd).map_or_else(
             || Cow::Owned(ProjectKey::Saved(cwd.to_owned())),
             Cow::Borrowed,
@@ -156,6 +156,73 @@ impl SessionCatalog {
         self.key(&session.cwd) == self.key(workspace_path)
     }
 
+    pub(crate) fn insert_threads_summary(&mut self, summary: &SessionSummary) {
+        if !self
+            .sessions()
+            .iter()
+            .any(|session| session_catalog_identity(session) == session_catalog_identity(summary))
+        {
+            self.page.sessions.push(summary.clone());
+            self.seen = self
+                .page
+                .sessions
+                .iter()
+                .map(|session| session_catalog_identity(session).to_owned())
+                .collect();
+            cache_project_key(&mut self.project_keys, &summary.cwd);
+            self.rebuild_child_index();
+        }
+    }
+
+    pub(crate) fn threads_projects<'a>(
+        &'a self,
+        opened: Option<&'a SessionSummary>,
+        include: impl Fn(&SessionSummary) -> bool,
+    ) -> Vec<CatalogProject<'a>> {
+        let mut projects = self.projects_matching(&self.workspace_path, include);
+        if let Some(opened) = opened.filter(|opened| {
+            !opened.is_child_thread()
+                && !self.sessions().iter().any(|session| {
+                    session_catalog_identity(session) == session_catalog_identity(opened)
+                })
+        }) {
+            let current = self.is_project(opened, &self.workspace_path);
+            let key = self.key(&opened.cwd);
+            let label = if current {
+                &self.workspace_path
+            } else {
+                &opened.cwd
+            };
+            if let Some(project) = projects.iter_mut().find(|project| project.key == key) {
+                project.sessions.push(opened);
+                project
+                    .sessions
+                    .sort_by_key(|session| (Reverse(session.updated_at), &session.session_id));
+            } else {
+                projects.push(CatalogProject {
+                    key,
+                    label,
+                    current,
+                    sessions: vec![opened],
+                });
+            }
+        }
+        projects.sort_by(|left, right| {
+            (
+                !left.current,
+                Reverse(left.sessions[0].updated_at),
+                &left.key,
+            )
+                .cmp(&(
+                    !right.current,
+                    Reverse(right.sessions[0].updated_at),
+                    &right.key,
+                ))
+        });
+        projects
+    }
+
+    #[cfg(test)]
     pub(crate) fn projects(&self) -> Vec<CatalogProject<'_>> {
         self.projects_matching(&self.workspace_path, |_| true)
     }
