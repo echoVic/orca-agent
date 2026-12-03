@@ -2035,12 +2035,11 @@ where
         && state.slash_menu.is_none()
         && state.mention.phase.is_none()
         && state.mention.candidates.is_empty()
+        && state.console.is_some()
     {
-        if state.console.is_some() {
-            crate::console::actions::begin_threads_search(state);
-            vim_state.cancel_pending_command();
-            return Ok(KeyEventFlow::Continue);
-        }
+        crate::console::actions::begin_threads_search(state);
+        vim_state.cancel_pending_command();
+        return Ok(KeyEventFlow::Continue);
     }
 
     if layer.is_none()

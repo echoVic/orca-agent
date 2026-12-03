@@ -161,11 +161,9 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
         console.threads.query_cursor = 0;
         console.threads.opened_result = search.as_ref().and_then(|search| search.opening.clone());
         if let Some(summary) = &console.threads.opened_result {
-            console
-                .threads
-                .catalog
-                .as_mut()
-                .map(|catalog| catalog.include_session(summary));
+            if let Some(catalog) = console.threads.catalog.as_mut() {
+                catalog.include_session(summary);
+            }
             let selected_id = if summary.is_child_thread() {
                 let parent_id = summary.parent_id.as_deref().unwrap_or(&summary.session_id);
                 search
@@ -367,11 +365,11 @@ pub(crate) fn handle_console_key(
     let mut return_to_main = false;
     let mut resume = false;
     let mut fetch = false;
-    if searching && key.code == KeyCode::Backspace && plain && threads.query.is_empty() {
-        state.console = Some(console);
-        close_threads_search(state);
-        return true;
-    } else if searching && key.code == KeyCode::Esc && plain {
+    if searching
+        && plain
+        && (key.code == KeyCode::Esc
+            || key.code == KeyCode::Backspace && threads.query.is_empty())
+    {
         state.console = Some(console);
         close_threads_search(state);
         return true;
