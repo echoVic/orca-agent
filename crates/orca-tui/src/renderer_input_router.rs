@@ -2312,6 +2312,25 @@ mod tests {
     }
 
     #[test]
+    fn center_closes_a_selection_preview_after_opening_a_search_result() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("other".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let opened = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            opened.contains("Open Orca in /work/tools to work there"),
+            "{opened}"
+        );
+
+        click_console_row(&mut fixture, "Saved parser tests", 2);
+        let selected = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(selected.contains("Preview · Enter to switch"), "{selected}");
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        let center = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!center.contains("Preview · Enter to switch"), "{center}");
+    }
+
+    #[test]
     fn threads_search_escape_restores_the_earlier_selection() {
         let mut fixture = console_threads_fixture();
         surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);

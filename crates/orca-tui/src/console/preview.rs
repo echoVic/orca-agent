@@ -285,7 +285,12 @@ pub(crate) fn sync_preview(state: &mut AppState) {
     if state.blocking_layer().is_none()
         && (console.focus == ConsoleFocus::Details
             || (console.focus == ConsoleFocus::Center
-                && (saved_agent_open(state) || console.threads.opened_result.is_some())))
+                && (saved_agent_open(state)
+                    || console
+                        .threads
+                        .opened_result
+                        .as_ref()
+                        .is_some_and(|opened| is_previewing(state, &opened.summary)))))
         && console.preview.active.is_some()
     {
         start_pending(state);
