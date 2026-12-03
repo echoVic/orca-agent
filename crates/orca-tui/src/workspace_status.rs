@@ -112,6 +112,7 @@ pub(crate) fn discover_git_identity(
     if symbolic.success {
         return valid_single_line(&symbolic)?
             .strip_prefix("refs/heads/")
+            .filter(|branch| !branch.is_empty())
             .map(|branch| GitIdentity::Branch(branch.to_owned()));
     }
     if symbolic.exit_code != Some(1) {
@@ -128,7 +129,9 @@ fn valid_single_line(output: &GitCommandResult) -> Option<String> {
     if !output.success || output.timed_out || output.output_omitted {
         return None;
     }
-    let value = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let value = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
@@ -469,6 +472,19 @@ mod tests {
             GitIdentity::Detached(ref commit)
                 if commit.len() == 8 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
         ));
+    }
+
+    #[test]
+    fn snapshot_preserves_trailing_unicode_whitespace_in_the_branch_name() {
+        if !git_available() {
+            return;
+        }
+        let repo = committed_repo();
+        git(repo.path(), &["checkout", "-qb", "footer-test\u{a0}"]);
+        assert_eq!(
+            snapshot(repo.path()).git,
+            Some(GitIdentity::Branch("footer-test\u{a0}".into()))
+        );
     }
 
     #[test]
