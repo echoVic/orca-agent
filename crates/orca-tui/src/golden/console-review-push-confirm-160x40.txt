@@ -17,10 +17,10 @@ Threads                           │ ›  Read the todo tests and suggest a reg
                                   │                                                                             │
                                   │         ╭ Push review-demo ────────────────────────────────────────────────────╮
                                   │         │ 2 commits to origin/review-demo                                      │
+                                  │         │ https://example.com/orca/review-demo.git · ahead: 2                  │
                                   │         │ › Push                                                               │
                                   │         │ Enter to confirm · Esc to cancel                                     │
                                   │         ╰──────────────────────────────────────────────────────────────────────╯
-                                  │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │

@@ -707,10 +707,8 @@ fn show_push_confirmation(
         let ahead = target
             .ahead
             .filter(|_| Some(url) == target.fetch_url.as_ref());
-        if target.urls.len() > 1 || ahead.is_none() {
-            let ahead = ahead.map_or_else(|| "unknown".into(), |count| count.to_string());
-            body.push(format!("{} · ahead: {ahead}", git::safe_push_text(url)));
-        }
+        let ahead = ahead.map_or_else(|| "unknown".into(), |count| count.to_string());
+        body.push(format!("{} · ahead: {ahead}", git::safe_push_text(url)));
     }
     state.confirm = Some(ConfirmRequest {
         title: format!("Push {}", target.branch),
@@ -1066,16 +1064,17 @@ pub(crate) fn fixture_push(state: &mut AppState) {
     let ReviewState::Ready(snapshot) = &mut state.console.as_mut().unwrap().review.state else {
         unreachable!()
     };
+    let url = "https://example.com/orca/review-demo.git".to_string();
     snapshot.push = Ok(PushTarget {
         tip: "a".repeat(40),
         remote: "origin".into(),
         branch: "review-demo".into(),
         destination: "review-demo".into(),
         ahead: Some(2),
-        fetch_url: None,
+        fetch_url: Some(url.clone()),
         up_to_date: false,
         upstream: "origin/review-demo".into(),
-        urls: Vec::new(),
+        urls: vec![url],
     });
 }
 

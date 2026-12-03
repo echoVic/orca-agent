@@ -113,7 +113,13 @@ fn p_asks_before_pushing_and_names_the_target() {
         prepare_push(&mut fixture);
         let request = fixture.state.confirm.as_ref().expect("push confirmation");
         assert_eq!(request.title, "Push review-test");
-        assert_eq!(request.body, ["1 commit to origin/upstream-test"]);
+        assert_eq!(
+            request.body,
+            [
+                "1 commit to origin/upstream-test".to_string(),
+                format!("{} · ahead: 1", remote.path().display())
+            ]
+        );
         assert_eq!(request.confirm_label, "Push");
         confirm(&mut fixture, false);
         assert!(fixture.state.review_write.is_none());
