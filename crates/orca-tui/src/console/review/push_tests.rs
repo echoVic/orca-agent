@@ -590,6 +590,74 @@ fn escape_cancels_a_push_waiting_for_a_credential_helper() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn escape_reports_the_updated_destination_and_refreshes_review() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let Some((mut fixture, first)) = repositories() else {
+        return;
+    };
+    fixture.git(&["push", "-u", "origin", "review-test"]);
+    fixture.seed("notes.txt", "push this commit\n");
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    let second = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "--bare", "-q"][..],
+        &["config", "core.hooksPath", "hooks"],
+    ] {
+        assert!(git(second.path(), args).unwrap().success);
+    }
+    let hook = second.path().join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\ntouch push-blocked\nsleep 10\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let first_url = format!(
+        "file://review-user@first.example.invalid{}",
+        first.path().display()
+    );
+    for url in [&first_url, second.path().to_str().unwrap()] {
+        fixture.git(&["remote", "set-url", "--add", "--push", "origin", url]);
+    }
+
+    with_worker(|| {
+        fixture.load();
+        prepare_push(&mut fixture);
+        assert_eq!(
+            fixture.state.confirm.as_ref().unwrap().body[0],
+            "1 commit to origin/review-test"
+        );
+        confirm(&mut fixture, true);
+        let marker = second.path().join("push-blocked");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "second destination never reached its hook"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let console = fixture.state.console.as_mut().unwrap();
+        console.details_tab = DetailsTab::Review;
+        console.focus = ConsoleFocus::Details;
+        assert!(escape(&mut fixture.state));
+        fixture.receive();
+        assert_eq!(
+            notice(&fixture),
+            "Push cancelled. first.example.invalid may already have the new commit."
+        );
+        assert_eq!(tip(first.path(), "review-test"), Some(head));
+        assert!(tip(second.path(), "review-test").is_none());
+
+        fixture.receive();
+        let ReviewState::Ready(snapshot) = &fixture.state.console.as_ref().unwrap().review.state
+        else {
+            panic!("expected a refreshed Review snapshot");
+        };
+        assert_eq!(snapshot.push.as_ref().unwrap().ahead, Some(0));
+    });
+}
+
 #[test]
 fn a_tag_with_the_same_name_does_not_change_the_confirmed_branch() {
     let Some((mut fixture, remote)) = repositories() else {

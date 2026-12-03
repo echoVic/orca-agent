@@ -904,7 +904,7 @@ fn push(
     )
     .map_err(|error| format!("Could not push: {error}"))?;
     if output.cancelled {
-        return Err("Push cancelled.".into());
+        return Err(cancelled_push_notice(&output.stdout));
     }
     if output.timed_out {
         return Err("Git timed out while trying to push.".into());
@@ -934,6 +934,79 @@ fn push(
         }
     }
     Ok(notice)
+}
+
+fn cancelled_push_notice(stdout: &[u8]) -> String {
+    // Each destination starts with a heading and reports its ref status below it.
+    let stdout = String::from_utf8_lossy(stdout);
+    let mut destination = None;
+    let mut updated = Vec::new();
+    for line in stdout
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+    {
+        if let Some(url) = line.strip_prefix("To ") {
+            destination = Some(url.trim_end_matches('\r'));
+        } else if let Some((status, fields)) = line.split_once('\t')
+            && matches!(status, " " | "*" | "+")
+            && fields.contains('\t')
+            && let Some(url) = destination.take()
+        {
+            let label = push_destination_label(url);
+            if !updated.contains(&label) {
+                updated.push(label);
+            }
+        }
+    }
+    if updated.is_empty() {
+        "Push cancelled.".into()
+    } else {
+        format!(
+            "Push cancelled. {} may already have the new commit.",
+            updated.join(", ")
+        )
+    }
+}
+
+fn push_destination_label(destination: &str) -> String {
+    if destination.contains("://") {
+        let clean = safe_push_text(destination);
+        let Ok(url) = url::Url::parse(&clean) else {
+            return "the remote".into();
+        };
+        if let Some(host) = url.host_str() {
+            return host.into();
+        }
+        return local_destination_label(url.path());
+    }
+    // Git also accepts SSH destinations written as [user@]host:path.
+    if let Some((address, _)) = destination.split_once("]:")
+        && let Some((user, host)) = address.split_once('[')
+        && (user.is_empty() || user.ends_with('@'))
+        && !user.contains(['/', '\\'])
+    {
+        return format!("[{}]", crate::command_surface::single_line(host));
+    }
+    if let Some((host, path)) = destination.split_once(':')
+        && !host.contains(['/', '\\'])
+        && !(host.len() == 1 && host.as_bytes()[0].is_ascii_alphabetic())
+        && !path.starts_with(':')
+    {
+        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        return crate::command_surface::single_line(host);
+    }
+    local_destination_label(destination)
+}
+
+fn local_destination_label(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .map_or_else(
+            || "the remote".into(),
+            |name| crate::command_surface::single_line(&safe_push_text(name)),
+        )
 }
 
 fn push_failure(output: &GitCommandResult) -> String {
@@ -1571,6 +1644,29 @@ fn write_result(output: io::Result<GitCommandResult>, operation: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_push_names_only_destinations_git_reported_updating() {
+        let output = b"To https://review-user@first.example.invalid/repo\n\
+            =\tHEAD:refs/heads/main\t[up to date]\nDone\n\
+            To user@second.example.invalid:repo\n\
+            *\tHEAD:refs/heads/main\t[new branch]\nDone\n\
+            To ssh://user@third.example.invalid:1234/repo\n\
+            \x20\tHEAD:refs/heads/main\told..new\nDone\n\
+            To file:///tmp/fourth.git\n!\tHEAD:refs/heads/main\t[rejected]\n";
+        assert_eq!(
+            cancelled_push_notice(output),
+            "Push cancelled. second.example.invalid, third.example.invalid may already have the new commit."
+        );
+        assert_eq!(
+            push_destination_label("https://review-user@first.example.invalid/repo"),
+            "first.example.invalid"
+        );
+        assert_eq!(
+            push_destination_label("file:///tmp/fourth.git"),
+            "fourth.git"
+        );
+    }
 
     fn git_available(workspace: &std::path::Path) -> bool {
         git(workspace, &["--version"]).is_ok_and(|output| output.success)
