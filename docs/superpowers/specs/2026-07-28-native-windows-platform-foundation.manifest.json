@@ -175,7 +175,7 @@
       "git-write-terminal-fixture",
       "crates/orca-tui/src/git_command.rs",
       "unix_std_api",
-      1,
+      2,
       "windows-test-portability"
     ],
     [

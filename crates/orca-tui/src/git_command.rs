@@ -241,7 +241,7 @@ fn run_git_write_inner(
         command.env("GIT_REFLOG_ACTION", action);
     }
     if pushing {
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
             let configured = run_git(
                 workspace,
                 &["config", "--get", "core.sshCommand"],
@@ -365,6 +365,95 @@ mod tests {
         .unwrap();
         assert!(!output.success && !output.timed_out);
         assert!(String::from_utf8_lossy(&output.stderr).contains("missing-file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_push_uses_the_configured_ssh_wrapper() {
+        const CHILD: &str = "ORCA_TEST_GIT_SSH";
+        if let Some(workspace) = std::env::var_os(CHILD) {
+            let output = run_git_write(
+                Path::new(&workspace),
+                GitWrite::Push {
+                    tip: "HEAD",
+                    remote: "ssh://example.invalid/repo",
+                    destination: "main",
+                },
+                "test:git-write",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Orca test SSH wrapper"),
+                "{output:?}"
+            );
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        if !init_write_fixture(repo.path()) {
+            return;
+        }
+        let wrapper = repo.path().join("test-ssh");
+        make_test_program(&repo.path().join("ssh"), "#!/bin/sh\nexit 99\n");
+        let path = std::env::join_paths(std::iter::once(repo.path().to_owned()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        make_test_program(
+            &wrapper,
+            "#!/bin/sh\necho Orca test SSH wrapper >&2\nexit 1\n",
+        );
+        let git = |args: &[&str]| {
+            let output =
+                run_git(repo.path(), args, "test:git", Duration::from_secs(2), 4096).unwrap();
+            assert!(output.success, "{output:?}");
+        };
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.git/no-hooks",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "test",
+        ]);
+        for setting in ["GIT_SSH", "GIT_SSH_COMMAND", "core.sshCommand"] {
+            let mut test = Command::new(std::env::current_exe().unwrap());
+            test.args([
+                "--exact",
+                "git_command::tests::git_push_uses_the_configured_ssh_wrapper",
+            ])
+            .env(CHILD, repo.path())
+            .env("PATH", &path)
+            .env_remove("GIT_SSH")
+            .env_remove("GIT_SSH_COMMAND")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_SSH_VARIANT", "simple");
+            if setting == "core.sshCommand" {
+                git(&["config", setting, wrapper.to_str().unwrap()]);
+            } else {
+                test.env(setting, &wrapper);
+            }
+            let output = test.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{setting}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_test_program(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[cfg(unix)]
