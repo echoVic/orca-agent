@@ -2398,17 +2398,30 @@ mod tests {
                             }
                             Err(error) => panic!("fixture accept: {error}"),
                         };
+                        stream
+                            .set_nonblocking(false)
+                            .expect("set fixture stream to blocking mode");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .expect("set fixture request read timeout");
                         accepted += 1;
                         let active = &active;
                         let peak = &server_peak;
                         scope.spawn(move || {
                             let mut reader = BufReader::new(&stream);
                             let mut line = String::new();
-                            reader.read_line(&mut line).unwrap();
+                            reader
+                                .read_line(&mut line)
+                                .expect("read fixture request line");
                             let id = line.split_whitespace().nth(1).unwrap().trim_start_matches('/').to_string();
                             loop {
                                 line.clear();
-                                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                                if reader
+                                    .read_line(&mut line)
+                                    .expect("read fixture request header")
+                                    == 0
+                                    || line == "\r\n"
+                                {
                                     break;
                                 }
                             }

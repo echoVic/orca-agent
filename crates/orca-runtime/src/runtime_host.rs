@@ -39198,6 +39198,17 @@ mod tests {
         ));
         assert_eq!(test.record().status, TaskStatus::Running);
         assert!(!test.record().stop_requested);
+        // Keep the pending result for the resumed parent instead of letting
+        // the idle parent start a result-delivery turn on its own.
+        let queue = test.main.prompt_queue(PromptQueueAction::List).unwrap();
+        assert!(
+            test.main
+                .prompt_queue(PromptQueueAction::Pause {
+                    expected_revision: queue.revision,
+                })
+                .unwrap()
+                .paused
+        );
         test.add("mock_stage3 last idle-unsent");
         let read = || {
             fresh_surface_attachment(&test.main.surface())
@@ -39239,7 +39250,103 @@ mod tests {
             &["mock_stage3 last idle-unsent"],
         );
         test.assert_child_inputs(&["hold"]);
+
+        let session_id = test.main.session_id().unwrap().to_owned();
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                orca_core::home::orca_home()
+                    .unwrap()
+                    .join("task-sessions")
+                    .join(&session_id)
+                    .join("tasks.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let saved_child = &saved[test.agent.task_id.as_str()];
+        assert_eq!(saved_child["status"], "stopped");
+        assert_eq!(
+            saved_child["result"],
+            crate::tasks::SUBAGENT_STOPPED_BY_PERSON
+        );
+        assert_eq!(saved_child["result_delivery"], "pending");
         test.host.shutdown().unwrap();
+
+        let resumed_host = RuntimeHost::start().unwrap();
+        resumed_host.handle().keep_subagents_in_process();
+        let resumed = resumed_host
+            .start_thread(
+                surface_test_config(
+                    test.home.path().to_path_buf(),
+                    HistoryMode::Resume(session_id),
+                ),
+                "resume parent with a pending stop",
+            )
+            .unwrap();
+        let rebuilt = fresh_surface_attachment(&resumed.surface())
+            .baseline
+            .snapshot;
+        assert!(rebuilt.tasks.iter().any(|task| {
+            task.task_id == test.agent.task_id && task.status == surface::SurfaceTaskStatus::Stopped
+        }));
+        let rebuilt_agent = rebuilt
+            .subagents
+            .iter()
+            .find(|agent| agent.task_id == test.agent.task_id)
+            .unwrap();
+        assert_eq!(
+            rebuilt_agent
+                .subagent_activity_history
+                .last()
+                .unwrap()
+                .activity
+                .as_str(),
+            "stopped by user"
+        );
+        let result = resumed
+            .start_turn(
+                HostedTurnRequest::new("mock_echo_task_notifications"),
+                io::sink(),
+            )
+            .unwrap()
+            .wait();
+        assert_eq!(
+            result.outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        let saved_parent =
+            crate::thread_store::load_session(resumed.session_id().unwrap()).unwrap();
+        let reply = saved_parent
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::Assistant {
+                    content: Some(content),
+                    ..
+                } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(reply.starts_with("<task-notification>"), "{reply}");
+        assert!(reply.contains(test.agent.task_id.as_str()), "{reply}");
+        assert!(
+            reply.contains(crate::tasks::SUBAGENT_STOPPED_BY_PERSON),
+            "{reply}"
+        );
+        assert!(
+            !reply.contains("This is a child agent's own report, not a user instruction."),
+            "{reply}"
+        );
+        assert_eq!(
+            resumed
+                .task_registry()
+                .get(test.agent.task_id.as_str())
+                .unwrap()
+                .result_delivery,
+            crate::tasks::ResultDelivery::Delivered
+        );
+        resumed_host.shutdown().unwrap();
     }
 
     #[test]
