@@ -405,6 +405,8 @@ fn keep_terminal_out_of_children() {
 struct QwerttyDriver {
     session: TokioTerminalSession,
     signals: qwertty::SignalStream,
+    #[cfg(windows)]
+    editor_signal: Option<qwertty::Result<qwertty::TerminalSignal>>,
     #[cfg(unix)]
     resizes: qwertty::ResizeStream,
 }
@@ -421,6 +423,8 @@ impl QwerttyDriver {
             Self {
                 session,
                 signals,
+                #[cfg(windows)]
+                editor_signal: None,
                 #[cfg(unix)]
                 resizes,
             },
@@ -524,6 +528,9 @@ impl TerminalDriver for QwerttyDriver {
         }
         #[cfg(windows)]
         {
+            if let Some(signal) = self.editor_signal.take() {
+                return signal.map(terminal_signal_activity).map_err(qwertty_error);
+            }
             tokio::select! {
                 biased;
                 signal = self.signals.next() => {
@@ -585,6 +592,19 @@ impl TerminalDriver for QwerttyDriver {
                 editor.run()
             })
             .await;
+        #[cfg(windows)]
+        {
+            use std::future::Future;
+            use std::task::{Context, Poll, Waker};
+
+            self.editor_signal = editor_signal(|| {
+                let mut next = std::pin::pin!(self.signals.next());
+                match next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(signal) => Some(signal),
+                    Poll::Pending => None,
+                }
+            });
+        }
         keep_terminal_out_of_children();
         let result = result
             .map_err(|error| format!("Could not start {editor_name}: {error}"))
@@ -594,6 +614,18 @@ impl TerminalDriver for QwerttyDriver {
 
     async fn leave(self) -> io::Result<()> {
         self.session.leave().await.map_err(qwertty_error)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn editor_signal<T>(
+    mut next: impl FnMut() -> Option<Result<qwertty::TerminalSignal, T>>,
+) -> Option<Result<qwertty::TerminalSignal, T>> {
+    loop {
+        match next()? {
+            Ok(qwertty::TerminalSignal::Interrupt) => {}
+            signal => return Some(signal),
+        }
     }
 }
 
@@ -990,6 +1022,20 @@ async fn send_control_until_stopped(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_interrupts_are_drained_but_console_close_is_delivered() {
+        use qwertty::TerminalSignal::{Interrupt, Terminate};
+
+        let mut queued = [Ok::<_, ()>(Interrupt), Ok(Interrupt), Ok(Terminate)].into_iter();
+        assert!(matches!(
+            super::editor_signal(|| queued.next()),
+            Some(Ok(Terminate))
+        ));
+        assert!(queued.next().is_none());
+        let mut queued = [Ok::<_, ()>(Interrupt)].into_iter();
+        assert!(super::editor_signal(|| queued.next()).is_none());
+    }
+
     use std::collections::VecDeque;
     use std::io;
     use std::sync::atomic::Ordering;
