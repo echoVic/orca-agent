@@ -4,7 +4,7 @@ Run `orca` without a prompt to open the terminal UI. Press `?`, `F1`, or `Ctrl+K
 
 ## Command surfaces
 
-Type `/` to browse commands or type a command and press `Enter`. Commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
+Type `/` to browse commands or type a command and press `Enter`. The slash menu also opens during a turn in main or in a running subagent's conversation. Commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
 
 In a panel at 100 columns or wider, details appear beside the list. In a narrower panel, press `Space` with an empty search to toggle a preview. In MCP, `Enter` opens the selected server’s details even with a search active. `Esc` closes the form, clears the search, hides a narrow preview, or closes the surface, one step at a time.
 
@@ -123,8 +123,9 @@ A running turn shows an activity line above the input:
  ↳ then run the whole test suite
 ~~~
 
-- `Esc` (or `Ctrl+G`) interrupts the turn. If the reply already shows text,
-  Orca keeps what it received and adds `(interrupted)`. If the reply reaches
+- `Esc` closes an open slash menu first and keeps the draft. With the menu
+  closed, `Esc` (or `Ctrl+G`) interrupts the turn. If the reply already shows
+  text, Orca keeps what it received and adds `(interrupted)`. If the reply reaches
   the model's output limit, Orca keeps it with `(stopped at the output limit)`.
   You can ask Orca to continue, including after you reopen the session.
 - Before its first model request, a turn waits for any MCP server still
@@ -223,9 +224,10 @@ Select one and press `Enter`:
   tasks may also offer `r` to resume, `R` to retry, and `/task-follow-up`.
 
 With an empty composer, you can also select a subagent in the dock with
-`Shift+↑` or `Shift+↓`, then press `Enter`. `Esc` closes an open panel first;
-from the agent conversation it returns to main without interrupting it. Press
-`s` on an in-process subagent in `/agents` to stop just that agent. These
+`Shift+↑` or `Shift+↓`, then press `Enter`. `Esc` closes an open menu or panel
+first. With those closed, it returns from the agent conversation to main
+while the turn keeps running. Press `s` on an in-process subagent in `/agents`
+to stop just that agent. These
 subagents cannot ask for approval, and they stop when the TUI quits.
 
 ## Alarms
@@ -353,8 +355,8 @@ conversation says so. Until the server answers, `Esc` cancels the prompt:
 the conversation says `MCP prompt /mcp__<server>__<prompt> cancelled`, and
 what the server returns is dropped. The server's own request still runs to
 its end. This `Esc` comes before the ones that clear a draft or take back a
-message, and the draft stays; while a turn runs, `Esc` interrupts the turn
-first, and the prompt runs on. The text
+message, and the draft stays. During a turn, `Esc` closes an open slash menu
+first. With the menu closed, it interrupts the turn and the prompt runs on. The text
 goes out as the server wrote it: an `@path` in it is not a mention, and Orca
 reads no file for it. When the server reports an error, or its answer is
 empty or more than one message can carry (over 1,048,576 characters of
