@@ -239,8 +239,7 @@ fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>,
     };
     let current_project = console
         .threads
-        .catalog
-        .as_ref()?
+        .visible_catalog()?
         .is_project(&summary, &state.workspace_path);
     Some((summary, current_project))
 }

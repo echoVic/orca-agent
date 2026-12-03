@@ -120,8 +120,8 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
         .collect();
     let saved: Vec<_> = console
         .threads
-        .catalog
-        .iter()
+        .visible_catalog()
+        .into_iter()
         .zip(previewed_id.or_else(|| crate::console::threads::main_session(state).session_id()))
         .flat_map(|(catalog, id)| catalog.children_of(id))
         .filter(|summary| !live_children.contains(summary.session_id.as_str()))

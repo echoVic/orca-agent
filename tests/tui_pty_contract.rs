@@ -4018,6 +4018,7 @@ fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
         &mut output,
         |screen| {
             screen.contains("1 matches")
+                && !screen.contains("Searching…")
                 && screen.contains("Login checkpoint")
                 && !screen.contains("Release checklist")
         },
@@ -4081,8 +4082,19 @@ fn tui_console_preview_then_enter_resumes_that_session() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| screen.contains("1 matches") && screen.contains("Parser checkpoint"),
+        |screen| {
+            screen.contains("1 matches")
+                && !screen.contains("Searching…")
+                && screen.contains("Parser checkpoint")
+        },
         "the search selects the matching conversation",
+    );
+    process.write(b"\x1b[B").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Preview · Enter to switch",
+        "the selected conversation preview loads",
     );
     process.write(b"\r").unwrap();
     assert_screen_shows(
@@ -4141,6 +4153,13 @@ fn tui_console_rejects_a_preview_that_exceeds_the_decoded_budget() {
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "console opened");
     process.write(b"/resume compressed\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the compressed conversation search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
     assert_screen_has_text(
         &process,
         &mut output,
@@ -5358,6 +5377,13 @@ fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "console opened");
     process.write(b"/resume Preview parent\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the parent conversation search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
     let agent_in_overview = |line: &str| {
         line.chars()
             .skip(113)
@@ -5581,6 +5607,13 @@ fn tui_leaving_a_conversation_through_threads_says_its_alarms_pause() {
     process
         .write(format!("/resume {TITLE}\r").as_bytes())
         .unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("1 matches") && !screen.contains("Searching…"),
+        "the alarm destination search finishes",
+    );
+    process.write(b"\x1b[B").unwrap();
     let preview = wait_for_screen(
         &process,
         &mut output,
