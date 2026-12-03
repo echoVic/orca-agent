@@ -1922,6 +1922,8 @@ mod tests {
         );
     }
 
+    // Review's open .git handle prevents Windows from renaming and replacing the workspace.
+    #[cfg(unix)]
     #[test]
     fn refreshing_an_open_diff_uses_the_replaced_workspace() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
