@@ -6,7 +6,7 @@ use orca_core::config::RunConfig;
 use ratatui::layout::Position;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::threads::{ConsoleEntry, RowIdentity, ThreadRow, thread_rows};
+use super::threads::{ConsoleEntry, OpenedResult, RowIdentity, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use super::{catalog_loading, overview, preview, review};
 use crate::protocol::UserAction;
@@ -175,29 +175,42 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
         let search = console.threads.search.take();
         console.threads.query.truncate(0);
         console.threads.query_cursor = 0;
-        console.threads.opened_result = search.as_ref().and_then(|search| search.opening.clone());
-        if let Some(summary) = &console.threads.opened_result {
-            if let Some(catalog) = console.threads.catalog.as_mut() {
-                catalog.insert_threads_summary(summary);
-            }
-            let selected_id = if summary.is_child_thread() {
+        if let Some(search) = search
+            && let Some(summary) = search.opening
+        {
+            let row = if summary.is_child_thread() {
                 let parent_id = summary.parent_id.as_deref().unwrap_or(&summary.session_id);
                 search
-                    .as_ref()
-                    .and_then(|search| search.catalog.as_ref())
-                    .or(console.threads.catalog.as_ref())
-                    .and_then(|catalog| {
+                    .catalog
+                    .iter()
+                    .chain(console.threads.catalog.iter())
+                    .find_map(|catalog| {
                         catalog
                             .sessions()
                             .iter()
                             .find(|candidate| candidate.session_id == parent_id)
                     })
-                    .map(crate::session_picker_actions::session_catalog_identity)
-                    .unwrap_or(parent_id)
+                    .cloned()
+                    .map(Arc::new)
             } else {
-                crate::session_picker_actions::session_catalog_identity(summary)
+                Some(summary.clone())
             };
+            let selected_id = row.as_deref().map_or_else(
+                || summary.parent_id.as_deref().unwrap_or(&summary.session_id),
+                crate::session_picker_actions::session_catalog_identity,
+            );
             console.threads.selected_id = Some(RowIdentity::Saved(selected_id.to_owned()));
+            let opened = OpenedResult { summary, row };
+            let catalog = console.threads.catalog.get_or_insert_with(|| {
+                crate::session_catalog::SessionCatalog::empty(&state.workspace_path, false)
+            });
+            catalog.insert_threads_summary(&opened.summary);
+            if opened.summary.is_child_thread()
+                && let Some(row) = &opened.row
+            {
+                catalog.insert_threads_summary(row);
+            }
+            console.threads.opened_result = Some(opened);
         }
     }
     true

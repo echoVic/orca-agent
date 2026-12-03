@@ -36,7 +36,7 @@ pub(crate) struct SessionCatalog {
 }
 
 impl SessionCatalog {
-    fn empty(workspace_path: &str, archived: bool) -> Self {
+    pub(crate) fn empty(workspace_path: &str, archived: bool) -> Self {
         let mut catalog = Self {
             workspace_path: workspace_path.into(),
             query: None,

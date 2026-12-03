@@ -32,7 +32,7 @@ pub(crate) struct ThreadsState {
     pub selection_moved: bool,
     pub resume_query: bool,
     pub search: Option<ThreadSearch>,
-    pub opened_result: Option<Arc<SessionSummary>>,
+    pub opened_result: Option<OpenedResult>,
     pub new_thread_notice: bool,
     pub selected_id: Option<RowIdentity>,
     pub scroll: usize,
@@ -46,6 +46,11 @@ pub(crate) struct ThreadsState {
     pub search_area: Option<Rect>,
     pub page_height: u16,
     pub notice: Option<String>,
+}
+
+pub(crate) struct OpenedResult {
+    pub summary: Arc<SessionSummary>,
+    pub row: Option<Arc<SessionSummary>>,
 }
 
 pub(crate) struct ThreadSearch {
@@ -162,7 +167,7 @@ struct ThreadProjection {
     current_project_collapsed: bool,
     expanded: HashSet<ProjectKey>,
     searching: bool,
-    opened_result: Option<Arc<SessionSummary>>,
+    opened_row: Option<Arc<SessionSummary>>,
     rows: Arc<ThreadRows>,
 }
 
@@ -219,6 +224,10 @@ pub(crate) fn main_session(
 
 pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<ThreadRows> {
     let catalog = threads.visible_catalog().map(SessionCatalog::revision);
+    let opened_row = threads
+        .opened_result
+        .as_ref()
+        .and_then(|opened| opened.row.as_ref());
     let current_id = main_session(state).session_id();
     let title = main_session(state).title();
     let mut cache = threads.projection.borrow_mut();
@@ -231,7 +240,7 @@ pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<Threa
         && previous.current_project_collapsed == threads.current_project_collapsed
         && previous.expanded == threads.expanded
         && previous.searching == threads.search.is_some()
-        && match (&previous.opened_result, &threads.opened_result) {
+        && match (&previous.opened_row, opened_row) {
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
             (None, None) => true,
             _ => false,
@@ -269,7 +278,7 @@ pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<Threa
         current_project_collapsed: threads.current_project_collapsed,
         expanded: threads.expanded.clone(),
         searching: threads.search.is_some(),
-        opened_result: threads.opened_result.clone(),
+        opened_row: opened_row.cloned(),
         rows: rows.clone(),
     });
     rows
@@ -291,10 +300,12 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
         .unwrap_or("Current conversation");
     let needle = threads.query.to_lowercase();
     let matches = |title: &str| title.to_lowercase().contains(&needle);
+    let opened_row = threads
+        .opened_result
+        .as_ref()
+        .and_then(|opened| opened.row.as_deref());
     let projects = threads.catalog.as_ref().map_or_else(Vec::new, |catalog| {
-        catalog.threads_projects(threads.opened_result.as_deref(), |session| {
-            matches(&session.title)
-        })
+        catalog.threads_projects(opened_row, |session| matches(&session.title))
     });
     let unique_current_id = current_id.filter(|&id| {
         projects
@@ -333,12 +344,11 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             !threads.current_project_collapsed
         } else {
             threads.expanded.contains(project.key.as_ref())
-                || threads.opened_result.as_ref().is_some_and(|opened| {
-                    let opened_id = opened.parent_id.as_deref().unwrap_or(&opened.session_id);
+                || opened_row.is_some_and(|opened| {
                     project
                         .sessions
                         .iter()
-                        .any(|session| session.session_id == opened_id)
+                        .any(|session| session.session_id == opened.session_id)
                 })
         };
         rows.push(ThreadRow::Project {

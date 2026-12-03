@@ -2191,6 +2191,35 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_restores_the_parent_row_of_an_opened_child() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        route_surface_event(&mut fixture, Event::Paste("helper".into()));
+        let mut page = paged_sessions(
+            &[("Saved parent", &workspace), ("Saved helper", &workspace)],
+            None,
+            true,
+        );
+        page.sessions[0].storage_identity = "parent-on-disk".into();
+        page.sessions[1].parent_id = Some("Saved parent".into());
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.search.as_mut().unwrap().catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Saved parent"), "{frame}");
+        let console = fixture.state.console.as_ref().unwrap();
+        assert!(matches!(
+            console.threads.selected_id.as_ref(),
+            Some(crate::console::threads::RowIdentity::Saved(id)) if id == "parent-on-disk"
+        ));
+        assert!(frame.contains("Agent conversation, read only"), "{frame}");
+    }
+
+    #[test]
     fn threads_search_escape_restores_the_earlier_selection() {
         let mut fixture = console_threads_fixture();
         surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
