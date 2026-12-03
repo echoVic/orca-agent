@@ -497,12 +497,14 @@ fn settle_registry(
             .map_or_else(|_| Default::default(), |end| end.usage),
     );
     let settled = match (cause, result) {
-        (Some(StopCause::Refused { .. }), _) => {
-            registry.fail_with_usage(id, reason.expect("refused run reason").to_owned(), usage)
+        (Some(StopCause::TimeLimit | StopCause::Refused { .. }), _) => {
+            registry.fail_with_usage(id, reason.expect("failed run reason").to_owned(), usage)
         }
-        (Some(StopCause::Person), _) => {
-            registry.stop_with_usage(id, "Stopped by you".into(), usage)
-        }
+        (Some(StopCause::Person | StopCause::Leaving), _) => registry.stop_with_usage(
+            id,
+            reason.expect("interrupted run reason").to_owned(),
+            usage,
+        ),
         (_, Ok(end)) if end.status == RunStatus::Success => registry.complete_with_usage(
             id,
             end.final_message.clone().unwrap_or_default(),
@@ -530,6 +532,7 @@ mod tests {
     use super::*;
     use crate::schedules::{Outcome, Rule, TaskDraft, TaskMode, Unit};
     use chrono::Utc;
+    use orca_core::task_types::TaskStatus;
 
     #[test]
     fn scheduled_settlement_queues_text_and_preserves_a_prior_person_stop() {
@@ -544,58 +547,89 @@ mod tests {
             prompt: "Review the changes".into(),
             mode: TaskMode::AutoEdit,
             model: None,
-            run_limit_secs: None,
+            run_limit_secs: Some(15 * 60),
             failure_limit: None,
         };
         let task = store
             .commit(store.normalize(None, draft, &Utc).unwrap())
             .unwrap();
         let mut runs = ScheduleRuns::new();
-        for (silent, stop, expected, reason, text) in [
-            (true, false, Outcome::Nothing, None, None),
+        for (silent, cause, expected, status, reason, text) in [
+            (
+                true,
+                None,
+                Outcome::Nothing,
+                TaskStatus::Completed,
+                None,
+                None,
+            ),
             (
                 false,
-                false,
+                None,
                 Outcome::Report,
+                TaskStatus::Completed,
                 None,
                 Some("The run ended without a final message."),
             ),
             (
                 true,
-                true,
+                Some(StopCause::Person),
                 Outcome::Interrupted,
+                TaskStatus::Stopped,
                 Some("Stopped by you"),
+                None,
+            ),
+            (
+                true,
+                Some(StopCause::TimeLimit),
+                Outcome::Failed,
+                TaskStatus::Failed,
+                Some("The run passed its limit of 15 minutes and was stopped."),
+                Some("The run passed its limit of 15 minutes and was stopped."),
+            ),
+            (
+                true,
+                Some(StopCause::Leaving),
+                Outcome::Interrupted,
+                TaskStatus::Stopped,
+                Some("The conversation was closed during the run"),
                 None,
             ),
         ] {
             let due = store.run_now(&task.id, &Utc).unwrap();
+            let agent = registry
+                .insert_scheduled_run("scheduled run".into())
+                .unwrap();
             let context = Arc::new(ScheduledRunContext::new(
                 Arc::clone(&store),
                 task.id.clone(),
                 due.run_id.clone(),
-                Default::default(),
+                agent.control.cancel.clone(),
             ));
             if silent {
                 context.mark_nothing_to_report();
             }
-            let mut run = RunningSchedule {
+            let stopped = cause.is_some();
+            let person_stopped = cause == Some(StopCause::Person);
+            let run = RunningSchedule {
                 view: LiveRun {
                     task_id: task.id.clone(),
                     run_id: due.run_id.clone(),
-                    agent_task_id: String::new(),
+                    agent_task_id: agent.id.clone(),
                     thread_id: None,
                     started_at_ms: due.due_at_ms,
                 },
                 run_limit_secs: due.task.run_limit_secs,
                 context,
                 started: Instant::now(),
-                cause: None,
+                cause,
                 pending_end: None,
                 logged_settle_error: false,
             };
-            if stop {
-                run.cause = Some(StopCause::Person);
+            if stopped {
                 run.context.cancel();
+            }
+            if person_stopped {
                 run.context.refuse(Refusal {
                     tool: "bash".into(),
                     target: None,
@@ -606,7 +640,7 @@ mod tests {
                 .send((
                     due.run_id,
                     Ok(LaunchEnd {
-                        status: if stop {
+                        status: if stopped {
                             RunStatus::Cancelled
                         } else {
                             RunStatus::Success
@@ -623,6 +657,13 @@ mod tests {
             assert_eq!(settled.record.outcome, expected);
             assert_eq!(settled.record.reason.as_deref(), reason);
             assert_eq!(settled.text.as_deref(), text);
+            let record = registry.get(&agent.id).unwrap();
+            assert_eq!(record.status, status);
+            match status {
+                TaskStatus::Failed => assert_eq!(record.error.as_deref(), reason),
+                TaskStatus::Stopped => assert_eq!(record.result.as_deref(), reason),
+                _ => {}
+            }
         }
     }
 }

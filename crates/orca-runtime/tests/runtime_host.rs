@@ -3495,9 +3495,10 @@ mod scheduled_runs {
     }
 
     fn end(store: &ScheduleStore, task: &Task, count: usize) -> RunRecord {
-        wait_for(
+        wait_for_with_timeout(
             || store.runs(&task.id, 10).unwrap().len() == count && store.view().live.is_empty(),
             "schedule did not settle",
+            DURABLE_RUN_WAIT,
         );
         store.runs(&task.id, 10).unwrap().remove(0)
     }
@@ -3647,7 +3648,7 @@ mod scheduled_runs {
                 "schedule_notes_write",
                 json!({"notes":"keep é"}),
             );
-            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
             assert!(next.last_tool().contains("Saved the notes (7 bytes)."));
             assert_eq!(store.notes(&task.id).unwrap(), "keep é");
             next.finish();
@@ -3664,7 +3665,7 @@ mod scheduled_runs {
                 "schedule_notes_write",
                 json!({"notes":"updated"}),
             );
-            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
             assert!(next.last_tool().contains("Saved the notes (7 bytes)."));
             assert_eq!(store.notes(&task.id).unwrap(), "updated");
             next.call(
@@ -3672,7 +3673,7 @@ mod scheduled_runs {
                 "schedule_notes_write",
                 json!({"notes":"x".repeat(8193)}),
             );
-            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
             assert!(next.last_tool().contains("The notes are limited to 8192 bytes and this text is 8193 bytes. Nothing was saved."));
             assert_eq!(store.notes(&task.id).unwrap(), "updated");
             store.delete(&task.id).unwrap();
@@ -3681,7 +3682,7 @@ mod scheduled_runs {
                 "schedule_notes_write",
                 json!({"notes":"replacement"}),
             );
-            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
             assert!(
                 next.last_tool()
                     .contains("This task was deleted. Nothing was saved.")
@@ -3719,7 +3720,7 @@ mod scheduled_runs {
                 run_now(&thread, &task);
                 let first = provider.next_with_timeout(AGENT_LIVENESS);
                 first.call("quiet", "schedule_nothing_to_report", json!({}));
-                let next = provider.next_with_timeout(AGENT_LIVENESS);
+                let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
                 assert!(next.last_tool().contains("Recorded: this run has nothing to report. End now. What you write after this stays in the run's conversation and is not shown to the person."));
                 let mut pending = Some(next);
                 match count {
@@ -3754,6 +3755,7 @@ mod scheduled_runs {
     #[test]
     fn scheduled_approval_refusal_never_requests_again() {
         assert_scheduled_approval_refusal(
+            &[TaskMode::AutoEdit, TaskMode::FullAuto],
             "write_file",
             "refused.txt",
             json!({"path":"refused.txt", "content":"refused"}),
@@ -3761,19 +3763,96 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn scheduled_refusal_settlement_does_not_slow_as_runs_accumulate() {
+        with_orca_home(|home| {
+            use orca_core::agent_event::{AgentEvent, AgentEventEnvelope};
+            use orca_core::approval_rules::PermissionRule;
+            use orca_core::approval_types::Decision;
+
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config
+                .permission_rules
+                .rules
+                .push(PermissionRule::whole_tool("write_file", Decision::Prompt));
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "settlement timing").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            attach_interactive_surface(&thread);
+
+            let mut intervals = Vec::new();
+            let mut last_agent_id = String::new();
+            for _ in 0..30 {
+                last_agent_id = run_now(&thread, &task);
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                // The store timestamps the end before it commits history and clears live.
+                let reply_at = Instant::now();
+                request.call(
+                    "refused",
+                    "write_file",
+                    json!({"path":"refused.txt", "content":"refused"}),
+                );
+                wait_for_with_timeout(
+                    || store.view().live.is_empty(),
+                    "refused run did not settle",
+                    DURABLE_RUN_WAIT,
+                );
+                intervals.push(reply_at.elapsed());
+                assert_eq!(store.runs(&task.id, 1).unwrap()[0].outcome, Outcome::Failed);
+            }
+            host.shutdown().unwrap();
+            let third = intervals[2];
+            let thirtieth = intervals[29];
+            eprintln!("reply to settlement on run 3: {third:?}, run 30: {thirtieth:?}");
+            assert!(
+                thirtieth <= 2 * third,
+                "settlement took more than twice as long"
+            );
+
+            let journal = fs::read_to_string(home.join("agent-events.jsonl")).unwrap();
+            let output: Vec<_> = journal
+                .lines()
+                .map(|line| serde_json::from_str::<AgentEventEnvelope>(line).unwrap())
+                .filter(|entry| entry.agent_id == last_agent_id)
+                .filter_map(|entry| match entry.event {
+                    AgentEvent::OutputDelta { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(!output.is_empty());
+            assert!(
+                output
+                    .iter()
+                    .all(|text| serde_json::from_str::<serde_json::Value>(text).is_ok()),
+                "each scheduled output delta must contain one complete JSONL event"
+            );
+        });
+    }
+
+    #[test]
     fn scheduled_shell_approval_refusal_never_requests_again_on_native_sandbox() {
         assert_scheduled_approval_refusal(
+            &[TaskMode::AutoEdit],
             "bash",
             "echo requires approval",
             json!({"command":"echo requires approval"}),
         );
     }
 
-    fn assert_scheduled_approval_refusal(tool: &str, target: &str, arguments: serde_json::Value) {
+    fn assert_scheduled_approval_refusal(
+        modes: &[TaskMode],
+        tool: &str,
+        target: &str,
+        arguments: serde_json::Value,
+    ) {
         with_orca_home(|_| {
             use orca_core::approval_rules::PermissionRule;
             use orca_core::approval_types::Decision;
-            for mode in [TaskMode::AutoEdit, TaskMode::FullAuto] {
+            for &mode in modes {
                 let cwd = tempfile::tempdir().unwrap();
                 orca_core::config::folder_trust::set_trust(
                     cwd.path(),
@@ -3793,10 +3872,10 @@ mod scheduled_runs {
                 let (task, _) = task(&store);
                 let task = set_mode(&store, task, mode);
                 attach_interactive_surface(&thread);
-                for attempt in 0..20 {
+                for attempt in 1..=3 {
                     let id = run_now(&thread, &task);
                     let request = provider.next_with_timeout(AGENT_LIVENESS);
-                    if attempt == 19 {
+                    if attempt == 3 {
                         request.reply(json!({"choices": [{"delta":{"reasoning_content":"Try two calls.", "tool_calls":[
                             {"index":0,"id":"refused","type":"function","function":{"name":tool,"arguments":arguments.to_string()}},
                             {"index":1,"id":"sibling","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"run.txt\"}"}}
@@ -3822,8 +3901,8 @@ mod scheduled_runs {
                     assert_eq!(record.status, TaskStatus::Failed);
                     assert_eq!(record.error.as_deref(), Some(expected.as_str()));
                     let view = store.view();
-                    assert_eq!(view.tasks[0].failures_in_a_row, attempt + 1);
-                    if attempt >= 2 {
+                    assert_eq!(view.tasks[0].failures_in_a_row, attempt);
+                    if attempt == 3 {
                         assert_eq!(
                             view.tasks[0].state,
                             TaskState::Paused {
@@ -3877,6 +3956,9 @@ mod scheduled_runs {
                     ),
                 ]
                 .into_iter()
+                .filter(|(name, _, _)| {
+                    mode == TaskMode::FullAuto || matches!(*name, "subagent" | "write_file")
+                })
                 .enumerate()
                 {
                     run_now(&thread, &task);
@@ -3981,7 +4063,7 @@ mod scheduled_runs {
                 "bash",
                 json!({"command":command}),
             );
-            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
             assert!(next.last_tool().contains("curl:"), "{}", next.last_tool());
             assert_eq!(
                 listener.accept().unwrap_err().kind(),

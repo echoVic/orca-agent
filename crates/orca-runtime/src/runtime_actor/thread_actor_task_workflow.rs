@@ -645,10 +645,7 @@ impl ThreadActor {
                             Some(&self.handle.mcp_registry),
                             &typed.external_tools,
                             typed.apply_patch,
-                            orca_core::config::AlarmsConfig {
-                                interactive: typed.alarms_interactive,
-                                ..Default::default()
-                            },
+                            typed.alarms,
                         ),
                     )
             })

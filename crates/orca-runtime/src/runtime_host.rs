@@ -15892,7 +15892,7 @@ struct TypedProviderBackground {
     external_tools: Vec<orca_core::external_config::ExternalToolConfig>,
     reply_journal: Option<(Arc<EventFactory>, crate::history::SessionWriter)>,
     apply_patch: bool,
-    alarms_interactive: bool,
+    alarms: orca_core::config::AlarmsConfig,
     outcome: Arc<Mutex<Option<TypedProviderBackgroundOutcome>>>,
 }
 
@@ -23526,7 +23526,7 @@ impl ThreadActor {
                 external_tools: pending.active.config.external_tools.clone(),
                 reply_journal,
                 apply_patch: pending.active.config.tools.apply_patch,
-                alarms_interactive: pending.active.config.alarms.interactive,
+                alarms: pending.active.config.alarms,
                 outcome: Arc::new(Mutex::new(None)),
             }),
         )

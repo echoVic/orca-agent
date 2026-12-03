@@ -708,7 +708,7 @@ async fn background_response_classifies_external_tools_with_turn_override() {
             external_tools: active.config.external_tools.clone(),
             reply_journal: None,
             apply_patch: active.config.tools.apply_patch,
-            alarms_interactive: active.config.alarms.interactive,
+            alarms: active.config.alarms,
             outcome: Arc::new(Mutex::new(Some(TypedProviderBackgroundOutcome {
                 response: Some(response),
                 status: RunStatus::Success,

@@ -511,6 +511,8 @@ impl AgentController {
         // raw, as it did before: a turn on the surface has an activity
         // ingress and a parent fence, which decide where the child's own
         // subagents run.
+        let output_writer =
+            || AgentOutputWriter::new(publisher.clone(), request.scheduled_run.is_some());
         let on_surface = if kept_in_process {
             child
                 .start_delegated_turn_on_surface(
@@ -521,7 +523,7 @@ impl AgentController {
                         approval: request.approval_handler.clone(),
                         permission: permission_handler.clone(),
                     },
-                    AgentOutputWriter::new(publisher.clone()),
+                    output_writer(),
                 )
                 .ok()
         } else {
@@ -541,7 +543,7 @@ impl AgentController {
                 if let Some(handler) = permission_handler {
                     turn = turn.with_permission_handler(handler);
                 }
-                child.start_turn_with_output(turn, AgentOutputWriter::new(publisher.clone()))
+                child.start_turn_with_output(turn, output_writer())
             }
         };
         let operation = match started {
@@ -823,6 +825,7 @@ impl EventObserver for AgentEventPublisher {
 /// events and the terminal payload are its sole presentation path.
 struct AgentOutputWriter {
     publisher: Arc<AgentEventPublisher>,
+    pending_output: Option<Vec<u8>>,
 }
 
 struct AgentPermissionHandler {
@@ -867,24 +870,41 @@ impl RuntimePermissionRequestHandler for AgentPermissionHandler {
 }
 
 impl AgentOutputWriter {
-    fn new(publisher: Arc<AgentEventPublisher>) -> Self {
-        Self { publisher }
+    fn new(publisher: Arc<AgentEventPublisher>, scheduled_run: bool) -> Self {
+        Self {
+            publisher,
+            pending_output: scheduled_run.then(Vec::new),
+        }
+    }
+
+    fn publish_delta(&self, text: String) -> io::Result<()> {
+        self.publisher.append_registry_event(
+            &self.publisher.thread_id,
+            orca_core::agent_event::AgentEvent::OutputDelta { text },
+        )
     }
 }
 
 impl Write for AgentOutputWriter {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if !buffer.is_empty() {
-            let text = String::from_utf8_lossy(buffer).into_owned();
-            self.publisher.append_registry_event(
-                &self.publisher.thread_id,
-                orca_core::agent_event::AgentEvent::OutputDelta { text },
-            )?;
+        if let Some(pending) = &mut self.pending_output {
+            pending.extend_from_slice(buffer);
+        } else if !buffer.is_empty() {
+            self.publish_delta(String::from_utf8_lossy(buffer).into_owned())?;
         }
         Ok(buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        // EventSink flushes each completed event. A scheduled run needs one
+        // durable append here for the entire event, including its newline.
+        if let Some(pending) = &mut self.pending_output
+            && !pending.is_empty()
+        {
+            let text = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            self.publish_delta(text)?;
+        }
         Ok(())
     }
 }
