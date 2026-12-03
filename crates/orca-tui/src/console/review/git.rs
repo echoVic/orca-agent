@@ -1489,7 +1489,7 @@ fn write_hunk(
             Some(&copy),
         )
     };
-    if index_entry(workspace, path, &mut read).map_err(|_| FILE_CHANGED)? != expected {
+    if index_entry(workspace, path, &mut read)? != expected {
         return Err(FILE_CHANGED.into());
     }
     #[cfg(test)]

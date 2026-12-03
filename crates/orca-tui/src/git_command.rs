@@ -67,7 +67,7 @@ pub(crate) fn run_git_read(
     let mut command = git_command(workspace, args);
     command.env("GIT_OPTIONAL_LOCKS", "0");
     if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
+        set_git_index_file(&mut command, index)?;
     }
     orca_tools::process::prepare_non_interactive_command(&mut command);
     collect_output(
@@ -227,7 +227,7 @@ fn run_git_write_inner(
     };
     let mut command = git_command(workspace, &args);
     if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
+        set_git_index_file(&mut command, index)?;
     }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -341,6 +341,24 @@ fn git_command(workspace: &Path, args: &[&str]) -> Command {
         command.env_remove(name);
     }
     command
+}
+
+fn set_git_index_file(command: &mut Command, index: &Path) -> io::Result<()> {
+    // Git for Windows can silently see an empty index with a verbatim path.
+    #[cfg(windows)]
+    let ordinary = index
+        .to_str()
+        .and_then(|path| orca_platform::fs::ordinary_windows_path(path).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The repository path is too long or unusable by Git on Windows.",
+            )
+        })?;
+    #[cfg(windows)]
+    let index = Path::new(ordinary.as_ref());
+    command.env("GIT_INDEX_FILE", index);
+    Ok(())
 }
 
 fn collect_output(
