@@ -657,6 +657,86 @@ skip the saved record; inside the terminal a resumed conversation shows its
 history, then its resume line, then the wake; an agent kept in the process
 cannot reach the main conversation's alarms.
 
+## Amendments after the stage 2 research (2026-12-03)
+
+The research for stage 2 read the code at `99a7e203` (v0.5.32) question by
+question (`research-3.md` in the same directory as the stage 1 research,
+kept outside the repository). It ran nothing. The controller checked its
+main claims against the code. Where this section and the text above differ,
+this section wins. Nothing here changes a decision the owner took; A15, A19,
+A20 and A22 change what a person can observe and are reported to the owner
+as such. A16 and A18 are positions until stage 2's probes confirm them.
+
+**A15. `auto-edit` has no network.** Under `auto-edit` a shell command runs
+in the workspace sandbox with the network off, on macOS, Linux and Windows
+(`default_sandbox_mode`), unless the person has configured a permission
+profile that turns it on. A task that watches CI or fetches (`gh run view`,
+`git fetch`) therefore needs `full-auto` or such a profile. This answers
+fact 5. The confirmation card of an `auto-edit` task says so in one line
+(`Sandboxed: writes stay in the project, no network.`), and the `schedule`
+tool's description tells the model, so it can propose `full-auto` where the
+work needs the network and the person sees the warning before confirming.
+
+**A16. No new value inside a record older versions know.** The owner of a
+subagent's row (`SurfaceSubagentOwner`) is saved inside the conversation's
+surface records, which 0.5.25 to 0.5.32 decode strictly: a third owner
+there is A1's problem again, and by the reading those versions would
+quarantine the conversation. So the third owner of "How it sits in the
+runtime" is withdrawn unless a probe shows the released versions open such
+a conversation. The position to prove instead: a run is started by the
+conversation's actor through `AgentController::launch` with a configuration
+of its own; its row, state and label reach the TUI from the schedule
+store's own view, the way alarms do; its conversation is the child's own
+thread, opened, messaged and stopped by that thread's id. Nothing about a
+run is written into the main conversation's surface records.
+
+**A17. Two saved records.** Tasks are saved in a second record,
+`runtime.schedules.snapshot`, version 1, marked skippable like the alarms'
+record. The alarms' record keeps its version, so 0.5.31 and 0.5.32 go on
+using and saving alarms in a conversation that also has tasks, and skip the
+tasks. "Saved state" above reads as two records, the latest of each
+winning.
+
+**A18. A delivery is a system message for the model and a skippable record
+for the person.** This covers a task's report, the note line of an alarm
+wake, and the line for an alarm delivered into a running turn (A14). The
+model reads an ordinary saved system message, appended once and kept across
+a resume, as an alarm's notice is. The line a person sees comes from a new
+skippable record that names the delivery, its kind, its label and, for a
+report, the run's conversation. Live, after a reopen and in a Threads
+preview the line is drawn from that record. An older version shows no line
+and keeps the conversation and the system message. If the record is missing
+after a crash, the line is rebuilt from the system message; a record with
+no system message is dropped. The conversation's commit rules are not
+widened. A report does not start a turn of the main conversation.
+
+**A19. What holds a run.** New runs start only while the main conversation
+is the one attached to the TUI, by the rule alarms follow: an agent's view
+keeps it attached, a side conversation does not. A busy main conversation,
+Esc, a paused prompt queue and the limit on unattended wakes do not hold a
+run. Esc in the main conversation does not stop a run under way. Leaving
+the conversation (`/new`, opening another, `/fork`, quitting) stops its
+runs, which end `interrupted`.
+
+**A20. A person in a run's conversation.** The person can open a run's
+conversation, send it messages and stop it, as with any agent. Messages do
+not change what the run may do: what needs asking is still refused. A stop
+by the person ends the run `interrupted`, with the reason `Stopped by you`;
+it is not a failure.
+
+**A21. Counting.** An interval is counted from the start of the last run
+that started, `run_now` included. A skipped occurrence is used up and does
+not move that start. `run_now` does not move an "at" timetable. The count
+of failures in a row is reset by `report` and `nothing`, left alone by
+`skipped` and `interrupted`, and starts again when the person resumes a
+task that paused itself.
+
+**A22. Records are kept from the first version that writes them.** The
+conversations of runs are left out of `orca storage` deletion as soon as
+stage 2 writes them; the flag that includes them stays in stage 3. Deleting
+the conversation that owns a task does not delete the task's notes or
+history.
+
 ## Facts the plan must confirm first
 
 The readings were not run. Each stage's plan starts with a task that
