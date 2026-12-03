@@ -1996,6 +1996,154 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_starts_from_the_search_row() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        click_console_row(&mut fixture, "Search threads", 2);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Search conversations"), "{frame}");
+        assert!(!frame.contains("+ New thread"), "{frame}");
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, crate::console::ConsoleFocus::Threads);
+    }
+
+    #[test]
+    fn threads_search_starts_with_slash_or_printable_input() {
+        for (key, query) in [('/', ""), ('登', "登")] {
+            let mut fixture = console_threads_fixture();
+            surface_key(&mut fixture, KeyCode::Char(key), KeyModifiers::NONE);
+            assert_eq!(fixture.state.console.as_ref().unwrap().threads.query, query);
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(!frame.contains("+ New thread"), "{frame}");
+        }
+    }
+
+    #[test]
+    fn threads_search_shortcut_moves_focus_from_the_composer() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        let draft = textarea_text(&fixture.textarea);
+        console_key(&mut fixture, 's');
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, crate::console::ConsoleFocus::Threads);
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+    }
+
+    #[test]
+    fn threads_search_enter_opens_the_match_and_restores_the_list() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("parser".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(fixture.action_rx.try_recv(), Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved"));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("+ New thread") && frame.contains("Search threads"), "{frame}");
+        assert!(matches!(fixture.state.console.as_ref().unwrap().threads.selected_id.as_ref(), Some(crate::console::threads::RowIdentity::Saved(id)) if id == "saved"));
+    }
+
+    #[test]
+    fn threads_search_escape_restores_the_earlier_selection() {
+        let mut fixture = console_threads_fixture();
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, Event::Paste("parser".into()));
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("› Usage"), "{frame}");
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, crate::console::ConsoleFocus::Threads);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, crate::console::ConsoleFocus::Center);
+    }
+
+    #[test]
+    fn threads_search_backspace_on_empty_restores_the_list() {
+        let mut fixture = console_threads_fixture();
+        click_console_row(&mut fixture, "Search threads", 2);
+        let active = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(active.contains("Search conversations"), "{active}");
+        surface_key(&mut fixture, KeyCode::Backspace, KeyModifiers::NONE);
+        let full = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(full.contains("+ New thread") && full.contains("Search threads"), "{full}");
+    }
+
+    #[test]
+    fn threads_search_clear_keeps_search_open() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("parser".into()));
+        console_key(&mut fixture, 'u');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Search conversations") && frame.contains("4 matches"), "{frame}");
+        assert!(!frame.contains("+ New thread"), "{frame}");
+    }
+
+    #[test]
+    fn threads_search_highlights_case_insensitive_wide_matches_and_counts_rows() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let mut page = paged_sessions(&[("login", &workspace)], None, true);
+        page.sessions[0].title = "検証 Login登場".into();
+        fixture.state.console.as_mut().unwrap().threads.catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        route_surface_event(&mut fixture, Event::Paste("LOGIN登".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("1 matches"), "{frame}");
+        let buffer = draw_fixture_buffer(&mut fixture, 160, 40);
+        let y = frame.lines().position(|line| line.contains("検証 Login登場")).unwrap() as u16;
+        for x in [7, 8, 9, 10, 11, 12] {
+            assert_eq!(buffer[(x, y)].fg, fixture.theme.warning, "cell {x},{y}");
+        }
+        assert_ne!(buffer[(14, y)].fg, fixture.theme.warning);
+    }
+
+    #[test]
+    fn ctrl_s_in_the_conversation_opens_sessions_ready_to_type() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = Fixture::new();
+        console_key(&mut fixture, 's');
+        assert_eq!(fixture.state.command_surface.as_ref().map(|surface| surface.kind), Some(SurfaceKind::Sessions));
+        surface_key(&mut fixture, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert_eq!(fixture.state.command_surface.as_ref().unwrap().query, "l");
+        assert!(textarea_text(&fixture.textarea).is_empty());
+    }
+
+    #[test]
+    fn ctrl_s_in_goals_and_workflows_stops_the_selected_run() {
+        let mut fixture = console_threads_fixture();
+        crate::surfaces::goals_workflows::open_workflows_for_test(&mut fixture.state);
+        console_key(&mut fixture, 's');
+        assert!(matches!(fixture.action_rx.try_recv(), Ok(UserAction::StopTask { .. })));
+    }
+
+    #[test]
+    fn threads_search_click_previews_then_opens_read_only_results() {
+        for (query, title, banner) in [
+            ("helper", "Saved helper", "Agent conversation, read only"),
+            ("other", "Other project task", "Open Orca in /work/tools to work there"),
+        ] {
+            let mut fixture = console_threads_fixture();
+            route_surface_event(&mut fixture, Event::Paste(query.into()));
+            click_console_row(&mut fixture, title, 2);
+            let preview = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(preview.contains(banner) && preview.contains("1 matches"), "{preview}");
+            click_console_row(&mut fixture, title, 2);
+            let opened = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(opened.contains(banner) && opened.contains("+ New thread"), "{opened}");
+            assert!(opened.contains(title), "{opened}");
+            assert_eq!(fixture.state.console.as_ref().unwrap().focus, crate::console::ConsoleFocus::Center);
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn threads_search_shortcut_leaves_composer_menus_open() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
+        fixture.textarea = TextArea::default();
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+        assert!(fixture.state.slash_menu.is_some());
+        console_key(&mut fixture, 's');
+        assert!(fixture.state.slash_menu.is_some());
+        assert_eq!(fixture.state.console.as_ref().unwrap().focus, crate::console::ConsoleFocus::Center);
+    }
+
+    #[test]
     fn threads_search_filters_titles_across_projects() {
         let mut fixture = console_threads_fixture();
         for character in "other".chars() {
@@ -2036,7 +2184,8 @@ mod tests {
                     .state
                     .update(results.recv_timeout(Duration::from_secs(2)).unwrap());
                 let frame = draw_surface_fixture(&mut fixture, 160, 40);
-                assert!(!frame.contains("Saved parser tests"), "{frame}");
+                assert!(frame.contains("agent of Saved parser tests"), "{frame}");
+                assert!(frame.contains("1 matches"), "{frame}");
                 assert_eq!(frame.matches("Saved helper").count(), 1, "{frame}");
             },
         );
@@ -2762,7 +2911,7 @@ mod tests {
         assert!(fixture.action_rx.is_empty());
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(
-            frame.contains("Finish or stop the current turn first."),
+            frame.contains("Finish or stop the current turn first.") && frame.contains("1 matches") && !frame.contains("+ New thread"),
             "{frame}"
         );
         surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
@@ -3109,6 +3258,8 @@ mod tests {
         assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
         assert_eq!(console.threads.query, "todo");
         assert!(fixture.state.command_surface.is_none());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("No matches") && !frame.contains("+ New thread"), "{frame}");
     }
 
     #[test]
@@ -3128,6 +3279,8 @@ mod tests {
                 },
                 || {
                     submit_slash(&mut fixture, "/resume parser");
+                    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                    assert!(frame.contains("Searching…"), "{frame}");
                     surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
                     assert!(fixture.action_rx.is_empty(), "Enter must wait for search");
                     if navigate {
@@ -3138,13 +3291,7 @@ mod tests {
                     draw_surface_fixture(&mut fixture, 160, 40);
                     surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
                     let action = fixture.action_rx.try_recv().unwrap();
-                    if navigate {
-                        assert!(matches!(action, UserAction::NewSession));
-                    } else {
-                        assert!(
-                            matches!(action, UserAction::ResumeSavedSession { session_id } if session_id == "parser")
-                        );
-                    }
+                    assert!(matches!(action, UserAction::ResumeSavedSession { session_id } if session_id == "parser"));
                 },
             );
         }
@@ -4146,6 +4293,24 @@ mod tests {
     }
 
     #[test]
+    fn golden_console_threads_search() {
+        for (name, query, width, height) in [
+            ("console-threads-search-160x40", "saved", 160, 40),
+            ("console-threads-search-empty-160x40", "", 160, 40),
+            ("console-threads-search-120x34", "saved", 120, 34),
+        ] {
+            let mut fixture = console_threads_fixture();
+            fixture.state.replace_workflow_tasks_for_test(vec![]);
+            surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::NONE);
+            if !query.is_empty() {
+                route_surface_event(&mut fixture, Event::Paste(query.into()));
+            }
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(name, &frame);
+        }
+    }
+
+    #[test]
     fn golden_console_overview_agent_open() {
         let mut fixture = console_threads_fixture();
         fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
@@ -5011,6 +5176,9 @@ mod tests {
                     .meta
                     .iter()
                     .any(|meta| meta.text == "open or close the console")
+        }));
+        assert!(view.items.iter().any(|item| {
+            item.title == "ctrl+s" && item.meta.iter().any(|meta| meta.text == "search conversations")
         }));
         for item in view.items {
             let hint = crate::shortcuts::shortcut_hints()

@@ -1194,6 +1194,7 @@ mod tests {
         }
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+t", ctrl(Char('t')) => ToggleConsole);
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+/", ctrl(Char('/')) => ToggleSideConversation);
+        assert!(global_shortcut(ctrl(Char('s'))).is_some(), "Ctrl+S should have a registered action");
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+f", ctrl(Char('f')) => OpenTranscriptSearch);
         bindings!(Global, global_shortcut, GlobalShortcut, "? / F1 / ctrl+k", plain(Char('?')) => ToggleShortcuts, plain(F(1)) => ToggleShortcuts, ctrl(Char('k')) => ToggleShortcuts);
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+c", ctrl(Char('c')) => Cancel);
