@@ -2080,7 +2080,7 @@ mod agent_visit {
 
     #[test]
     fn return_focus_keeps_console_changes_made_after_the_main_projection() {
-        use crate::console::{ConsoleFocus, DetailsTab, threads::RowIdentity};
+        use crate::console::{ConsoleFocus, DetailsTab, overview, threads::RowIdentity};
 
         for open_page in [false, true] {
             let mut state = visiting_child();
@@ -2093,30 +2093,43 @@ mod agent_visit {
             scroll_up_in_long_conversation(&mut state);
             let offset = state.viewport.scroll_offset;
             let console = state.console.as_mut().unwrap();
-            console.threads.selected_id = Some(RowIdentity::Agent("child".into()));
+            console.threads.selected_id = Some(RowIdentity::NewThread);
             console.focus = ConsoleFocus::Details;
-            console.details_tab = DetailsTab::Usage;
-            console.details_search = "tokens".into();
+            assert_eq!(console.details_tab, DetailsTab::Overview);
+            // With no plan, Usage follows Review in the Overview.
+            overview::move_selection(&mut state, 1);
             if open_page {
                 crate::surfaces::help::open(&mut state);
             }
-            let focus = state.console.as_ref().unwrap().focus;
 
             state.update(TuiEvent::ChildFocusChanged { task_id: None });
 
             let console = state.console.as_ref().unwrap();
-            assert!(
-                matches!(&console.threads.selected_id, Some(RowIdentity::Agent(id)) if id == "child")
-            );
-            assert_eq!(console.focus, focus);
-            assert_eq!(console.details_tab, DetailsTab::Usage);
-            assert_eq!(console.details_search, "tokens");
+            assert!(matches!(
+                console.threads.selected_id,
+                Some(RowIdentity::NewThread)
+            ));
+            let expected_focus = if open_page {
+                ConsoleFocus::Center
+            } else {
+                ConsoleFocus::Details
+            };
+            assert_eq!(console.focus, expected_focus);
+            assert_eq!(console.details_tab, DetailsTab::Overview);
             assert_eq!(
                 state.command_surface.as_ref().map(|surface| surface.kind),
                 open_page.then_some(crate::command_surface::SurfaceKind::Help)
             );
             assert_eq!(state.viewport.scroll_offset, offset);
             assert!(!state.viewport.auto_scroll);
+
+            state.command_surface = None;
+            let (actions, _) = mpsc::unbounded();
+            overview::open_selected(&mut state, &actions);
+            assert_eq!(
+                state.console.as_ref().unwrap().details_tab,
+                DetailsTab::Usage
+            );
         }
     }
 }

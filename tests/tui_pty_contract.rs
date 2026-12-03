@@ -5275,7 +5275,23 @@ fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
 
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "console opened");
-    process.write(b"/resume preview saved agent\r").unwrap();
+    process.write(b"/resume Preview parent\r").unwrap();
+    let agent_in_overview = |line: &str| {
+        line.chars()
+            .skip(113)
+            .collect::<String>()
+            .contains("Preview saved agent")
+    };
+    let overview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.lines().any(agent_in_overview),
+        "the parent preview did not list its saved agent in Overview",
+    );
+    let row = overview.lines().position(agent_in_overview).unwrap() + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
     let preview = wait_for_screen(
         &process,
         &mut output,
@@ -5291,6 +5307,13 @@ fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
         "{preview}"
     );
 
+    process.write(b"\x1b").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Preview · Agent conversation, read only"),
+        "Esc did not close the saved agent preview",
+    );
     arm_idle_exit(&mut process, &mut output);
     assert_eq!(
         process.wait_for_exit(Duration::from_secs(5)).code(),

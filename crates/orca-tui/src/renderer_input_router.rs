@@ -7200,7 +7200,7 @@ mod tests {
 
     #[test]
     fn running_slash_menu_owns_escape_after_a_console_column_click() {
-        use crate::console::ConsoleFocus;
+        use crate::console::{ConsoleFocus, DetailsTab};
 
         for task_id in [None, Some("child".into())] {
             let mut fixture = Fixture::new();
@@ -7223,19 +7223,17 @@ mod tests {
                 .details_area
                 .unwrap();
             route_surface_event(&mut fixture, mouse_down(details.x, details.y + 1));
-            assert_eq!(
-                fixture.state.console.as_ref().unwrap().focus,
-                ConsoleFocus::Details
-            );
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Details);
+            assert_eq!(console.details_tab, DetailsTab::Review);
             assert!(fixture.state.slash_menu.is_some());
 
             surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
 
             assert!(fixture.state.slash_menu.is_none());
-            assert_eq!(
-                fixture.state.console.as_ref().unwrap().focus,
-                ConsoleFocus::Details
-            );
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Details);
+            assert_eq!(console.details_tab, DetailsTab::Review);
             assert_eq!(
                 crate::composer_textarea::textarea_text(&fixture.textarea),
                 "/sta"
