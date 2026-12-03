@@ -469,7 +469,10 @@ pub(crate) fn hosted_tui_controller_loop(
             let message = "side conversations are unavailable while a child is focused; return to parent first"
                 .to_string();
             let refusal = if matches!(&action, Ok(UserAction::ToggleSideConversation)) {
-                TuiEvent::SideConversationToggleRejected(message)
+                TuiEvent::SideConversationToggleRejected {
+                    message,
+                    ends_operation: true,
+                }
             } else {
                 TuiEvent::OperationRejected(message)
             };

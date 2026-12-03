@@ -4744,7 +4744,10 @@ mod tests {
         let reason = "failed to switch to the main conversation: unavailable";
         receive(
             &mut fixture,
-            TuiEvent::SideConversationToggleRejected(reason.into()),
+            TuiEvent::SideConversationToggleRejected {
+                message: reason.into(),
+                ends_operation: true,
+            },
         );
         let frame = draw_surface_fixture(&mut fixture, 240, 40);
         assert!(frame.lines().nth(1).unwrap().contains(reason), "{frame}");

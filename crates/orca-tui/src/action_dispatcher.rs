@@ -1004,7 +1004,10 @@ fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> 
             message,
         },
         UserAction::AlarmControl(_) => TuiEvent::AlarmControlRejected(message),
-        UserAction::ToggleSideConversation => TuiEvent::SideConversationToggleRejected(message),
+        UserAction::ToggleSideConversation => TuiEvent::SideConversationToggleRejected {
+            message,
+            ends_operation: false,
+        },
         UserAction::PromptQueueControl(..)
         | UserAction::PasteImages { .. }
         | UserAction::ImplementApprovedPlan { .. }
@@ -1091,6 +1094,8 @@ pub(crate) mod tests {
     use crate::protocol::{
         TuiEvent, TuiInteractionKey, TuiInteractionKind, TuiInteractionResponse, UserAction,
     };
+    use crate::transcript_state::ChatMessage;
+    use crate::types::{AppState, AppStatus};
 
     #[test]
     fn a_refused_message_comes_back_with_its_text() {
@@ -2107,6 +2112,53 @@ pub(crate) mod tests {
 
     #[test]
     fn an_overflowed_side_toggle_reports_the_refusal() {
+        let refusal = overflowed_side_toggle_refusal();
+        assert!(
+            matches!(&refusal, TuiEvent::SideConversationToggleRejected { message, ends_operation: false }
+                if message == "TUI command queue is full; command rejected"),
+            "{refusal:?}"
+        );
+    }
+
+    #[test]
+    fn an_overflowed_side_toggle_preserves_the_running_turn() {
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(action_tx, "test".into(), "mock".into(), "/tmp".into());
+        state.enter_running();
+        state.update(TuiEvent::UserInputRequested {
+            key: TuiInteractionKey::new(
+                OperationIdAllocator::new().allocate(),
+                "questionnaire",
+                TuiInteractionKind::UserInput,
+            ),
+            questionnaire: crate::protocol::TuiUserInputQuestionnaire::single(
+                "Choose one",
+                vec!["Yes".into()],
+            ),
+        });
+        let dialog = state.user_input_dialog.clone().expect("open input dialog");
+        let started_at = state.running_started_at.expect("running turn");
+        state.update(TuiEvent::MessageDelta("Working on the reply".into()));
+
+        state.update(overflowed_side_toggle_refusal());
+
+        assert_eq!(state.status, AppStatus::WaitingUserInput);
+        assert_eq!(state.running_started_at, Some(started_at));
+        assert_eq!(state.user_input_dialog, Some(dialog));
+        assert!(
+            matches!(
+                &state.transcript.messages[1..],
+                [ChatMessage::Assistant(text), ChatMessage::Diagnostic(diagnostic)]
+                    if text == "Working on the reply"
+                        && diagnostic.code() == "runtime.failed"
+                        && diagnostic.detail() == "TUI command queue is full; command rejected"
+            ),
+            "{:?}",
+            state.transcript.messages
+        );
+    }
+
+    fn overflowed_side_toggle_refusal() -> TuiEvent {
         let (raw_tx, raw_rx) = mpsc::unbounded();
         let (event_tx, event_rx) = mpsc::unbounded();
         let control = TuiSurfaceTaskControl::isolated_for_test();
@@ -2121,12 +2173,8 @@ pub(crate) mod tests {
         raw_tx.send(UserAction::ToggleSideConversation).unwrap();
 
         let refusal = event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(
-            matches!(&refusal, TuiEvent::SideConversationToggleRejected(message)
-            if message == "TUI command queue is full; command rejected"),
-            "{refusal:?}"
-        );
         dispatcher.shutdown().expect("shutdown dispatcher");
+        refusal
     }
 
     #[test]

@@ -279,9 +279,12 @@ pub(crate) fn handle_hosted_side_action(
                                 );
                             }
                             let target = if side_active { "main" } else { "side" };
-                            let _ = event_tx.send(TuiEvent::SideConversationToggleRejected(
-                                format!("failed to switch to the {target} conversation: {error}"),
-                            ));
+                            let _ = event_tx.send(TuiEvent::SideConversationToggleRejected {
+                                message: format!(
+                                    "failed to switch to the {target} conversation: {error}"
+                                ),
+                                ends_operation: true,
+                            });
                             return;
                         }
                     };
@@ -616,8 +619,8 @@ mod tests {
         let refusal = rejected.try_recv().unwrap();
         if toggle {
             assert!(
-                matches!(refusal, TuiEvent::SideConversationToggleRejected(reason)
-                if reason.starts_with("failed to switch to the main conversation:"))
+                matches!(refusal, TuiEvent::SideConversationToggleRejected { message, ends_operation: true }
+                    if message.starts_with("failed to switch to the main conversation:"))
             );
         } else {
             let expected = if fail_read {
