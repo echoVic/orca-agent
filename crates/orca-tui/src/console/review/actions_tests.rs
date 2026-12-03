@@ -820,3 +820,58 @@ fn a_commit_without_an_attributable_reflog_entry_is_uncertain() {
         );
     });
 }
+
+#[test]
+fn editor_refuses_a_staged_row_when_its_working_file_was_deleted() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "base\n");
+    fixture.set_file("notes.txt", "staged\n");
+    fixture.git(&["add", "notes.txt"]);
+    with_worker(|| {
+        fixture.load();
+        std::fs::remove_file(fixture.directory.path().join("notes.txt")).unwrap();
+        fixture.press(KeyCode::Char('o'));
+        assert!(fixture.state.review_editor.is_none());
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert_eq!(
+            review
+                .notice
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .map(String::as_str),
+            Some("This file was deleted.")
+        );
+    });
+}
+
+#[test]
+fn editor_line_follows_a_later_deletion_only_hunk() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    let base: String = (1..=45).map(|line| format!("line {line}\n")).collect();
+    fixture.seed("notes.txt", &base);
+    fixture.git(&["config", "diff.context", "0"]);
+    fixture.set_file(
+        "notes.txt",
+        &base
+            .replace("line 2\n", "changed\n")
+            .replace("line 30\n", ""),
+    );
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        fixture.screen();
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().review.editor_line(),
+            Some(2)
+        );
+        fixture.press(KeyCode::Down);
+        fixture.screen();
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert_eq!(review.editor_line(), Some(29));
+    });
+}

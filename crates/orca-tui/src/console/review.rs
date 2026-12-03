@@ -833,7 +833,11 @@ impl Review {
         if !file.can_write() {
             return Err("This file cannot be opened from Review.".into());
         }
-        let line = self.diff.as_ref().and_then(|diff| {
+        EditorCommand::new(workspace, &file.path, self.editor_line()).map(Some)
+    }
+
+    fn editor_line(&self) -> Option<usize> {
+        self.diff.as_ref().and_then(|diff| {
             let text = diff.result.as_ref()?.as_ref().ok()?;
             let header = diff
                 .selected_hunk(self.page_height)?
@@ -842,8 +846,7 @@ impl Review {
                 .0;
             let [_, (line, _)] = crate::diff_highlight::hunk_ranges(header)?;
             Some(line.max(1))
-        });
-        EditorCommand::new(workspace, &file.path, line).map(Some)
+        })
     }
 
     fn stage_action(&self) -> Option<ReviewWrite> {
