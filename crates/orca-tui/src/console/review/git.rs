@@ -1177,7 +1177,9 @@ pub(super) fn write_controlled(
     if file.status == ReviewStatus::Renamed {
         paths.extend(file.previous_path.as_deref());
     }
-    let action = if stage {
+    let action = if stage && file.status == ReviewStatus::Deleted {
+        GitWrite::RemoveIndex(&paths)
+    } else if stage {
         GitWrite::Stage(&paths)
     } else {
         let head = checked(

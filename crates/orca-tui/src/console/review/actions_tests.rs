@@ -205,6 +205,30 @@ fn s_stages_and_unstages_a_file() {
 }
 
 #[test]
+fn staging_a_deleted_file_leaves_its_replacement_directory_untracked() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes", "old\n");
+    let directory = fixture.directory.path().join("notes");
+    std::fs::remove_file(&directory).unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    fixture.set_file("notes/draft.txt", "draft\n");
+    with_worker(|| {
+        fixture.load();
+        fixture.write();
+        assert_eq!(
+            fixture.git(&["diff", "--cached", "--name-status"]),
+            "D\tnotes\n"
+        );
+        assert_eq!(
+            fixture.git(&["ls-files", "--others", "--exclude-standard"]),
+            "notes/draft.txt\n"
+        );
+    });
+}
+
+#[test]
 fn s_in_a_diff_stages_only_the_selected_hunk() {
     let Some(mut fixture) = ReviewFixture::new() else {
         return;

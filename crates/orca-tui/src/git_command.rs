@@ -164,7 +164,7 @@ fn run_git_write_inner(
             .concat(),
             None,
         ),
-        // On an unborn branch there's no base to restore. This removes only index entries.
+        // Remove exact index entries without descending into replacement directories.
         GitWrite::RemoveIndex(paths) => (
             [&["update-index", "--force-remove", "--"][..], paths].concat(),
             None,
