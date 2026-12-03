@@ -61,8 +61,8 @@ use crate::runtime_surface::{
     SurfaceTaskId, TaskRevision,
 };
 use crate::subagent::{self, SubagentIsolation};
-use crate::subagent_event_relay::RelayRecord;
-use crate::tasks::TaskRegistry;
+use crate::subagent_event_relay::{RelayError, RelayRecord};
+use crate::tasks::{TaskLeaseError, TaskRegistry};
 use crate::worktree::WorktreeGuard;
 
 #[cfg(windows)]
@@ -202,15 +202,31 @@ impl ChildAgentActivitySink for DetachedRelayActivitySink {
             event.surface_commit_id,
             payload,
         );
-        self.task_registry
-            .append_subagent_event_with_lease(
+        let append = |record| {
+            self.task_registry.append_subagent_event_with_lease(
                 &self.task_lease,
                 &self.task_id,
                 &self.attempt_id,
                 record,
             )
+        };
+        let result = match append(record.clone()) {
+            // The same record can be sent again if the relay append reached
+            // disk before the task's activity update could be saved.
+            Err(TaskLeaseError::Persistence(_) | TaskLeaseError::Relay(RelayError::Io(_))) => {
+                std::thread::sleep(Duration::from_millis(10));
+                append(record)
+            }
+            result => result,
+        };
+        result
             .map(|_| SubagentActivityReceipt::Committed)
-            .map_err(io::Error::other)
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "failed to publish activity for detached subagent {}: {error}",
+                    self.task_id
+                ))
+            })
     }
 }
 
@@ -263,8 +279,7 @@ impl SubagentLeaseHeartbeat {
                     match task_registry.renew_task_lease(task_lease, agent_id) {
                         Ok(()) => task_renewed_at = Instant::now(),
                         Err(error) => {
-                            let storage_error =
-                                matches!(error, crate::tasks::TaskLeaseError::Persistence(_));
+                            let storage_error = matches!(error, TaskLeaseError::Persistence(_));
                             if renewal_failure_ends_run(
                                 storage_error,
                                 task_renewed_at.elapsed(),

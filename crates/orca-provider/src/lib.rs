@@ -1136,6 +1136,28 @@ fn mock_offered_tools(
 fn mock_call(conversation: &Conversation) -> ProviderResponse {
     let has_tool_results = current_turn_tool_results(conversation).next().is_some();
     let prompt = conversation.last_user_message().unwrap_or("");
+    if let Some(child_prompt) = prompt.strip_prefix("mock_wait_for_subagent ") {
+        if !has_tool_results
+            && let Some(response) = mock_stream_tool_response(
+                ProviderStep::ReasoningDelta("Mock launches a child.".into()),
+                &format!("subagent async {child_prompt}"),
+                "mock-tool-1",
+            )
+        {
+            return response;
+        }
+        if let Some(Message::Tool { content, .. }) = current_turn_tool_results(conversation).next()
+            && let Ok(result) = serde_json::from_str::<serde_json::Value>(content)
+            && let Some(id) = result["agent_id"].as_str()
+            && let Some(response) = mock_stream_tool_response(
+                ProviderStep::ReasoningDelta("Mock waits for its child.".into()),
+                &format!("task_wait {id}"),
+                "mock-tool-2",
+            )
+        {
+            return response;
+        }
+    }
     if let Some((_, child)) = mock_stage3_textless_parent(conversation)
         && let Some(response) = mock_stream_tool_response(
             ProviderStep::ReasoningDelta("Mock launches a child.".into()),
@@ -2035,6 +2057,18 @@ fn parse_mock_prompt(prompt: &str) -> Option<ToolRequest> {
             action: ActionKind::Read,
             target: Some(description.to_string()),
             raw_arguments: Some(arguments.to_string()),
+        });
+    }
+
+    if let Some(task_id) = prompt.strip_prefix("task_wait ") {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::TaskWait,
+            action: ActionKind::Read,
+            target: Some(task_id.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({ "task_ids": [task_id], "wait_ms": 60_000 }).to_string(),
+            ),
         });
     }
 
