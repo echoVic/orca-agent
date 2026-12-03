@@ -399,7 +399,7 @@ pub enum TuiEvent {
     ReviewDiffLoaded {
         token: u64,
         path: String,
-        result: Result<String, String>,
+        result: Result<crate::console::review::ReviewDiff, String>,
     },
     #[doc(hidden)]
     ReviewWriteFinished {

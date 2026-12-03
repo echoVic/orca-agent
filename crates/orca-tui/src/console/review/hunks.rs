@@ -1,17 +1,11 @@
-use std::fmt::Write;
 use std::ops::Range;
 
-use super::{ReviewFile, ReviewStatus, git};
-use crate::diff_highlight::{isolated_hunk_header, parse_unified_diff};
+use super::git;
+use crate::diff_highlight::{hunk_ranges, parse_unified_diff};
 
 pub(super) struct HunkPosition {
     pub(super) rendered_line: usize,
     bytes: Range<usize>,
-}
-
-pub(super) struct HunkPatch {
-    pub(super) expected_diff: String,
-    pub(super) input: Option<String>,
 }
 
 pub(super) fn positions(diff: &str) -> Vec<HunkPosition> {
@@ -52,64 +46,57 @@ pub(super) fn positions(diff: &str) -> Vec<HunkPosition> {
         .collect()
 }
 
-pub(super) fn patch(
-    file: &ReviewFile,
-    diff: &str,
-    hunks: &[HunkPosition],
-    selected: usize,
-) -> Option<HunkPatch> {
-    let position = hunks.get(selected)?;
-    let input = if file.status == ReviewStatus::Untracked {
-        // An untracked text file is a single hunk. Add it as Git normally would,
-        // including its mode and any configured file filters.
-        if hunks.len() != 1 {
-            return None;
-        }
-        None
-    } else {
-        let (header, body) = diff[position.bytes.clone()].split_once('\n')?;
-        let prelude = &diff[..hunks[0].bytes.start];
-        let mut patch = if prelude
-            .lines()
-            .any(|line| matches!(line, "--- /dev/null" | "+++ /dev/null"))
-        {
-            if hunks.len() != 1 {
-                return None;
-            }
-            prelude.to_owned()
-        } else {
-            // Applying one content hunk leaves file moves and mode changes alone.
-            let path = if !file.staged && file.status == ReviewStatus::Renamed {
-                file.previous_path.as_deref()?
-            } else {
-                &file.path
-            };
-            let old = patch_path('a', path);
-            let new = patch_path('b', path);
-            format!("diff --git {old} {new}\n--- {old}\n+++ {new}\n")
-        };
-        writeln!(patch, "{}", isolated_hunk_header(header, file.staged)?).unwrap();
-        patch.push_str(body);
-        Some(patch)
-    };
-    Some(HunkPatch {
-        expected_diff: diff.to_owned(),
-        input,
-    })
+impl HunkPosition {
+    pub(super) fn text<'a>(&self, diff: &'a str) -> &'a str {
+        &diff[self.bytes.clone()]
+    }
 }
 
-fn patch_path(prefix: char, path: &str) -> String {
-    let mut quoted = format!("\"{prefix}/");
-    for byte in path.bytes() {
-        match byte {
-            b'"' | b'\\' => {
-                quoted.push('\\');
-                quoted.push(char::from(byte));
+pub(super) fn apply(blob: &[u8], hunk: &str, reverse: bool) -> Option<Vec<u8>> {
+    let (header, body) = hunk.split_once('\n')?;
+    let [old_range, new_range] = hunk_ranges(header)?;
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    let mut lines = body.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let (kind, mut line) = line.as_bytes().split_first()?;
+        if lines
+            .peek()
+            .is_some_and(|line| *line == "\\ No newline at end of file\n")
+        {
+            lines.next();
+            line = line.strip_suffix(b"\n")?;
+        }
+        match kind {
+            b' ' => {
+                old.push(line);
+                new.push(line);
             }
-            b' '..=b'~' => quoted.push(char::from(byte)),
-            _ => write!(quoted, "\\{byte:03o}").unwrap(),
+            b'-' => old.push(line),
+            b'+' => new.push(line),
+            _ => return None,
         }
     }
-    quoted.push('"');
-    quoted
+    if old.len() != old_range.1 || new.len() != new_range.1 {
+        return None;
+    }
+    let ((start, count), before, after) = if reverse {
+        (new_range, new, old)
+    } else {
+        (old_range, old, new)
+    };
+    let offset = start - usize::from(count > 0);
+    let mut remaining = blob.split_inclusive(|&byte| byte == b'\n');
+    let mut result = Vec::with_capacity(blob.len());
+    for _ in 0..offset {
+        result.extend_from_slice(remaining.next()?);
+    }
+    for line in before {
+        if remaining.next()? != line {
+            return None;
+        }
+    }
+    result.extend(after.into_iter().flatten());
+    result.extend(remaining.flatten());
+    Some(result)
 }

@@ -351,7 +351,7 @@ fn numstat(bytes: &[u8]) -> HashMap<&[u8], (usize, usize, bool)> {
 
 struct Untracked {
     bytes: Vec<u8>,
-    symlink: bool,
+    mode: &'static str,
     truncated: bool,
 }
 
@@ -383,29 +383,191 @@ fn read_untracked(root: &VerifiedDirectory, file: &ReviewFile) -> io::Result<Unt
     }
     let mut contents = Untracked {
         bytes: Vec::new(),
-        symlink: false,
+        mode: "100644",
         truncated: false,
     };
     match open_relative_file(root, relative) {
         Ok(file) => {
-            contents.truncated = file.metadata()?.len() > MAX_DIFF_BYTES as u64;
-            file.take(MAX_DIFF_BYTES as u64)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if file.metadata()?.permissions().mode() & 0o100 != 0 {
+                    contents.mode = "100755";
+                }
+            }
+            file.take(MAX_DIFF_BYTES as u64 + 1)
                 .read_to_end(&mut contents.bytes)?;
+            contents.truncated = contents.bytes.len() > MAX_DIFF_BYTES;
+            contents.bytes.truncate(MAX_DIFF_BYTES);
         }
         Err(error) => {
             let target = read_relative_link(root, relative).map_err(|_| error)?;
-            contents.symlink = true;
-            contents.bytes = target.to_string_lossy().as_bytes().to_vec();
+            contents.mode = "120000";
+            #[cfg(unix)]
+            {
+                contents.bytes = target.into_os_string().into_encoded_bytes();
+            }
+            #[cfg(not(unix))]
+            {
+                contents.bytes = target.to_string_lossy().as_bytes().to_vec();
+            }
         }
     }
     Ok(contents)
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ReviewDiff {
+    text: String,
+    source: Option<HunkSource>,
+}
+
+impl ReviewDiff {
+    #[cfg(test)]
+    pub(super) fn fixture(text: String) -> Self {
+        Self { text, source: None }
+    }
+
+    pub(super) fn can_stage(&self) -> bool {
+        #[cfg(test)]
+        if !super::TEST_WORKER.get() {
+            return true;
+        }
+        self.source.is_some()
+    }
+
+    pub(super) fn action(&self, hunk: &str) -> Option<HunkAction> {
+        Some(HunkAction {
+            source: self.source.clone()?,
+            hunk: hunk.to_owned(),
+        })
+    }
+}
+
+impl std::ops::Deref for ReviewDiff {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Display for ReviewDiff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexEntry {
+    mode: String,
+    id: String,
+}
+
+#[derive(Clone, Debug)]
+enum HunkSource {
+    Tracked {
+        entry: Option<IndexEntry>,
+        missing_mode: String,
+    },
+    Untracked {
+        mode: &'static str,
+        bytes: Arc<[u8]>,
+    },
+}
+
+pub(super) struct HunkAction {
+    source: HunkSource,
+    hunk: String,
+}
+
+fn index_entry(
+    workspace: &Path,
+    path: &str,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<Option<IndexEntry>, String> {
+    let operation = "read the index entry";
+    let output = require_success(
+        checked(
+            run(
+                workspace,
+                &["--literal-pathspecs", "ls-files", "-s", "-z", "--", path],
+            ),
+            operation,
+        )?,
+        operation,
+    )?;
+    if output.stdout.is_empty() && !output.stdout_omitted {
+        return Ok(None);
+    }
+    let parse = || {
+        let record = output.stdout.strip_suffix(b"\0")?;
+        if output.stdout_omitted || record.contains(&0) {
+            return None;
+        }
+        let (fields, _) = std::str::from_utf8(record).ok()?.split_once('\t')?;
+        let mut fields = fields.split(' ');
+        let mode = fields.next()?;
+        let id = fields.next()?;
+        (fields.next()? == "0" && is_object_id(id)).then(|| IndexEntry {
+            mode: mode.into(),
+            id: id.into(),
+        })
+    };
+    parse()
+        .map(Some)
+        .ok_or_else(|| format!("Git could not {operation}."))
+}
+
+fn is_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn tracked_source(text: &str, entry: Option<IndexEntry>, staged: bool) -> Option<HunkSource> {
+    let (old, new) = text
+        .lines()
+        .take_while(|line| !line.starts_with("@@ "))
+        .find_map(|line| line.strip_prefix("index "))?
+        .split_whitespace()
+        .next()?
+        .split_once("..")?;
+    let shown_id = if staged { new } else { old };
+    let matches = match &entry {
+        Some(entry) => {
+            entry.id == shown_id && matches!(entry.mode.as_str(), "100644" | "100755" | "120000")
+        }
+        None => is_object_id(shown_id) && shown_id.bytes().all(|byte| byte == b'0'),
+    };
+    let missing_mode = text
+        .lines()
+        .take_while(|line| !line.starts_with("@@ "))
+        .find_map(|line| {
+            line.strip_prefix("deleted file mode ")
+                .or_else(|| line.strip_prefix("new file mode "))
+        })
+        .filter(|mode| matches!(*mode, "100644" | "100755" | "120000"))
+        .unwrap_or("100644")
+        .to_owned();
+    matches.then_some(HunkSource::Tracked {
+        entry,
+        missing_mode,
+    })
+}
+
+fn index_path(file: &ReviewFile) -> &str {
+    if !file.staged && file.status == ReviewStatus::Renamed {
+        file.previous_path.as_deref().unwrap_or(&file.path)
+    } else {
+        &file.path
+    }
 }
 
 pub(super) fn read_diff(
     workspace: &Path,
     file: &ReviewFile,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
-) -> Result<String, String> {
+) -> Result<ReviewDiff, String> {
     if !file.valid_path {
         return Err("The filename cannot be displayed as text.".into());
     }
@@ -418,10 +580,13 @@ pub(super) fn read_diff(
         root.verify(workspace).map_err(unreadable)?;
         let contents = read_untracked(&root.directory, file).map_err(unreadable)?;
         if contents.binary() {
-            return Ok("Binary file".into());
+            return Ok(ReviewDiff {
+                text: "Binary file".into(),
+                source: None,
+            });
         }
         let path = crate::command_surface::single_line(&file.path);
-        let mode = if contents.symlink { "120000" } else { "100644" };
+        let mode = contents.mode;
         let mut diff = format!(
             "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
             contents.lines()
@@ -437,7 +602,13 @@ pub(super) fn read_diff(
         if !contents.truncated && std::str::from_utf8(&contents.bytes).is_err() {
             diff.push_str(LOSSY);
         }
-        return Ok(diff);
+        return Ok(ReviewDiff {
+            text: diff,
+            source: Some(HunkSource::Untracked {
+                mode,
+                bytes: contents.bytes.into(),
+            }),
+        });
     }
     file.workspace_root
         .as_ref()
@@ -445,11 +616,13 @@ pub(super) fn read_diff(
         .ok_or(
             "The workspace directory changed or is unavailable. Refresh Review to open this diff.",
         )?;
+    let entry = index_entry(workspace, index_path(file), &mut run);
     let operation = "read the file diff";
     let mut args = vec![
         "--literal-pathspecs",
         "diff",
         "--no-color",
+        "--full-index",
         "--no-ext-diff",
         "--no-textconv",
         "--relative",
@@ -465,7 +638,11 @@ pub(super) fn read_diff(
     args.extend(["--", &file.path]);
     args.extend(file.previous_path.as_deref());
     let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
-    Ok(bounded_diff(&output.stdout, output.output_omitted))
+    let text = bounded_diff(&output.stdout, output.output_omitted);
+    let source = entry
+        .ok()
+        .and_then(|entry| tracked_source(&text, entry, file.staged));
+    Ok(ReviewDiff { text, source })
 }
 
 fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
@@ -505,44 +682,14 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
     } else {
         "unstage the change"
     };
-    if let Some(hunk) = &hunk {
-        if read_diff(workspace, &file, git)? != hunk.expected_diff {
-            return Err("The diff changed. Refresh Review to select a hunk again.".into());
+    if let Some(hunk) = hunk {
+        write_hunk(workspace, &file, stage, hunk, operation)?;
+        return Ok(if stage {
+            "Staged hunk"
+        } else {
+            "Unstaged hunk"
         }
-        if let Some(patch) = &hunk.input {
-            let prefix = repository_prefix(workspace, &mut git)?;
-            let directory = format!("--directory={}", prefix.trim_end_matches('/'));
-            let mut args = vec![
-                "apply",
-                "--cached",
-                "--unidiff-zero",
-                "--no-ignore-whitespace",
-                "--whitespace=nowarn",
-            ];
-            if !stage {
-                args.push("--reverse");
-            }
-            if !prefix.is_empty() {
-                args.push(&directory);
-            }
-            args.push("-");
-            write_result(
-                run_git_write_with_input(
-                    workspace,
-                    &args,
-                    WRITE_LABEL,
-                    WRITE_TIMEOUT,
-                    patch.as_bytes(),
-                ),
-                operation,
-            )?;
-            return Ok(if stage {
-                "Staged hunk"
-            } else {
-                "Unstaged hunk"
-            }
-            .into());
-        }
+        .into());
     }
     let mut args = vec!["--literal-pathspecs"];
     if stage {
@@ -569,6 +716,99 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
         operation,
     )?;
     Ok(if stage { "Staged" } else { "Unstaged" }.into())
+}
+
+const FILE_CHANGED: &str = "This file changed since Review read it. Refresh Review.";
+
+fn write_hunk(
+    workspace: &Path,
+    file: &ReviewFile,
+    stage: bool,
+    action: HunkAction,
+    operation: &str,
+) -> Result<(), String> {
+    let path = index_path(file);
+    let full_path = format!("{}{path}", repository_prefix(workspace, &mut git)?);
+    let (expected, mode, contents, filter) = match action.source {
+        HunkSource::Tracked {
+            entry,
+            missing_mode,
+        } => {
+            let blob = match &entry {
+                Some(entry) => {
+                    let output = require_success(
+                        checked(
+                            run_git(
+                                workspace,
+                                &["--no-replace-objects", "cat-file", "blob", &entry.id],
+                                "tui:review",
+                                GIT_TIMEOUT,
+                                usize::MAX,
+                            ),
+                            "read the index blob",
+                        )?,
+                        "read the index blob",
+                    )?;
+                    output.stdout
+                }
+                None => Vec::new(),
+            };
+            let contents = super::hunks::apply(&blob, &action.hunk, !stage).ok_or(FILE_CHANGED)?;
+            let mode = entry
+                .as_ref()
+                .map(|entry| entry.mode.clone())
+                .unwrap_or(missing_mode);
+            (entry, mode, Arc::from(contents), None)
+        }
+        HunkSource::Untracked { mode, bytes } => {
+            (None, mode.into(), bytes, Some(format!("--path={path}")))
+        }
+    };
+    let remove = contents.is_empty()
+        && matches!(
+            (stage, file.status),
+            (true, ReviewStatus::Deleted) | (false, ReviewStatus::Added)
+        );
+    let entry = if remove {
+        None
+    } else {
+        let output = require_success(
+            checked(
+                run_git_write_with_input(
+                    workspace,
+                    &[
+                        "hash-object",
+                        "-w",
+                        filter.as_deref().unwrap_or("--no-filters"),
+                        "--stdin",
+                    ],
+                    WRITE_LABEL,
+                    WRITE_TIMEOUT,
+                    &contents,
+                ),
+                "store the index blob",
+            )?,
+            "store the index blob",
+        )?;
+        let id = std::str::from_utf8(output.stdout.trim_ascii())
+            .ok()
+            .filter(|id| is_object_id(id))
+            .ok_or("Git could not store the index blob.")?;
+        Some(format!("{mode},{id},{full_path}"))
+    };
+    if index_entry(workspace, path, &mut git).map_err(|_| FILE_CHANGED)? != expected {
+        return Err(FILE_CHANGED.into());
+    }
+    // Another Git process can still change the entry between this check and update-index.
+    let args = match &entry {
+        Some(entry) if expected.is_none() => vec!["update-index", "--add", "--cacheinfo", entry],
+        Some(entry) => vec!["update-index", "--cacheinfo", entry],
+        None => vec!["update-index", "--force-remove", "--", path],
+    };
+    write_result(
+        run_git_write(workspace, &args, WRITE_LABEL, WRITE_TIMEOUT),
+        operation,
+    )
 }
 
 fn verify_workspace(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(), String> {

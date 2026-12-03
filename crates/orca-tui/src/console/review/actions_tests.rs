@@ -398,3 +398,61 @@ fn scrolling_past_the_selection_does_not_stage_a_hidden_hunk() {
         fixture.receive();
     });
 }
+
+#[test]
+fn a_changed_index_rejects_the_displayed_zero_context_insertion() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "same\nrepeat\nsame\nrepeat\n");
+    fixture.git(&["config", "diff.context", "0"]);
+    let edited = "same\nrepeat\nsame\ninserted\nrepeat\n";
+    fixture.set_file("notes.txt", edited);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        let replacement = "new header\nsame\nrepeat\nsame\nrepeat\n";
+        fixture.set_file("notes.txt", replacement);
+        fixture.git(&["add", "notes.txt"]);
+        fixture.set_file("notes.txt", &format!("new header\n{edited}"));
+        let index = fixture.directory.path().join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        fixture.write();
+        assert_eq!(std::fs::read(index).unwrap(), before);
+        assert_eq!(fixture.git(&["show", ":notes.txt"]), replacement);
+        assert_eq!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .notice
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap_err(),
+            "This file changed since Review read it. Refresh Review."
+        );
+    });
+}
+
+#[test]
+fn an_untracked_hunk_stages_the_bytes_review_displayed() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.set_file("notes.txt", "shown\nlast line without a newline");
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        fixture.set_file("notes.txt", "replacement\n");
+        fixture.write();
+        assert_eq!(
+            fixture.git(&["show", ":notes.txt"]),
+            "shown\nlast line without a newline"
+        );
+    });
+}

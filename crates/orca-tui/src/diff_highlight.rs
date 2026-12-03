@@ -593,21 +593,13 @@ fn parse_hunk_coordinates(header: &str) -> ParsedHunkHeader {
     parsed.map_or(ParsedHunkHeader::Malformed, ParsedHunkHeader::Valid)
 }
 
-/// A single hunk applies at its position in the preimage, without any offset
-/// contributed by earlier hunks from the original diff.
-pub(crate) fn isolated_hunk_header(header: &str, reverse: bool) -> Option<String> {
+/// One-based start and line count for each side of the hunk.
+pub(crate) fn hunk_ranges(header: &str) -> Option<[(usize, usize); 2]> {
     let ParsedHunkHeader::Valid(HunkCoordinates { old, new }) = parse_hunk_coordinates(header)
     else {
         return None;
     };
-    let before = if reverse { new } else { old };
-    let offset = before.start.saturating_sub(usize::from(before.count > 0));
-    let old_start = offset + usize::from(old.count > 0);
-    let new_start = offset + usize::from(new.count > 0);
-    Some(format!(
-        "@@ -{old_start},{} +{new_start},{} @@",
-        old.count, new.count
-    ))
+    Some([(old.start, old.count), (new.start, new.count)])
 }
 
 fn parse_header_path(header_value: &str) -> Option<String> {

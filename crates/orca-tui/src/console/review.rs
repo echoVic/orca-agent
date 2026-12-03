@@ -23,6 +23,7 @@ use crate::surfaces::SurfaceCommand;
 use crate::theme::Theme;
 use crate::types::AppState;
 use crate::workspace_status::GitIdentity;
+pub use git::ReviewDiff;
 use git::{git, read_diff, read_snapshot};
 
 #[derive(Clone, Debug)]
@@ -233,11 +234,11 @@ enum ReviewWrite {
     },
     StageHunk {
         file: ReviewFile,
-        patch: hunks::HunkPatch,
+        patch: git::HunkAction,
     },
     UnstageHunk {
         file: ReviewFile,
-        patch: hunks::HunkPatch,
+        patch: git::HunkAction,
     },
     Commit {
         root: Option<Arc<git::WorkspaceRoot>>,
@@ -247,7 +248,7 @@ enum ReviewWrite {
 
 struct DiffView {
     file: ReviewFile,
-    result: Option<Result<String, String>>,
+    result: Option<Result<ReviewDiff, String>>,
     lines: Option<Vec<Line<'static>>>,
     width: u16,
     hunks: Vec<hunks::HunkPosition>,
@@ -276,7 +277,7 @@ impl DiffView {
         }
     }
 
-    fn set_result(&mut self, result: Result<String, String>) {
+    fn set_result(&mut self, result: Result<ReviewDiff, String>) {
         self.hunks = result
             .as_ref()
             .map_or_else(|_| Vec::new(), |text| hunks::positions(text));
@@ -289,6 +290,11 @@ impl DiffView {
     fn can_write(&self, page: usize) -> bool {
         !self.refreshing
             && self.file.can_write()
+            && self
+                .result
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(ReviewDiff::can_stage)
             && !self.hunks.is_empty()
             && (self.jump_to_hunk
                 || self.hunk_rows.get(self.selected_hunk).is_none_or(|&row| {
@@ -440,7 +446,7 @@ pub(crate) fn apply_diff(
     state: &mut AppState,
     token: u64,
     path: &str,
-    result: Result<String, String>,
+    result: Result<ReviewDiff, String>,
 ) {
     if state.review_work != Some(token) {
         return;
@@ -561,7 +567,7 @@ impl Review {
             }
             let file = diff.file.clone();
             let text = diff.result.as_ref()?.as_ref().ok()?;
-            let patch = hunks::patch(&file, text, &diff.hunks, diff.selected_hunk)?;
+            let patch = text.action(diff.hunks.get(diff.selected_hunk)?.text(text))?;
             Some(if file.staged {
                 ReviewWrite::UnstageHunk { file, patch }
             } else {
@@ -676,7 +682,7 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
             let diff = {
                 let mut diff = diff;
                 if let Some(text) = &review.fixture_diff {
-                    diff.set_result(Ok(text.clone()));
+                    diff.set_result(Ok(ReviewDiff::fixture(text.clone())));
                     diff.requested = false;
                 }
                 diff
