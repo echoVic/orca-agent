@@ -552,6 +552,9 @@ fn deliver_loop_notices<W: io::Write>(
     let feed = root_boundary
         .then(|| store.get::<Arc<DeliveryFeed>>())
         .flatten();
+    let surface = root_boundary
+        .then(|| store.get::<crate::surface::SurfaceHub>())
+        .flatten();
     let service = include_shell.then(|| terminal_service(input)).flatten();
     let usage = input.operation.controller.usage();
     let (conversation, writer, observer) = input
@@ -567,6 +570,7 @@ fn deliver_loop_notices<W: io::Write>(
             schedules: schedules.as_deref().map(Arc::as_ref),
             feed: feed.as_deref().map(Arc::as_ref),
             terminal: service.as_deref(),
+            surface: surface.as_deref(),
         },
         |conversation| checkpoint_child(conversation, observer, usage),
     )
@@ -578,6 +582,7 @@ pub(crate) struct BoundaryNoticeSources<'a> {
     pub schedules: Option<&'a ScheduleStore>,
     pub feed: Option<&'a DeliveryFeed>,
     pub terminal: Option<&'a TerminalService>,
+    pub surface: Option<&'a crate::surface::SurfaceHub>,
 }
 
 /// Append and acknowledge notices at a settled tool boundary, child results first.
@@ -591,12 +596,14 @@ pub(crate) fn deliver_boundary_notices(
         schedules,
         feed,
         terminal,
+        surface,
     }: BoundaryNoticeSources<'_>,
     mut checkpoint: impl FnMut(&Conversation) -> io::Result<()>,
 ) -> io::Result<bool> {
     if conversation_has_open_tool_calls(conversation) {
         return Ok(false);
     }
+    let surface_seq = || surface.and_then(crate::surface::SurfaceHub::latest_committed_sequence);
     let append = |content: String,
                   conversation: &mut Conversation,
                   writer: Option<&mut crate::thread_store::SessionWriter>| {
@@ -644,6 +651,7 @@ pub(crate) fn deliver_boundary_notices(
                 run_session: None,
                 at_ms,
                 item: String::new(),
+                surface_seq: surface_seq(),
             };
             let delivery =
                 append_presented_delivery(conversation, writer.as_deref_mut(), content, delivery)?;
@@ -657,8 +665,13 @@ pub(crate) fn deliver_boundary_notices(
         }
     }
     if let (Some(store), Some(feed)) = (schedules, feed)
-        && let Err(error) =
-            feed.deliver_reports(store, conversation, writer.as_deref_mut(), &mut checkpoint)
+        && let Err(error) = feed.deliver_reports(
+            store,
+            conversation,
+            writer.as_deref_mut(),
+            surface_seq,
+            &mut checkpoint,
+        )
     {
         tracing::warn!(%error, "recurring task delivery could not be saved");
     }

@@ -323,6 +323,8 @@ pub(crate) enum SessionRecord {
         run_session: Option<String>,
         at_ms: i64,
         item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_seq: Option<u64>,
     },
     #[serde(rename = "plan.state")]
     PlanState {

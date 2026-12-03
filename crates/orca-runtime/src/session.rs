@@ -1123,12 +1123,19 @@ impl InteractiveSession {
         &mut self,
         store: &crate::schedules::ScheduleStore,
         feed: &crate::schedules::delivery::DeliveryFeed,
+        surface_seq: Option<u64>,
     ) -> io::Result<()> {
         let parts = self.runtime_parts();
         if parts.recorded && parts.writer.is_none() {
             return Ok(());
         }
-        feed.deliver_reports(store, parts.conversation, parts.writer, |_| Ok(()))
+        feed.deliver_reports(
+            store,
+            parts.conversation,
+            parts.writer,
+            || surface_seq,
+            |_| Ok(()),
+        )
     }
 
     pub fn add_pinned_context(&mut self, content: String) {

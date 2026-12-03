@@ -2393,6 +2393,7 @@ fn drain_turn_start_notices(
         thread_extensions.and_then(ExtensionData::get::<Arc<crate::schedules::ScheduleStore>>);
     let feed = thread_extensions
         .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
+    let surface = thread_extensions.and_then(ExtensionData::get::<crate::surface::SurfaceHub>);
     let parts = session.runtime_parts();
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,
@@ -2404,6 +2405,7 @@ fn drain_turn_start_notices(
             schedules: schedules.as_deref().map(Arc::as_ref),
             feed: feed.as_deref().map(Arc::as_ref),
             terminal: service.as_deref(),
+            surface: surface.as_deref(),
         },
         |_| Ok(()),
     )?;

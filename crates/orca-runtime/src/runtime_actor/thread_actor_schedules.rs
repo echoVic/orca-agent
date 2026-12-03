@@ -182,11 +182,20 @@ impl ThreadActor {
         if self.schedule_runs.leaving {
             return;
         }
+        let surface_seq = self
+            .resident_surface
+            .0
+            .as_ref()
+            .and_then(|surface| surface.hub.latest_committed_sequence());
         if let (Some(store), Some(feed), Some(state)) = (
             self.handle.schedules.as_deref(),
             self.handle.delivery_feed.as_deref(),
             self.state.as_mut(),
-        ) && let Err(error) = state.thread.session_mut().deliver_idle_reports(store, feed)
+        ) && let Err(error) =
+            state
+                .thread
+                .session_mut()
+                .deliver_idle_reports(store, feed, surface_seq)
         {
             tracing::warn!(%error, "recurring task delivery could not be saved");
         }

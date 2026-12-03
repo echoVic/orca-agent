@@ -17967,6 +17967,9 @@ impl ThreadActor {
             }
             thread.thread_extensions().insert(Arc::clone(&store));
             handle.schedules = Some(store);
+            if let Some(surface) = &resident_surface {
+                thread.thread_extensions().insert(surface.hub.clone());
+            }
             let feed = Arc::new(DeliveryFeed::default());
             thread.thread_extensions().insert(Arc::clone(&feed));
             handle.delivery_feed = Some(feed);

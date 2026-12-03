@@ -4466,6 +4466,12 @@ mod scheduled_runs {
 
     #[test]
     fn a_report_at_a_tool_boundary_and_a_report_after_the_last_request() {
+        use orca_runtime::surface::{
+            DisplayText, NonEmptyVec, OperationIngressCorrelation, OperationKind,
+            OperationRequestIntent, OperationSettingsPreparation, ReplayabilityRequest,
+            SurfaceInputRequest, SurfaceInputRequestBlock, SurfaceItem,
+        };
+
         with_orca_home(|_| {
             let cwd = tempfile::tempdir().unwrap();
             let mut config = config(&cwd);
@@ -4476,9 +4482,59 @@ mod scheduled_runs {
             let store = thread.schedules().unwrap();
             let (task, _) = task(&store);
             attach_interactive_surface(&thread);
-            let turn = thread
-                .start_turn(HostedTurnRequest::new("take two requests"), io::sink())
-                .unwrap();
+            let AttachResult::FreshAttached { attachment } =
+                thread.surface().attach_fresh(FreshAttachRequest {
+                    request_id: SurfaceRequestId::new(),
+                    role: SurfaceAttachmentRole::Tui,
+                    requested_capabilities: BTreeSet::from([
+                        SurfaceCapability::ReadSnapshot,
+                        SurfaceCapability::SubmitOperation,
+                        SurfaceCapability::ControlBoundOperation,
+                    ]),
+                    interaction_capabilities: BTreeSet::new(),
+                })
+            else {
+                panic!("attach to start a typed main turn");
+            };
+            let settings = &attachment.baseline.snapshot.settings;
+            let MutationReply::Committed {
+                value: reserved, ..
+            } = attachment
+                .client
+                .reserve_operation(
+                    SurfaceRequestId::new(),
+                    OperationRequestIntent {
+                        correlation: OperationIngressCorrelation::TuiUser,
+                        kind: OperationKind::UserTurn,
+                        input: Some(SurfaceInputRequest {
+                            blocks: NonEmptyVec::try_new(vec![SurfaceInputRequestBlock::Text {
+                                text: DisplayText::new("take two requests"),
+                            }])
+                            .unwrap(),
+                        }),
+                        replayability: ReplayabilityRequest::CaptureReplayableCapsule,
+                        settings_preparation: OperationSettingsPreparation::UseCurrent {
+                            expected_settings_revision: settings.thread_revision,
+                            expected_policy_epoch: settings.effective.policy_epoch,
+                        },
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("reserve typed main turn");
+            };
+            let operation_id = reserved.operation_id;
+            assert!(matches!(
+                attachment
+                    .client
+                    .admit_reserved(
+                        SurfaceRequestId::new(),
+                        operation_id.clone(),
+                        reserved.lease.lease_id,
+                    )
+                    .unwrap(),
+                MutationReply::Committed { .. }
+            ));
             let main = provider.next();
             run_now(&thread, &task);
             provider.next_with_timeout(AGENT_LIVENESS).finish();
@@ -4499,10 +4555,55 @@ mod scheduled_runs {
             let second = end(&store, &task, 2);
             assert_eq!(store.deliverable().len(), 1);
             last.finish();
-            turn.wait_timeout(LIVENESS).unwrap();
+            assert!(matches!(attachment.client.wait_operation_terminal(
+                SurfaceRequestId::new(), operation_id,
+            ).unwrap(), WaitOperationTerminalResult::Terminal { value }
+                if matches!(value.terminal, SurfaceOperationTerminal::Succeeded { .. })
+            ));
             assert_delivery(&thread, &store, &second, "done", Duration::from_secs(1));
             assert_ne!(first.run_id, second.run_id);
-            assert_eq!(transcript(&thread).deliveries.len(), 2);
+            let transcript = transcript(&thread);
+            assert_eq!(transcript.deliveries.len(), 2);
+            let snapshot = surface_snapshot(&thread);
+            let position = |id: &orca_runtime::surface::SurfaceItemId| {
+                snapshot.transcript_positions[&format!("item:{}", id.as_str())].get()
+            };
+            let tool_seq = snapshot
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SurfaceItem::ToolResultMessage {
+                        id, tool_call_id, ..
+                    } if tool_call_id.as_str() == "boundary" => Some(position(id)),
+                    _ => None,
+                })
+                .expect("typed tool result position");
+            let reply_seq = snapshot
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SurfaceItem::AssistantMessage { id, text, .. } if text.as_str() == "done" => {
+                        Some(position(id))
+                    }
+                    _ => None,
+                })
+                .expect("typed reply position");
+            let last_typed_seq = snapshot.transcript_positions.values().max().unwrap().get();
+            let records = fs::read_to_string(&transcript.path).unwrap();
+            let surface_seq = |run: &RunRecord| {
+                records
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .find(|record| {
+                        record["type"] == "runtime.delivery.presented" && record["id"] == run.run_id
+                    })
+                    .expect("saved presentation")["surface_seq"]
+                    .as_u64()
+                    .expect("delivery has a surface sequence")
+            };
+            let first_seq = surface_seq(&first);
+            assert!(tool_seq <= first_seq && first_seq < reply_seq);
+            assert!(last_typed_seq <= surface_seq(&second));
             provider.quiet_for(2);
             host.shutdown().unwrap();
         });

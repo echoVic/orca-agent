@@ -50,6 +50,7 @@ pub struct PresentedDelivery {
     pub run_session: Option<String>,
     pub at_ms: i64,
     pub item: String,
+    pub surface_seq: Option<u64>,
 }
 
 pub struct DeliveryFeed {
@@ -80,6 +81,7 @@ impl DeliveryFeed {
         store: &super::ScheduleStore,
         conversation: &mut Conversation,
         mut writer: Option<&mut SessionWriter>,
+        surface_seq: impl Fn() -> Option<u64>,
         mut checkpoint: impl FnMut(&Conversation) -> io::Result<()>,
     ) -> io::Result<()> {
         let leaving = self.leaving.lock().expect("delivery lock");
@@ -96,6 +98,7 @@ impl DeliveryFeed {
                 run_session: pending.run_session.clone(),
                 at_ms: store.now_ms(),
                 item: String::new(),
+                surface_seq: surface_seq(),
             };
             let delivery = append_presented_delivery(
                 conversation,
@@ -130,14 +133,8 @@ pub(crate) fn append_presented_delivery(
 ) -> io::Result<PresentedDelivery> {
     delivery.item = if let Some(writer) = writer {
         delivery.label = crate::thread_store::redact_sensitive_text(&delivery.label);
-        let saved = writer.append_delivery(
-            &content,
-            &delivery.id,
-            delivery.kind,
-            &delivery.label,
-            delivery.run_session.as_deref(),
-            delivery.at_ms,
-        )?;
+        let saved = writer.append_delivery(&content, &delivery)?;
+        delivery.surface_seq = saved.surface_seq;
         content = saved.content;
         saved.item
     } else {
@@ -390,6 +387,7 @@ mod tests {
             run_session: None,
             at_ms: 0,
             item: format!("item-{id}"),
+            surface_seq: None,
         };
         for id in 0..65 {
             feed.publish(delivery(id));
