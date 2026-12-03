@@ -3920,6 +3920,7 @@ mod tests {
     #[test]
     fn a_hunk_comment_from_an_agent_view_returns_to_main_first() {
         let mut fixture = review_comment_fixture();
+        fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
         fixture.state.set_conversation_target(
             orca_core::conversation::ConversationTarget::subagent("reviewer"),
         );
@@ -3945,6 +3946,96 @@ mod tests {
             crate::console::ConsoleFocus::Center
         );
         assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn a_side_hunk_comment_returns_to_main_and_keeps_both_drafts() {
+        use crate::surface_projection::{SurfaceProjectionState, test_surface_cursor};
+        use orca_runtime::surface::SurfaceThreadId;
+
+        let mut fixture = review_comment_fixture();
+        let projection = |seed| {
+            let mut cursor = test_surface_cursor(2);
+            let mut bytes = *cursor.thread_id.as_bytes();
+            bytes[15] = seed;
+            cursor.thread_id = SurfaceThreadId::try_from_bytes(bytes).unwrap();
+            SurfaceProjectionState {
+                cursor,
+                session_id: Some(format!("session-{seed}")),
+                title: "Fixture".into(),
+                usage_revision: 1,
+                usage: Default::default(),
+                context_revision: 1,
+                context_used_tokens: 0,
+                context_limit_tokens: 100,
+                workflow_tasks: vec![],
+                current_goal: None,
+                foreground_operation_id: None,
+                recoverable_operation_id: None,
+                goal_presentation: None,
+                session_presentation: None,
+                mcp_catalog: Default::default(),
+            }
+        };
+        let main = projection(1);
+        let side = projection(2);
+        fixture
+            .state
+            .update(TuiEvent::SurfaceProjectionSynced(Box::new(main.clone())));
+        let parent_thread_id = fixture.state.surface_session.thread_id().unwrap();
+        let receive = |fixture: &mut Fixture, event| {
+            crate::runtime_event_actions::handle_runtime_event(
+                event,
+                &mut fixture.state,
+                &fixture.action_tx,
+                &Default::default(),
+                &mut fixture.textarea,
+                &mut fixture.vim,
+                &fixture.theme,
+                &mut fixture.presentation,
+            )
+        };
+        let side_changed = |active| TuiEvent::SideConversationChanged {
+            active,
+            available: true,
+            parent_thread_id: parent_thread_id.clone(),
+            parent_title: "Main".into(),
+            parent_status: crate::types::SideParentStatus::Idle,
+        };
+        fixture.textarea = TextArea::from(["main draft"]);
+        receive(
+            &mut fixture,
+            TuiEvent::SessionProjectionReset(Box::new(side.clone())),
+        );
+        receive(&mut fixture, side_changed(true));
+        fixture.textarea = TextArea::from(["side draft"]);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ToggleSideConversation)
+        ));
+        assert_eq!(textarea_text(&fixture.textarea), "side draft");
+        receive(
+            &mut fixture,
+            TuiEvent::SessionProjectionReset(Box::new(main)),
+        );
+        receive(&mut fixture, side_changed(false));
+        let draft = textarea_text(&fixture.textarea);
+        assert!(
+            draft.starts_with("main draft\n\nIn `src/parser.rs`"),
+            "{draft:?}"
+        );
+        assert!(draft.contains("+new parser"));
+        assert!(matches!(
+            fixture.state.submission_target(false).destination,
+            crate::protocol::MessageTarget::Main
+        ));
+        receive(
+            &mut fixture,
+            TuiEvent::SessionProjectionReset(Box::new(side)),
+        );
+        receive(&mut fixture, side_changed(true));
+        assert_eq!(textarea_text(&fixture.textarea), "side draft");
     }
 
     #[test]

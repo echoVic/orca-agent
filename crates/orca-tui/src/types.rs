@@ -612,6 +612,8 @@ pub struct AppState {
     pub(crate) preview_load: Option<u64>,
     pub(crate) catalog_read: Option<u64>,
     pub(crate) review_work: Option<u64>,
+    pub(crate) conversation_drafts:
+        std::collections::HashMap<String, crate::queued_input::QueuedComposerState>,
     pub(crate) review_comment_waits_for_enter: bool,
     pub(crate) review_editor: Option<crate::console::review::EditorCommand>,
     pub(crate) review_write: Option<crate::console::review::PendingWrite>,
@@ -1199,6 +1201,7 @@ impl AppState {
             preview_load: None,
             catalog_read: None,
             review_work: None,
+            conversation_drafts: Default::default(),
             review_comment_waits_for_enter: false,
             review_editor: None,
             review_write: None,

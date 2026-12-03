@@ -154,7 +154,7 @@ pub(crate) struct Review {
     page_height: usize,
     notice: Option<Result<String, String>>,
     commit: Option<CommitForm>,
-    pending_comment: Option<String>,
+    pending_comment: Option<PendingComment>,
     deadlines: git::Deadlines,
     #[cfg(test)]
     fixture_diff: Option<String>,
@@ -917,6 +917,13 @@ pub(crate) fn escape(state: &mut AppState) -> bool {
     review.diff.take().is_some()
 }
 
+struct PendingComment {
+    text: String,
+    origin_thread: Option<String>,
+    origin_task: Option<String>,
+    main_thread: Option<String>,
+}
+
 pub(super) fn comment_key(
     state: &mut AppState,
     key: KeyEvent,
@@ -942,25 +949,61 @@ pub(super) fn comment_key(
         raw.trim_end_matches('\n')
     );
     state.review_comment_waits_for_enter = true;
+    let origin_task = state.conversation_target().task_id().map(str::to_owned);
+    let side_active = state.side_conversation_active();
+    let pending = (origin_task.is_some() || side_active).then(|| PendingComment {
+        text: comment.clone(),
+        origin_thread: state.surface_session.thread_id(),
+        origin_task,
+        main_thread: if side_active {
+            state
+                .side_conversation
+                .as_ref()
+                .map(|side| side.parent_thread_id.clone())
+        } else {
+            state.main_session_behind_child.thread_id()
+        },
+    });
     crate::agent_workspace_actions::return_to_main(state, action_tx);
+    if side_active && state.conversation_target().task_id().is_none() {
+        let _ = action_tx.send(crate::protocol::UserAction::ToggleSideConversation);
+    }
     super::preview::close_saved_agent(state);
     let console = state.console.as_mut()?;
-    if state.conversation_target.task_id().is_some() {
-        console.review.pending_comment = Some(comment);
+    if let Some(pending) = pending {
+        console.review.pending_comment = Some(pending);
         return None;
     }
     console.focus = ConsoleFocus::Center;
     Some(comment)
 }
 
+pub(crate) fn drop_pending_comment(state: &mut AppState) {
+    if let Some(console) = &mut state.console {
+        console.review.pending_comment = None;
+    }
+}
+
 pub(crate) fn take_returned_comment(state: &mut AppState) -> Option<String> {
-    if state.conversation_target().task_id().is_some() {
+    let current_thread = state.surface_session.thread_id();
+    let current_task = state.conversation_target.task_id();
+    let in_main = state.tracks_main_turn_usage();
+    let console = state.console.as_mut()?;
+    let pending = console.review.pending_comment.as_ref()?;
+    if current_task.is_some_and(|task| pending.origin_task.as_deref() != Some(task))
+        || current_thread.is_some()
+            && current_thread != pending.origin_thread
+            && current_thread != pending.main_thread
+    {
+        console.review.pending_comment = None;
         return None;
     }
-    let console = state.console.as_mut()?;
+    if !in_main || current_thread != pending.main_thread {
+        return None;
+    }
     let comment = console.review.pending_comment.take()?;
     console.focus = ConsoleFocus::Center;
-    Some(comment)
+    Some(comment.text)
 }
 
 pub(crate) fn editor_finished(state: &mut AppState, result: Result<(), String>) {
