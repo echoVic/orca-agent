@@ -6,7 +6,7 @@ use orca_core::config::RunConfig;
 use ratatui::layout::Position;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::threads::{ConsoleEntry, ThreadRow, thread_rows};
+use super::threads::{ConsoleEntry, RowIdentity, ThreadRow, thread_rows};
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use super::{catalog_loading, overview, preview, review};
 use crate::protocol::UserAction;
@@ -29,6 +29,7 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
     }
     let console = state.console.as_mut().unwrap();
     match console.focus {
+        ConsoleFocus::Threads if console.threads.search.is_some() => close_threads_search(state),
         ConsoleFocus::Threads if !console.threads.query.is_empty() => {
             set_threads_query(state, String::new())
         }
@@ -61,19 +62,162 @@ pub(crate) fn set_threads_query(state: &mut AppState, query: String) {
     let threads = &mut state.console.as_mut().unwrap().threads;
     threads.query_cursor = query.len();
     threads.query = query;
+    if threads.search.is_none() {
+        begin_threads_search(state);
+    }
+    let threads = &mut state.console.as_mut().unwrap().threads;
     threads.selected = 0;
-    threads.selection_moved = false;
-    threads.resume_query = false;
-    threads.search_collapsed.clear();
     threads.selected_id = None;
     threads.scroll = 0;
+    threads.selection_moved = false;
+    threads.resume_query = false;
     catalog_loading::request(state, false);
     preview::sync_preview(state);
 }
 
 pub(crate) fn start_resume_search(state: &mut AppState, query: String) {
     set_threads_query(state, query);
-    state.console.as_mut().unwrap().threads.resume_query = true;
+    state.console.as_mut().unwrap().focus = ConsoleFocus::Threads;
+}
+
+pub(crate) fn begin_threads_search(state: &mut AppState) {
+    let console = state.console.as_mut().expect("console is open");
+    console.focus = ConsoleFocus::Threads;
+    let threads = &mut console.threads;
+    if threads.search.is_none() {
+        threads.search = Some(super::threads::ThreadSearch {
+            return_selection: threads.selected_id.clone(),
+            return_index: threads.selected,
+            return_scroll: threads.scroll,
+            catalog: None,
+            clicked: None,
+            opening: None,
+            preview_requested: false,
+        });
+    }
+    threads.opened_result = None;
+}
+
+pub(crate) fn close_threads_search(state: &mut AppState) {
+    let console = state.console.as_mut().expect("console is open");
+    let threads = &mut console.threads;
+    let Some(search) = threads.search.take() else {
+        return;
+    };
+    threads.query.clear();
+    threads.query_cursor = 0;
+    threads.selected_id = search.return_selection;
+    threads.selected = search.return_index;
+    threads.scroll = search.return_scroll;
+    threads.selection_moved = false;
+    threads.resume_query = false;
+    threads.opened_result = None;
+    threads.notice = None;
+    catalog_loading::request(state, false);
+    preview::sync_preview(state);
+}
+
+fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> bool {
+    let Some(console) = state.console.as_ref() else {
+        return false;
+    };
+    let threads = &console.threads;
+    let Some(index) = threads.selected_index(&thread_rows(state, threads)) else {
+        return false;
+    };
+    let rows = thread_rows(state, threads);
+    let Some(row) = rows.get(index) else {
+        return false;
+    };
+    let summary = match row {
+        ThreadRow::Current { .. } | ThreadRow::Session { current: true, .. } => {
+            state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
+            state.console.as_mut().unwrap().threads.search = None;
+            state.console.as_mut().unwrap().threads.query.clear();
+            state.console.as_mut().unwrap().threads.query_cursor = 0;
+            state.console.as_mut().unwrap().threads.selected_id = Some(row.identity());
+            preview::sync_preview(state);
+            return true;
+        }
+        ThreadRow::Session {
+            summary,
+            current: false,
+        } => summary.clone(),
+        _ => return false,
+    };
+    state
+        .console
+        .as_mut()
+        .unwrap()
+        .threads
+        .search
+        .as_mut()
+        .unwrap()
+        .opening = Some(summary);
+    if open_search_switch(state, action_tx) {
+        let console = state.console.as_mut().unwrap();
+        let search = console.threads.search.take();
+        console.threads.query.clear();
+        console.threads.query_cursor = 0;
+        console.threads.opened_result = search.as_ref().and_then(|search| search.opening.clone());
+        if let Some(summary) = &console.threads.opened_result {
+            console
+                .threads
+                .catalog
+                .as_mut()
+                .map(|catalog| catalog.include_session(summary));
+            let selected_id = if summary.is_child_thread() {
+                let parent_id = summary.parent_id.as_deref().unwrap_or(&summary.session_id);
+                search
+                    .as_ref()
+                    .and_then(|search| search.catalog.as_ref())
+                    .or(console.threads.catalog.as_ref())
+                    .and_then(|catalog| {
+                        catalog
+                            .sessions()
+                            .iter()
+                            .find(|candidate| candidate.session_id == parent_id)
+                    })
+                    .map(crate::session_picker_actions::session_catalog_identity)
+                    .unwrap_or(parent_id)
+            } else {
+                crate::session_picker_actions::session_catalog_identity(summary)
+            };
+            console.threads.selected_id = Some(RowIdentity::Saved(selected_id.to_owned()));
+        }
+    }
+    true
+}
+
+fn open_search_switch(state: &mut AppState, action_tx: &Sender<UserAction>) -> bool {
+    let Some(summary) = state
+        .console
+        .as_ref()
+        .and_then(|console| console.threads.search.as_ref())
+        .and_then(|search| search.opening.as_ref())
+        .cloned()
+    else {
+        return false;
+    };
+    let current_project = state
+        .console
+        .as_ref()
+        .and_then(|console| console.threads.visible_catalog())
+        .is_some_and(|catalog| catalog.is_project(&summary, &state.workspace_path));
+    if summary.is_child_thread() {
+        preview::open_search_preview(state, &summary, true);
+        state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
+    } else if !current_project {
+        preview::open_search_preview(state, &summary, false);
+        state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
+    } else if !state.main_can_take_action() {
+        let notice = "Finish or stop the current turn first.".to_owned();
+        state.console.as_mut().unwrap().threads.notice = Some(notice.clone());
+        return false;
+    } else {
+        return preview::resume_summary(state, &summary, action_tx);
+    }
+    true
 }
 
 pub(crate) fn handle_console_key(
@@ -111,6 +255,14 @@ pub(crate) fn handle_console_key(
         };
         state.console = Some(console);
         preview::sync_preview(state);
+        return true;
+    }
+    if console.focus == ConsoleFocus::Threads
+        && console.threads.search.is_some()
+        && key.modifiers == KeyModifiers::CONTROL
+        && key.code == KeyCode::Char('s')
+    {
+        state.console = Some(console);
         return true;
     }
     if console.focus != ConsoleFocus::Threads {
@@ -169,12 +321,30 @@ pub(crate) fn handle_console_key(
     }
 
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
+    if console.threads.search.is_none()
+        && key.modifiers.is_empty()
+        && matches!(key.code, KeyCode::Char(character) if !character.is_control())
+    {
+        let character = match key.code {
+            KeyCode::Char(character) => character,
+            _ => unreachable!(),
+        };
+        state.console = Some(console);
+        begin_threads_search(state);
+        if character != '/' {
+            let mut query = String::new();
+            query.push(character);
+            set_threads_query(state, query);
+        }
+        return true;
+    }
     let threads = &mut console.threads;
     let rows = thread_rows(state, threads);
     let selected = threads.selected_index(&rows);
     let page = threads.page_height as isize / 2;
     let plain = key.modifiers.is_empty();
     let ctrl = key.modifiers == KeyModifiers::CONTROL;
+    let searching = threads.search.is_some();
     let step = match key.code {
         KeyCode::Up if plain => Some(-1),
         KeyCode::Down if plain => Some(1),
@@ -186,7 +356,7 @@ pub(crate) fn handle_console_key(
         KeyCode::End if plain => Some(isize::MAX),
         _ => None,
     };
-    if ctrl && key.code == KeyCode::Char(super::threads::SHORTCUTS[0].0) {
+    if ctrl && key.code == KeyCode::Char(super::threads::SHORTCUTS[0].0) && !searching {
         state.console = Some(console);
         catalog_loading::refresh(state);
         return true;
@@ -197,13 +367,33 @@ pub(crate) fn handle_console_key(
     let mut return_to_main = false;
     let mut resume = false;
     let mut fetch = false;
-    if let Some(step) = step {
+    if searching && key.code == KeyCode::Backspace && plain && threads.query.is_empty() {
+        state.console = Some(console);
+        close_threads_search(state);
+        return true;
+    } else if searching && key.code == KeyCode::Esc && plain {
+        state.console = Some(console);
+        close_threads_search(state);
+        return true;
+    } else if searching && key.code == KeyCode::Enter && plain {
+        state.console = Some(console);
+        open_threads_result(state, action_tx);
+        preview::sync_preview(state);
+        return true;
+    } else if let Some(step) = step {
+        if rows.is_empty() {
+            state.console = Some(console);
+            return true;
+        }
         let next = selected.map_or(0, |index| {
             index.saturating_add_signed(step).min(rows.len() - 1)
         });
-        fetch = near_catalog_end(&rows, selected.unwrap_or(next), next);
+        fetch = !searching && near_catalog_end(&rows, selected.unwrap_or(next), next);
         let id = rows[next].identity();
-        threads.selection_moved = true;
+        if let Some(search) = &mut threads.search {
+            search.clicked = None;
+            search.preview_requested = true;
+        }
         if selected != Some(next) {
             threads.new_thread_notice = false;
         }
@@ -415,6 +605,16 @@ pub(crate) fn handle_column_click(
             .iter()
             .find(|(area, _)| area.contains(position))
             .and_then(|(_, id)| rows.position(id).map(|index| (id.clone(), index)));
+        if hit.is_none()
+            && threads
+                .search_area
+                .is_some_and(|area| area.contains(position))
+        {
+            begin_threads_search(state);
+            state.console.as_mut().unwrap().overview.shell_output = None;
+            preview::sync_preview(state);
+            return true;
+        }
         let activate = hit.as_ref().is_some_and(|(_, index)| match &rows[*index] {
             ThreadRow::Session {
                 summary,
@@ -430,6 +630,10 @@ pub(crate) fn handle_column_click(
         if let Some((id, index)) = hit {
             console.overview.shell_output = None;
             let threads = &mut console.threads;
+            if let Some(search) = &mut threads.search {
+                search.preview_requested = true;
+                search.clicked = Some(id.clone());
+            }
             threads.selection_moved = true;
             threads.selected_id = Some(id);
             if selected != Some(index) {

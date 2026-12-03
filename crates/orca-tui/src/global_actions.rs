@@ -74,6 +74,22 @@ where
         GlobalShortcut::OpenTranscriptSearch => {
             state.open_transcript_search();
         }
+        GlobalShortcut::SearchConversations => {
+            if state.console.is_some() {
+                if state.blocking_layer().is_none()
+                    && state.slash_menu.is_none()
+                    && state.mention.phase.is_none()
+                    && state.mention.candidates.is_empty()
+                {
+                    crate::console::actions::begin_threads_search(state);
+                }
+            } else {
+                crate::surfaces::sessions::open(state, "");
+                if let Some(surface) = state.command_surface.as_mut() {
+                    surface.query_cursor = 0;
+                }
+            }
+        }
         GlobalShortcut::ToggleShortcuts => {
             crate::surfaces::help::open(state);
         }

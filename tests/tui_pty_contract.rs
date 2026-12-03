@@ -3979,8 +3979,15 @@ fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
     resize_console_wide(&mut process, &mut output);
     let master = process.writer.as_ref().unwrap();
     let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
-    assert_eq!(unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) }, 0);
-    assert_eq!(unsafe { settings.assume_init() }.c_iflag & libc::IXON, 0, "Ctrl+S must reach Orca");
+    assert_eq!(
+        unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) },
+        0
+    );
+    assert_eq!(
+        unsafe { settings.assume_init() }.c_iflag & libc::IXON,
+        0,
+        "Ctrl+S must reach Orca"
+    );
 
     let catalog = home.path().join("sessions");
     std::fs::create_dir_all(&catalog).unwrap();
@@ -3999,23 +4006,55 @@ fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "console opened");
     process.write(b"\x13").unwrap();
-    assert_screen_has_text(&process, &mut output, "Search conversations", "Ctrl+S focuses Threads search");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Search conversations",
+        "Ctrl+S focuses Threads search",
+    );
     process.write(b"login").unwrap();
-    wait_for_screen(&process, &mut output, |screen| {
-        screen.contains("1 matches") && screen.contains("Login checkpoint") && !screen.contains("Release checklist")
-    }, "the login query filters the Threads list");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("1 matches")
+                && screen.contains("Login checkpoint")
+                && !screen.contains("Release checklist")
+        },
+        "the login query filters the Threads list",
+    );
     process.write(b"\r").unwrap();
-    wait_for_screen(&process, &mut output, |screen| {
-        screen.contains("Resumed saved conversation.") && screen.contains("+ New thread")
-            && screen.contains("Search threads") && screen.contains("Release checklist")
-            && !screen.contains("⌕ login")
-    }, "opening restores the full Threads list and clears the query");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Resumed saved conversation.")
+                && screen.contains("+ New thread")
+                && screen.contains("Search threads")
+                && screen.contains("Release checklist")
+                && !screen.contains("⌕ login")
+        },
+        "opening restores the full Threads list and clears the query",
+    );
     process.write(b"/status\r").unwrap();
-    assert_screen_shows(&process, &mut output, &expected, "the login conversation ID was resumed");
+    assert_screen_shows(
+        &process,
+        &mut output,
+        &expected,
+        "the login conversation ID was resumed",
+    );
     process.write(b"\x1b").unwrap();
-    wait_for_screen(&process, &mut output, |screen| !screen.contains("Usage & status"), "status surface closed");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Usage & status"),
+        "status surface closed",
+    );
     arm_idle_exit(&mut process, &mut output);
-    assert_eq!(process.wait_for_exit(Duration::from_secs(5)).code(), Some(130));
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
 }
 
 #[test]
@@ -4042,10 +4081,8 @@ fn tui_console_preview_then_enter_resumes_that_session() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| {
-            screen.contains("Preview · Enter to switch") && screen.contains("Parser checkpoint")
-        },
-        "the search previews the matching conversation",
+        |screen| screen.contains("1 matches") && screen.contains("Parser checkpoint"),
+        "the search selects the matching conversation",
     );
     process.write(b"\r").unwrap();
     assert_screen_shows(

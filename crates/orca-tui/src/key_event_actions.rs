@@ -2030,6 +2030,20 @@ where
     }
 
     if layer.is_none()
+        && resolve_shortcut(ShortcutContext::Global, key)
+            == Some(ShortcutAction::Global(GlobalShortcut::SearchConversations))
+        && state.slash_menu.is_none()
+        && state.mention.phase.is_none()
+        && state.mention.candidates.is_empty()
+    {
+        if state.console.is_some() {
+            crate::console::actions::begin_threads_search(state);
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
+    }
+
+    if layer.is_none()
         && crate::console::actions::side_has_focus(state)
         && key.code != KeyCode::BackTab
     {

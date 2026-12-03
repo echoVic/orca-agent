@@ -65,8 +65,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     let loaded_query_matches = threads.loading.loaded_query.as_ref() == Some(&threads.query);
     let page = if more && same_query && loaded_query_matches {
         let Some(catalog) = threads
-            .catalog
-            .as_ref()
+            .visible_catalog()
             .filter(|catalog| catalog.has_more())
         else {
             return;
@@ -77,8 +76,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     };
     let pages_to_refresh = if loaded_query_matches {
         threads
-            .catalog
-            .as_ref()
+            .visible_catalog()
             .map_or(1, SessionCatalog::loaded_pages)
     } else {
         1
@@ -177,25 +175,20 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
         {
             match completion.result {
                 Ok(catalog) => {
-                    threads.catalog = Some(catalog);
+                    if let Some(search) = &mut threads.search {
+                        search.catalog = Some(catalog.clone());
+                    } else {
+                        threads.catalog = Some(catalog);
+                    }
                     threads.loading.loaded_query = Some(completion.query);
                     if completion.final_read
+                        && threads.search.is_some()
                         && !threads.query.is_empty()
-                        && !threads.selection_moved
                     {
-                        use super::threads::{ThreadRow, thread_rows};
-                        if let Some((index, id)) = thread_rows(state, threads)
-                            .iter()
-                            .enumerate()
-                            .find(|(_, row)| {
-                                matches!(row, ThreadRow::Session { .. } | ThreadRow::Current { .. })
-                            })
-                            .map(|(index, row)| (index, row.identity()))
-                        {
-                            threads.selected = index;
-                            threads.selected_id = Some(id);
-                            threads.reveal_selection = true;
-                        }
+                        threads.selected = 0;
+                        threads.selected_id = None;
+                        threads.scroll = 0;
+                        threads.reveal_selection = true;
                     }
                     threads.notice = None;
                 }
