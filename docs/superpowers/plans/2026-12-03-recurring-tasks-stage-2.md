@@ -761,6 +761,20 @@ One commit. Report: `task-26b-report.md`. Nothing under `crates/orca-runtime` ch
 
 ---
 
+## Task 6b correction (2026-12-04)
+
+Task 6b came back at `88fc6d7c`. The controller read the commit and ran, outside the sandbox at that commit: `cargo test -p orca-tui --lib` (2,467 passed, 0 failed, 24 ignored), `-p orca-runtime --test runtime_host` (120 passed) and `-p orca-runtime --lib` (2,739 passed, 9 ignored), which also covers `00eba0bb`. In a real terminal with the real provider: an alarm set for one minute ahead showed one row, `Alarm due: <note>`, at the wake and no fixed row beside it; an alarm that came due between two shell commands of a long turn showed its row once, after the second command, and the long reply after it streamed as one reply; after the conversation was reopened both rows stood where they had stood live; the Threads preview showed the same two rows. A report's row waits for Task 7.
+
+Two things are corrected before the task is accepted.
+
+**S46. A delivery's row is found by search.** Step 2 said the row is "skipped by each reader of Step 1's fourth answer", and the transcript's search was among those readers. That reached further than S40, which keeps the row out of rewind points, turns and the commands that copy the last reply. A person looks for a report by its words, so search finds the label and the body as it finds any note.
+
+**S47. A delivery is handed to the display once.** The watcher of the feed is started again every time the main conversation is bound again (the return from an agent's view or from a side conversation), and a new watcher sends the whole feed; the reducer drops what is on screen. A row that went away with the turn it followed (a backtrack, a rewind) is not on screen, so it comes back at the foot of the conversation after the next such return, though the conversation the model reads no longer holds it, and it is gone again on a reopen. The last id handed over is kept by thread beside the watcher's stop token, and a watcher started for the same thread begins after it. Read from the code by the controller; the correction starts from a test that shows it.
+
+Noted, not changed here: a report that arrives while an agent's view is on screen and the terminal is not in front sends no notification, because the event is fenced and the return draws the row from the saved records. Task 8 looks at it with the dock row. The spec's "from which that run's conversation can be opened" is also Task 8's: the row carries `run_session` and nothing opens it yet.
+
+---
+
 ## Tasks 7 and 8
 
 Each is written in full when the task before it has been accepted, because it names what that task built.
