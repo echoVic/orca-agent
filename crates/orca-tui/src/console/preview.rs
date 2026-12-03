@@ -155,7 +155,7 @@ impl PreviewState {
         })
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         if let Some(mut preview) = self.active.take()
             && let PreviewBody::Ready(ready) = &mut preview.body
         {

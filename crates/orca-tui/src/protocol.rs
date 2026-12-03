@@ -399,6 +399,16 @@ pub enum TuiEvent {
     ReviewDiffLoaded {
         token: u64,
         path: String,
+        result: Result<crate::console::review::ReviewDiff, String>,
+    },
+    #[doc(hidden)]
+    ReviewPrepared {
+        token: u64,
+        result: Result<crate::console::review::PreparedReviewAction, String>,
+    },
+    #[doc(hidden)]
+    ReviewWriteFinished {
+        token: u64,
         result: Result<String, String>,
     },
     ToolImagesLoaded {
@@ -684,6 +694,10 @@ pub enum TuiEvent {
         message: String,
     },
     OperationRejected(String),
+    SideConversationToggleRejected {
+        message: String,
+        ends_operation: bool,
+    },
     AlarmControlRejected(String),
     CommandAccepted(OptimisticCommand),
     CommandRefused {

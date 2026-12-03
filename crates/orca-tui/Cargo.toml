@@ -40,6 +40,7 @@ two-face = { workspace = true }
 similar = { workspace = true, features = ["inline"] }
 libc = { workspace = true }
 chrono = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 arboard = { workspace = true }
@@ -55,6 +56,5 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 orca-runtime = { path = "../orca-runtime", features = ["test-utils"] }
 orca-computer-use = { path = "../orca-computer-use", features = ["test-utils"] }
-tempfile = { workspace = true }
 orca-core = { path = "../orca-core", features = ["test-utils"] }
 orca-mcp = { path = "../orca-mcp", features = ["test-utils"] }

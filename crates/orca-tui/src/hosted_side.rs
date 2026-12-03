@@ -279,9 +279,12 @@ pub(crate) fn handle_hosted_side_action(
                                 );
                             }
                             let target = if side_active { "main" } else { "side" };
-                            let _ = event_tx.send(TuiEvent::OperationRejected(format!(
-                                "failed to switch to the {target} conversation: {error}"
-                            )));
+                            let _ = event_tx.send(TuiEvent::SideConversationToggleRejected {
+                                message: format!(
+                                    "failed to switch to the {target} conversation: {error}"
+                                ),
+                                ends_operation: true,
+                            });
                             return;
                         }
                     };
@@ -539,15 +542,20 @@ mod tests {
 
     #[test]
     fn fix6_failed_side_close_read_routes_deferred_events_once() {
-        failed_close(true);
+        failed_side_return(HostedSideAction::Close, true);
     }
 
     #[test]
     fn fix6_failed_side_shutdown_routes_deferred_events_once() {
-        failed_close(false);
+        failed_side_return(HostedSideAction::Close, false);
     }
 
-    fn failed_close(fail_read: bool) {
+    #[test]
+    fn a_failed_toggle_back_to_main_reports_the_refusal() {
+        failed_side_return(HostedSideAction::Toggle, true);
+    }
+
+    fn failed_side_return(action: HostedSideAction, fail_read: bool) {
         let home = crate::test_support::isolate_orca_home();
         let mut config = crate::test_support::test_run_config();
         config.cwd = Some(home.path().to_owned());
@@ -606,21 +614,24 @@ mod tests {
                 TuiEvent::TurnKeptInForeground("deferred keep".into()),
             );
         }
-        act(
-            HostedSideAction::Close,
-            &mut thread,
-            &mut side,
-            &mut attachment,
-            &mut sender,
-        );
-        let expected = if fail_read {
-            "failed to return"
+        let toggle = matches!(action, HostedSideAction::Toggle);
+        act(action, &mut thread, &mut side, &mut attachment, &mut sender);
+        let refusal = rejected.try_recv().unwrap();
+        if toggle {
+            assert!(
+                matches!(refusal, TuiEvent::SideConversationToggleRejected { message, ends_operation: true }
+                    if message.starts_with("failed to switch to the main conversation:"))
+            );
         } else {
-            "failed to close"
-        };
-        assert!(
-            matches!(rejected.try_recv(), Ok(TuiEvent::OperationRejected(reason)) if reason.contains(expected))
-        );
+            let expected = if fail_read {
+                "failed to return"
+            } else {
+                "failed to close"
+            };
+            assert!(
+                matches!(refusal, TuiEvent::OperationRejected(reason) if reason.contains(expected))
+            );
+        }
         assert!(side.is_some());
         assert_eq!(attachment, visible);
         let effects: Vec<_> = events

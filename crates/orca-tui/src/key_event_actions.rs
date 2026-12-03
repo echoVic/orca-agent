@@ -1922,6 +1922,10 @@ where
         return Ok(KeyEventFlow::Continue);
     }
 
+    if let Some(console) = &mut state.console {
+        console.review.clear_notice();
+    }
+
     if handle_image_viewer_key(key, state) {
         vim_state.cancel_pending_command();
         return Ok(KeyEventFlow::Continue);

@@ -269,9 +269,18 @@ pub(crate) fn handle_console_key(
     config: &mut RunConfig,
     shared_config: &Arc<Mutex<RunConfig>>,
     action_tx: &Sender<UserAction>,
+    append_comment: impl FnOnce(&mut AppState, String),
 ) -> bool {
     if state.console_layout() == ConsoleLayout::Off {
         return false;
+    }
+    if state.console.as_ref().is_some_and(|console| {
+        console.focus == ConsoleFocus::Details
+            && console.details_tab == DetailsTab::Review
+            && console.review.has_commit_form()
+    }) {
+        review::handle_key(state, key);
+        return true;
     }
     if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         && key.modifiers.is_empty()
@@ -346,7 +355,13 @@ pub(crate) fn handle_console_key(
                     KeyCode::Enter => overview::open_selected(state, action_tx),
                     _ => {}
                 },
-                DetailsTab::Review => review::handle_key(state, key),
+                DetailsTab::Review => {
+                    if let Some(comment) = review::comment_key(state, key, action_tx) {
+                        append_comment(state, comment);
+                    } else {
+                        review::handle_key(state, key);
+                    }
+                }
                 DetailsTab::Plan | DetailsTab::Usage => {
                     let console = state.console.as_mut().unwrap();
                     let scroll = if tab == DetailsTab::Plan {
@@ -617,6 +632,13 @@ pub(crate) fn paste_into_column(state: &mut AppState, pasted: &str) -> bool {
         query.insert_str(cursor, &text);
         set_threads_query(state, query);
         state.console.as_mut().unwrap().threads.query_cursor = cursor + text.len();
+    } else if console.details_tab == DetailsTab::Review && state.review_write.is_none() {
+        state
+            .console
+            .as_mut()
+            .unwrap()
+            .review
+            .paste_commit_message(pasted);
     }
     true
 }
@@ -697,6 +719,7 @@ pub(crate) fn handle_column_click(
                 config,
                 shared_config,
                 action_tx,
+                |_, _| {},
             );
         } else {
             preview::sync_preview(state);

@@ -27,6 +27,14 @@ pub enum LaunchError {
     Spawn(io::Error),
 }
 
+#[derive(Clone, Copy)]
+enum ProcessLaunch<'a> {
+    Managed,
+    Named(&'a str),
+    Detached,
+    WithoutTerminal,
+}
+
 #[derive(Debug)]
 pub struct BrokerLaunch {
     pub child: Child,
@@ -119,7 +127,7 @@ impl ExecutionBroker {
         command: Command,
         capability: EffectiveCapability,
     ) -> Result<BrokerLaunch, LaunchError> {
-        self.launch_inner(command, capability, None, false, false)
+        self.launch_inner(command, capability, false, ProcessLaunch::Managed)
     }
 
     /// Launch an ordinary workload without tying its process boundary to the
@@ -130,7 +138,7 @@ impl ExecutionBroker {
         command: Command,
         capability: EffectiveCapability,
     ) -> Result<BrokerLaunch, LaunchError> {
-        self.launch_inner(command, capability, None, false, true)
+        self.launch_inner(command, capability, false, ProcessLaunch::Detached)
     }
 
     pub fn launch_named(
@@ -139,7 +147,7 @@ impl ExecutionBroker {
         capability: EffectiveCapability,
         job_name: &str,
     ) -> Result<BrokerLaunch, LaunchError> {
-        self.launch_inner(command, capability, Some(job_name), false, false)
+        self.launch_inner(command, capability, false, ProcessLaunch::Named(job_name))
     }
 
     /// Authorize a platform-native launcher that cannot return a standard
@@ -177,9 +185,8 @@ impl ExecutionBroker {
         &self,
         mut command: Command,
         capability: EffectiveCapability,
-        job_name: Option<&str>,
         allow_user_trusted: bool,
-        detached: bool,
+        process_launch: ProcessLaunch<'_>,
     ) -> Result<BrokerLaunch, LaunchError> {
         self.validate_capability(&capability, allow_user_trusted)?;
 
@@ -189,16 +196,11 @@ impl ExecutionBroker {
         crate::workspace_identity::attach_stable_cwd(&mut command, &capability.cwd)
             .map_err(LaunchError::Cwd)?;
 
-        let (child, process_job) = match (job_name, detached) {
-            (Some(_), true) => {
-                return Err(LaunchError::Spawn(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "detached launches cannot use a named process job",
-                )));
-            }
-            (Some(job_name), false) => ProcessJob::spawn_named(&mut command, job_name),
-            (None, true) => ProcessJob::spawn_detached(&mut command),
-            (None, false) => ProcessJob::spawn(&mut command),
+        let (child, process_job) = match process_launch {
+            ProcessLaunch::Named(name) => ProcessJob::spawn_named(&mut command, name),
+            ProcessLaunch::Detached => ProcessJob::spawn_detached(&mut command),
+            ProcessLaunch::Managed => ProcessJob::spawn(&mut command),
+            ProcessLaunch::WithoutTerminal => ProcessJob::spawn_without_terminal(&mut command),
         }
         .map_err(LaunchError::Spawn)?;
         let receipt = capability.receipt(self.enforcement, self.backend.clone());
@@ -267,7 +269,30 @@ impl ExecutionBroker {
         cwd: impl Into<PathBuf>,
         capabilities: crate::capability::CapabilitySet,
     ) -> Result<BrokerLaunch, LaunchError> {
-        self.launch_user_trusted_inner(command, request_id, cwd, capabilities, None, false)
+        self.launch_user_trusted_inner(
+            command,
+            request_id,
+            cwd,
+            capabilities,
+            ProcessLaunch::Managed,
+        )
+    }
+
+    /// Launch a user-owned helper without attaching it to the application's terminal.
+    pub fn launch_user_trusted_without_terminal(
+        &self,
+        command: Command,
+        request_id: impl Into<String>,
+        cwd: impl Into<PathBuf>,
+        capabilities: crate::capability::CapabilitySet,
+    ) -> Result<BrokerLaunch, LaunchError> {
+        self.launch_user_trusted_inner(
+            command,
+            request_id,
+            cwd,
+            capabilities,
+            ProcessLaunch::WithoutTerminal,
+        )
     }
 
     /// Launch an explicitly user-owned worker that must outlive this process.
@@ -280,7 +305,13 @@ impl ExecutionBroker {
         cwd: impl Into<PathBuf>,
         capabilities: crate::capability::CapabilitySet,
     ) -> Result<BrokerLaunch, LaunchError> {
-        self.launch_user_trusted_inner(command, request_id, cwd, capabilities, None, true)
+        self.launch_user_trusted_inner(
+            command,
+            request_id,
+            cwd,
+            capabilities,
+            ProcessLaunch::Detached,
+        )
     }
 
     pub fn launch_user_trusted_named(
@@ -296,8 +327,7 @@ impl ExecutionBroker {
             request_id,
             cwd,
             capabilities,
-            Some(job_name),
-            false,
+            ProcessLaunch::Named(job_name),
         )
     }
 
@@ -307,8 +337,7 @@ impl ExecutionBroker {
         request_id: impl Into<String>,
         cwd: impl Into<PathBuf>,
         capabilities: crate::capability::CapabilitySet,
-        job_name: Option<&str>,
-        detached: bool,
+        process_launch: ProcessLaunch<'_>,
     ) -> Result<BrokerLaunch, LaunchError> {
         // User-owned integrations may originate from hook/configuration
         // contexts that still carry a relative cwd. Resolve it once at the
@@ -327,7 +356,7 @@ impl ExecutionBroker {
             crate::approval_types::ApprovalMode::FullAuto,
         )
         .map_err(|_| LaunchError::EnforcementAdvisory)?;
-        self.launch_inner(command, effective, job_name, true, detached)
+        self.launch_inner(command, effective, true, process_launch)
     }
 }
 

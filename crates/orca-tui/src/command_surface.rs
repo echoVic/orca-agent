@@ -231,6 +231,7 @@ pub(crate) fn single_line(text: &str) -> String {
 }
 
 pub(crate) enum ConfirmAction {
+    GitPush(crate::console::review::PushConfirmation),
     Dispatch(Box<UserAction>),
     RemoveMcp {
         dir: std::path::PathBuf,

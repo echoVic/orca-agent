@@ -5,7 +5,7 @@ use crossbeam_channel as mpsc;
 use crossterm::event::Event;
 
 use crate::input_event_actions::should_queue_input_event;
-use crate::input_runtime::InputControl;
+use crate::input_runtime::{DetachRequest, InputControl};
 use crate::input_wake::{InputWake, receive_prioritized_input_or_control};
 use crate::terminal_session::TerminalInputReceivers;
 
@@ -14,16 +14,46 @@ pub(crate) struct RendererInputWakeOwner {
     focus_events: mpsc::Receiver<Event>,
     controls: mpsc::Receiver<InputControl>,
     ordinary_limit: usize,
+    detach: Option<tokio::sync::mpsc::Sender<DetachRequest>>,
 }
 
 impl RendererInputWakeOwner {
     pub(crate) fn new(receivers: TerminalInputReceivers, ordinary_limit: usize) -> Self {
+        let detach = receivers.detach.clone();
         let (events, focus_events, controls) = receivers.into_parts();
         Self {
             events,
             focus_events,
             controls,
             ordinary_limit,
+            detach,
+        }
+    }
+
+    pub(crate) fn run_editor(
+        &self,
+        editor: crate::console::review::EditorCommand,
+    ) -> Result<(), String> {
+        let name = editor.name().to_owned();
+        let disconnected = || format!("Could not start {name}: terminal input is unavailable");
+        let (finished, result) = mpsc::bounded(1);
+        self.detach
+            .as_ref()
+            .ok_or_else(disconnected)?
+            .try_send(DetachRequest { editor, finished })
+            .map_err(|_| disconnected())?;
+        // Drain any already-queued events so a full input queue cannot stall the handoff.
+        loop {
+            mpsc::select_biased! {
+                recv(result) -> outcome => return outcome.map_err(|_| disconnected())?,
+                recv(self.events) -> event => { event.map_err(|_| disconnected())?; }
+                recv(self.focus_events) -> event => { event.map_err(|_| disconnected())?; }
+                recv(self.controls) -> control => {
+                    if let InputControl::Suspend { acknowledge } = control.map_err(|_| disconnected())? {
+                        let _ = acknowledge.send(());
+                    }
+                }
+            }
         }
     }
 

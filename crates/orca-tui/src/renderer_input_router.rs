@@ -276,6 +276,18 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 let Event::Key(key) = &event else {
                     return Ok(None);
                 };
+                if self.state.review_comment_waits_for_enter
+                    && key.code == KeyCode::Enter
+                    && key.modifiers.is_empty()
+                {
+                    match key.kind {
+                        crossterm::event::KeyEventKind::Repeat => return Ok(None),
+                        crossterm::event::KeyEventKind::Press => {
+                            self.state.review_comment_waits_for_enter = false;
+                        }
+                        crossterm::event::KeyEventKind::Release => {}
+                    }
+                }
                 match handle_key_event_preflight(
                     *key,
                     self.state,
@@ -4403,6 +4415,384 @@ mod tests {
             "{frame}"
         );
         crate::test_support::assert_golden("console-review-diff-160x40", &frame);
+    }
+
+    #[test]
+    fn golden_console_review_actions() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_review_groups(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let groups = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            groups.contains("Staged")
+                && groups.contains("Changes")
+                && groups.contains("s to unstage file")
+        );
+        crate::test_support::assert_golden("console-review-groups-160x40", &groups);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        let hunk = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(hunk.contains("new fallback") && hunk.contains("s to stage hunk"));
+        crate::test_support::assert_golden("console-review-hunk-160x40", &hunk);
+    }
+
+    #[test]
+    fn golden_console_review_push_confirm() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_push(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('p'), KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Push review-demo") && frame.contains("2 commits to origin/review-demo")
+        );
+        crate::test_support::assert_golden("console-review-push-confirm-160x40", &frame);
+    }
+
+    #[test]
+    fn ctrl_j_adds_a_body_line() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_review_groups(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('c'), KeyModifiers::NONE);
+        for character in "Update parser".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        surface_key(&mut fixture, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        surface_key(&mut fixture, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        for character in "Handle a missing token".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        let form = draw_surface_fixture(&mut fixture, 160, 40);
+        let summary = form
+            .lines()
+            .position(|line| line.contains("Message  Update parser"));
+        let body = form
+            .lines()
+            .position(|line| line.contains("Handle a missing token"));
+        assert_eq!(
+            summary.zip(body).map(|(summary, body)| body - summary),
+            Some(2),
+            "{form}"
+        );
+        crate::test_support::assert_golden("console-review-commit-form-160x40", &form);
+    }
+
+    fn review_comment_fixture() -> Fixture {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+        fixture
+    }
+
+    #[test]
+    fn help_and_global_shortcuts_work_with_review_focused() {
+        let mut fixture = review_comment_fixture();
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::Help
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ToggleSideConversation)
+        ));
+        console_key(&mut fixture, 's');
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
+        assert!(console.threads.search.is_some() && console.threads.query.is_empty());
+        assert!(fixture.state.review_write.is_none());
+        assert!(fixture.action_rx.is_empty());
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+        surface_key(&mut fixture, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert!(fixture.state.console.is_none());
+    }
+
+    #[test]
+    fn enter_on_a_hunk_appends_a_quote_to_the_main_draft() {
+        let mut fixture = review_comment_fixture();
+        let original = textarea_text(&fixture.textarea);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let draft = textarea_text(&fixture.textarea);
+        assert!(
+            draft.starts_with(&format!(
+                "{original}\n\nIn `src/parser.rs` lines 1–1:\n\n```diff\n"
+            )),
+            "{draft:?}"
+        );
+        assert!(draft.contains("+new parser\n```\n\n"), "{draft:?}");
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+        assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn a_review_comment_returns_to_main_from_an_opened_search_preview() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("other".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let preview = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            preview.contains("Open Orca in /work/tools to work there"),
+            "{preview}"
+        );
+
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let diff = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(diff.contains("new parser"), "{diff}");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(textarea_text(&fixture.textarea).contains("+new parser"));
+        let conversation = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(conversation.contains("+new parser"), "{conversation}");
+        assert!(!conversation.contains("Open Orca in /work/tools to work there"));
+    }
+
+    #[test]
+    fn a_hunk_comment_from_an_agent_view_returns_to_main_first() {
+        let mut fixture = review_comment_fixture();
+        fixture.state.main_session_behind_child = fixture.state.surface_session.clone();
+        fixture.state.set_conversation_target(
+            orca_core::conversation::ConversationTarget::subagent("reviewer"),
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ReturnToParentThread)
+        ));
+        assert!(!textarea_text(&fixture.textarea).contains("+new parser"));
+        crate::runtime_event_actions::handle_runtime_event(
+            TuiEvent::ChildFocusChanged { task_id: None },
+            &mut fixture.state,
+            &fixture.action_tx,
+            &Default::default(),
+            &mut fixture.textarea,
+            &mut fixture.vim,
+            &fixture.theme,
+            &mut fixture.presentation,
+        );
+        assert!(textarea_text(&fixture.textarea).contains("+new parser"));
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+        assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn a_side_hunk_comment_returns_to_main_and_keeps_both_drafts() {
+        use crate::surface_projection::{SurfaceProjectionState, test_surface_cursor};
+        use orca_runtime::surface::SurfaceThreadId;
+
+        let mut fixture = review_comment_fixture();
+        let projection = |seed| {
+            let mut cursor = test_surface_cursor(2);
+            let mut bytes = *cursor.thread_id.as_bytes();
+            bytes[15] = seed;
+            cursor.thread_id = SurfaceThreadId::try_from_bytes(bytes).unwrap();
+            SurfaceProjectionState {
+                cursor,
+                session_id: Some(format!("session-{seed}")),
+                title: "Fixture".into(),
+                usage_revision: 1,
+                usage: Default::default(),
+                context_revision: 1,
+                context_used_tokens: 0,
+                context_limit_tokens: 100,
+                workflow_tasks: vec![],
+                current_goal: None,
+                foreground_operation_id: None,
+                recoverable_operation_id: None,
+                goal_presentation: None,
+                session_presentation: None,
+                mcp_catalog: Default::default(),
+            }
+        };
+        let main = projection(1);
+        let side = projection(2);
+        fixture
+            .state
+            .update(TuiEvent::SurfaceProjectionSynced(Box::new(main.clone())));
+        let parent_thread_id = fixture.state.surface_session.thread_id().unwrap();
+        let receive = |fixture: &mut Fixture, event| {
+            crate::runtime_event_actions::handle_runtime_event(
+                event,
+                &mut fixture.state,
+                &fixture.action_tx,
+                &Default::default(),
+                &mut fixture.textarea,
+                &mut fixture.vim,
+                &fixture.theme,
+                &mut fixture.presentation,
+            )
+        };
+        let side_changed = |active| TuiEvent::SideConversationChanged {
+            active,
+            available: true,
+            parent_thread_id: parent_thread_id.clone(),
+            parent_title: "Main".into(),
+            parent_status: crate::types::SideParentStatus::Idle,
+        };
+        fixture.textarea = TextArea::from(["main draft"]);
+        receive(
+            &mut fixture,
+            TuiEvent::SessionProjectionReset(Box::new(side.clone())),
+        );
+        receive(&mut fixture, side_changed(true));
+        fixture.textarea = TextArea::from(["side draft"]);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ToggleSideConversation)
+        ));
+        assert_eq!(textarea_text(&fixture.textarea), "side draft");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 200, 40);
+        assert!(
+            frame
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains("Comment already on its way to main."),
+            "{frame}"
+        );
+        assert!(fixture.action_rx.is_empty());
+        receive(
+            &mut fixture,
+            TuiEvent::SessionProjectionReset(Box::new(main)),
+        );
+        receive(&mut fixture, side_changed(false));
+        let draft = textarea_text(&fixture.textarea);
+        assert!(
+            draft.starts_with("main draft\n\nIn `src/parser.rs`"),
+            "{draft:?}"
+        );
+        assert!(draft.contains("+new parser"));
+        assert!(!draw_surface_fixture(&mut fixture, 200, 40).contains("on its way to main"));
+        assert!(matches!(
+            fixture.state.submission_target(false).destination,
+            crate::protocol::MessageTarget::Main
+        ));
+        receive(
+            &mut fixture,
+            TuiEvent::SessionProjectionReset(Box::new(side)),
+        );
+        receive(&mut fixture, side_changed(true));
+        assert_eq!(textarea_text(&fixture.textarea), "side draft");
+    }
+
+    #[test]
+    fn a_refused_side_hunk_comment_is_reported_and_dropped() {
+        let mut fixture = review_comment_fixture();
+        let main_thread = fixture.state.surface_session.thread_id().unwrap();
+        let receive = |fixture: &mut Fixture, event| {
+            crate::runtime_event_actions::handle_runtime_event(
+                event,
+                &mut fixture.state,
+                &fixture.action_tx,
+                &Default::default(),
+                &mut fixture.textarea,
+                &mut fixture.vim,
+                &fixture.theme,
+                &mut fixture.presentation,
+            )
+        };
+        let side_changed = |active| TuiEvent::SideConversationChanged {
+            active,
+            available: true,
+            parent_thread_id: main_thread.clone(),
+            parent_title: "Main".into(),
+            parent_status: crate::types::SideParentStatus::Idle,
+        };
+        receive(&mut fixture, side_changed(true));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ToggleSideConversation)
+        ));
+
+        let reason = "failed to switch to the main conversation: unavailable";
+        receive(
+            &mut fixture,
+            TuiEvent::SideConversationToggleRejected {
+                message: reason.into(),
+                ends_operation: true,
+            },
+        );
+        let frame = draw_surface_fixture(&mut fixture, 240, 40);
+        assert!(frame.lines().nth(1).unwrap().contains(reason), "{frame}");
+
+        let draft = textarea_text(&fixture.textarea);
+        receive(&mut fixture, side_changed(false));
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+    }
+
+    #[test]
+    fn a_repeated_enter_keeps_the_review_quote_in_the_draft() {
+        let mut fixture = review_comment_fixture();
+        fixture.state.enter_running();
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let draft = textarea_text(&fixture.textarea);
+        route_surface_event(
+            &mut fixture,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat,
+            )),
+        );
+        assert!(fixture.action_rx.is_empty());
+        assert!(draft.contains("+new parser"));
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::QueuePrompt { .. })
+        ));
+    }
+
+    #[test]
+    fn a_hunk_comment_while_running_appends_to_the_draft() {
+        let mut fixture = review_comment_fixture();
+        fixture.state.enter_running();
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(textarea_text(&fixture.textarea).contains("+new parser"));
+        assert!(fixture.action_rx.is_empty());
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::QueuePrompt { .. })
+        ));
     }
 
     #[test]

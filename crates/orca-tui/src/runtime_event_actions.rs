@@ -169,6 +169,63 @@ impl AppState {
     }
 }
 
+pub(crate) fn append_to_draft(
+    state: &mut AppState,
+    text: String,
+    textarea: &mut TextArea,
+    vim_state: &mut VimState,
+    theme: &Theme,
+) {
+    vim_state.flush_pending_insert_escape(textarea);
+    vim_state.reset_insert(textarea, theme);
+    sync_vim_mode_label(state, vim_state);
+    let mut draft = textarea_text(textarea);
+    state.append_returned(&mut draft, text, MentionBindings::default(), Vec::new());
+    *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
+}
+
+fn restore_conversation_draft(
+    state: &mut AppState,
+    previous: &str,
+    next: &str,
+    textarea: &mut TextArea,
+    vim_state: &mut VimState,
+    theme: &Theme,
+) {
+    use crate::queued_input::QueuedComposerState;
+
+    vim_state.flush_pending_insert_escape(textarea);
+    let visible_text = textarea_text(textarea);
+    let images = state.composer_images.attachments_for_text(&visible_text);
+    let previous_draft = QueuedComposerState {
+        visible_text,
+        images,
+        mention_bindings: std::mem::take(&mut state.mention_bindings),
+        pending_pastes: std::mem::take(&mut state.pending_pastes),
+    };
+    state
+        .conversation_drafts
+        .insert(previous.to_owned(), previous_draft);
+    let next_draft =
+        state
+            .conversation_drafts
+            .remove(next)
+            .unwrap_or_else(|| QueuedComposerState {
+                visible_text: String::new(),
+                images: Vec::new(),
+                mention_bindings: MentionBindings::default(),
+                pending_pastes: Vec::new(),
+            });
+    vim_state.reset_insert(textarea, theme);
+    sync_vim_mode_label(state, vim_state);
+    *textarea = make_textarea_with_text(&next_draft.visible_text, vim_state, theme);
+    state.mention_bindings = next_draft.mention_bindings;
+    state.atomic_skill_tokens.clear();
+    state.pending_pastes = next_draft.pending_pastes;
+    state.composer_images.restore(next_draft.images);
+    state.reset_history_navigation();
+}
+
 pub(crate) fn handle_runtime_event(
     tui_event: TuiEvent,
     state: &mut AppState,
@@ -265,7 +322,56 @@ pub(crate) fn handle_runtime_event(
     );
 
     let previous_status = state.status;
+    let previous_thread = match tui_event {
+        TuiEvent::SessionProjectionReset(_) => state.surface_session.thread_id(),
+        TuiEvent::ReturnedMainProjection(..) if state.side_conversation_active() => {
+            state.surface_session.thread_id()
+        }
+        TuiEvent::NewSessionStarted
+        | TuiEvent::ChildProjectionReset { .. }
+        | TuiEvent::FinishedChildProjection { .. } => {
+            state.side_draft_projection = None;
+            None
+        }
+        _ => None,
+    };
+    let side_transition = match &tui_event {
+        TuiEvent::SideConversationChanged {
+            active,
+            parent_thread_id,
+            ..
+        } if *active != state.side_conversation_active() => {
+            let parent = if parent_thread_id.is_empty() {
+                state
+                    .side_conversation
+                    .as_ref()
+                    .map(|side| side.parent_thread_id.as_str())
+            } else {
+                Some(parent_thread_id.as_str())
+            };
+            state
+                .side_draft_projection
+                .take()
+                .filter(|(previous, next)| parent == Some(if *active { previous } else { next }))
+        }
+        _ => None,
+    };
+    if let TuiEvent::SideConversationToggleRejected { message, .. } = &tui_event {
+        crate::console::review::reject_side_comment(state, message);
+    }
     state.update(tui_event);
+    if let Some(previous) = previous_thread {
+        state.side_draft_projection = state
+            .surface_session
+            .thread_id()
+            .filter(|next| *next != previous)
+            .map(|next| (previous, next));
+    }
+    if let Some((previous, next)) = side_transition
+        && state.surface_session.thread_id().as_deref() == Some(&next)
+    {
+        restore_conversation_draft(state, &previous, &next, textarea, vim_state, theme);
+    }
     if let Some(composer) = state.take_ready_queued_composer_state() {
         vim_state.flush_pending_insert_escape(textarea);
         vim_state.reset_insert(textarea, theme);
@@ -320,6 +426,12 @@ pub(crate) fn handle_runtime_event(
         );
         state.append_returned(&mut draft, text, composer.mention_bindings, composer.images);
         *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
+    }
+    if new_session_started {
+        crate::console::review::drop_pending_comment(state);
+    }
+    if let Some(comment) = crate::console::review::take_returned_comment(state) {
+        append_to_draft(state, comment, textarea, vim_state, theme);
     }
     if state.plan_approval_dialog.is_none() {
         if workflow_notification_turn_boundary {

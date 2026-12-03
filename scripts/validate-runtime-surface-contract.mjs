@@ -1107,6 +1107,7 @@ function tuiRuntimeAssociatedMethods() {
 const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
+  ["crates/orca-tui/src/console/review/keys.rs:comment_key:user_action.route", 1],
   ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
   ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
@@ -1257,8 +1258,15 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/console/preview.rs:close_saved_agent:console.preview.clear", 1],
   ["crates/orca-tui/src/console/preview.rs:sync_preview:state.console.as_mut().unwrap().preview.clear", 1],
   ["crates/orca-tui/src/console/preview.rs:open_preview:previews.clear", 1],
-  ["crates/orca-tui/src/console/review.rs:render_review:hints.insert", 1],
+  ["crates/orca-tui/src/console/review.rs:show_diff_result:self.hunk_rows.clear", 1],
+  ["crates/orca-tui/src/console/review.rs:refresh_diff:diff.hunks.clear", 1],
+  ["crates/orca-tui/src/console/review.rs:refresh_diff:diff.hunk_rows.clear", 1],
+  ["crates/orca-tui/src/console/review/keys.rs:comment_key:console.preview.clear", 1],
+  ["crates/orca-tui/src/console/review/render.rs:render_diff:diff.hunk_rows.clear", 1],
+  ["crates/orca-tui/src/console/review/render.rs:render_diff:line.spans.insert", 1],
   ["crates/orca-tui/src/console/review/git.rs:numstat:stats.insert", 1],
+  ["crates/orca-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.conversation_drafts.insert", 1],
+  ["crates/orca-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.atomic_skill_tokens.clear", 1],
   ["crates/orca-tui/src/session_catalog.rs:rebuild_child_index:self.children.clear", 1],
   ["crates/orca-tui/src/session_catalog.rs:from_page:seen.insert", 1],
   ["crates/orca-tui/src/session_catalog.rs:replace_page:self.seen.clear", 1],
@@ -1316,7 +1324,8 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/stderr_capture.rs:forward_lines:line.clear", 1],
   ["crates/orca-tui/src/stderr_capture.rs:forward_lines:shown.clear", 1],
   ["crates/orca-tui/src/stderr_capture.rs:forward_lines:shown.insert", 1],
-  ["crates/orca-tui/src/renderer_loop.rs:run:frame.resume", 1],
+  ["crates/orca-tui/src/renderer_loop.rs:run:frame.resume", 2],
+  ["crates/orca-tui/src/renderer_loop.rs:run:deferred_input.clear", 1],
   ["crates/orca-tui/src/app.rs:run_tui_inner:renderer_runtime.shutdown", 1],
   ["crates/orca-tui/src/app.rs:run_tui_inner:renderer_runtime_inbox.shutdown", 1],
   [

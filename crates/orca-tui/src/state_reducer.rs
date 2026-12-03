@@ -270,6 +270,12 @@ impl AppState {
             } => {
                 crate::console::review::apply_diff(self, token, &path, result);
             }
+            TuiEvent::ReviewPrepared { token, result } => {
+                crate::console::review::apply_preparation(self, token, result);
+            }
+            TuiEvent::ReviewWriteFinished { token, result } => {
+                crate::console::review::apply_write(self, token, result);
+            }
             TuiEvent::ToolImagesLoaded { call_id, result } => {
                 if self.pending_tool_image_call_id.as_deref() != Some(call_id.as_str()) {
                     return;
@@ -313,6 +319,7 @@ impl AppState {
                 parent_status,
             } => {
                 if active != self.side_conversation_visible {
+                    crate::console::review::conversation_changed(self);
                     crate::console::overview::close_shell_output(self);
                     self.invalidate_recap();
                 }
@@ -1198,7 +1205,11 @@ impl AppState {
                     message,
                 )));
             }
-            TuiEvent::OperationRejected(message) => {
+            TuiEvent::OperationRejected(message)
+            | TuiEvent::SideConversationToggleRejected {
+                message,
+                ends_operation: true,
+            } => {
                 self.surface_metrics.discard_turn();
                 self.cancel_latest_queued_edit();
                 self.user_input_dialog = None;
@@ -1260,7 +1271,11 @@ impl AppState {
                     self.terminal_lost = true;
                 }
             }
-            TuiEvent::Error(msg) => {
+            TuiEvent::Error(msg)
+            | TuiEvent::SideConversationToggleRejected {
+                message: msg,
+                ends_operation: false,
+            } => {
                 self.finish_assistant_stream();
                 self.clear_receiving_tool_progress();
                 self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(

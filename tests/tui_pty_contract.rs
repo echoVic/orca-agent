@@ -3085,33 +3085,10 @@ fn tui_exit_from_first_run_setup_starts_no_mcp_server() {
 /// never stopped, and spun on its own SIGTSTPs.
 #[test]
 fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
-    use std::os::unix::process::CommandExt;
-
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     let pid_file = cwd.path().join("orca.pid");
-    let mut bash = Command::new("bash");
-    bash.args(["--norc", "--noprofile", "-i"])
-        .env("PS1", "SHELL> ");
-    // A session of its own, with the PTY as its terminal, as a terminal
-    // window gives its shell: bash then runs each command as a job.
-    unsafe {
-        bash.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut process = PtyProcess::spawn_command(bash, home.path()).expect("spawn bash in PTY");
-    let mut output = Vec::new();
-    receive_until(
-        &process,
-        &mut output,
-        "SHELL>",
-        Duration::from_secs(10),
-        "bash did not prompt",
-    );
+    let (mut process, mut output) = job_control_shell(home.path());
     process
         .write(
             format!(
@@ -3186,6 +3163,34 @@ fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
     wait_for_process_state(pid, str::is_empty, "gone");
     process.write(b"exit\r").expect("leave bash");
     process.wait_for_exit(Duration::from_secs(10));
+}
+
+fn job_control_shell(home: &std::path::Path) -> (PtyProcess, Vec<u8>) {
+    use std::os::unix::process::CommandExt;
+
+    let mut bash = Command::new("bash");
+    bash.args(["--norc", "--noprofile", "-i"])
+        .env("PS1", "SHELL> ");
+    // A session of its own, with the PTY as its terminal, as a terminal
+    // window gives its shell: bash then runs each command as a job.
+    unsafe {
+        bash.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let process = PtyProcess::spawn_command(bash, home).expect("spawn bash in PTY");
+    let mut output = Vec::new();
+    receive_until(
+        &process,
+        &mut output,
+        "SHELL>",
+        Duration::from_secs(10),
+        "bash did not prompt",
+    );
+    (process, output)
 }
 
 /// SIGKILLs a process a test started indirectly, should it still run when
@@ -3887,6 +3892,348 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
     assert_eq!(
         process.wait_for_exit(Duration::from_secs(5)).code(),
         Some(130)
+    );
+}
+
+fn review_editor_terminal(
+    editor: Option<&str>,
+    script: Option<&str>,
+) -> Option<(PtyProcess, Vec<u8>, tempfile::TempDir, tempfile::TempDir)> {
+    use std::os::unix::process::CommandExt;
+
+    let (mut command, cwd) = review_editor_command(editor, script)?;
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: give the test child a controlling PTY so terminal Ctrl+C raises SIGINT.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut process = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    open_editor_review(&mut process, &mut output);
+    Some((process, output, home, cwd))
+}
+
+fn review_editor_command(
+    editor: Option<&str>,
+    script: Option<&str>,
+) -> Option<(Command, tempfile::TempDir)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return None;
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(cwd.path().join("notes.txt"), "old line\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&[
+        "-c",
+        "user.name=Orca Test",
+        "-c",
+        "user.email=orca@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=.git/fixture-hooks",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    std::fs::write(cwd.path().join("notes.txt"), "new line\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .env_remove("VISUAL")
+        .env_remove("EDITOR");
+    if let Some(editor) = editor {
+        let program = cwd.path().join(".git").join(editor);
+        if let Some(script) = script {
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        command.env("EDITOR", program);
+    }
+    Some((command, cwd))
+}
+
+fn open_editor_review(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    accept_new_workspace(process, output);
+    assert_screen_shows(process, output, "Message Orca", "composer ready");
+    resize_console_wide(process, output);
+    process.write(b"\x14").unwrap();
+    assert_screen_shows(process, output, "Overview", "open the console");
+    process.write(b"\t\r").unwrap();
+    assert_screen_shows(process, output, "notes.txt", "Review lists the file");
+}
+
+#[test]
+fn tui_review_o_opens_the_editor_and_returns() {
+    let script = "#!/bin/sh\necho 'EDITOR READY'\nIFS= read -r message\nprintf '%s' \"$message\" > .git/editor-marker\n";
+    let Some((mut process, mut output, _home, cwd)) =
+        review_editor_terminal(Some("edit"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    process.write(b"input for editor\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review repainted after editor",
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join(".git/editor-marker")).unwrap(),
+        "input for editor"
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Review accepts input again",
+    );
+}
+
+#[test]
+fn tui_review_returns_from_the_editor_after_a_focus_report() {
+    let script = "#!/bin/sh\necho 'EDITOR READY'\nIFS= read -r message\n";
+    let Some((mut process, mut output, _home, _cwd)) =
+        review_editor_terminal(Some("edit"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"o\x1b[I").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review repainted after editor",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Review accepts input after the Ghostty focus report",
+    );
+}
+
+#[test]
+fn ctrl_c_in_the_review_editor_returns_to_orca() {
+    let script = "#!/bin/sh\necho 'EDITOR READY'\nexec cat\n";
+    let Some((mut process, mut output, _home, _cwd)) =
+        review_editor_terminal(Some("edit"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    process.write(b"\x03").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Could not start edit:",
+        "Orca returns from the interrupted editor",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Orca still accepts input",
+    );
+}
+
+#[test]
+fn ctrl_z_leaves_the_review_editor_usable_and_restores_orca_job_control() {
+    assert_review_editor_ctrl_z(false);
+}
+
+#[test]
+fn ctrl_z_leaves_a_wrapped_review_editor_usable() {
+    assert_review_editor_ctrl_z(true);
+}
+
+fn assert_review_editor_ctrl_z(wrapped: bool) {
+    let editor = "#!/bin/sh\nprintf '%s' \"$$\" > .git/editor.pid\necho 'EDITOR READY'\nIFS= read -r message\nprintf '%s' \"$message\" > .git/editor-marker\n";
+    let wrapper = "#!/bin/sh\ntrap ':' TSTP\n/bin/sh .git/editor-child\nexit $?\n";
+    let Some((_command, cwd)) =
+        review_editor_command(Some("edit"), Some(if wrapped { wrapper } else { editor }))
+    else {
+        return;
+    };
+    if wrapped {
+        std::fs::write(cwd.path().join(".git/editor-child"), editor).unwrap();
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (mut process, mut output) = job_control_shell(home.path());
+    let pid_file = cwd.path().join(".git/orca.pid");
+    process.write(format!(
+        "sh -c 'printf %s \"$$\" > {}; unset VISUAL; export EDITOR={}; exec {} --provider mock --cwd {}'\r",
+        pid_file.display(), cwd.path().join(".git/edit").display(), env!("CARGO_BIN_EXE_orca"), cwd.path().display()
+    ).as_bytes()).unwrap();
+    open_editor_review(&mut process, &mut output);
+    let orca = std::fs::read_to_string(pid_file)
+        .unwrap()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    let _orca = KillOnDrop(orca);
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    let editor = std::fs::read_to_string(cwd.path().join(".git/editor.pid"))
+        .unwrap()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    let _editor = KillOnDrop(editor);
+    process.drain_output(&mut output);
+    let editor_started_at = output.len();
+    process.write(b"\x1a").unwrap();
+    // The terminal sends the stop before processing this line of editor input.
+    process.write(b"input after Ctrl+Z\r").unwrap();
+    let mut after_editor = Vec::new();
+    receive_until(
+        &process,
+        &mut after_editor,
+        "← Overview · Review",
+        Duration::from_secs(10),
+        "the editor did not return after Ctrl+Z",
+    );
+    output.extend_from_slice(&after_editor);
+    assert!(!contains_rendered_text(
+        &output[editor_started_at..],
+        "SHELL>"
+    ));
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join(".git/editor-marker")).unwrap(),
+        "input after Ctrl+Z"
+    );
+    assert_eq!(unsafe { libc::kill(orca, libc::SIGTSTP) }, 0);
+    wait_for_process_state(orca, |state| state.contains('T'), "stopped");
+    process.write(b"fg\r").unwrap();
+    wait_for_process_state(orca, |state| !state.contains('T'), "continued");
+    process.write(b"\x03").unwrap();
+    receive_until(
+        &process,
+        &mut output,
+        "Press Ctrl+C again to quit.",
+        Duration::from_secs(10),
+        "arm the idle exit",
+    );
+    process.write(b"\x03").unwrap();
+    wait_for_process_state(orca, str::is_empty, "gone");
+    process.write(b"exit\r").unwrap();
+    process.wait_for_exit(Duration::from_secs(10));
+}
+
+#[test]
+fn o_runs_the_editor_with_the_line_for_known_editors() {
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > .git/editor-args.tmp && mv .git/editor-args.tmp .git/editor-args\n";
+    let Some((mut process, mut output, _home, cwd)) =
+        review_editor_terminal(Some("vim"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"\r").unwrap();
+    assert_screen_shows(&process, &mut output, "new line", "open the selected hunk");
+    process.write(b"o").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |_| cwd.path().join(".git/editor-args").exists(),
+        "editor records the arguments",
+    );
+    let args = std::fs::read_to_string(cwd.path().join(".git/editor-args")).unwrap();
+    let args = args.lines().collect::<Vec<_>>();
+    let [line, path] = args.as_slice() else {
+        panic!("unexpected arguments: {args:?}")
+    };
+    assert_eq!(*line, "+1");
+    assert_eq!(
+        std::fs::canonicalize(path).unwrap(),
+        cwd.path().canonicalize().unwrap().join("notes.txt")
+    );
+}
+
+#[test]
+fn a_missing_editor_leaves_the_console_intact() {
+    let Some((mut process, mut output, _home, _cwd)) =
+        review_editor_terminal(Some("missing-editor"), None)
+    else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Could not start missing-editor:",
+        "Review shows the editor launch error",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Review still accepts input",
+    );
+}
+
+#[test]
+fn o_without_an_editor_shows_the_notice() {
+    let Some((mut process, mut output, _home, _cwd)) = review_editor_terminal(None, None) else {
+        return;
+    };
+    process.write(b"o").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Set $EDITOR to open files from Review.",
+        "Review explains how to configure an editor",
     );
 }
 

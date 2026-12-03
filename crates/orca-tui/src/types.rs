@@ -612,6 +612,12 @@ pub struct AppState {
     pub(crate) preview_load: Option<u64>,
     pub(crate) catalog_read: Option<u64>,
     pub(crate) review_work: Option<u64>,
+    pub(crate) side_draft_projection: Option<(String, String)>,
+    pub(crate) conversation_drafts:
+        std::collections::HashMap<String, crate::queued_input::QueuedComposerState>,
+    pub(crate) review_comment_waits_for_enter: bool,
+    pub(crate) review_editor: Option<crate::console::review::EditorCommand>,
+    pub(crate) review_write: Option<crate::console::review::PendingWrite>,
     pub(crate) confirm: Option<ConfirmRequest>,
     pub(crate) confirm_visible: bool,
     pub(crate) confirm_body_scroll: usize,
@@ -847,6 +853,7 @@ impl AppState {
 
     pub(crate) fn set_conversation_target(&mut self, target: ConversationTarget) {
         if self.conversation_target != target {
+            crate::console::review::conversation_changed(self);
             crate::console::overview::close_shell_output(self);
             self.surface_metrics.discard_turn();
         }
@@ -1195,6 +1202,11 @@ impl AppState {
             preview_load: None,
             catalog_read: None,
             review_work: None,
+            side_draft_projection: None,
+            conversation_drafts: Default::default(),
+            review_comment_waits_for_enter: false,
+            review_editor: None,
+            review_write: None,
             confirm: None,
             confirm_visible: false,
             confirm_body_scroll: 0,
@@ -1622,6 +1634,7 @@ impl AppState {
     }
 
     pub(crate) fn reset_view_projection(&mut self) {
+        crate::console::review::conversation_changed(self);
         crate::console::overview::close_shell_output(self);
         self.clear_command_surface();
         self.settings_receipts.clear();
