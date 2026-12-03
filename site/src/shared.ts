@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://orcaagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.5.31";
+export const releaseVersion = "v0.5.32";
 
 export const releases = [
+  {
+    version: "v0.5.32",
+    date: "2026-12-03",
+    title: "Keep subagents working after large tool results",
+    body: "Async subagents can finish after a large tool result while their parent waits in task_wait. The slash menu opens during a turn, and Esc closes the menu first. Saved conversations show each completed tool call once.",
+    url: "https://github.com/echoVic/orca-agent/releases/tag/v0.5.32",
+  },
   {
     version: "v0.5.31",
     date: "2026-12-03",

@@ -4,7 +4,7 @@ Run `orca` without a prompt to open the terminal UI. Press `?`, `F1`, or `Ctrl+K
 
 ## Command surfaces
 
-Type `/` to browse commands or type a command and press `Enter`. Commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
+Type `/` to browse commands or type a command and press `Enter`. The slash menu also opens during a turn in main or in a running subagent's conversation. Commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
 
 In a panel at 100 columns or wider, details appear beside the list. In a narrower panel, press `Space` with an empty search to toggle a preview. In MCP, `Enter` opens the selected server’s details even with a search active. `Esc` closes the form, clears the search, hides a narrow preview, or closes the surface, one step at a time.
 
@@ -125,9 +125,9 @@ A running turn shows an activity line above the input:
 
 - `Esc` first closes an open slash menu or `@` mention popup and keeps the
   draft. When neither is open, `Esc` interrupts the turn. `Ctrl+G` also interrupts
-  the turn. If the reply already shows text,
-  Orca keeps what it received and adds `(interrupted)`. If the reply reaches
-  the model's output limit, Orca keeps it with `(stopped at the output limit)`.
+  the turn. If the reply already shows text, Orca keeps what it received and
+  adds `(interrupted)`. If the reply reaches the model's output limit, Orca
+  keeps it with `(stopped at the output limit)`.
   You can ask Orca to continue, including after you reopen the session.
 - Before its first model request, a turn waits for any MCP server still
   connecting, so the model is offered its tools; the activity line says
@@ -225,9 +225,10 @@ Select one and press `Enter`:
   tasks may also offer `r` to resume, `R` to retry, and `/task-follow-up`.
 
 With an empty composer, you can also select a subagent in the dock with
-`Shift+↑` or `Shift+↓`, then press `Enter`. `Esc` closes an open panel first;
-from the agent conversation it returns to main without interrupting it. Press
-`s` on an in-process subagent in `/agents` to stop just that agent. These
+`Shift+↑` or `Shift+↓`, then press `Enter`. `Esc` closes an open menu or panel
+first. With those closed, it returns from the agent conversation to main
+while the turn keeps running. Press `s` on an in-process subagent in `/agents`
+to stop just that agent. These
 subagents cannot ask for approval, and they stop when the TUI quits.
 
 ## Alarms
