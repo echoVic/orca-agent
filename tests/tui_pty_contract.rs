@@ -4005,6 +4005,37 @@ fn tui_review_o_opens_the_editor_and_returns() {
 }
 
 #[test]
+fn tui_review_returns_from_the_editor_after_a_focus_report() {
+    let script = "#!/bin/sh\necho 'EDITOR READY'\nIFS= read -r message\n";
+    let Some((mut process, mut output, _home, _cwd)) =
+        review_editor_terminal(Some("edit"), Some(script))
+    else {
+        return;
+    };
+    process.write(b"o\x1b[I").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "EDITOR READY",
+        "editor owns the terminal",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review repainted after editor",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "new line",
+        "Review accepts input after the Ghostty focus report",
+    );
+}
+
+#[test]
 fn ctrl_c_in_the_review_editor_returns_to_orca() {
     let script = "#!/bin/sh\necho 'EDITOR READY'\nexec cat\n";
     let Some((mut process, mut output, _home, _cwd)) =
