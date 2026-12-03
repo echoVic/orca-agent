@@ -3798,6 +3798,30 @@ mod tests {
     }
 
     #[test]
+    fn golden_console_review_actions() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_review_groups(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let groups = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            groups.contains("Staged")
+                && groups.contains("Changes")
+                && groups.contains("s to unstage file")
+        );
+        crate::test_support::assert_golden("console-review-groups-160x40", &groups);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        let hunk = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(hunk.contains("new fallback") && hunk.contains("s to stage hunk"));
+        crate::test_support::assert_golden("console-review-hunk-160x40", &hunk);
+    }
+
+    #[test]
     fn escape_in_small_screen_fallback_keeps_the_hidden_review_diff_open() {
         let mut fixture = console_conversation_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);

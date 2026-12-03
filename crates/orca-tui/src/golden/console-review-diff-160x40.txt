@@ -4,7 +4,7 @@ Threads                           │ ›  Read the todo tests and suggest a reg
 ⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │    diff --git a/src/parser.rs b/src/parser.rs
   ▾ /tmp                          │    │ def test_complete():                                                   │    --- a/src/parser.rs
   ● Release triage                │    │     assert complete(todo).done                                         │    +++ b/src/parser.rs
-  auto                            │                                                                             │⋮ ⋮
+  auto                            │                                                                             │› ⋮ ⋮
   Goals & workflows               │ ●  Completing a finished todo should keep it done.                          │1   - old parser
   Skills                          │                                                                             │  1 + new parser
   MCP                             │                                                                             │
@@ -36,5 +36,5 @@ Threads                           │ ›  Read the todo tests and suggest a reg
                                   │─────────────────────────────────────────────────────────────────────────────│
                                   │ › Add the regression case and check that it passes when the todo is already │
                                   │   complete.                                                                 │
-                                  │─────────────────────────────────────────────────────────────────────────────│
-                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │PgUp/PgDn to scroll · Esc to return
+                                  │─────────────────────────────────────────────────────────────────────────────│s to stage hunk · PgUp/PgDn to scroll
+                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │Esc to return · r to refresh

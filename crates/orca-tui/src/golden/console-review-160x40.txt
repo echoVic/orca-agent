@@ -1,7 +1,7 @@
 tmp · git:review-demo · +1 −1                                                        Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
 Threads                           │ ›  Read the todo tests and suggest a regression case.                       │← Overview · Review
-  + New thread                    │                                                                             │› M src/parser.rs · +1 −1
-⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │
+  + New thread                    │                                                                             │Changes
+⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │› M src/parser.rs · +1 −1
   ▾ /tmp                          │    │ def test_complete():                                                   │
   ● Release triage                │    │     assert complete(todo).done                                         │
   auto                            │                                                                             │
@@ -36,5 +36,5 @@ Threads                           │ ›  Read the todo tests and suggest a reg
                                   │─────────────────────────────────────────────────────────────────────────────│
                                   │ › Add the regression case and check that it passes when the todo is already │
                                   │   complete.                                                                 │
-                                  │─────────────────────────────────────────────────────────────────────────────│
-                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │Enter to view diff · R to refresh
+                                  │─────────────────────────────────────────────────────────────────────────────│Enter to view diff · s to stage file
+                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │r to refresh

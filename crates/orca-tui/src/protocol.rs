@@ -401,6 +401,11 @@ pub enum TuiEvent {
         path: String,
         result: Result<String, String>,
     },
+    #[doc(hidden)]
+    ReviewWriteFinished {
+        token: u64,
+        result: Result<String, String>,
+    },
     ToolImagesLoaded {
         call_id: String,
         result: Result<Vec<orca_core::conversation::ImageInput>, String>,

@@ -270,6 +270,9 @@ impl AppState {
             } => {
                 crate::console::review::apply_diff(self, token, &path, result);
             }
+            TuiEvent::ReviewWriteFinished { token, result } => {
+                crate::console::review::apply_write(self, token, result);
+            }
             TuiEvent::ToolImagesLoaded { call_id, result } => {
                 if self.pending_tool_image_call_id.as_deref() != Some(call_id.as_str()) {
                     return;

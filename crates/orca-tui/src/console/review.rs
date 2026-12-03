@@ -1,10 +1,19 @@
 mod git;
+mod hunks;
 
-use std::path::Path;
+#[cfg(test)]
+mod actions_tests;
+
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    text::{Line, Span},
+    widgets::Paragraph,
+};
 
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use crate::chrome;
@@ -29,6 +38,7 @@ pub struct ReviewSnapshot {
 pub(crate) struct ReviewFile {
     pub path: String,
     pub status: ReviewStatus,
+    pub staged: bool,
     pub insertions: usize,
     pub deletions: usize,
     pub binary: bool,
@@ -38,27 +48,40 @@ pub(crate) struct ReviewFile {
     previous_path: Option<String>,
 }
 
+impl ReviewFile {
+    fn can_write(&self) -> bool {
+        fn relative(path: &str) -> bool {
+            !path.is_empty()
+                && Path::new(path)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        }
+        self.valid_path
+            && relative(&self.path)
+            && (self.status != ReviewStatus::Renamed
+                || self.previous_path.as_deref().is_some_and(relative))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewStatus {
     Modified,
     Added,
     Deleted,
     Renamed,
+    Copied,
+    Unmerged,
     Untracked,
 }
 
 impl ReviewStatus {
-    fn from_status(code: &[u8]) -> Self {
-        if code == b"??" {
-            Self::Untracked
-        } else if code.contains(&b'R') || code.contains(&b'C') {
-            Self::Renamed
-        } else if code.contains(&b'A') {
-            Self::Added
-        } else if code.contains(&b'D') {
-            Self::Deleted
-        } else {
-            Self::Modified
+    fn from_status(code: u8) -> Self {
+        match code {
+            b'R' => Self::Renamed,
+            b'C' => Self::Copied,
+            b'A' => Self::Added,
+            b'D' => Self::Deleted,
+            _ => Self::Modified,
         }
     }
 
@@ -68,6 +91,8 @@ impl ReviewStatus {
             Self::Added => 'A',
             Self::Deleted => 'D',
             Self::Renamed => 'R',
+            Self::Copied => 'C',
+            Self::Unmerged => 'U',
             Self::Untracked => '?',
         }
     }
@@ -93,8 +118,26 @@ pub(crate) struct Review {
     snapshot_requested: bool,
     pending: Option<u64>,
     page_height: usize,
+    notice: Option<Result<String, String>>,
     #[cfg(test)]
     fixture_diff: Option<String>,
+}
+
+enum ReviewWrite {
+    Stage {
+        file: ReviewFile,
+    },
+    Unstage {
+        file: ReviewFile,
+    },
+    StageHunk {
+        file: ReviewFile,
+        patch: hunks::HunkPatch,
+    },
+    UnstageHunk {
+        file: ReviewFile,
+        patch: hunks::HunkPatch,
+    },
 }
 
 struct DiffView {
@@ -102,6 +145,10 @@ struct DiffView {
     result: Option<Result<String, String>>,
     lines: Option<Vec<Line<'static>>>,
     width: u16,
+    hunks: Vec<hunks::HunkPosition>,
+    hunk_rows: Vec<usize>,
+    selected_hunk: usize,
+    jump_to_hunk: bool,
     scroll: usize,
     requested: bool,
     refreshing: bool,
@@ -114,10 +161,28 @@ impl DiffView {
             result: None,
             lines: None,
             width: 0,
+            hunks: Vec::new(),
+            hunk_rows: Vec::new(),
+            selected_hunk: 0,
+            jump_to_hunk: false,
             scroll: 0,
             requested: true,
             refreshing: false,
         }
+    }
+
+    fn set_result(&mut self, result: Result<String, String>) {
+        self.hunks = result
+            .as_ref()
+            .map_or_else(|_| Vec::new(), |text| hunks::positions(text));
+        self.result = Some(result);
+        self.selected_hunk = self.selected_hunk.min(self.hunks.len().saturating_sub(1));
+        self.lines = None;
+        self.hunk_rows.clear();
+    }
+
+    fn can_write(&self) -> bool {
+        !self.refreshing && self.file.can_write() && !self.hunks.is_empty()
     }
 }
 
@@ -135,7 +200,7 @@ fn start_work(state: &mut AppState) {
     if !TEST_WORKER.get() {
         return;
     }
-    if state.review_work.is_some() {
+    if state.review_work.is_some() || state.review_write.is_some() {
         return;
     }
     let Some(review) = state.console.as_mut().map(|console| &mut console.review) else {
@@ -188,7 +253,7 @@ fn start_work(state: &mut AppState) {
             let error = format!("Could not start working-tree review: {error}");
             if diff_request {
                 if let Some(diff) = review.diff.as_mut() {
-                    diff.result = Some(Err(error));
+                    diff.set_result(Err(error));
                 }
             } else {
                 review.state = ReviewState::Failed(error);
@@ -222,10 +287,14 @@ pub(crate) fn apply_snapshot(
                     .and_then(|selected| matching_file(&snapshot.files, selected))
                     .unwrap_or_else(|| review.selected.min(snapshot.files.len().saturating_sub(1)));
                 if let Some(diff) = refreshing_diff
-                    && let Some(index) = matching_file(&snapshot.files, &diff.file)
+                    && let Some(index) = same_group(&snapshot.files, &diff.file)
                 {
                     review.selected = index;
-                    review.diff = Some(DiffView::pending(snapshot.files[index].clone()));
+                    review.diff = Some(DiffView {
+                        selected_hunk: diff.selected_hunk,
+                        jump_to_hunk: diff.selected_hunk > 0,
+                        ..DiffView::pending(snapshot.files[index].clone())
+                    });
                 }
                 state.workspace_git.clone_from(&snapshot.branch);
                 review.last_stats = Some((
@@ -246,21 +315,14 @@ pub(crate) fn apply_snapshot(
     start_work(state);
 }
 
-fn matching_file(files: &[ReviewFile], previous: &ReviewFile) -> Option<usize> {
-    let mut same_path = files
+fn same_group(files: &[ReviewFile], previous: &ReviewFile) -> Option<usize> {
+    files
         .iter()
-        .enumerate()
-        .filter(|(_, file)| file.path == previous.path);
-    let (first, file) = same_path.next()?;
-    if file.status == previous.status {
-        return Some(first);
-    }
-    let Some(second) = same_path.next() else {
-        return Some(first);
-    };
-    std::iter::once(second)
-        .chain(same_path)
-        .find_map(|(index, file)| (file.status == previous.status).then_some(index))
+        .position(|file| file.path == previous.path && file.staged == previous.staged)
+}
+
+fn matching_file(files: &[ReviewFile], previous: &ReviewFile) -> Option<usize> {
+    same_group(files, previous).or_else(|| files.iter().position(|file| file.path == previous.path))
 }
 
 pub(crate) fn apply_diff(
@@ -280,9 +342,103 @@ pub(crate) fn apply_diff(
             .as_mut()
             .filter(|diff| diff.file.path == path && !diff.requested && !diff.refreshing)
     {
-        diff.result = Some(result);
+        diff.set_result(result);
     }
     start_work(state);
+}
+
+fn start_write(state: &mut AppState, action: ReviewWrite) {
+    let Some(events) = state.console_event_tx.clone() else {
+        return;
+    };
+    let token = NEXT_REVIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let workspace = state.workspace_path.clone();
+    match std::thread::Builder::new()
+        .name("orca-tui-review-write".into())
+        .spawn(move || {
+            let result = git::write(Path::new(&workspace), action);
+            let _ = events.send(TuiEvent::ReviewWriteFinished { token, result });
+        }) {
+        Ok(_) => state.review_write = Some(token),
+        Err(error) => {
+            state.console.as_mut().unwrap().review.notice =
+                Some(Err(format!("Could not start Git: {error}")))
+        }
+    }
+}
+
+pub(crate) fn apply_write(state: &mut AppState, token: u64, result: Result<String, String>) {
+    if state.review_write != Some(token) {
+        return;
+    }
+    state.review_write = None;
+    if let Some(console) = &mut state.console {
+        console.review.notice = Some(result);
+    }
+    refresh_diff(state);
+}
+
+impl Review {
+    pub(super) fn title_status(&self, working: bool) -> Option<&str> {
+        if working {
+            Some("Working…")
+        } else {
+            match &self.notice {
+                Some(Ok(message)) => Some(message),
+                Some(Err(_)) => Some("Git command failed"),
+                None => None,
+            }
+        }
+    }
+
+    fn selected_file(&self) -> Option<&ReviewFile> {
+        match &self.state {
+            ReviewState::Ready(snapshot) => snapshot.files.get(self.selected),
+            _ => None,
+        }
+    }
+
+    fn stage_action(&self) -> Option<ReviewWrite> {
+        if let Some(diff) = &self.diff {
+            if !diff.can_write() {
+                return None;
+            }
+            let file = diff.file.clone();
+            let text = diff.result.as_ref()?.as_ref().ok()?;
+            let patch = hunks::patch(&file, text, &diff.hunks, diff.selected_hunk)?;
+            Some(if file.staged {
+                ReviewWrite::UnstageHunk { file, patch }
+            } else {
+                ReviewWrite::StageHunk { file, patch }
+            })
+        } else {
+            let file = self
+                .selected_file()
+                .filter(|file| file.can_write())?
+                .clone();
+            Some(if file.staged {
+                ReviewWrite::Unstage { file }
+            } else {
+                ReviewWrite::Stage { file }
+            })
+        }
+    }
+}
+
+fn refresh_diff(state: &mut AppState) {
+    if let Some(diff) = state
+        .console
+        .as_mut()
+        .and_then(|console| console.review.diff.as_mut())
+    {
+        diff.result = None;
+        diff.lines = None;
+        diff.hunks.clear();
+        diff.hunk_rows.clear();
+        diff.requested = false;
+        diff.refreshing = true;
+    }
+    refresh(state);
 }
 
 pub(crate) fn escape(state: &mut AppState) -> bool {
@@ -298,28 +454,33 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
     if !key.modifiers.is_empty() {
         return;
     }
-    if key.code == KeyCode::Char('r') {
-        if let Some(diff) = state
-            .console
-            .as_mut()
-            .and_then(|console| console.review.diff.as_mut())
-        {
-            diff.result = None;
-            diff.lines = None;
-            diff.requested = false;
-            diff.refreshing = true;
-        }
-        refresh(state);
-        return;
-    }
     let review = &mut state.console.as_mut().unwrap().review;
+    review.notice = None;
+    match key.code {
+        KeyCode::Char('r') => return refresh_diff(state),
+        KeyCode::Char('s') => {
+            if state.review_write.is_some() {
+                review.notice = Some(Err("Wait for the current git command to finish.".into()));
+            } else if let Some(action) = review.stage_action() {
+                start_write(state, action);
+            }
+            return;
+        }
+        _ => {}
+    }
     let page = review.page_height.max(1);
     if let Some(diff) = review.diff.as_mut() {
         let limit = diff
             .lines
             .as_ref()
             .map_or(0, |lines| lines.len().saturating_sub(page));
-        diff.scroll = move_index(diff.scroll, key.code, page, limit);
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) && !diff.hunks.is_empty() {
+            diff.selected_hunk = move_index(diff.selected_hunk, key.code, 1, diff.hunks.len() - 1);
+            diff.jump_to_hunk = true;
+        } else {
+            diff.scroll = move_index(diff.scroll, key.code, page, limit);
+            diff.jump_to_hunk = false;
+        }
     } else if let ReviewState::Ready(snapshot) = &review.state {
         review.selected = move_index(
             review.selected,
@@ -332,13 +493,13 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
         {
             let diff = DiffView::pending(file.clone());
             #[cfg(test)]
-            let diff = match &review.fixture_diff {
-                Some(text) => DiffView {
-                    result: Some(Ok(text.clone())),
-                    requested: false,
-                    ..diff
-                },
-                None => diff,
+            let diff = {
+                let mut diff = diff;
+                if let Some(text) = &review.fixture_diff {
+                    diff.set_result(Ok(text.clone()));
+                    diff.requested = false;
+                }
+                diff
             };
             review.diff = Some(diff);
             start_work(state);
@@ -395,134 +556,67 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
     if area.is_empty() || matches!(review.state, ReviewState::NotLoaded) {
         return;
     }
-    let hint_row = area.bottom() - 1;
+    let mut hints = Vec::new();
+    if let Some(diff) = &review.diff {
+        if diff.can_write() {
+            hints.push(if diff.file.staged {
+                "s to unstage hunk"
+            } else {
+                "s to stage hunk"
+            });
+        }
+        if diff.hunks.len() > 1 {
+            hints.push("↑/↓ to select hunk");
+        }
+        hints.extend(["PgUp/PgDn to scroll", "Esc to return"]);
+    } else if let Some(file) = review.selected_file() {
+        hints.push("Enter to view diff");
+        if file.can_write() {
+            hints.push(if file.staged {
+                "s to unstage file"
+            } else {
+                "s to stage file"
+            });
+        }
+    }
+    hints.push("r to refresh");
+    let lines = chrome::hint_sentences(theme, area.width, &hints);
+    let hint_height = area.height.min(lines.len() as u16);
     let mut body = Rect {
-        height: area.height.saturating_sub(1),
+        height: area.height - hint_height,
         ..area
     };
-    let mut hints = vec!["R to refresh"];
-    if let Some(diff) = &mut review.diff {
+    if let Some(Err(error)) = &review.notice {
+        let rows = error
+            .lines()
+            .map(|line| {
+                crate::transcript_view::wrapped_row_count(&Line::raw(line), usize::from(body.width))
+            })
+            .sum::<usize>();
+        let height = rows.min(3).min(usize::from(body.height)) as u16;
         frame.render_widget(
-            Line::styled(
-                chrome::truncate_renderer_width(
-                    &crate::command_surface::single_line(&diff.file.path),
-                    usize::from(body.width),
-                ),
-                theme.accent_style(),
-            ),
-            Rect {
-                height: body.height.min(1),
-                ..body
-            },
+            Paragraph::new(error.as_str())
+                .style(theme.muted_style())
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            Rect { height, ..body },
         );
-        body.y += 1;
-        body.height = body.height.saturating_sub(1);
-        review.page_height = usize::from(body.height);
-        if diff.width != body.width {
-            diff.width = body.width;
-            diff.lines = None;
-        }
-        let lines = diff.lines.get_or_insert_with(|| {
-            let lines = match &diff.result {
-                Some(Ok(text)) if text.is_empty() => vec![Line::styled(
-                    "No line changes for this file.",
-                    theme.muted_style(),
-                )],
-                Some(Ok(text)) => crate::diff_highlight::render_review_diff(text, theme),
-                Some(Err(error)) => vec![Line::styled(error.clone(), theme.muted_style())],
-                None => Vec::new(),
-            };
-            lines
-                .into_iter()
-                .flat_map(|line| crate::transcript_view::wrap_styled_line(line, body.width))
-                .collect()
-        });
-        if diff.result.is_none() {
-            diff.lines = None;
-            frame.render_widget(Line::styled("Loading diff…", theme.muted_style()), body);
-        } else {
-            let first = diff
-                .scroll
-                .min(lines.len().saturating_sub(review.page_height));
-            diff.scroll = first;
-            let visible = lines
-                .iter()
-                .skip(first)
-                .take(review.page_height)
-                .cloned()
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(visible), body);
-        }
-        hints = vec!["PgUp/PgDn to scroll", "Esc to return"];
+        body.y += height;
+        body.height -= height;
+    }
+    if let Some(diff) = &mut review.diff {
+        review.page_height = render_diff(frame, body, diff, theme);
     } else if let ReviewState::Ready(snapshot) = &review.state
         && !snapshot.files.is_empty()
     {
-        let more = (snapshot.more_files > 0 || snapshot.partial_status) && body.height > 1;
-        let page = usize::from(body.height.saturating_sub(u16::from(more)));
-        review.page_height = page;
-        review.list_scroll = review
-            .list_scroll
-            .min(review.selected)
-            .max(review.selected.saturating_add(1).saturating_sub(page));
-        let lines = snapshot
-            .files
-            .iter()
-            .enumerate()
-            .skip(review.list_scroll)
-            .take(page)
-            .map(|(index, file)| {
-                let suffix = if file.unreadable {
-                    "unreadable".into()
-                } else if file.binary {
-                    "binary".into()
-                } else {
-                    format!("+{} −{}", file.insertions, file.deletions)
-                };
-                let title = format!(
-                    "{} {}",
-                    file.status.letter(),
-                    crate::command_surface::single_line(&file.path)
-                );
-                let budget = usize::from(body.width).saturating_sub(suffix.chars().count() + 5);
-                let title = format!(
-                    "{} · {suffix}",
-                    chrome::truncate_renderer_width(&title, budget)
-                );
-                chrome::item_lines(
-                    theme,
-                    index == review.selected,
-                    None,
-                    &title,
-                    &[],
-                    body.width,
-                )[0]
-                .clone()
-            })
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines), body);
-        if more {
-            frame.render_widget(
-                Line::styled(
-                    if snapshot.partial_status {
-                        let count =
-                            crate::surfaces::usage_status::count(snapshot.more_files as u64);
-                        if snapshot.more_files == 0 {
-                            "… more files".into()
-                        } else {
-                            format!("… at least {count} more files")
-                        }
-                    } else {
-                        format!(
-                            "… {} more files",
-                            crate::surfaces::usage_status::count(snapshot.more_files as u64)
-                        )
-                    },
-                    theme.muted_style(),
-                ),
-                Rect::new(body.x, body.bottom() - 1, body.width, 1),
-            );
-        }
-        hints.insert(0, "Enter to view diff");
+        render_list(
+            frame,
+            body,
+            snapshot,
+            review.selected,
+            &mut review.list_scroll,
+            &mut review.page_height,
+            theme,
+        );
     } else {
         let message = match &review.state {
             ReviewState::NotLoaded | ReviewState::Loading => "Loading working-tree changes…",
@@ -537,11 +631,145 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
             body,
         );
     }
-    let lines = chrome::hint_sentences(theme, area.width, &hints);
     frame.render_widget(
         Paragraph::new(lines),
-        Rect::new(area.x, hint_row, area.width, 1),
+        Rect::new(area.x, area.bottom() - hint_height, area.width, hint_height),
     );
+}
+
+fn render_diff(frame: &mut Frame, mut body: Rect, diff: &mut DiffView, theme: &Theme) -> usize {
+    if body.is_empty() {
+        return 0;
+    }
+    frame.render_widget(
+        Line::styled(
+            chrome::truncate_renderer_width(
+                &crate::command_surface::single_line(&diff.file.path),
+                usize::from(body.width),
+            ),
+            theme.accent_style(),
+        ),
+        Rect { height: 1, ..body },
+    );
+    body.y += 1;
+    body.height -= 1;
+    let page = usize::from(body.height);
+    if diff.width != body.width {
+        diff.width = body.width;
+        diff.lines = None;
+    }
+    let Some(result) = &diff.result else {
+        frame.render_widget(Line::styled("Loading diff…", theme.muted_style()), body);
+        return page;
+    };
+    let lines = diff.lines.get_or_insert_with(|| {
+        let lines = match result {
+            Ok(text) if text.is_empty() => vec![Line::styled(
+                "No line changes for this file.",
+                theme.muted_style(),
+            )],
+            Ok(text) => crate::diff_highlight::render_review_diff(text, theme),
+            Err(error) => vec![Line::styled(error.clone(), theme.muted_style())],
+        };
+        let mut wrapped = Vec::new();
+        diff.hunk_rows.clear();
+        let mut hunks = diff.hunks.iter().peekable();
+        for (index, mut line) in lines.into_iter().enumerate() {
+            if hunks.next_if(|hunk| hunk.rendered_line == index).is_some() {
+                diff.hunk_rows.push(wrapped.len());
+                line.spans.insert(0, Span::raw("  "));
+            }
+            wrapped.extend(crate::transcript_view::wrap_styled_line(line, body.width));
+        }
+        wrapped
+    });
+    let selected_row = diff.hunk_rows.get(diff.selected_hunk).copied();
+    if std::mem::take(&mut diff.jump_to_hunk)
+        && let Some(row) = selected_row
+    {
+        diff.scroll = row;
+    }
+    diff.scroll = diff.scroll.min(lines.len().saturating_sub(page));
+    let visible = lines
+        .iter()
+        .enumerate()
+        .skip(diff.scroll)
+        .take(page)
+        .map(|(row, line)| {
+            let mut line = line.clone();
+            if Some(row) == selected_row
+                && let Some(marker) = line.spans.first_mut()
+            {
+                *marker = Span::styled(format!("{} ", chrome::MARK_SELECTED), theme.accent_style());
+            }
+            line
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible), body);
+    page
+}
+
+fn render_list(
+    frame: &mut Frame,
+    body: Rect,
+    snapshot: &ReviewSnapshot,
+    selected: usize,
+    scroll: &mut usize,
+    page_height: &mut usize,
+    theme: &Theme,
+) {
+    let more = (snapshot.more_files > 0 || snapshot.partial_status) && body.height > 1;
+    let page = usize::from(body.height.saturating_sub(u16::from(more)));
+    *page_height = page;
+    let staged = snapshot.files.partition_point(|file| file.staged);
+    let selected_row = selected + 1 + usize::from(staged > 0 && selected >= staged);
+    *scroll = (*scroll)
+        .min(selected_row)
+        .max((selected_row + 1).saturating_sub(page));
+    let lines = snapshot
+        .files
+        .iter()
+        .enumerate()
+        .flat_map(|(index, file)| {
+            let heading = (index == 0 || index == staged)
+                .then(|| chrome::group_line(theme, if file.staged { "Staged" } else { "Changes" }));
+            let suffix = if file.unreadable {
+                "unreadable".into()
+            } else if file.binary {
+                "binary".into()
+            } else {
+                format!("+{} −{}", file.insertions, file.deletions)
+            };
+            let title = format!(
+                "{} {}",
+                file.status.letter(),
+                crate::command_surface::single_line(&file.path)
+            );
+            let budget = usize::from(body.width).saturating_sub(suffix.chars().count() + 5);
+            let title = format!(
+                "{} · {suffix}",
+                chrome::truncate_renderer_width(&title, budget)
+            );
+            let [line, _] =
+                chrome::item_lines(theme, index == selected, None, &title, &[], body.width);
+            heading.into_iter().chain(std::iter::once(line))
+        })
+        .skip(*scroll)
+        .take(page)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), body);
+    if more {
+        let count = crate::surfaces::usage_status::count(snapshot.more_files as u64);
+        let text = match (snapshot.partial_status, snapshot.more_files) {
+            (true, 0) => "… more files".into(),
+            (true, _) => format!("… at least {count} more files"),
+            (false, _) => format!("… {count} more files"),
+        };
+        frame.render_widget(
+            Line::styled(text, theme.muted_style()),
+            Rect::new(body.x, body.bottom() - 1, body.width, 1),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -586,6 +814,7 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
             files: vec![ReviewFile {
                 path: "src/parser.rs".into(),
                 status: ReviewStatus::Modified,
+                staged: false,
                 insertions,
                 deletions,
                 binary: false,
@@ -604,6 +833,31 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
     state.console.as_mut().unwrap().review.fixture_diff = Some(format!(
         "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1 +1 @@\n{hunk}"
     ));
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_review_groups(state: &mut AppState) {
+    fixture_snapshot(state);
+    let review = &mut state.console.as_mut().unwrap().review;
+    let ReviewState::Ready(snapshot) = &mut review.state else {
+        unreachable!("fixture snapshot")
+    };
+    let staged = ReviewFile {
+        path: "README.md".into(),
+        staged: true,
+        ..snapshot.files[0].clone()
+    };
+    snapshot.files.insert(0, staged);
+    review.fixture_diff = Some(concat!(
+        "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n",
+        "@@ -1,2 +1,2 @@\n-old parser\n+new parser\n context\n",
+        "@@ -20,2 +20,2 @@\n context\n-old fallback\n+new fallback\n",
+    ).into());
+    snapshot.insertions = 3;
+    snapshot.deletions = 3;
+    snapshot.files[1].insertions = 2;
+    snapshot.files[1].deletions = 2;
+    review.last_stats = Some((3, 3, false));
 }
 
 #[cfg(test)]

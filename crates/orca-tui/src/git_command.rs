@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -56,11 +56,35 @@ pub(crate) fn run_git_write(
     label: &'static str,
     timeout: Duration,
 ) -> io::Result<GitCommandResult> {
+    run_git_write_with_stdin(workspace, args, label, timeout, Stdio::null())
+}
+
+pub(crate) fn run_git_write_with_input(
+    workspace: &Path,
+    args: &[&str],
+    label: &'static str,
+    timeout: Duration,
+    input: &[u8],
+) -> io::Result<GitCommandResult> {
+    // Stage the input before launch so a child that stops reading still obeys the deadline.
+    let mut file = tempfile::tempfile()?;
+    file.write_all(input)?;
+    file.rewind()?;
+    run_git_write_with_stdin(workspace, args, label, timeout, file.into())
+}
+
+fn run_git_write_with_stdin(
+    workspace: &Path,
+    args: &[&str],
+    label: &'static str,
+    timeout: Duration,
+    stdin: Stdio,
+) -> io::Result<GitCommandResult> {
     let mut command = git_command(workspace, args);
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .stdin(Stdio::null());
+        .stdin(stdin);
     collect_output(
         orca_tools::process::spawn_user_trusted_without_terminal(command, label, workspace)?,
         timeout,

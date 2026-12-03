@@ -8,15 +8,16 @@ use std::time::Duration;
 use orca_platform::fs::{FileIdentity, VerifiedDirectory};
 use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
 
-use super::{ReviewFile, ReviewSnapshot, ReviewStatus};
-use crate::git_command::{GitCommandResult, run_git};
+use super::{ReviewFile, ReviewSnapshot, ReviewStatus, ReviewWrite};
+use crate::git_command::{GitCommandResult, run_git, run_git_write, run_git_write_with_input};
 use crate::workspace_status::discover_git_identity;
 
 const MAX_FILES: usize = 500;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const GIT_LIMIT: usize = 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
-const TRUNCATED: &str = "\n… diff truncated";
+pub(super) const LOSSY: &str = "\n… diff contains non-UTF-8 text";
+pub(super) const TRUNCATED: &str = "\n… diff truncated";
 
 pub(super) struct WorkspaceRoot {
     directory: VerifiedDirectory,
@@ -72,21 +73,6 @@ fn require_success(output: GitCommandResult, operation: &str) -> Result<GitComma
     }
 }
 
-fn diff_bases(
-    workspace: &Path,
-    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
-) -> Result<&'static [&'static [&'static str]], String> {
-    let output = checked(
-        run(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]),
-        "find the base revision",
-    )?;
-    Ok(if output.success {
-        &[&["HEAD"]]
-    } else {
-        &[&["--cached"], &[]]
-    })
-}
-
 fn repository_prefix(
     workspace: &Path,
     run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
@@ -114,7 +100,6 @@ pub(super) fn read_snapshot(
         return Ok(None);
     }
     let prefix = repository_prefix(workspace, &mut run)?;
-    let bases = diff_bases(workspace, &mut run)?;
     let operation = "list working-tree changes";
     let status = require_success(
         checked(
@@ -134,8 +119,9 @@ pub(super) fn read_snapshot(
         operation,
     )?;
     let operation = "count changed lines";
-    let mut numbers = Vec::with_capacity(bases.len());
-    for base in bases {
+    let mut stats = Vec::new();
+    let mut partial_stats = status.stdout_omitted;
+    for staged in [false, true] {
         let mut args = vec![
             "diff",
             "--no-ext-diff",
@@ -144,22 +130,18 @@ pub(super) fn read_snapshot(
             "--numstat",
             "-z",
         ];
-        args.extend_from_slice(base);
-        args.extend(["--", "."]);
-        numbers.push(require_success(
-            checked(run(workspace, &args), operation)?,
-            operation,
-        )?);
-    }
-    let mut stats = HashMap::<_, (usize, usize, bool)>::new();
-    for output in &numbers {
-        for (path, (added, removed, binary)) in numstat(complete_records(output)) {
-            let total = stats.entry(path).or_default();
-            total.0 = total.0.saturating_add(added);
-            total.1 = total.1.saturating_add(removed);
-            total.2 |= binary;
+        if staged {
+            args.push("--cached");
         }
+        args.extend(["--", "."]);
+        let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
+        partial_stats |= output.stdout_omitted;
+        stats.push(output);
     }
+    let stats = [
+        numstat(complete_records(&stats[0])),
+        numstat(complete_records(&stats[1])),
+    ];
     let mut snapshot = ReviewSnapshot {
         branch: discover_git_identity(workspace, |path, args| {
             let output = run(path, args)?;
@@ -174,19 +156,34 @@ pub(super) fn read_snapshot(
         files: Vec::new(),
         more_files: 0,
         partial_status: status.stdout_omitted,
-        partial_stats: status.stdout_omitted || numbers.iter().any(|output| output.stdout_omitted),
+        partial_stats,
         insertions: 0,
         deletions: 0,
     };
+    let mut groups = [Vec::new(), Vec::new()];
+    let mut untracked_files = 0;
     for file in status_files(complete_records(&status), prefix.as_bytes()) {
-        if snapshot.files.len() < MAX_FILES {
-            snapshot.files.push(file);
+        untracked_files += usize::from(file.status == ReviewStatus::Untracked);
+        let group = &mut groups[usize::from(file.staged)];
+        if group.len() < MAX_FILES {
+            group.push(file);
         } else {
             snapshot.more_files += 1;
-            snapshot.partial_stats |= file.status == ReviewStatus::Untracked;
         }
     }
-    for &(insertions, deletions, _) in stats.values() {
+    let [mut changes, mut staged] = groups;
+    let capacity = MAX_FILES - staged.len();
+    snapshot.more_files += changes.len().saturating_sub(capacity);
+    changes.truncate(capacity);
+    staged.append(&mut changes);
+    snapshot.files = staged;
+    snapshot.partial_stats |= snapshot
+        .files
+        .iter()
+        .filter(|file| file.status == ReviewStatus::Untracked)
+        .count()
+        < untracked_files;
+    for &(insertions, deletions, _) in stats.iter().flat_map(HashMap::values) {
         snapshot.insertions = snapshot.insertions.saturating_add(insertions);
         snapshot.deletions = snapshot.deletions.saturating_add(deletions);
     }
@@ -207,7 +204,9 @@ pub(super) fn read_snapshot(
                 file.unreadable = true;
                 snapshot.partial_stats = true;
             }
-        } else if let Some(&(insertions, deletions, binary)) = stats.get(file.path.as_bytes()) {
+        } else if let Some(&(insertions, deletions, binary)) =
+            stats[usize::from(file.staged)].get(file.path.as_bytes())
+        {
             file.insertions = insertions;
             file.deletions = deletions;
             file.binary = binary;
@@ -234,11 +233,12 @@ fn status_files<'a>(bytes: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = R
     std::iter::from_fn(move || {
         loop {
             let record = records.next()?;
-            let Some(code) = record.get(..2) else {
+            let Some((&[index, worktree], path)) = record.first_chunk::<2>().zip(record.get(3..))
+            else {
                 continue;
             };
-            let status = ReviewStatus::from_status(code);
-            let previous_path = if status == ReviewStatus::Renamed {
+            let moved = |code| matches!(code, b'R' | b'C');
+            let previous_path = if moved(index) || moved(worktree) {
                 let old = records.next().filter(|path| !path.is_empty())?;
                 old.strip_prefix(prefix)
                     .and_then(|path| std::str::from_utf8(path).ok())
@@ -246,22 +246,49 @@ fn status_files<'a>(bytes: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = R
             } else {
                 None
             };
-            let Some(path) = record.get(3..).and_then(|path| path.strip_prefix(prefix)) else {
+            let Some(path) = path.strip_prefix(prefix) else {
                 continue;
             };
-            return Some(ReviewFile {
+            let valid_path = std::str::from_utf8(path).is_ok();
+            let row = |staged, status, previous_path| ReviewFile {
                 path: String::from_utf8_lossy(path).into_owned(),
                 status,
+                staged,
                 previous_path,
-                valid_path: std::str::from_utf8(path).is_ok(),
+                valid_path,
                 insertions: 0,
                 deletions: 0,
                 binary: false,
                 unreadable: false,
                 workspace_root: None,
+            };
+            return Some(match [index, worktree] {
+                [b'?', b'?'] => [None, Some(row(false, ReviewStatus::Untracked, None))],
+                [b'!', b'!'] => continue,
+                [b'U', _] | [_, b'U'] | [b'A', b'A'] | [b'D', b'D'] => {
+                    [None, Some(row(false, ReviewStatus::Unmerged, None))]
+                }
+                _ => [
+                    (index != b' ').then(|| {
+                        row(
+                            true,
+                            ReviewStatus::from_status(index),
+                            moved(index).then(|| previous_path.clone()).flatten(),
+                        )
+                    }),
+                    (worktree != b' ').then(|| {
+                        row(
+                            false,
+                            ReviewStatus::from_status(worktree),
+                            moved(worktree).then_some(previous_path).flatten(),
+                        )
+                    }),
+                ],
             });
         }
     })
+    .flatten()
+    .flatten()
 }
 
 fn numstat(bytes: &[u8]) -> HashMap<&[u8], (usize, usize, bool)> {
@@ -383,7 +410,11 @@ pub(super) fn read_diff(
         if contents.bytes.last().is_some_and(|byte| *byte != b'\n') && !contents.truncated {
             diff.push_str("\n\\ No newline at end of file\n");
         }
-        return Ok(bounded_diff(diff.as_bytes(), contents.truncated));
+        let mut diff = bounded_diff(diff.as_bytes(), contents.truncated);
+        if !contents.truncated && std::str::from_utf8(&contents.bytes).is_err() {
+            diff.push_str(LOSSY);
+        }
+        return Ok(diff);
     }
     file.workspace_root
         .as_ref()
@@ -391,27 +422,27 @@ pub(super) fn read_diff(
         .ok_or(
             "The workspace directory changed or is unavailable. Refresh Review to open this diff.",
         )?;
-    let bases = diff_bases(workspace, &mut run)?;
-    let mut diff = Vec::new();
-    let mut omitted = false;
     let operation = "read the file diff";
-    for base in bases {
-        let mut args = vec![
-            "--literal-pathspecs",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--relative",
-        ];
-        args.extend_from_slice(base);
-        args.extend(["--", &file.path]);
-        args.extend(file.previous_path.as_deref());
-        let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
-        diff.extend(output.stdout);
-        omitted |= output.output_omitted;
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--output-indicator-old=-",
+        "--output-indicator-new=+",
+        "--output-indicator-context= ",
+    ];
+    if file.staged {
+        args.push("--cached");
     }
-    Ok(bounded_diff(&diff, omitted))
+    args.extend(["--", &file.path]);
+    args.extend(file.previous_path.as_deref());
+    let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
+    Ok(bounded_diff(&output.stdout, output.output_omitted))
 }
 
 fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
@@ -423,8 +454,119 @@ fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
         }
         diff.truncate(end);
         diff.push_str(TRUNCATED);
+    } else if std::str::from_utf8(bytes).is_err() {
+        diff.push_str(LOSSY);
     }
     diff
+}
+
+const WRITE_LABEL: &str = "tui:review-write";
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, String> {
+    let (file, stage, hunk) = match action {
+        ReviewWrite::Stage { file } => (file, true, None),
+        ReviewWrite::Unstage { file } => (file, false, None),
+        ReviewWrite::StageHunk { file, patch } => (file, true, Some(patch)),
+        ReviewWrite::UnstageHunk { file, patch } => (file, false, Some(patch)),
+    };
+    if !file.can_write() {
+        return Err("This file cannot be changed from Review.".into());
+    }
+    file.workspace_root
+        .as_ref()
+        .filter(|root| root.verify(workspace).is_ok())
+        .ok_or("The workspace directory changed or is unavailable. Refresh Review to continue.")?;
+    let operation = if stage {
+        "stage the change"
+    } else {
+        "unstage the change"
+    };
+    if let Some(hunk) = &hunk {
+        if read_diff(workspace, &file, git)? != hunk.expected_diff {
+            return Err("The diff changed. Refresh Review to select a hunk again.".into());
+        }
+        if let Some(patch) = &hunk.input {
+            let prefix = repository_prefix(workspace, &mut git)?;
+            let directory = format!("--directory={}", prefix.trim_end_matches('/'));
+            let mut args = vec![
+                "apply",
+                "--cached",
+                "--unidiff-zero",
+                "--no-ignore-whitespace",
+                "--whitespace=nowarn",
+            ];
+            if !stage {
+                args.push("--reverse");
+            }
+            if !prefix.is_empty() {
+                args.push(&directory);
+            }
+            args.push("-");
+            write_result(
+                run_git_write_with_input(
+                    workspace,
+                    &args,
+                    WRITE_LABEL,
+                    WRITE_TIMEOUT,
+                    patch.as_bytes(),
+                ),
+                operation,
+            )?;
+            return Ok(if stage {
+                "Staged hunk"
+            } else {
+                "Unstaged hunk"
+            }
+            .into());
+        }
+    }
+    let mut args = vec!["--literal-pathspecs"];
+    if stage {
+        args.push("add");
+    } else {
+        let head = checked(
+            git(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]),
+            "find the base revision",
+        )?;
+        if head.exit_code == Some(1) {
+            // Before the first commit there is no HEAD to restore the index from.
+            args.extend(["rm", "--cached", "-f"]);
+        } else {
+            require_success(head, "find the base revision")?;
+            args.extend(["restore", "--staged"]);
+        }
+    }
+    args.extend(["--", &file.path]);
+    if file.status == ReviewStatus::Renamed {
+        args.extend(file.previous_path.as_deref());
+    }
+    write_result(
+        run_git_write(workspace, &args, WRITE_LABEL, WRITE_TIMEOUT),
+        operation,
+    )?;
+    Ok(if stage { "Staged" } else { "Unstaged" }.into())
+}
+
+fn write_result(
+    output: io::Result<GitCommandResult>,
+    operation: &str,
+) -> Result<GitCommandResult, String> {
+    let output = checked(output, operation)?;
+    if output.success {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr
+        .lines()
+        .map(crate::command_surface::single_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if stderr.trim().is_empty() {
+        Err(format!("Git could not {operation}."))
+    } else {
+        Err(stderr.trim().to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -525,9 +667,7 @@ mod tests {
         }
 
         let before = ready(&workspace);
-        let [tracked] = before.files.as_slice() else {
-            panic!("expected one tracked row, got {:?}", before.files);
-        };
+        let tracked = before.files.iter().find(|file| !file.staged).unwrap();
         assert_eq!(tracked.path, "notes.txt");
         let diff = read_diff(&workspace, tracked, git).unwrap();
         assert!(diff.contains("+original workspace edit"), "{diff}");
@@ -546,6 +686,7 @@ mod tests {
         std::fs::rename(&replacement, &workspace).unwrap();
         let timeout = std::time::Duration::from_secs(4);
         with_worker(|| {
+            handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
             handle_key(
                 &mut state,
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -716,11 +857,14 @@ mod tests {
         std::fs::write(workspace.join("staged.txt"), "staged\nunstaged\n").unwrap();
         let snapshot = ready(&workspace);
         assert_eq!((snapshot.insertions, snapshot.deletions), (2, 0));
-        let diff = read_diff(&workspace, &snapshot.files[0], git).unwrap();
-        assert!(
-            diff.contains("+staged") && diff.contains("+unstaged"),
-            "{diff}"
-        );
+        let [staged, unstaged] = snapshot.files.as_slice() else {
+            panic!("expected both groups, got {:?}", snapshot.files);
+        };
+        assert!(staged.staged && !unstaged.staged);
+        let staged_diff = read_diff(&workspace, staged, git).unwrap();
+        let unstaged_diff = read_diff(&workspace, unstaged, git).unwrap();
+        assert!(staged_diff.contains("+staged") && !staged_diff.contains("unstaged"));
+        assert!(unstaged_diff.contains("+unstaged") && !unstaged_diff.contains("+staged"));
     }
 
     #[cfg(unix)]

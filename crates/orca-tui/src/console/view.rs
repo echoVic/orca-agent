@@ -69,12 +69,15 @@ pub(crate) fn render_console(
         if tab == super::DetailsTab::Overview {
             super::overview::render(frame, details, state, theme);
         } else {
+            let mut title = format!("← Overview · {}", tab.label());
+            if tab == super::DetailsTab::Review
+                && let Some(status) = console.review.title_status(state.review_write.is_some())
+            {
+                title.push_str(" · ");
+                title.push_str(status);
+            }
             frame.render_widget(
-                chrome::preview_banner(
-                    theme,
-                    &format!("← Overview · {}", tab.label()),
-                    details.width,
-                ),
+                chrome::preview_banner(theme, &title, details.width),
                 Rect {
                     height: 1,
                     ..details
