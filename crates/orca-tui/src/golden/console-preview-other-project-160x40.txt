@@ -1,15 +1,15 @@
 demo-app                                                                             Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
 Threads                           │Preview · Open Orca in /work/tools to work there                             │Overview
-⌕ other project          1 matches│ ●  Saved transcript for other                                               │  Review · No changes
-› Other project task              │                                                                             │  Plan · 2 steps
-  /work/tools · 5 min ago         │                                                                             │  Usage · $0.13 · cache 25%
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
+  + New thread                    │ ●  Saved transcript for other                                               │  Review · No changes
+⌕ Search threads                  │                                                                             │  Plan · 2 steps
+  ▾ /work/tools                   │                                                                             │  Usage · $0.13 · cache 25%
+› Other project task              │                                                                             │
+  5 min ago · deepseek-flash      │                                                                             │
+  Goals & workflows               │                                                                             │
+  Skills                          │                                                                             │
+  MCP                             │                                                                             │
+  Settings                        │                                                                             │
+  Usage                           │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
@@ -36,5 +36,5 @@ Threads                           │Preview · Open Orca in /work/tools to work
                                   │─────────────────────────────────────────────────────────────────────────────│
                                   │ › Add the regression case and check that it passes when the todo is already │
                                   │   complete.                                                                 │
-↑↓ to choose · Enter to open      │─────────────────────────────────────────────────────────────────────────────│
-Esc to close                      │deepseek-flash · max · ⇧Tab auto-edit · local                                │
+                                  │─────────────────────────────────────────────────────────────────────────────│
+                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │

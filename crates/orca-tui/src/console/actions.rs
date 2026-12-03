@@ -239,6 +239,10 @@ pub(crate) fn handle_console_key(
     if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         && key.modifiers.is_empty()
         && state.console.as_ref().unwrap().focus != ConsoleFocus::Details
+        && state
+            .console
+            .as_ref()
+            .is_none_or(|console| console.threads.search.is_none())
         && preview::scroll_page(state, key.code == KeyCode::PageUp)
     {
         return true;
@@ -393,7 +397,7 @@ pub(crate) fn handle_console_key(
         let next = selected.map_or(0, |index| {
             index.saturating_add_signed(step).min(rows.len() - 1)
         });
-        fetch = !searching && near_catalog_end(&rows, selected.unwrap_or(next), next);
+        fetch = near_catalog_end(&rows, selected.unwrap_or(next), next);
         let id = rows[next].identity();
         if let Some(search) = &mut threads.search {
             search.clicked = None;

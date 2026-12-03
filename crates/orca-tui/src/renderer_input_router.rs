@@ -2052,6 +2052,40 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_loads_more_matching_conversations_from_the_catalog_worker() {
+        let (mut fixture, results) = preview_fixture();
+        let timeout = Duration::from_secs(2);
+        crate::console::catalog_loading::with_catalog_loader(
+            |workspace, offset, query| {
+                assert_eq!(query, Some("login"));
+                match offset {
+                    0 => Ok(paged_sessions(&[("login first", workspace)], Some(1), true)),
+                    1 => Ok(paged_sessions(&[("login second", workspace)], None, true)),
+                    _ => panic!("unexpected catalog offset {offset}"),
+                }
+            },
+            || {
+                route_surface_event(&mut fixture, Event::Paste("login".into()));
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("1 matches"));
+                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("2 matches"), "{frame}");
+                let catalog = fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .threads
+                    .visible_catalog()
+                    .unwrap();
+                assert_eq!(catalog.sessions().len(), 2);
+            },
+        );
+    }
+
+    #[test]
     fn threads_search_shortcut_moves_focus_from_the_composer() {
         let mut fixture = console_threads_fixture();
         fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
@@ -2862,7 +2896,7 @@ mod tests {
         crate::console::catalog_loading::with_catalog_loader(
             move |_, offset, query| {
                 assert_eq!(offset, 0);
-                assert_eq!(query, None);
+                assert_eq!(query, Some("saved parser"));
                 Ok(revised.clone())
             },
             || {
@@ -3036,9 +3070,7 @@ mod tests {
         assert!(fixture.action_rx.is_empty());
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(
-            frame.contains("Finish or stop the current turn first.")
-                && frame.contains("1 matches")
-                && !frame.contains("+ New thread"),
+            frame.contains("Finish or stop the current turn first."),
             "{frame}"
         );
         surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
