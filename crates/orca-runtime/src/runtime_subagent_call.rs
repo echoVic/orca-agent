@@ -336,6 +336,9 @@ fn enqueue_accepted_subagent(
     id: String,
 ) -> io::Result<()> {
     let registry = invocation.task_registry.clone();
+    if let Some(reason) = crate::subagent::scheduled_resume_refusal(&invocation.request) {
+        return registry.fail(&id, reason.into()).map_err(io::Error::other);
+    }
     let limits = invocation.config.subagents.limits;
     let mut budget_guard = crate::child_budget_ledger::PendingChildBudget::new(
         invocation.request.budget_reservation.clone(),
@@ -473,6 +476,12 @@ impl RuntimeToolCallRuntime {
         &self,
         invocation: RuntimeSubagentInvocation,
     ) -> RuntimeSubagentExecution {
+        if let Some(reason) = crate::subagent::scheduled_resume_refusal(&invocation.request) {
+            return RuntimeSubagentExecution {
+                output: failed_before_start(invocation, reason),
+                event_error: None,
+            };
+        }
         let registry = invocation.task_registry.clone();
         let limits = invocation.config.subagents.limits;
         let tool_request = invocation.tool_request.clone();
@@ -625,6 +634,12 @@ impl RuntimeSubagentBatch {
         if self.cancel.is_cancelled() {
             return RuntimeSubagentAdmission {
                 immediate: Some((index, cancelled_before_start(invocation))),
+                event_error: None,
+            };
+        }
+        if let Some(reason) = crate::subagent::scheduled_resume_refusal(&invocation.request) {
+            return RuntimeSubagentAdmission {
+                immediate: Some((index, failed_before_start(invocation, reason))),
                 event_error: None,
             };
         }
@@ -3222,6 +3237,9 @@ fn continuation_started_failure(
 }
 
 pub(crate) fn continuation_error(context: &str, error: &AgentContinuationError) -> String {
+    if matches!(error, AgentContinuationError::ScheduledRun) {
+        return error.to_string();
+    }
     format!("{} [{}]: {error}", context, error.contract_code())
 }
 

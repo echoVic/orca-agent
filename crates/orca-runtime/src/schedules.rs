@@ -2,6 +2,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::{
     DateTime, Datelike, LocalResult, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc, Weekday,
@@ -13,6 +14,7 @@ use crate::alarms::AlarmClock;
 use crate::thread_store::SessionWriter;
 
 mod files;
+pub mod run;
 
 pub const MAX_TASKS: usize = 10;
 pub const MIN_INTERVAL_MINUTES: u32 = 5;
@@ -160,6 +162,8 @@ pub enum ScheduleError {
     TooMany,
     NotFound(String),
     Deleted(String),
+    AlreadyRunning(String),
+    NotAttached,
     InvalidRule(String),
     NameTooLong,
     PromptTooLong,
@@ -178,6 +182,8 @@ impl fmt::Display for ScheduleError {
                 "This conversation already has {MAX_TASKS} recurring tasks."
             ),
             Self::NotFound(id) => write!(f, "No recurring task or active run has the id {id}."),
+            Self::AlreadyRunning(id) => write!(f, "Recurring task {id} is already running."),
+            Self::NotAttached => f.write_str("This conversation is not attached."),
             Self::Deleted(id) => write!(f, "Recurring task {id} has been deleted."),
             Self::InvalidRule(message) | Self::Io(message) => f.write_str(message),
             Self::NameTooLong => write!(
@@ -237,6 +243,10 @@ pub struct RunRecord {
     pub run_session: Option<String>,
     pub makes_up: bool,
     pub task_revision: u64,
+    // A coalesced skip is labelled with its first due time. Crash recovery
+    // also needs the last due time, even if the local zone has since changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_overlap_at_ms: Option<i64>,
 }
 
 impl RunEnd {
@@ -267,14 +277,25 @@ impl RunRecord {
             run_session: end.run_session,
             makes_up: flight.makes_up,
             task_revision: flight.task_revision.unwrap_or(task.revision),
+            last_overlap_at_ms: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRun {
+    pub task_id: String,
+    pub run_id: String,
+    pub agent_task_id: String,
+    pub thread_id: Option<String>,
+    pub started_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchedulesView {
     pub tasks: Vec<Task>,
     pub read_only: bool,
+    pub live: Vec<LiveRun>,
 }
 
 struct StoreState {
@@ -286,6 +307,7 @@ struct StoreState {
 pub struct ScheduleStore {
     state: Mutex<StoreState>,
     clock: Mutex<AlarmClock>,
+    monotonic_clock: Mutex<Arc<dyn Fn() -> Instant + Send + Sync>>,
     session_file: Option<PathBuf>,
     updates: watch::Sender<SchedulesView>,
 }
@@ -324,6 +346,7 @@ impl ScheduleStore {
                 files: files::TaskFiles::new(task_dir),
             }),
             clock: Mutex::new(Arc::new(|| Utc::now().timestamp_millis())),
+            monotonic_clock: Mutex::new(Arc::new(Instant::now)),
             session_file: session_file.map(Path::to_path_buf),
             updates,
         })
@@ -336,6 +359,24 @@ impl ScheduleStore {
 
     pub fn set_clock(&self, clock: AlarmClock) {
         *self.clock.lock().expect("schedule clock lock") = clock;
+    }
+
+    #[doc(hidden)]
+    pub fn set_monotonic_clock(&self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) {
+        *self
+            .monotonic_clock
+            .lock()
+            .expect("schedule monotonic clock lock") = clock;
+    }
+
+    pub(crate) fn monotonic_now(&self) -> Instant {
+        let clock = Arc::clone(
+            &self
+                .monotonic_clock
+                .lock()
+                .expect("schedule monotonic clock lock"),
+        );
+        clock()
     }
 
     pub fn normalize<Tz: TimeZone>(
@@ -487,6 +528,44 @@ impl ScheduleStore {
         self.updates.subscribe()
     }
 
+    pub fn set_live(&self, run: LiveRun) {
+        self.updates.send_modify(|view| {
+            if let Some(previous) = view
+                .live
+                .iter_mut()
+                .find(|entry| entry.run_id == run.run_id)
+            {
+                *previous = run;
+            } else {
+                view.live.push(run);
+            }
+        });
+    }
+
+    pub fn clear_live(&self, run_id: &str) {
+        self.updates.send_if_modified(|view| {
+            let len = view.live.len();
+            view.live.retain(|run| run.run_id != run_id);
+            view.live.len() != len
+        });
+    }
+
+    pub fn recompute_at_rules<Tz: TimeZone>(&self, tz: &Tz) -> Result<(), ScheduleError> {
+        let now = self.now_ms();
+        self.change(|snapshot, _| {
+            for task in &mut snapshot.tasks {
+                if task.state == TaskState::Active
+                    && matches!(task.rule, Rule::At { .. })
+                    && task.next_due_at_ms.is_some_and(|due| due > now)
+                {
+                    let after = now.max(task.last_scheduled_due_at_ms.unwrap_or(now));
+                    task.next_due_at_ms = Some(required_next(&task.rule, after, tz)?);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn take_due<Tz: TimeZone>(&self, tz: &Tz) -> Vec<DueRun> {
         let now = self.now_ms();
         let result = self.change(|snapshot, files| {
@@ -510,23 +589,46 @@ impl ScheduleStore {
                     due_at = next;
                 }
                 if task.in_flight.is_some() {
-                    let mut overlaps = Vec::new();
-                    while let Some(at) = task.next_due_at_ms.filter(|&at| at <= now) {
-                        let flight = InFlight {
-                            run_id: format!("{}-{at}", task.id),
-                            due_at_ms: at,
-                            started_at_ms: now,
-                            ..InFlight::default()
-                        };
-                        overlaps.push(RunRecord::from_end(
-                            task,
-                            &flight,
-                            RunEnd::without_usage(Outcome::Skipped, OVERLAP_REASON, now),
-                        ));
-                        task.last_scheduled_due_at_ms = Some(at);
-                        task.next_due_at_ms = next_time(&task.rule, at, tz);
-                    }
-                    files.record_runs(&task.id, overlaps)?;
+                    let (last, later) = if let Some(interval) = task.rule.interval_ms() {
+                        let later = (i128::from(now) - i128::from(due_at)) / i128::from(interval);
+                        let last = i128::from(due_at) + later * i128::from(interval);
+                        (last as i64, later)
+                    } else {
+                        let mut last = due_at;
+                        let mut later = 0;
+                        while let Some(at) = next_time(&task.rule, last, tz).filter(|&at| at <= now)
+                        {
+                            last = at;
+                            later += 1;
+                        }
+                        (last, later)
+                    };
+                    let reason = match later {
+                        0 => OVERLAP_REASON.to_owned(),
+                        1 => format!("{OVERLAP_REASON} (and 1 later occurrence)"),
+                        count => format!("{OVERLAP_REASON} (and {count} later occurrences)"),
+                    };
+                    let flight = InFlight {
+                        run_id: format!("{}-{due_at}", task.id),
+                        due_at_ms: due_at,
+                        started_at_ms: now,
+                        ..InFlight::default()
+                    };
+                    let mut record = RunRecord::from_end(
+                        task,
+                        &flight,
+                        RunEnd::without_usage(Outcome::Skipped, &reason, now),
+                    );
+                    record.last_overlap_at_ms = Some(last);
+                    let Ok((records, previous_overlap)) = files.record_runs(&task.id, vec![record])
+                    else {
+                        continue;
+                    };
+                    let recorded = &records[0];
+                    let last = recorded.last_overlap_at_ms.unwrap_or(recorded.due_at_ms);
+                    let last = last.max(previous_overlap.unwrap_or(last));
+                    task.last_scheduled_due_at_ms = Some(last);
+                    task.next_due_at_ms = next_time(&task.rule, last, tz);
                     task.last_outcome = Some(Outcome::Skipped);
                     continue;
                 }
@@ -563,9 +665,7 @@ impl ScheduleStore {
             let index = snapshot.live_index(id)?;
             let task = &mut snapshot.tasks[index];
             if task.in_flight.is_some() {
-                return Err(ScheduleError::Io(format!(
-                    "Recurring task {id} is already running."
-                )));
+                return Err(ScheduleError::AlreadyRunning(id.to_owned()));
             }
             let previous_due = task.next_due_at_ms;
             if task.state == TaskState::Active && matches!(task.rule, Rule::Every { .. }) {
@@ -600,7 +700,11 @@ impl ScheduleStore {
         self.settle_run(run_id, end).map(|(task, _)| task)
     }
 
-    fn settle_run(&self, run_id: &str, end: RunEnd) -> Result<(Task, RunRecord), ScheduleError> {
+    pub(crate) fn settle_run(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+    ) -> Result<(Task, RunRecord), ScheduleError> {
         self.change(|snapshot, files| {
             let task = snapshot
                 .tasks
@@ -690,7 +794,9 @@ impl ScheduleStore {
             if let Some(path) = &self.session_file {
                 SessionWriter::write_schedules_snapshot(path, &next)?;
             }
-            self.updates.send_replace(next.view(false));
+            let view = next.view(false);
+            self.updates
+                .send_modify(|current| current.tasks = view.tasks);
             state.snapshot = next;
         }
         Ok(result)
@@ -722,7 +828,11 @@ impl SchedulesRecord {
                 task_number(&task.id),
             )
         });
-        SchedulesView { tasks, read_only }
+        SchedulesView {
+            tasks,
+            read_only,
+            live: Vec::new(),
+        }
     }
 
     fn index(&self, id: &str) -> Result<usize, ScheduleError> {
@@ -1521,25 +1631,126 @@ mod tests {
     }
 
     #[test]
-    fn take_due_records_each_overlap_once_without_changing_the_start() {
+    fn one_unwritable_history_does_not_hold_other_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::restore(None, Some(dir.path().into()));
+        let now = clock(&store, 0);
+        create(&store, interval());
+        store.run_now("s1", &Utc).unwrap();
+        let blocked = dir.path().join("s1");
+        std::fs::write(&blocked, "blocks the history directory").unwrap();
+        create(&store, interval());
+
+        now.store(10 * MINUTE, Ordering::SeqCst);
+        let [run] = store.take_due(&Utc).try_into().unwrap();
+        assert_eq!(run.task.id, "s2");
+        for _ in 0..2 {
+            assert!(store.take_due(&Utc).is_empty());
+            let task = store
+                .list()
+                .into_iter()
+                .find(|task| task.id == "s1")
+                .unwrap();
+            assert_eq!(task.next_due_at_ms, Some(10 * MINUTE));
+        }
+        std::fs::remove_file(blocked).unwrap();
+        assert!(store.take_due(&Utc).is_empty());
+        assert_eq!(store.runs("s1", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manual_run_refuses_a_task_already_in_flight() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        create(&store, interval());
+        store.run_now("s1", &Utc).unwrap();
+        assert_eq!(
+            store.run_now("s1", &Utc),
+            Err(ScheduleError::AlreadyRunning("s1".into()))
+        );
+    }
+
+    #[test]
+    fn changing_zones_recomputes_only_future_at_rules() {
+        let store = ScheduleStore::restore(None, None);
+        let now = clock(&store, 0);
+        for hour in [1, 3] {
+            create(
+                &store,
+                Rule::At {
+                    hour,
+                    minute: 0,
+                    days: Days::Every,
+                },
+            );
+        }
+        create(&store, interval());
+        now.store(60 * MINUTE, Ordering::SeqCst);
+        store
+            .recompute_at_rules(&FixedOffset::east_opt(3600).unwrap())
+            .unwrap();
+        let due = |id| {
+            store
+                .list()
+                .into_iter()
+                .find(|task| task.id == id)
+                .unwrap()
+                .next_due_at_ms
+        };
+        assert_eq!(due("s1"), Some(60 * MINUTE));
+        assert_eq!(due("s2"), Some(120 * MINUTE));
+        assert_eq!(due("s3"), Some(10 * MINUTE));
+    }
+
+    #[test]
+    fn live_view_changes_without_saving_the_snapshot() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        clock(&store, 0);
+        create(&store, interval());
+        let before = std::fs::read(session.path()).unwrap();
+        let mut updates = store.subscribe();
+        let mut run = LiveRun {
+            task_id: "s1".into(),
+            run_id: "s1-0".into(),
+            agent_task_id: "task-scheduled-test".into(),
+            thread_id: None,
+            started_at_ms: 0,
+        };
+        store.set_live(run.clone());
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(updates.borrow_and_update().live, [run.clone()]);
+        run.thread_id = Some("child".into());
+        store.set_live(run.clone());
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(updates.borrow_and_update().live, [run.clone()]);
+        store.clear_live(&run.run_id);
+        assert!(updates.has_changed().unwrap());
+        assert!(updates.borrow_and_update().live.is_empty());
+        assert_eq!(std::fs::read(session.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn take_due_coalesces_five_overlaps_without_changing_the_start() {
         let store = ScheduleStore::restore(None, None);
         let now = clock(&store, 0);
         create(&store, interval());
         now.store(10 * MINUTE, Ordering::SeqCst);
         assert!(!store.take_due(&Utc)[0].makes_up);
-        now.store(35 * MINUTE, Ordering::SeqCst);
+        now.store(65 * MINUTE, Ordering::SeqCst);
         assert!(store.take_due(&Utc).is_empty());
         assert!(store.take_due(&Utc).is_empty());
         let records = store.runs("s1", 5).unwrap();
         assert_eq!(
             records.iter().map(|row| row.due_at_ms).collect::<Vec<_>>(),
-            [30 * MINUTE, 20 * MINUTE]
+            [20 * MINUTE]
         );
         assert!(records.iter().all(|row| row.outcome == Outcome::Skipped
-            && row.reason.as_deref() == Some("the previous run was still under way")));
+            && row.reason.as_deref()
+                == Some("the previous run was still under way (and 4 later occurrences)")));
         let task = &store.view().tasks[0];
         assert_eq!(task.last_started_at_ms, Some(10 * MINUTE));
-        assert_eq!(task.next_due_at_ms, Some(40 * MINUTE));
+        assert_eq!(task.next_due_at_ms, Some(70 * MINUTE));
     }
 
     #[test]
@@ -1682,18 +1893,18 @@ mod tests {
         now.store(10 * MINUTE, Ordering::SeqCst);
         assert_eq!(store.take_due(&Utc).len(), 1);
         let before_skip = std::fs::read(session.path()).unwrap();
-        now.store(20 * MINUTE, Ordering::SeqCst);
+        now.store(65 * MINUTE, Ordering::SeqCst);
         assert!(store.take_due(&Utc).is_empty());
         // Simulate losing the snapshot after the overlap record reached disk.
         std::fs::write(session.path(), before_skip).unwrap();
         let restored = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
-        clock(&restored, 20 * MINUTE);
+        clock(&restored, 65 * MINUTE);
         assert_eq!(
             restored.settle_interrupted_on_restore()[0].outcome,
             Outcome::Interrupted
         );
         assert!(restored.take_due(&Utc).is_empty());
-        assert_eq!(restored.view().tasks[0].next_due_at_ms, Some(30 * MINUTE));
+        assert_eq!(restored.view().tasks[0].next_due_at_ms, Some(70 * MINUTE));
         assert_eq!(restored.runs("s1", 10).unwrap().len(), 2);
     }
 

@@ -95,6 +95,7 @@ use crate::runtime_actor::operation_recovery::{
 };
 use crate::runtime_execution_policy::RuntimeExecutionPolicyHandle;
 use crate::runtime_surface as surface;
+use crate::schedules::{ScheduleError, ScheduleStore, SchedulesView};
 use crate::tasks::{
     DetachedPermissionRequest, DurableTypedProviderOutcome, MainSessionTerminalUpdate,
     TaskRegistry, detached_permission_interaction_id,
@@ -115,6 +116,8 @@ mod thread_actor_goal;
 mod thread_actor_interaction;
 #[path = "runtime_actor/thread_actor_operation.rs"]
 mod thread_actor_operation;
+#[path = "runtime_actor/thread_actor_schedules.rs"]
+mod thread_actor_schedules;
 #[path = "runtime_actor/thread_actor_shell_tasks.rs"]
 mod thread_actor_shell_tasks;
 #[path = "runtime_actor/thread_actor_task_workflow.rs"]
@@ -174,6 +177,13 @@ pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
 pub enum AlarmControl {
     Cancel { id: String },
     Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleControl {
+    RunNow { id: String },
+    StopRun { run_id: String },
+    Leave,
 }
 
 const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
@@ -3426,6 +3436,7 @@ impl fmt::Debug for OperationHandle {
 #[derive(Clone)]
 pub struct RuntimeThreadHandle {
     alarms: Option<Arc<AlarmStore>>,
+    schedules: Option<Arc<ScheduleStore>>,
     thread_id: String,
     session_id: Option<String>,
     parent_thread_id: Option<String>,
@@ -4400,6 +4411,24 @@ impl RuntimeThreadHandle {
         self.try_send(ThreadCommand::AlarmControl { action, reply })
             .map_err(|_| AlarmError::RuntimeUnavailable)?;
         result.recv().unwrap_or(Err(AlarmError::RuntimeUnavailable))
+    }
+
+    pub fn schedules(&self) -> Option<Arc<ScheduleStore>> {
+        self.schedules.clone()
+    }
+
+    pub fn subscribe_schedules(&self) -> Option<tokio::sync::watch::Receiver<SchedulesView>> {
+        self.schedules.as_ref().map(|store| store.subscribe())
+    }
+
+    pub fn schedule_control(
+        &self,
+        action: ScheduleControl,
+    ) -> Result<SchedulesView, ScheduleError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ScheduleControl { action, reply })
+            .map_err(|_| ScheduleError::NotAttached)?;
+        result.recv().unwrap_or(Err(ScheduleError::NotAttached))
     }
 
     /// Subscribe to authoritative queue revisions. Receivers can always read
@@ -5394,6 +5423,10 @@ enum ThreadCommand {
                 crate::prompt_queue::PromptQueueMutationError,
             >,
         >,
+    },
+    ScheduleControl {
+        action: ScheduleControl,
+        reply: SyncSender<Result<SchedulesView, ScheduleError>>,
     },
     AlarmControl {
         action: AlarmControl,
@@ -6460,6 +6493,7 @@ async fn run_host_supervisor(
                 thread.thread_extensions().insert(Arc::clone(&mcp_startup));
                 let handle = RuntimeThreadHandle {
                     alarms: None,
+                    schedules: None,
                     thread_id: thread_id.clone(),
                     session_id,
                     parent_thread_id,
@@ -13097,6 +13131,7 @@ struct ThreadActor {
     last_child_results_wake_owed: Vec<String>,
     last_alarm_wake: Option<Instant>,
     last_alarm_wake_due: Vec<String>,
+    schedule_runs: thread_actor_schedules::ScheduleRuns,
     recap_cancellations: HashMap<crate::recap::RecapRequestId, CancelToken>,
     recap_workers: HashMap<crate::recap::RecapRequestId, thread::JoinHandle<()>>,
     recap_inflight_keys: HashMap<String, crate::recap::RecapRequestId>,
@@ -17892,6 +17927,19 @@ impl ThreadActor {
             let store = AlarmStore::restore(prompt_queue_path.as_deref());
             thread.thread_extensions().insert(Arc::clone(&store));
             handle.alarms = Some(store);
+            let task_dir = handle
+                .session_id()
+                .and_then(|session| crate::tasks::scheduled_task_dir(session, "s1"))
+                .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
+            let store = ScheduleStore::restore(prompt_queue_path.as_deref(), task_dir);
+            store.settle_interrupted_on_restore();
+            if let Err(error) = store.recompute_at_rules(&chrono::Local)
+                && error != ScheduleError::ReadOnly
+            {
+                eprintln!("orca: failed to recompute restored schedules: {error}");
+            }
+            thread.thread_extensions().insert(Arc::clone(&store));
+            handle.schedules = Some(store);
         }
         let prompt_queue_snapshot = prompt_queue_path
             .as_deref()
@@ -17968,6 +18016,7 @@ impl ThreadActor {
             last_child_results_wake_owed: Vec::new(),
             last_alarm_wake: None,
             last_alarm_wake_due: Vec::new(),
+            schedule_runs: thread_actor_schedules::ScheduleRuns::new(),
             recap_cancellations: HashMap::new(),
             recap_workers: HashMap::new(),
             recap_inflight_keys: HashMap::new(),
@@ -19248,6 +19297,7 @@ impl ThreadActor {
                 tokio::select! {
                     biased;
                     _ = subagent_relay_poll.tick() => {
+                        self.poll_schedules();
                         self.drain_subagent_relays_while_idle();
                         self.drain_detached_permission_requests(None);
                         if self.operation_recovery.pending_manual_compaction.is_none() {
@@ -19298,6 +19348,7 @@ impl ThreadActor {
                     }
                     command = command_rx.recv() => {
                         let Some(command) = command else {
+                            self.shutdown_scheduled_runs().await;
                             let _ = self
                                 .shutdown_background_tasks(
                                     surface::SurfaceShutdownReason::ThreadClose,
@@ -19307,6 +19358,7 @@ impl ThreadActor {
                             break;
                         };
                         if let ThreadCommand::ShutdownThread { reply, reason } = command {
+                            self.shutdown_scheduled_runs().await;
                             subscription_seal_reason = match reason {
                                 surface::SurfaceShutdownReason::HostShutdown => {
                                     surface::SurfaceSubscriptionSealReason::HostShutdown
@@ -19556,6 +19608,7 @@ impl ThreadActor {
                     self.active = Some(active);
                 }
                 _ = subagent_relay_poll.tick() => {
+                    self.poll_schedules();
                     if self.task_queue_stop_requested()
                         && !active.generation.user_interrupted
                         && let Err(error) = self.interrupt_current_generation(&mut active, None, false)
@@ -19608,6 +19661,7 @@ impl ThreadActor {
                 command = command_rx.recv() => {
                     match command {
                         Some(ThreadCommand::ShutdownThread { reply, reason }) => {
+                            self.shutdown_scheduled_runs().await;
                             subscription_seal_reason = match reason {
                                 surface::SurfaceShutdownReason::HostShutdown => {
                                     surface::SurfaceSubscriptionSealReason::HostShutdown
@@ -19903,6 +19957,7 @@ impl ThreadActor {
                             self.active = Some(active);
                         }
                         None => {
+                            self.shutdown_scheduled_runs().await;
                             let _ = self.pause_active_goal(
                                 &mut active,
                                 "goal run paused because runtime command channel closed",
@@ -19973,6 +20028,9 @@ impl ThreadActor {
             match command {
                 ThreadCommand::RegisterTaskPromptQueue { reply, .. } => {
                     let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ScheduleControl { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
                 }
                 ThreadCommand::AlarmControl { reply, .. } => {
                     let _ = reply.send(Err(AlarmError::RuntimeUnavailable));
@@ -20481,6 +20539,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.register_task_prompt_queue(close, cancel, *turn));
+            }
+            ThreadCommand::ScheduleControl { action, reply } => {
+                let _ = reply.send(self.apply_schedule_control(action));
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
@@ -21647,6 +21708,9 @@ impl ThreadActor {
                 let _ = reply.send(Err(RuntimeHostError::OperationActive {
                     operation_id: active.operation_id,
                 }));
+            }
+            ThreadCommand::ScheduleControl { action, reply } => {
+                let _ = reply.send(self.apply_schedule_control(action));
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
@@ -50515,6 +50579,7 @@ mod tests {
         let thread_id = raw_thread_id.to_string();
         let handle = RuntimeThreadHandle {
             alarms: None,
+            schedules: None,
             thread_id: thread_id.clone(),
             session_id: None,
             parent_thread_id: None,

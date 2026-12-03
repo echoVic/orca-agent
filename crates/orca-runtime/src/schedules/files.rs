@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ pub(super) struct TaskFiles {
     root: Option<PathBuf>,
     notes: HashMap<String, String>,
     runs: HashMap<String, Vec<RunRecord>>,
+    failed_writes: HashSet<String>,
 }
 
 impl TaskFiles {
@@ -19,6 +20,7 @@ impl TaskFiles {
             root,
             notes: HashMap::new(),
             runs: HashMap::new(),
+            failed_writes: HashSet::new(),
         }
     }
 
@@ -83,6 +85,24 @@ impl TaskFiles {
     pub(super) fn record_runs(
         &mut self,
         id: &str,
+        records: Vec<RunRecord>,
+    ) -> io::Result<(Vec<RunRecord>, Option<i64>)> {
+        let result = self.append_runs(id, records);
+        match &result {
+            Ok(_) => {
+                self.failed_writes.remove(id);
+            }
+            Err(error) if self.failed_writes.insert(id.to_owned()) => {
+                eprintln!("orca: failed to write recurring task {id} history: {error}");
+            }
+            Err(_) => (),
+        }
+        result
+    }
+
+    fn append_runs(
+        &mut self,
+        id: &str,
         mut records: Vec<RunRecord>,
     ) -> io::Result<(Vec<RunRecord>, Option<i64>)> {
         let mut pending: HashMap<_, _> = records
@@ -92,11 +112,12 @@ impl TaskFiles {
             .collect();
         let mut last_overlap = None;
         let mut keep = |record: RunRecord| {
-            if record.outcome == Outcome::Skipped
-                && record.reason.as_deref() == Some(OVERLAP_REASON)
-            {
-                last_overlap = last_overlap.max(Some(record.due_at_ms));
-            }
+            let overlap = record.last_overlap_at_ms.or_else(|| {
+                (record.outcome == Outcome::Skipped
+                    && record.reason.as_deref() == Some(OVERLAP_REASON))
+                .then_some(record.due_at_ms)
+            });
+            last_overlap = last_overlap.max(overlap);
             if let Some(index) = pending.remove(&record.run_id) {
                 records[index] = record;
             }
@@ -149,9 +170,9 @@ fn scan_records(file: &File, mut visit: impl FnMut(RunRecord)) -> io::Result<u64
         if line.last() != Some(&b'\n') {
             return Ok(complete_len);
         }
-        let record = serde_json::from_slice(&line)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        visit(record);
+        if let Ok(record) = serde_json::from_slice(&line) {
+            visit(record);
+        }
         complete_len += bytes as u64;
     }
 }
@@ -209,6 +230,22 @@ mod tests {
     }
 
     #[test]
+    fn journal_passes_over_an_unreadable_complete_line_without_removing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(Some(dir.path().into()));
+        let path = dir.path().join("s1/runs.jsonl");
+        let malformed = b"{unreadable complete line}\n";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, malformed).unwrap();
+        assert!(store.runs("s1", 10).unwrap().is_empty());
+        let run = store.run_now("s1", &Utc).unwrap();
+        let end = RunEnd::without_usage(Outcome::Interrupted, "test", 10);
+        store.settle(&run.run_id, end, &Utc).unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(malformed));
+        assert_eq!(store.runs("s1", 10).unwrap()[0].run_id, run.run_id);
+    }
+
+    #[test]
     fn journal_keeps_complete_lines_after_a_torn_tail_and_returns_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(Some(dir.path().into()));
@@ -235,6 +272,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.runs("s1", 10).unwrap()[0].run_id, first);
         let second = finish();
+        assert!(!fs::read_to_string(&path).unwrap().contains("torn"));
         let records = store.runs("s1", 10).unwrap();
         assert_eq!(
             records

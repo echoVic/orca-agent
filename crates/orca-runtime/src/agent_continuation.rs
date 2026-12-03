@@ -3080,6 +3080,9 @@ impl ChildAgentCoordinator {
         selector: &str,
     ) -> Result<AgentContinuationId, AgentContinuationError> {
         let selector = selector.trim();
+        if crate::tasks::TaskRecord::is_scheduled_run_id(selector) {
+            return Err(AgentContinuationError::ScheduledRun);
+        }
         if selector.is_empty() {
             return Err(AgentContinuationError::NotFound);
         }
@@ -4249,6 +4252,8 @@ pub(crate) enum AgentContinuationErrorCode {
 /// Stable error surface for continuation validation, fencing, and persistence.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum AgentContinuationError {
+    /// Scheduled runs can only be started by the scheduler.
+    ScheduledRun,
     /// The requested continuation or compatibility selector does not exist.
     NotFound,
     /// A caller attempted to create an already-existing continuation identity.
@@ -4331,7 +4336,7 @@ impl AgentContinuationError {
     /// Returns the stable machine-readable category for this error.
     pub(crate) const fn code(&self) -> AgentContinuationErrorCode {
         match self {
-            Self::NotFound => AgentContinuationErrorCode::NotFound,
+            Self::NotFound | Self::ScheduledRun => AgentContinuationErrorCode::NotFound,
             Self::AlreadyExists { .. } => AgentContinuationErrorCode::AlreadyExists,
             Self::InvalidUuid { .. } => AgentContinuationErrorCode::InvalidUuid,
             Self::WrongUuidVersion { .. } => AgentContinuationErrorCode::WrongUuidVersion,
@@ -4364,7 +4369,7 @@ impl AgentContinuationError {
     /// Returns the stable external continuation error code; it has no side effects and groups internal fence and corruption details into the contract surface.
     pub(crate) const fn contract_code(&self) -> &'static str {
         match self {
-            Self::NotFound => CONTINUATION_NOT_FOUND_CODE,
+            Self::NotFound | Self::ScheduledRun => CONTINUATION_NOT_FOUND_CODE,
             Self::ParentMismatch { .. } => CONTINUATION_PARENT_MISMATCH_CODE,
             Self::LeaseHeld { .. } => CONTINUATION_ACTIVE_CODE,
             Self::TaskBindingMismatch { .. } | Self::CompatibilityMismatch => {
@@ -4395,6 +4400,7 @@ impl AgentContinuationError {
 impl fmt::Display for AgentContinuationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ScheduledRun => formatter.write_str(crate::tasks::SCHEDULED_RUN_REFUSAL),
             Self::NotFound => formatter.write_str("continuation was not found"),
             Self::AlreadyExists { continuation_id } => {
                 write!(formatter, "continuation {continuation_id} already exists")

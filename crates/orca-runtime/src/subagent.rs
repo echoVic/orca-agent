@@ -127,12 +127,24 @@ pub fn create_subagent_request(tool_request: &ToolRequest) -> SubagentRequest {
 }
 
 /// Resolve the live parent request before the child is queued or detached.
+pub(crate) fn scheduled_resume_refusal(request: &SubagentRequest) -> Option<&'static str> {
+    request
+        .resume_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| crate::tasks::TaskRecord::is_scheduled_run_id(id))
+        .map(|_| crate::tasks::SCHEDULED_RUN_REFUSAL)
+}
+
 pub(crate) fn prepare_fork_request(
     request: &mut SubagentRequest,
     config: &RunConfig,
     parent: Option<&Conversation>,
     task_registry: &crate::tasks::TaskRegistry,
 ) -> Result<Option<&'static str>, String> {
+    if let Some(reason) = scheduled_resume_refusal(request) {
+        return Err(reason.into());
+    }
     if request.context == RoleContextPolicy::Fresh {
         return Ok(None);
     }

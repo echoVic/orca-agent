@@ -502,8 +502,11 @@ impl RuntimeToolActorContext {
         else {
             return ToolResult::invalid_input(request, "missing required field: message");
         };
-        if task_registry.get(task_id).is_none() {
+        let Some(task) = task_registry.get(task_id) else {
             return ToolResult::failed(request, format!("task '{task_id}' not found"), None);
+        };
+        if task.is_scheduled_run() {
+            return ToolResult::failed(request, crate::tasks::SCHEDULED_RUN_REFUSAL, None);
         }
         match task_registry.queue_child_message(task_id, message) {
             Ok(queued) => ToolResult::completed(

@@ -375,7 +375,7 @@ impl AgentController {
         };
         let thread_id = child.thread_id().to_string();
         let kept_in_process = self.keeps_subagents_in_process();
-        if kept_in_process
+        if (kept_in_process || crate::tasks::TaskRecord::is_scheduled_run_id(&request.agent_id))
             && let Err(error) = request
                 .task_registry
                 .bind_subagent_thread(&request.agent_id, &thread_id)

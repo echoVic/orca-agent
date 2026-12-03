@@ -3774,6 +3774,33 @@ impl TaskRegistry {
         launch_intent: Option<QueuedSubagentLaunchIntent>,
         gets_a_thread_of_its_own: bool,
     ) -> TaskHandle {
+        self.insert_subagent(
+            description,
+            agent_type,
+            parent_task_id,
+            launch_intent,
+            gets_a_thread_of_its_own,
+            false,
+        )
+        .expect("task registry insert failed")
+    }
+
+    pub(crate) fn insert_scheduled_run(&self, description: String) -> Result<TaskRecord, String> {
+        let handle =
+            self.insert_subagent(description, Some("general".into()), None, None, true, true)?;
+        self.get(&handle.id)
+            .ok_or_else(|| "scheduled task record is unavailable".into())
+    }
+
+    fn insert_subagent(
+        &self,
+        description: String,
+        agent_type: Option<String>,
+        parent_task_id: Option<String>,
+        launch_intent: Option<QueuedSubagentLaunchIntent>,
+        gets_a_thread_of_its_own: bool,
+        scheduled: bool,
+    ) -> Result<TaskHandle, String> {
         if let Some(intent) = &launch_intent {
             intent
                 .validate()
@@ -3790,31 +3817,39 @@ impl TaskRegistry {
                 .expect("task registry parent refresh failed")
                 .and_then(|record| record.parent_task_id);
         }
-        let id = new_task_id();
+        let id = if scheduled {
+            format!("{SCHEDULED_TASK_PREFIX}{}", uuid::Uuid::new_v4())
+        } else {
+            new_task_id()
+        };
         let created_at_ms = now_ms();
         let control = TaskControl {
             cancel: CancelToken::new(),
             pause: Arc::new(AtomicBool::new(false)),
             stopped_by_person: Arc::new(Mutex::new(None)),
-            runs_on_its_own_thread: Arc::new(AtomicBool::new(false)),
+            runs_on_its_own_thread: Arc::new(AtomicBool::new(scheduled)),
             gets_a_thread_of_its_own,
             end_reported: Arc::new(AtomicBool::new(false)),
             worker: Arc::new(Mutex::new(None)),
         };
         let sequence = self
             .allocate_sequence()
-            .expect("submission sequence persistence failed");
+            .map_err(|error| error.to_string())?;
         let record = TaskRecord {
             id: id.clone(),
             registry_owner: self.owner_stamp(),
             sequence,
             parent_task_id,
             task_type: TaskType::Subagent,
-            status: TaskStatus::Queued,
+            status: if scheduled {
+                TaskStatus::Running
+            } else {
+                TaskStatus::Queued
+            },
             is_backgrounded: false,
             description,
             created_at_ms,
-            started_at_ms: None,
+            started_at_ms: scheduled.then_some(created_at_ms),
             completed_at_ms: None,
             name: None,
             agent_type,
@@ -3918,18 +3953,20 @@ impl TaskRegistry {
             record.control.cancel.cancel();
         }
         tasks.insert(id.clone(), record);
-        self.persist_current_task(&tasks, &id)
-            .expect("task registry insert failed");
+        if let Err(error) = self.persist_current_task(&tasks, &id) {
+            tasks.remove(&id);
+            return Err(error);
+        }
         drop(tasks);
         // A new child moves the queue and live counts; a caller waiting for
         // capacity must see it, not only its own submissions.
         self.announce_scope();
 
-        TaskHandle {
+        Ok(TaskHandle {
             id,
             task_type: TaskType::Subagent,
             workflow_run_id: None,
-        }
+        })
     }
 
     pub fn create_main_session(&self, description: String) -> TaskHandle {
@@ -4646,6 +4683,9 @@ impl TaskRegistry {
         };
         let queued = message.clone();
         self.mutate_task(id, |record| {
+            if record.is_scheduled_run() {
+                return Err(SCHEDULED_RUN_REFUSAL.into());
+            }
             if is_terminal(record.status) {
                 return Err(format!(
                     "task '{}' is {} and can no longer be steered; resume it with resume_from instead",
@@ -6420,7 +6460,9 @@ fn map_task_transcript_continuation_error(
     error: AgentContinuationError,
 ) -> TaskTranscriptReadError {
     match error {
-        AgentContinuationError::NotFound => TaskTranscriptReadError::NotFound,
+        AgentContinuationError::NotFound | AgentContinuationError::ScheduledRun => {
+            TaskTranscriptReadError::NotFound
+        }
         AgentContinuationError::ParentMismatch { .. }
         | AgentContinuationError::TaskBindingMismatch { .. }
         | AgentContinuationError::ContinuationMismatch { .. }
@@ -6951,7 +6993,18 @@ impl PersistedTaskRecord {
     }
 }
 
+pub(crate) const SCHEDULED_RUN_REFUSAL: &str = "This is a run of a recurring task. It takes no messages from this conversation; change the task with the schedule tool.";
+const SCHEDULED_TASK_PREFIX: &str = "task-scheduled-";
+
 impl TaskRecord {
+    pub(crate) fn is_scheduled_run(&self) -> bool {
+        Self::is_scheduled_run_id(&self.id)
+    }
+
+    pub(crate) fn is_scheduled_run_id(id: &str) -> bool {
+        id.starts_with(SCHEDULED_TASK_PREFIX)
+    }
+
     pub(crate) fn is_settled_subagent(&self) -> bool {
         self.task_type == TaskType::Subagent
             && matches!(
@@ -7907,6 +7960,39 @@ fn migrate_legacy_task_sessions(legacy_root: &Path, target_root: &Path) -> io::R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduled_records_refuse_guidance_and_continuation() {
+        let registry = TaskRegistry::new("scheduled-guidance".into());
+        let run = registry
+            .execution_scope(&Default::default())
+            .admit_scheduled_run("scheduled".into())
+            .unwrap()
+            .unwrap();
+        let ordinary = registry.create_subagent("ordinary".into(), None);
+        let refusal = "This is a run of a recurring task. It takes no messages from this conversation; change the task with the schedule tool.";
+        assert_eq!(
+            registry
+                .queue_child_message(&run.id, "change the plan")
+                .unwrap_err(),
+            refusal
+        );
+        assert_eq!(registry.pending_child_message_count(&run.id), 0);
+        assert!(
+            registry
+                .queue_child_message(&ordinary.id, "change the plan")
+                .is_ok()
+        );
+        registry.complete(&run.id, "result".into()).unwrap();
+        let coordinator = crate::agent_continuation::ChildAgentCoordinator::new(registry).unwrap();
+        assert_eq!(
+            coordinator
+                .resolve_selector(&run.id)
+                .unwrap_err()
+                .to_string(),
+            refusal
+        );
+    }
+
     /// In three real runs main doubted a person's stop ("but I didn't stop
     /// it") and once started the agent again: "the user" read to it as
     /// possibly itself, and the notice called the line a child's report.

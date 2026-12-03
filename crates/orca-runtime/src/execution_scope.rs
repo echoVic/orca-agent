@@ -847,6 +847,26 @@ impl<'a> ExecutionScope<'a> {
         })
     }
 
+    /// Takes a lease immediately, leaving accepted work first in line.
+    pub(crate) fn admit_scheduled_run(
+        &self,
+        description: String,
+    ) -> Result<Option<TaskRecord>, String> {
+        let _lock = self
+            .registry
+            .execution_scope_lock()
+            .map_err(|error| error.to_string())?;
+        self.arbiter.decide(|_| {
+            if self.running() >= self.limits.max_running
+                || !self.queued().is_empty()
+                || self.refuses().is_some()
+            {
+                return Ok(None);
+            }
+            self.registry.insert_scheduled_run(description).map(Some)
+        })
+    }
+
     fn acquire_locked(&self, state: &mut ArbiterState, task_id: &str, now_ms: i64) -> Admission {
         let Some(record) = self.registry.get(task_id) else {
             return Admission::Queued;
@@ -982,6 +1002,75 @@ mod tests {
             max_running,
             max_queued: 4,
             max_live_tasks: 16,
+        }
+    }
+
+    #[test]
+    fn scheduled_admission_leaves_no_record_when_full() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+        let first = scope
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        assert!(
+            scope
+                .admit_scheduled_run("scheduled".into())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.list().len(), 1);
+        assert_eq!(scope.running_for_test(), [first.task_id]);
+        assert!(scope.queued().is_empty());
+    }
+
+    #[test]
+    fn scheduled_admission_does_not_pass_accepted_work() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+        let first = scope
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        let second = scope
+            .submit_subagent("second".into(), None, None, 1)
+            .unwrap();
+        registry.complete(&first.task_id, "done".into()).unwrap();
+        assert!(
+            scope
+                .admit_scheduled_run("scheduled".into())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.list().len(), 2);
+        assert_eq!(scope.running(), 0);
+        assert_eq!(scope.queued()[0].id, second.task_id);
+    }
+
+    #[test]
+    fn scheduled_admission_races_regular_submission_for_one_slot() {
+        for _ in 0..200 {
+            let (registry, limits) = scope_with(small(1));
+            let scope = ExecutionScope::new(&registry, limits);
+            let barrier = std::sync::Barrier::new(2);
+            let (scheduled, ordinary) = std::thread::scope(|threads| {
+                let worker = threads.spawn(|| {
+                    barrier.wait();
+                    scope.admit_scheduled_run("scheduled".into()).unwrap()
+                });
+                barrier.wait();
+                let ordinary = scope
+                    .submit_subagent("ordinary".into(), None, None, 1)
+                    .unwrap();
+                (worker.join().unwrap(), ordinary)
+            });
+            assert_eq!(scope.running(), 1);
+            if let Some(record) = scheduled {
+                assert!(record.id.starts_with("task-scheduled-"));
+                assert_eq!(scope.running_for_test(), [record.id]);
+                assert_eq!(scope.queued()[0].id, ordinary.task_id);
+            } else {
+                assert_eq!(scope.running_for_test(), [ordinary.task_id]);
+                assert!(scope.queued().is_empty());
+            }
         }
     }
 

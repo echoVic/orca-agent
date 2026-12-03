@@ -10,7 +10,7 @@
   },
   "normative_document": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.md",
   "closed_inventory": {
-    "private_thread_command_additions": ["AlarmControl"],
+    "private_thread_command_additions": ["AlarmControl", "ScheduleControl"],
     "queue_surface_follow_field_additions": ["wake: Option<RuntimeWake>"],
     "surface_event_families": [
       "Operation",

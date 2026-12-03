@@ -2248,22 +2248,22 @@ mod alarm_firing {
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
-    const START: i64 = 1_800_000_000_000;
-    const MINUTE: i64 = 60_000;
+    pub(super) const START: i64 = 1_800_000_000_000;
+    pub(super) const MINUTE: i64 = 60_000;
     const PASS: Duration = Duration::from_millis(50);
-    const LIVENESS: Duration = Duration::from_secs(8);
-    const AGENT_LIVENESS: Duration = if cfg!(windows) {
+    pub(super) const LIVENESS: Duration = Duration::from_secs(8);
+    pub(super) const AGENT_LIVENESS: Duration = if cfg!(windows) {
         Duration::from_secs(30)
     } else {
         LIVENESS
     };
 
-    struct Provider {
+    pub(super) struct Provider {
         requests: Receiver<Request>,
         _stop: mpsc::Sender<()>,
     }
 
-    struct Request {
+    pub(super) struct Request {
         body: Value,
         socket: TcpStream,
     }
@@ -2282,7 +2282,17 @@ mod alarm_firing {
                 .collect()
         }
 
-        fn last_user(&self) -> &str {
+        pub(super) fn last_tool(&self) -> &str {
+            self.messages()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "tool")
+                .expect("tool response")["content"]
+                .as_str()
+                .unwrap()
+        }
+
+        pub(super) fn last_user(&self) -> &str {
             self.messages()
                 .iter()
                 .rev()
@@ -2292,18 +2302,18 @@ mod alarm_firing {
                 .unwrap()
         }
 
-        fn reply(mut self, response: Value) {
+        pub(super) fn reply(mut self, response: Value) {
             let body = format!("data: {response}\n\ndata: [DONE]\n\n");
             write!(self.socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
 
-        fn finish(self) {
+        pub(super) fn finish(self) {
             self.reply(
                 json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}),
             );
         }
 
-        fn call(self, id: &str, name: &str, arguments: Value) {
+        pub(super) fn call(self, id: &str, name: &str, arguments: Value) {
             self.reply(json!({"choices": [{
                 "delta": {"reasoning_content": "Call the tool.", "tool_calls": [{
                     "index": 0, "id": id, "type": "function",
@@ -2314,7 +2324,7 @@ mod alarm_firing {
     }
 
     impl Provider {
-        fn new(config: &mut RunConfig) -> Self {
+        pub(super) fn new(config: &mut RunConfig) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             config.provider = ProviderKind::DeepSeek;
             config.api_key = Some("test-only".into());
@@ -2370,15 +2380,15 @@ mod alarm_firing {
             }
         }
 
-        fn next(&self) -> Request {
+        pub(super) fn next(&self) -> Request {
             self.next_with_timeout(LIVENESS)
         }
 
-        fn next_with_timeout(&self, timeout: Duration) -> Request {
+        pub(super) fn next_with_timeout(&self, timeout: Duration) -> Request {
             self.requests.recv_timeout(timeout).expect("model request")
         }
 
-        fn quiet_for(&self, passes: usize) {
+        pub(super) fn quiet_for(&self, passes: usize) {
             for _ in 0..passes {
                 assert!(
                     matches!(
@@ -2391,7 +2401,7 @@ mod alarm_firing {
         }
     }
 
-    fn config(cwd: &tempfile::TempDir) -> RunConfig {
+    pub(super) fn config(cwd: &tempfile::TempDir) -> RunConfig {
         let mut config = test_config(cwd.path().to_path_buf());
         config.alarms.interactive = true;
         config.history_mode = HistoryMode::Record;
@@ -2412,7 +2422,7 @@ mod alarm_firing {
         (store, time, alarm)
     }
 
-    fn wait_for(predicate: impl FnMut() -> bool, description: &str) {
+    pub(super) fn wait_for(predicate: impl FnMut() -> bool, description: &str) {
         wait_for_with_timeout(predicate, description, LIVENESS);
     }
 
@@ -2455,7 +2465,7 @@ mod alarm_firing {
         thread.prompt_queue(PromptQueueAction::List).unwrap();
     }
 
-    fn transcript(thread: &RuntimeThreadHandle) -> SessionTranscript {
+    pub(super) fn transcript(thread: &RuntimeThreadHandle) -> SessionTranscript {
         history::load_session(thread.session_id().unwrap()).unwrap()
     }
 
@@ -3423,6 +3433,571 @@ mod alarm_firing {
             &OperationOutcome::Completed(RunStatus::Success)
         );
         host.shutdown().unwrap();
+    }
+}
+
+mod scheduled_runs {
+    use super::alarm_firing::{
+        AGENT_LIVENESS, LIVENESS, MINUTE, Provider, START, config, transcript, wait_for,
+    };
+    use super::*;
+    use orca_runtime::prompt_queue::PromptQueueAction;
+    use orca_runtime::runtime_host::{RuntimeThreadHandle, ScheduleControl};
+    use orca_runtime::schedules::{
+        Outcome, PausedBy, Rule, RunRecord, ScheduleError, ScheduleStore, Task, TaskDraft,
+        TaskMode, TaskState, Unit,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    const INTERVAL: i64 = 5 * MINUTE;
+
+    fn task(store: &ScheduleStore) -> (Task, Arc<AtomicI64>) {
+        let now = Arc::new(AtomicI64::new(START));
+        let clock = now.clone();
+        store.set_clock(Arc::new(move || clock.load(Ordering::Acquire)));
+        let draft = TaskDraft {
+            name: "Daily commit summary".into(),
+            rule: Rule::Every {
+                n: 5,
+                unit: Unit::Minutes,
+            },
+            prompt: "Summarise yesterday's commits.".into(),
+            mode: TaskMode::AutoEdit,
+            model: None,
+            run_limit_secs: Some(45),
+            failure_limit: None,
+        };
+        let task = store
+            .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+            .unwrap();
+        (task, now)
+    }
+
+    fn end(store: &ScheduleStore, task: &Task, count: usize) -> RunRecord {
+        wait_for(
+            || store.runs(&task.id, 10).unwrap().len() == count && store.view().live.is_empty(),
+            "schedule did not settle",
+        );
+        store.runs(&task.id, 10).unwrap().remove(0)
+    }
+
+    fn after_pass(thread: &RuntimeThreadHandle, store: &ScheduleStore, now: i64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        store.set_clock(Arc::new(move || {
+            let _ = tx.send(());
+            now
+        }));
+        rx.recv_timeout(LIVENESS).expect("schedule pass");
+        thread.prompt_queue(PromptQueueAction::List).unwrap();
+    }
+
+    fn surface_snapshot(
+        thread: &RuntimeThreadHandle,
+    ) -> Arc<orca_runtime::surface::SurfaceSnapshot> {
+        let AttachResult::FreshAttached { attachment } =
+            thread.surface().attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+                interaction_capabilities: BTreeSet::new(),
+            })
+        else {
+            panic!("could not attach to inspect the main surface");
+        };
+        attachment.baseline.snapshot
+    }
+
+    #[test]
+    fn a_fork_starts_without_tasks_or_their_directory() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let source = host.start_thread(config.clone(), "source").unwrap();
+            let (task, _) = task(&source.schedules().unwrap());
+            let turn = source
+                .start_turn(HostedTurnRequest::new("seed history"), io::sink())
+                .unwrap();
+            provider.next().finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            config.history_mode = HistoryMode::Fork(source.session_id().unwrap().into());
+            let fork = host.start_thread(config, "fork").unwrap();
+            assert!(fork.schedules().unwrap().view().tasks.is_empty());
+            let path =
+                orca_runtime::tasks::scheduled_task_dir(fork.session_id().unwrap(), &task.id)
+                    .unwrap();
+            assert!(!path.parent().unwrap().exists());
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn restores_once_and_the_flag_off_preserves_the_snapshot() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config.clone(), "interrupted run")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let run = store.run_now(&task.id, &chrono::Local).unwrap();
+            let path = transcript(&thread).path;
+            let session = thread.session_id().unwrap().to_owned();
+            host.shutdown().unwrap();
+            let before = fs::read(&path).unwrap();
+            config.history_mode = HistoryMode::Resume(session);
+            let mut disabled = config.clone();
+            disabled.alarms.interactive = false;
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(disabled, "flag off").unwrap();
+            attach_interactive_surface(&thread);
+            assert!(thread.schedules().is_none());
+            host.shutdown().unwrap();
+            let snapshots = |bytes: Vec<u8>| {
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.contains("runtime.schedules.snapshot"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(snapshots(fs::read(&path).unwrap()), snapshots(before));
+            for _ in 0..2 {
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config.clone(), "recover run").unwrap();
+                let recovered = end(&thread.schedules().unwrap(), &task, 1);
+                assert_eq!(recovered.run_id, run.run_id);
+                assert_eq!(recovered.outcome, Outcome::Interrupted);
+                assert_eq!(
+                    recovered.reason.as_deref(),
+                    Some("Orca quit during the run")
+                );
+                host.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn due_run_reports_usage_and_writes_only_schedule_snapshots_on_main() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.model = ModelSelection::parse(Some("deepseek-chat".into())).unwrap();
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "scheduled report").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, now) = task(&store);
+            attach_interactive_surface(&thread);
+            let path = transcript(&thread).path;
+            let before = fs::read(&path).unwrap();
+            let before_surface = surface_snapshot(&thread);
+            now.store(START + INTERVAL, Ordering::Release);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                request
+                    .last_user()
+                    .contains("<scheduled-run task=\"s1\" name=\"Daily commit summary\">")
+            );
+            assert!(request.last_user().contains("Last run: none."));
+            assert!(
+                request
+                    .last_user()
+                    .ends_with("<task>\nSummarise yesterday's commits.\n</task>")
+            );
+            let live = &store.view().live[0];
+            assert!(live.agent_task_id.starts_with("task-scheduled-"));
+            wait_for(
+                || store.view().live[0].thread_id.is_some(),
+                "run thread was not bound",
+            );
+            let child_id = store.view().live[0].thread_id.clone().unwrap();
+            assert!(
+                host.handle()
+                    .resolve_live_thread(&child_id)
+                    .unwrap()
+                    .schedules()
+                    .is_none()
+            );
+            now.store(START + INTERVAL + 100, Ordering::Release);
+            request.reply(json!({"choices": [{"delta": {"content": "Done"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "prompt_cache_hit_tokens": 40, "prompt_cache_miss_tokens": 60}}));
+            let report = end(&store, &task, 1);
+            assert_eq!(report.outcome, Outcome::Report);
+            assert_eq!(report.tokens, 120);
+            assert!(report.cost > 0.0);
+            assert_eq!(report.run_session.as_deref(), Some(child_id.as_str()));
+            assert_eq!(report.duration_ms, 100);
+            let bytes = fs::read(&path).unwrap();
+            assert!(bytes.starts_with(&before));
+            let appended = std::str::from_utf8(&bytes[before.len()..]).unwrap();
+            assert!(appended.lines().count() >= 2);
+            assert!(
+                appended
+                    .lines()
+                    .all(|line| line.contains("runtime.schedules.snapshot"))
+            );
+            assert!(
+                thread
+                    .task_registry()
+                    .claim_pending_subagent_results()
+                    .is_empty()
+            );
+            let after_surface = surface_snapshot(&thread);
+            assert!(after_surface.items == before_surface.items);
+            assert!(after_surface.tasks == before_surface.tasks);
+            assert!(after_surface.subagents == before_surface.subagents);
+            assert!(after_surface.interactions == before_surface.interactions);
+            provider.quiet_for(2);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn busy_paused_main_with_alarms_held_still_runs_a_due_task() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "busy main").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, now) = task(&store);
+            attach_interactive_surface(&thread);
+            let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+            thread
+                .prompt_queue(PromptQueueAction::Pause {
+                    expected_revision: queue.revision,
+                })
+                .unwrap();
+            thread
+                .alarms()
+                .unwrap()
+                .set_hold(Some(orca_runtime::AlarmHold::Limit));
+            let turn = thread
+                .start_turn(HostedTurnRequest::new("main turn"), io::sink())
+                .unwrap();
+            let main = provider.next();
+            assert_eq!(main.last_user(), "main turn");
+            now.store(START + INTERVAL, Ordering::Release);
+            let child = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(child.last_user().contains("<scheduled-run"));
+            child.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            main.finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            provider.quiet_for(2);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn detached_pass_leaves_due_time_and_reattach_makes_up_once() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "detached main").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            thread.detach_prompt_queue_surface();
+            after_pass(&thread, &store, START + 3 * INTERVAL);
+            assert_eq!(store.view().tasks, [task.clone()]);
+            assert!(store.view().live.is_empty());
+            assert!(matches!(
+                thread.schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone()
+                }),
+                Err(ScheduleError::NotAttached)
+            ));
+            provider.quiet_for(1);
+            attach_interactive_surface(&thread);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                request
+                    .last_user()
+                    .contains("This run makes up for one or more runs that were missed.")
+            );
+            request.finish();
+            assert!(end(&store, &task, 1).makes_up);
+            provider.quiet_for(1);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn full_scope_skips_without_a_task_and_failed_launch_releases_its_slot() {
+        with_orca_home(|_| {
+            for (full, outcome) in [(true, Outcome::Skipped), (false, Outcome::Failed)] {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                config.subagents.limits.max_running = 1;
+                config.subagents.max_depth = 0;
+                let limits = config.subagents.limits;
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config, "admission").unwrap();
+                let store = thread.schedules().unwrap();
+                let (task, now) = task(&store);
+                let registry = thread.task_registry();
+                let scope = registry.execution_scope(&limits);
+                if full {
+                    scope
+                        .submit_subagent("occupy slot".into(), None, None, START)
+                        .unwrap();
+                }
+                let count = registry.list().len();
+                attach_interactive_surface(&thread);
+                now.store(START + INTERVAL, Ordering::Release);
+                let run = end(&store, &task, 1);
+                assert_eq!(run.outcome, outcome);
+                assert_eq!(scope.running(), usize::from(full));
+                assert!(scope.queued().is_empty());
+                assert!(run.run_session.is_none());
+                if full {
+                    assert_eq!(run.reason.as_deref(), Some("no agent slot was free"));
+                    assert_eq!(registry.list().len(), count);
+                    assert_eq!(store.view().tasks[0].failures_in_a_row, 0);
+                } else {
+                    assert!(run.reason.unwrap().starts_with("The run could not start: "));
+                    assert_eq!(registry.list().len(), count + 1);
+                }
+                host.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn timeouts_pause_after_three_and_manual_run_can_stop_a_paused_task() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "run limits").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, now) = task(&store);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_secs(clock.load(Ordering::Acquire) as u64)
+            }));
+            attach_interactive_surface(&thread);
+            for count in 1..=3 {
+                now.store(START + count as i64 * INTERVAL, Ordering::Release);
+                let _request = provider.next_with_timeout(AGENT_LIVENESS);
+                elapsed.fetch_add(46, Ordering::Release);
+                let record = end(&store, &task, count);
+                assert_eq!(record.outcome, Outcome::Failed);
+                assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The run passed its limit of 45 seconds and was stopped.")
+                );
+            }
+            assert_eq!(
+                store.view().tasks[0].state,
+                TaskState::Paused {
+                    by: PausedBy::Failures
+                }
+            );
+            after_pass(&thread, &store, START + 4 * INTERVAL);
+            provider.quiet_for(1);
+            let run_now = ScheduleControl::RunNow {
+                id: task.id.clone(),
+            };
+            let view = thread.schedule_control(run_now.clone()).unwrap();
+            let _request = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(
+                thread.schedule_control(run_now).unwrap_err(),
+                ScheduleError::AlreadyRunning(task.id.clone())
+            );
+            let stop = ScheduleControl::StopRun {
+                run_id: view.live[0].run_id.clone(),
+            };
+            thread.schedule_control(stop.clone()).unwrap();
+            let record = end(&store, &task, 4);
+            assert_eq!(record.outcome, Outcome::Interrupted);
+            assert_eq!(record.reason.as_deref(), Some("Stopped by you"));
+            thread.schedule_control(stop).unwrap();
+            assert_eq!(store.runs(&task.id, 10).unwrap().len(), 4);
+            assert_eq!(store.view().tasks[0].failures_in_a_row, 3);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn model_can_inspect_and_stop_a_run_but_cannot_steer_or_continue_it() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "main model tools").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            let live = thread
+                .schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone(),
+                })
+                .unwrap();
+            let id = &live.live[0].agent_task_id;
+            let _child = provider.next_with_timeout(AGENT_LIVENESS);
+            let registry = thread.task_registry();
+            let ordinary = registry.create_subagent("ordinary agent".into(), None);
+            let approvals = Arc::new(AtomicUsize::new(0));
+            let turn = thread
+                .start_turn(
+                    HostedTurnRequest::new("Inspect the agents").with_approval_handler(Arc::new(
+                        AllowApprovalHandler {
+                            calls: approvals.clone(),
+                        },
+                    )),
+                    io::sink(),
+                )
+                .unwrap();
+            let call_index = std::cell::Cell::new(0);
+            let call = |request: super::alarm_firing::Request, name, args| {
+                let index = call_index.get();
+                call_index.set(index + 1);
+                request.call(&format!("tool-{index}"), name, args);
+                provider.next_with_timeout(AGENT_LIVENESS)
+            };
+            let tool_text = |request: &super::alarm_firing::Request| request.last_tool().to_owned();
+            let next = call(provider.next(), "task_list", json!({}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert!(
+                output["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == id.as_str())
+            );
+            assert!(id.starts_with("task-scheduled-"));
+            let next = call(next, "task_wait", json!({"task_ids": [id], "wait_ms": 0}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert_eq!(output["tasks"][0]["task_id"], id.as_str());
+            assert_eq!(output["tasks"][0]["status"], "running");
+            let next = call(next, "task_read_output", json!({"task_id": id}));
+            let output: serde_json::Value = serde_json::from_str(&tool_text(&next)).unwrap();
+            assert_eq!(output["task_id"], id.as_str());
+            assert_eq!(output["status"], "running");
+            let next = call(
+                next,
+                "subagent_message",
+                json!({"task_id": id, "message": "extra work"}),
+            );
+            let refusal = "This is a run of a recurring task. It takes no messages from this conversation; change the task with the schedule tool.";
+            assert!(tool_text(&next).contains(refusal));
+            assert_eq!(registry.pending_child_message_count(id), 0);
+            let next = call(
+                next,
+                "subagent_message",
+                json!({"task_id": ordinary.id, "message": "extra work"}),
+            );
+            assert_eq!(registry.pending_child_message_count(&ordinary.id), 1);
+            let mut next = call(next, "task_stop", json!({"task_id": id}));
+            let stopped = end(&store, &task, 1);
+            assert_eq!(stopped.outcome, Outcome::Interrupted);
+            assert_eq!(stopped.reason.as_deref(), Some("The run was stopped"));
+            let count = registry.list().len();
+            for mode in ["sync", "async"] {
+                next = call(
+                    next,
+                    "subagent",
+                    json!({"description": "continue run", "prompt": "extra work", "mode": mode, "resume_from": id}),
+                );
+                assert!(tool_text(&next).contains(refusal));
+            }
+            assert_eq!(registry.list().len(), count);
+            registry
+                .complete(&ordinary.id, "ordinary result".into())
+                .unwrap();
+            next.finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            assert!(approvals.load(Ordering::Acquire) > 0);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn token_cancel_leave_and_shutdown_record_one_interruption() {
+        with_orca_home(|_| {
+            for reason in ["token", "leave", "shutdown"] {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config.clone(), reason).unwrap();
+                let store = thread.schedules().unwrap();
+                let (task, _) = task(&store);
+                attach_interactive_surface(&thread);
+                let view = thread
+                    .schedule_control(ScheduleControl::RunNow {
+                        id: task.id.clone(),
+                    })
+                    .unwrap();
+                let _request = provider.next_with_timeout(AGENT_LIVENESS);
+                let record = thread
+                    .task_registry()
+                    .get(&view.live[0].agent_task_id)
+                    .unwrap();
+                let child = host
+                    .handle()
+                    .resolve_live_thread(&record.subagent_child_thread_id.unwrap())
+                    .unwrap();
+                let expected = match reason {
+                    "token" => {
+                        record.control.cancel.cancel();
+                        "The run was stopped"
+                    }
+                    "leave" => {
+                        thread.schedule_control(ScheduleControl::Leave).unwrap();
+                        host.handle().stop_kept_subagents(Duration::from_secs(5));
+                        "The conversation was closed during the run"
+                    }
+                    _ => {
+                        thread.shutdown().unwrap();
+                        "The conversation was closed during the run"
+                    }
+                };
+                config.history_mode = HistoryMode::Resume(thread.session_id().unwrap().to_owned());
+                if reason != "shutdown" {
+                    assert_eq!(end(&store, &task, 1).reason.as_deref(), Some(expected));
+                }
+                host.shutdown().unwrap();
+                assert!(!matches!(
+                    child.state(),
+                    Ok(RuntimeThreadState::Running { .. })
+                ));
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config, "reopen").unwrap();
+                let report = end(&thread.schedules().unwrap(), &task, 1);
+                assert_eq!(report.outcome, Outcome::Interrupted);
+                assert!(
+                    report.reason.as_deref() == Some(expected)
+                        || (reason == "shutdown"
+                            && report.reason.as_deref() == Some("Orca quit during the run"))
+                );
+                host.shutdown().unwrap();
+            }
+        });
     }
 }
 
