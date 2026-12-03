@@ -456,3 +456,48 @@ fn an_untracked_hunk_stages_the_bytes_review_displayed() {
         );
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.seed("notes.txt", "base\n");
+    let parent = fixture.git(&["rev-parse", "HEAD"]);
+    let hooks = fixture.directory.path().join(".git/review-hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("post-commit");
+    std::fs::write(&hook, "#!/bin/sh\nsleep 90\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.set_file("notes.txt", "staged\n");
+    fixture.git(&["add", "notes.txt"]);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "Published notes");
+        fixture.press(KeyCode::Enter);
+        let result = fixture
+            .events
+            .recv_timeout(std::time::Duration::from_secs(75))
+            .unwrap();
+        fixture.state.update(result);
+        assert_eq!(fixture.git(&["rev-parse", "HEAD^"]), parent);
+        let short = fixture.git(&["rev-parse", "--short", "HEAD"]);
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert_eq!(
+            review.title_status(false),
+            Some(
+                format!(
+                    "Committed {} Published notes (a hook timed out)",
+                    short.trim()
+                )
+                .as_str()
+            )
+        );
+        assert!(!review.has_commit_form());
+    });
+}

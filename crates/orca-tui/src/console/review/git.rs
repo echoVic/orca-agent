@@ -821,30 +821,121 @@ fn verify_workspace(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<()
 
 fn commit(workspace: &Path, root: Option<&WorkspaceRoot>, message: &str) -> Result<String, String> {
     verify_workspace(workspace, root)?;
-    write_result(
-        run_git_write_with_input(
-            workspace,
-            &["commit", "-F", "-"],
-            WRITE_LABEL,
-            WRITE_TIMEOUT,
-            message.as_bytes(),
-        ),
-        "commit",
+    let branch = checked(
+        git(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
+        "find the branch",
     )?;
-    let log = git(workspace, &["log", "-1", "--format=%h%x00%s"]);
-    if let Ok(log) = log
-        && log.success
-        && !log.output_omitted
-        && let Some((sha, summary)) = String::from_utf8_lossy(&log.stdout)
-            .trim_end()
-            .split_once('\0')
-    {
-        return Ok(format!(
-            "Committed {sha} {}",
-            crate::command_surface::single_line(summary)
-        ));
+    let reference = match branch.exit_code {
+        Some(0) => std::str::from_utf8(&branch.stdout)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n'))
+            .filter(|text| text.starts_with("refs/heads/"))
+            .ok_or("Git could not find the branch.")?,
+        Some(1) => "HEAD",
+        _ => return Err("Git could not find the branch.".into()),
+    };
+    let before = read_commit_ref(workspace, reference)?;
+    let output = run_git_write_with_input(
+        workspace,
+        &["commit", "-F", "-"],
+        WRITE_LABEL,
+        WRITE_TIMEOUT,
+        message.as_bytes(),
+    )
+    .map_err(|error| format!("Could not commit: {error}"))?;
+    if !output.success && !output.timed_out {
+        return write_result(Ok(output), "commit").and(Err("Git could not commit.".into()));
     }
-    Ok("Committed".into())
+    const UNCERTAIN: &str = "The commit may have succeeded. Check git log.";
+    let Ok(after) = read_commit_ref(workspace, reference) else {
+        return Ok(UNCERTAIN.into());
+    };
+    if after == before {
+        return write_result(Ok(output), "commit").and(Err("Git could not commit.".into()));
+    }
+    let Some((sha, summary)) = after
+        .as_deref()
+        .and_then(|id| matching_commit(workspace, id, before.as_deref(), message))
+    else {
+        return Ok(UNCERTAIN.into());
+    };
+    let suffix = if output.timed_out {
+        " (a hook timed out)"
+    } else {
+        ""
+    };
+    Ok(format!("Committed {sha} {summary}{suffix}"))
+}
+
+fn read_commit_ref(workspace: &Path, reference: &str) -> Result<Option<String>, String> {
+    let operation = "read the commit ref";
+    let output = checked(
+        git(workspace, &["rev-parse", "--verify", "--quiet", reference]),
+        operation,
+    )?;
+    if output.exit_code == Some(1) {
+        return Ok(None);
+    }
+    let output = require_success(output, operation)?;
+    std::str::from_utf8(output.stdout.trim_ascii())
+        .ok()
+        .filter(|id| is_object_id(id))
+        .map(|id| Some(id.to_owned()))
+        .ok_or_else(|| format!("Git could not {operation}."))
+}
+
+fn matching_commit(
+    workspace: &Path,
+    id: &str,
+    parent: Option<&str>,
+    message: &str,
+) -> Option<(String, String)> {
+    let output = git(
+        workspace,
+        &[
+            "--no-replace-objects",
+            "show",
+            "-s",
+            "--no-notes",
+            "--format=format:%P%x00%h%x00%s%x00%B",
+            id,
+            "--",
+        ],
+    )
+    .ok()?;
+    if !output.success || output.stdout_omitted {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let mut fields = text.splitn(4, '\0');
+    let parents = fields.next()?;
+    let sha = fields.next()?;
+    let summary = fields.next()?;
+    let actual = fields.next()?;
+    if parents.split_whitespace().next() != parent || actual != clean_message(message) {
+        return None;
+    }
+    Some((sha.to_owned(), crate::command_surface::single_line(summary)))
+}
+
+// Git's default cleanup for a message supplied on stdin trims trailing whitespace
+// and collapses blank lines. A hook that rewrites the message is reported as uncertain.
+fn clean_message(message: &str) -> String {
+    let mut cleaned = String::new();
+    let mut blank = false;
+    for line in message.lines() {
+        let line = line.trim_end_matches(|ch: char| ch.is_ascii_whitespace());
+        if line.is_empty() {
+            blank = !cleaned.is_empty();
+            continue;
+        }
+        if std::mem::take(&mut blank) {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(line);
+        cleaned.push('\n');
+    }
+    cleaned
 }
 
 fn write_result(output: io::Result<GitCommandResult>, operation: &str) -> Result<(), String> {
