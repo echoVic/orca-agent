@@ -2161,6 +2161,15 @@ fn held_agent_ends_before_ingress() -> &'static std::sync::Mutex<HashMap<String,
 }
 
 #[cfg(test)]
+fn held_provider_completion_notifications()
+-> &'static Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>> {
+    static GATES: std::sync::OnceLock<
+        Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>>,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
 fn held_queue_close_for_test() -> &'static Mutex<HashMap<String, HeldAgentEnd>> {
     static GATES: std::sync::OnceLock<Mutex<HashMap<String, HeldAgentEnd>>> =
         std::sync::OnceLock::new();
@@ -32705,7 +32714,11 @@ mod tests {
             panic!("durable provider outcome operation was queued");
         };
         if mode == "cancelled-ready" {
-            wait_for_background_cancel_race_prefix(&surface, &first_generation);
+            wait_for_background_cancel_race_prefix(
+                &surface,
+                &first_generation,
+                "Mock slow stream started.",
+            );
         }
         let _ = committed_surface_value(
             attachment
@@ -33015,7 +33028,11 @@ mod tests {
                     })
                 ));
                 assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
-                assert_background_cancel_race_reply(&snapshot, &thread);
+                assert_background_cancel_race_reply(
+                    &snapshot,
+                    &thread,
+                    "Mock slow stream started.",
+                );
             }
             "completed" => {
                 assert!(snapshot.background_operations.is_empty());
@@ -34951,6 +34968,22 @@ mod tests {
         host.shutdown().expect("shutdown transfer ordering host");
     }
 
+    const RELEASE_MARKER_REPLY_PREFIX: &str = "Mock release-marker stream started.";
+    const RELEASE_MARKER_REPLY_COMPLETE: &str =
+        "Mock release-marker stream started.Mock release-marker stream completed.";
+
+    // Dropping the sender lets the worker report the already durable outcome.
+    fn hold_provider_completion_notification(
+        operation_id: &surface::SurfaceOperationId,
+    ) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        held_provider_completion_notifications()
+            .lock()
+            .unwrap()
+            .insert(operation_id.clone(), gate);
+        release
+    }
+
     #[test]
     fn accepted_provider_background_cancel_wins_a_ready_completion() {
         let cwd = tempfile::tempdir().unwrap();
@@ -34961,6 +34994,7 @@ mod tests {
                 "cancel ready provider completion",
             )
             .expect("start provider cancel race thread");
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let surface = thread.surface();
         let attachment = fresh_surface_attachment(&surface);
         let reserved = committed_surface_value(
@@ -34970,11 +35004,12 @@ mod tests {
                     surface_request_id(),
                     surface_user_turn_intent(
                         &attachment.baseline.snapshot,
-                        "mock_stream_delay_ms 100 test_provider_completion_notify_delay_ms=500",
+                        &format!("mock_stream_release_marker {}", release.0.display()),
                     ),
                 )
                 .expect("reserve provider cancel race operation"),
         );
+        let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -34991,7 +35026,11 @@ mod tests {
         else {
             panic!("provider cancel race operation was queued");
         };
-        wait_for_background_cancel_race_prefix(&surface, &first_generation);
+        wait_for_background_cancel_race_prefix(
+            &surface,
+            &first_generation,
+            RELEASE_MARKER_REPLY_PREFIX,
+        );
         let _ = committed_surface_value(
             attachment
                 .client
@@ -35010,18 +35049,18 @@ mod tests {
             .task_id
             .clone()
             .expect("transferred task");
-        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
-        while thread
-            .task_registry()
-            .typed_provider_outcome(task_id.as_str())
-            .is_none_or(|outcome| outcome.status != TaskStatus::Completed)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "provider outcome did not become durable"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        release.release();
+        let outcome =
+            wait_for_durable_provider_task_outcome(&thread, &task_id, TaskStatus::Completed);
+        assert_eq!(
+            outcome
+                .response
+                .unwrap()
+                .response
+                .assistant_content
+                .as_deref(),
+            Some(RELEASE_MARKER_REPLY_COMPLETE),
+        );
         let cancelled = committed_surface_value(
             attachment
                 .client
@@ -35032,6 +35071,7 @@ mod tests {
             cancelled,
             surface::CancelOperationOutput::Accepted { .. }
         ));
+        drop(hold_notification);
         let terminal = attachment
             .client
             .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
@@ -35062,13 +35102,36 @@ mod tests {
             .find(|task| task.parent_operation.as_ref() == Some(&reserved.operation_id))
             .expect("cancelled provider task remains projected");
         assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
-        assert_background_cancel_race_reply(&snapshot, &thread);
+        assert_background_cancel_race_reply(&snapshot, &thread, RELEASE_MARKER_REPLY_PREFIX);
         host.shutdown().expect("shutdown provider cancel race host");
+    }
+
+    fn wait_for_durable_provider_task_outcome(
+        thread: &RuntimeThreadHandle,
+        task_id: &surface::SurfaceTaskId,
+        status: TaskStatus,
+    ) -> DurableTypedProviderOutcome {
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            if let Some(outcome) = thread
+                .task_registry()
+                .typed_provider_outcome(task_id.as_str())
+                && outcome.status == status
+            {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "provider outcome did not become durable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn wait_for_background_cancel_race_prefix(
         surface: &surface::RuntimeSurfaceHandle,
         fence: &surface::SurfaceOperationFence,
+        expected_prefix: &str,
     ) {
         let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
         loop {
@@ -35078,9 +35141,11 @@ mod tests {
             )
             .baseline
             .snapshot;
-            if snapshot.assistant_streams.iter().any(|stream| {
-                &stream.fence == fence && stream.text.as_str() == "Mock slow stream started."
-            }) {
+            if snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| &stream.fence == fence && stream.text.as_str() == expected_prefix)
+            {
                 break;
             }
             assert!(Instant::now() < deadline, "provider prefix did not arrive");
@@ -35091,6 +35156,7 @@ mod tests {
     fn assert_background_cancel_race_reply(
         snapshot: &surface::SurfaceSnapshot,
         thread: &RuntimeThreadHandle,
+        expected_prefix: &str,
     ) {
         let replies: Vec<_> = snapshot
             .items
@@ -35103,7 +35169,7 @@ mod tests {
             })
             .collect();
         let expected = [(
-            "Mock slow stream started.",
+            expected_prefix,
             Some(orca_core::conversation::CutShort::Interrupted),
         )];
         assert_eq!(replies, expected);
