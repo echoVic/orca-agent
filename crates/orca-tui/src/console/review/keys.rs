@@ -142,8 +142,8 @@ pub(in crate::console) fn comment_key(
     if side_active && state.conversation_target().task_id().is_none() {
         let _ = action_tx.send(crate::protocol::UserAction::ToggleSideConversation);
     }
-    super::super::preview::close_saved_agent(state);
     let console = state.console.as_mut()?;
+    console.preview.clear();
     if let Some(pending) = pending {
         console.review.pending_comment = Some(pending);
         return None;

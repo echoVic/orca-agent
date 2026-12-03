@@ -4520,6 +4520,15 @@ mod tests {
             fixture.action_rx.try_recv(),
             Ok(UserAction::ToggleSideConversation)
         ));
+        console_key(&mut fixture, 's');
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
+        assert!(console.threads.search.is_some() && console.threads.query.is_empty());
+        assert!(fixture.state.review_write.is_none());
+        assert!(fixture.action_rx.is_empty());
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
         surface_key(&mut fixture, KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert!(fixture.state.console.is_none());
     }
@@ -4542,6 +4551,31 @@ mod tests {
             crate::console::ConsoleFocus::Center
         );
         assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn a_review_comment_returns_to_main_from_an_opened_search_preview() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("other".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let preview = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            preview.contains("Open Orca in /work/tools to work there"),
+            "{preview}"
+        );
+
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let diff = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(diff.contains("new parser"), "{diff}");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(textarea_text(&fixture.textarea).contains("+new parser"));
+        let conversation = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(conversation.contains("+new parser"), "{conversation}");
+        assert!(!conversation.contains("Open Orca in /work/tools to work there"));
     }
 
     #[test]
