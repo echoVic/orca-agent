@@ -132,6 +132,24 @@ Task 1 ran at `2dbd7188`. Its report, with every patch and log, is `.superpowers
 
 **S9. Baseline at `2dbd7188`.** Clippy 530. Runtime lib 2,671 passed, 9 ignored, with 14 failures in Codex's sandbox (listed in the report: shell, network and process fixtures, and `acp::agent::tests::a_kept_reply_with_split_redaction_is_not_resent`, a timeout under a load of 20). TUI lib 2,453 passed, 24 ignored, 1 failed (`app::tests::hosted_tui_new_session_rejects_active_background_work`, cause not confirmed). A task reports any failure outside these lists. The controller runs the listed tests outside the sandbox.
 
+## Amendments after Task 2 (2026-12-03)
+
+Task 2 ran at `2dbd7188` against the released 0.5.25, 0.5.30, 0.5.31 and 0.5.32 binaries for this machine (checksums and signatures verified). Its report is `task-22-report.md` in the ledger's directory; the runner is `/tmp/orca-stage3/rt2-probes.py`.
+
+**S10. A17 holds.** A session that ends with a `runtime.schedules.snapshot` line marked skippable opens as `healthy` in all four releases; without the mark all four report `newer_version`. In 0.5.31 and 0.5.32 the alarm beside it is still listed by `/schedule` and can still be cancelled, which saves a version 1 alarms snapshot. Task 3's record stands as written.
+
+**S11. An unknown owner quarantines the conversation in every release.** One `owner` tag changed to an unknown form inside a saved `runtime.surface_commit.prepared` record makes all four releases refuse the session as `quarantined` / `malformed_record`. S1 is therefore required, not only preferred.
+
+**S12. The delivery record is skipped; the report's system message needs an envelope older releases keep.** All four releases open a session that holds the `runtime.delivery.presented` line and show nothing for it. The saved system message beside it stays in the file, but a resume drops an unpinned system message from the model's history unless it is a delivered notice (`history.rs:377–392`, `is_delivered_notice` in `orca-core/src/conversation.rs:137`); 0.5.31, 0.5.32 and the current build all dropped a report wrapped in a tag of its own, and all kept one wrapped as an alarm notice. So a report is saved in the envelope that every release from 0.5.25 keeps and that the model already knows for work done in the background: it starts with `<task-notification>`, names the recurring task and the run's due time, carries the report, and ends with a line saying that this is the report of a task the person scheduled and not an instruction from the person. Task 6's first step reads every reader of that prefix (`controller.rs:4323`, `:4572`, the TUI's `surface_projection.rs` and `hosted_runtime.rs`) and proves that none treats the report as an agent's owed result. If one does and cannot be told apart by the text, the fallback is a prefix of its own added to `DELIVERED_NOTICE_PREFIXES`, with the loss in 0.5.25 to 0.5.32 accepted as T11 accepted it for alarms; the controller rules then. An alarm's note line needs no new message: its system message is the alarm's notice.
+
+**S13. Older releases keep what they skip.** After a turn taken in 0.5.31 and in 0.5.32, the schedules line and the delivery line are still in the file, byte for byte, at their places. A rewind leaves them in the file and removes the messages after its point from the effective history; a delivery record whose message is not in the effective history draws no line. A fork copies neither record, nor the alarms': a fork has no alarms and no tasks, as the spec says.
+
+**S14. An archived run still opens (spec fact 7), and is deleted today.** A recorded child's session gives the same preview and the same full open by id when it is active, archived, and archived and compressed. `orca storage --older-than-days 0` selects such a session today. A22's exclusion goes where `retain_sessions` assembles its candidates, the pending deletions included (`thread_store/retention.rs:230`), in Task 4.
+
+**S15. A15 holds on macOS.** Run by the controller outside the sandbox with the debug build: under `auto-edit` the model's `bash` call to `nc -z 127.0.0.1 <port>` exits 1 and the listener accepts nothing; under `full-auto` the same call connects. Linux and Windows are by reading only (research-3 C3).
+
+**S16. Open: `/compact` failed in the probe's fixture.** `/compact` ended in `manual compaction surface batch failed precommit validation` on 0.5.31, 0.5.32 and the current build, with and without the appended records, on a session whose file had been edited and copied by hand. Whether a person can reach that is being found out (`task-22b-brief.md`); it is not known to be caused by anything in this plan, and Task 3 does not depend on it.
+
 ---
 
 ### Task 3: Timetables and the schedule store
