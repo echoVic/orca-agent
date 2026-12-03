@@ -727,6 +727,13 @@ An alarm's notice has the same weakness since stage 1 (the note stands before `T
 
 This amends S39's last sentence: the reopened order is the surface's where rows are typed and the file's elsewhere. It is one more correction to Task 6's runtime (a field of an unreleased record), done as a commit of its own before the terminal UI's. If the surface's latest committed sequence cannot be read at one of the two places a delivery is presented (the turn loop's boundary, the actor's idle pass), or a typed row's position is not comparable with it after a reopen, stop and say which.
 
+**S45. S44 made exact for rows that are not in sequence order (after Task 6b's third stop, 2026-12-04).** After a manual compaction the snapshot's rows are not ordered by their positions: a kept item keeps its old position, a newly made one gets a new position and can stand before it (the probe: a date note at 21 before a kept reply at 9, the report at 12). S44's "after every row at most, before every other" then names no place. The rule, for any order of rows, in this order of precedence:
+
+1. If the snapshot holds a system item whose text is exactly the delivery's saved message (a compaction that kept the message makes one), the delivery's row is drawn in that item's place and the item's own text is not drawn.
+2. Otherwise the row is drawn right after the last row, in the order the rows are drawn, whose position is at most the delivery's `surface_seq`; if there is none, first.
+
+Deliveries that fall on the same place keep the record's order. The rows' own order is never changed. In the probe's case rule 1 applies if the report's system item is in the snapshot, and rule 2 puts the row after the kept reply.
+
 ---
 
 ### Task 6b: Deliveries, in the terminal UI
