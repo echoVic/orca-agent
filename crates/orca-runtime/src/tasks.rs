@@ -7835,6 +7835,24 @@ fn task_sessions_root() -> Option<PathBuf> {
     orca_core::home::orca_home().map(|home| home.join("task-sessions"))
 }
 
+/// The recurring task's directory beneath its owning conversation's task records.
+pub fn scheduled_task_dir(session_id: &str, task_id: &str) -> Option<PathBuf> {
+    crate::schedules::task_number(task_id)?;
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(
+        task_sessions_root()?
+            .join(session_id)
+            .join("schedules")
+            .join(task_id),
+    )
+}
+
 fn legacy_project_task_sessions_root(cwd: &Path) -> PathBuf {
     cwd.join(".orca").join("task-sessions")
 }

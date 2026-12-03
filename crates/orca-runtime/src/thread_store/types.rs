@@ -294,6 +294,8 @@ pub(crate) enum SessionRecord {
     PromptQueueSnapshot(crate::prompt_queue::PromptQueueSnapshot),
     #[serde(rename = "runtime.alarms.snapshot")]
     AlarmsSnapshot(crate::alarms::AlarmsRecord),
+    #[serde(rename = "runtime.schedules.snapshot")]
+    SchedulesSnapshot(crate::schedules::SchedulesRecord),
     #[serde(rename = "plan.state")]
     PlanState {
         explanation: Option<String>,

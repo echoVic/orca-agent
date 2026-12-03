@@ -27,6 +27,7 @@ use sha2::Digest;
 
 use crate::alarms::AlarmsRecord;
 use crate::history::{self, CompactionRecord, ContextSummaryRecord};
+use crate::schedules::SchedulesRecord;
 
 use super::assets::{self, HydrateImages};
 use super::reader::{INDEX_BUDGET, InspectionBudget, SessionRecords, iter_records};
@@ -154,6 +155,23 @@ impl SessionWriter {
 
     pub(crate) fn write_alarms_snapshot(path: &Path, snapshot: &AlarmsRecord) -> io::Result<()> {
         write_durable_record(path, &SessionRecord::AlarmsSnapshot(snapshot.clone()))
+    }
+
+    pub(crate) fn read_schedules_snapshot(path: &Path) -> io::Result<Option<SchedulesRecord>> {
+        let mut latest = None;
+        for record in iter_records(path, HydrateImages::NotToolMessages)? {
+            if let SessionRecord::SchedulesSnapshot(snapshot) = record? {
+                latest = Some(snapshot);
+            }
+        }
+        Ok(latest)
+    }
+
+    pub(crate) fn write_schedules_snapshot(
+        path: &Path,
+        snapshot: &SchedulesRecord,
+    ) -> io::Result<()> {
+        write_durable_record(path, &SessionRecord::SchedulesSnapshot(snapshot.clone()))
     }
 }
 
@@ -334,9 +352,12 @@ pub(crate) fn write_record_line(mut writer: impl Write, record: &SessionRecord) 
 
 fn encode_record_line(path: &Path, record: &SessionRecord) -> io::Result<Vec<u8>> {
     let redacted = redact_session_record(record);
-    // Alarms contain no image assets. Serialize the typed record so its wire
+    // Schedule and alarm snapshots contain no image assets. Serialize the typed record so its wire
     // key order is independent of serde_json::Value's map representation.
-    if matches!(redacted, SessionRecord::AlarmsSnapshot(_)) {
+    if matches!(
+        redacted,
+        SessionRecord::AlarmsSnapshot(_) | SessionRecord::SchedulesSnapshot(_)
+    ) {
         return bounded_json_line(&redacted);
     }
     // Validate the hydrated representation too. A small reference envelope
@@ -1584,7 +1605,8 @@ pub(crate) fn transcript_from_records(
             | SessionRecord::SurfaceSettlement { .. }
             | SessionRecord::SurfaceShutdownBarrier { .. }
             | SessionRecord::PromptQueueSnapshot(_)
-            | SessionRecord::AlarmsSnapshot(_) => {}
+            | SessionRecord::AlarmsSnapshot(_)
+            | SessionRecord::SchedulesSnapshot(_) => {}
             SessionRecord::PlanState { explanation, plan } => {
                 let all_done = !plan.is_empty()
                     && plan.iter().all(|item| item.status == PlanStatus::Completed);
@@ -1750,6 +1772,7 @@ fn redact_session_record(record: &SessionRecord) -> SessionRecord {
                 redact_string_in_place(&mut alarm.note);
             }
         }
+        SessionRecord::SchedulesSnapshot(record) => record.ignorable = true,
         SessionRecord::PlanState { explanation, plan } => {
             if let Some(explanation) = explanation {
                 redact_string_in_place(explanation);
@@ -2734,6 +2757,88 @@ mod tests {
 
         assert_eq!(recovered, snapshot);
         assert_eq!(recovered.items[0].input.text, recovery_input);
+    }
+
+    fn schedules_record() -> SchedulesRecord {
+        SchedulesRecord {
+            ignorable: true,
+            version: 1,
+            next_id: 2,
+            tasks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn schedules_snapshot_writes_version_and_skip_mark_first() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut record = schedules_record();
+        record.ignorable = false;
+        SessionWriter::write_schedules_snapshot(file.path(), &record).unwrap();
+        let bytes = fs::read(file.path()).unwrap();
+        assert!(
+            bytes.starts_with(
+                br#"{"type":"runtime.schedules.snapshot","ignorable":true,"version":1,"#
+            )
+        );
+        assert_eq!(
+            SessionWriter::read_schedules_snapshot(file.path()).unwrap(),
+            Some(schedules_record())
+        );
+    }
+
+    #[test]
+    fn schedules_snapshot_latest_wins_and_survives_a_rewrite() {
+        let (_directory, path, _writer) = new_transcript();
+        let first = schedules_record();
+        let mut latest = first.clone();
+        latest.next_id = 5;
+        SessionWriter::write_schedules_snapshot(&path, &first).unwrap();
+        SessionWriter::write_schedules_snapshot(&path, &latest).unwrap();
+        assert_eq!(
+            SessionWriter::read_schedules_snapshot(&path)
+                .unwrap()
+                .as_ref(),
+            Some(&latest)
+        );
+        let records = iter_records(&path, HydrateImages::All)
+            .unwrap()
+            .require_metadata();
+        rewrite_records_unlocked(&path, records).unwrap();
+        assert_eq!(
+            SessionWriter::read_schedules_snapshot(&path).unwrap(),
+            Some(latest)
+        );
+        assert!(read_transcript(&path).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn schedules_snapshot_and_alarms_read_independently_in_either_order() {
+        for schedules_first in [true, false] {
+            let (_directory, path, _writer) = new_transcript();
+            let schedules = schedules_record();
+            let alarms = alarms_record();
+            if schedules_first {
+                SessionWriter::write_schedules_snapshot(&path, &schedules).unwrap();
+                SessionWriter::write_alarms_snapshot(&path, &alarms).unwrap();
+            } else {
+                SessionWriter::write_alarms_snapshot(&path, &alarms).unwrap();
+                SessionWriter::write_schedules_snapshot(&path, &schedules).unwrap();
+            }
+            assert_eq!(
+                SessionWriter::read_schedules_snapshot(&path).unwrap(),
+                Some(schedules)
+            );
+            assert_eq!(
+                SessionWriter::read_alarms_snapshot(&path).unwrap(),
+                Some(alarms)
+            );
+        }
+    }
+
+    #[test]
+    fn schedules_snapshot_is_absent_in_a_transcript_without_one() {
+        let (_directory, path, _writer) = new_transcript();
+        assert_eq!(SessionWriter::read_schedules_snapshot(&path).unwrap(), None);
     }
 
     fn alarms_record() -> AlarmsRecord {
