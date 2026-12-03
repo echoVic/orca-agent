@@ -532,7 +532,9 @@ fn an_untracked_hunk_stages_the_bytes_review_displayed() {
 
 #[cfg(unix)]
 #[test]
-fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
+fn cancelling_a_running_post_commit_hook_reports_the_commit_and_closes_the_form() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
 
     let Some(mut fixture) = ReviewFixture::new() else {
@@ -544,9 +546,23 @@ fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
     let hooks = fixture.directory.path().join(".git/review-hooks");
     std::fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("post-commit");
+    let reached = hooks.join("reached");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&reached)
+            .arg(hooks.join("hold"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut reached = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(reached)
+        .unwrap();
     std::fs::write(
         &hook,
-        "#!/bin/sh\ntouch .git/post-commit-reached\nsleep 5\n",
+        "#!/bin/sh\nprintf R > .git/review-hooks/reached\nread -r release < .git/review-hooks/hold\n",
     )
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -556,26 +572,24 @@ fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
         fixture.load();
         fixture.press(KeyCode::Char('c'));
         type_message(&mut fixture, "Published notes");
-        fixture
-            .state
-            .console
-            .as_mut()
-            .unwrap()
-            .review
-            .deadlines
-            .commit = std::time::Duration::from_secs(1);
-        let started = std::time::Instant::now();
         fixture.press(KeyCode::Enter);
         fixture.receive();
+        let mut signal = libc::pollfd {
+            fd: reached.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll borrows one initialized descriptor for the duration of the call.
+        assert_eq!(unsafe { libc::poll(&mut signal, 1, 12_000) }, 1);
+        assert_ne!(signal.revents & libc::POLLIN, 0, "hook did not signal");
+        let mut ready = [0];
+        reached.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, *b"R");
+        let console = fixture.state.console.as_mut().unwrap();
+        console.details_tab = crate::console::DetailsTab::Review;
+        console.focus = crate::console::ConsoleFocus::Details;
+        assert!(escape(&mut fixture.state), "Review should cancel the hook");
         fixture.receive();
-        assert!(
-            fixture
-                .directory
-                .path()
-                .join(".git/post-commit-reached")
-                .is_file()
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(4));
         assert_eq!(fixture.git(&["rev-parse", "HEAD^"]), parent);
         let short = fixture.git(&["rev-parse", "--short", "HEAD"]);
         let review = &fixture.state.console.as_ref().unwrap().review;
@@ -583,7 +597,7 @@ fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
             review.title_status(false),
             Some(
                 format!(
-                    "Committed {} Published notes (a hook timed out)",
+                    "Committed {} Published notes (cancelled after the commit)",
                     short.trim()
                 )
                 .as_str()
