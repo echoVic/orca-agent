@@ -6,18 +6,22 @@ use orca_core::tool_types::{ToolRequest, ToolResult, truncate_output};
 
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_GIT_STATUS_RETAINED_BYTES: usize = 8 * 1024;
+const GIT_STATUS_CANCELLED: &str = "git_status was cancelled";
 
 pub fn status(request: &ToolRequest, cwd: &Path, max_bytes: usize) -> ToolResult {
     status_or_cancel(request, cwd, max_bytes, || false)
 }
 
-/// Like [`status`], but stops git once `should_cancel` says so.
+/// Like [`status`], but skips or stops git when `should_cancel` says so.
 pub fn status_or_cancel(
     request: &ToolRequest,
     cwd: &Path,
     max_bytes: usize,
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
+    if should_cancel() {
+        return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
+    }
     let mut command = Command::new("git");
     command
         .args(["status", "--short"])
@@ -43,7 +47,7 @@ pub fn status_or_cancel(
 
     match output {
         Ok(output) if output.termination == crate::process::CommandTermination::Cancelled => {
-            ToolResult::cancelled(request, "git_status was cancelled", None)
+            ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None)
         }
         Ok(output) if output.status.success() && !output.timed_out => {
             let stdout = output.stdout_text();
@@ -91,12 +95,6 @@ mod tests {
     #[test]
     fn a_status_told_to_stop_is_cancelled() {
         let repo = tempfile::tempdir().expect("repo");
-        let init = Command::new("git")
-            .arg("init")
-            .current_dir(repo.path())
-            .status()
-            .expect("git init");
-        assert!(init.success());
         let request = ToolRequest {
             id: "git-status-cancel".to_string(),
             name: ToolName::GitStatus,
@@ -105,7 +103,8 @@ mod tests {
             raw_arguments: None,
         };
 
-        let result = status_or_cancel(&request, repo.path(), 4 * 1024, || true);
+        // A cancelled request should never reach process setup.
+        let result = status_or_cancel(&request, &repo.path().join("missing"), 4 * 1024, || true);
 
         assert_eq!(result.status, ToolStatus::Cancelled);
         assert_eq!(result.error.as_deref(), Some("git_status was cancelled"));
