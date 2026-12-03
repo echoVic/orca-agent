@@ -2236,13 +2236,15 @@ impl surface::RuntimeSubagentActivityIngress for RuntimeSurfaceSubagentActivityI
         let commit_id = event.surface_commit_id.clone();
         let digest = event.digest.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.command_tx
-            .try_send(ThreadCommand::SurfaceCommitSubagentActivity {
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitSubagentActivity {
                 fence: self.fence.clone(),
                 event,
                 reply: reply_tx,
-            })
-            .map_err(surface_semantic_ingress_send_error)?;
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
         let result = reply_rx
             .recv()
             .map_err(|_| surface_semantic_ingress_ack_error())?;
@@ -40523,6 +40525,124 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_parent_receives_its_childs_truncated_read_result() {
+        use orca_core::event_schema::{EventEnvelope, EventType};
+
+        struct ProbeParentWait(Mutex<Option<HeldAgentEnd>>);
+        impl ThreadOperationExecutor for ProbeParentWait {
+            fn run_turn(
+                &self,
+                thread: &mut RuntimeThread,
+                request: &HostedTurnRequest,
+                generation: &GenerationContext,
+                events: &mut EventFactory,
+                writer: &mut (dyn io::Write + Send),
+                cancel: &CancelToken,
+            ) -> io::Result<ThreadOperationOutcome> {
+                let mut request = request.clone();
+                if request.prompt.starts_with("mock_wait_for_subagent ")
+                    && let Some(probe) = self.0.lock().unwrap().take()
+                {
+                    let probe = Mutex::new(Some(probe));
+                    let steer = generation.steer_handle.clone();
+                    let observer = request.event_observer();
+                    request =
+                        request.with_event_observer(Arc::new(move |event: &EventEnvelope| {
+                            if event.event_type == EventType::ToolCallRequested
+                                && event.payload["name"] == "task_wait"
+                                && let Some((entered, resume)) = probe.lock().unwrap().take()
+                            {
+                                steer.probe_next_wait(entered, resume);
+                            }
+                            observer
+                                .as_ref()
+                                .map_or(Ok(()), |observer| observer.observe(event))
+                        }));
+                }
+                LegacyThreadOperationExecutor
+                    .run_turn(thread, &request, generation, events, writer, cancel)
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cwd.path().join("large.txt"),
+            "a line of text\n".repeat(1_024),
+        )
+        .unwrap();
+        let (entered, wait_entered) = mpsc::sync_channel(1);
+        let (resume, wait_resume) = mpsc::channel();
+        let host = RuntimeHost::start_with_executor(Arc::new(ProbeParentWait(Mutex::new(Some((
+            entered,
+            wait_resume,
+        ))))))
+        .unwrap();
+        let release = ReleaseMarker(cwd.path().join("release-read"));
+        let child_prompt = format!(
+            "mock_stream_tool_release_marker {}",
+            serde_json::json!({ "marker": release.0, "toolPrompt": "read large.txt" })
+        );
+        let (main, attachment, operation, _stop) = start_keeping_parent_turn(
+            &host,
+            cwd.path(),
+            &format!("mock_wait_for_subagent {child_prompt}"),
+        );
+        let agent = kept_agents_under_way(
+            || fresh_surface_attachment(&main.surface()).baseline.snapshot,
+            &[&child_prompt],
+        )
+        .remove(0);
+        wait_entered
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("parent polled task_wait");
+        let registry = main.task_registry();
+        let running = registry.get(agent.task_id.as_str()).unwrap();
+        assert_eq!(running.status, TaskStatus::Running);
+        let child = host
+            .handle()
+            .resolve_live_thread(running.subagent_child_thread_id.as_deref().unwrap())
+            .unwrap();
+        release.release();
+        resume.send(()).unwrap();
+
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation)
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        ));
+        let record = registry.get(agent.task_id.as_str()).unwrap();
+        assert_eq!(record.status, TaskStatus::Completed, "{:?}", record.error);
+        assert!(record.output_truncated);
+        let child_snapshot = fresh_surface_attachment(&child.surface()).baseline.snapshot;
+        assert!(child_snapshot.tools.iter().any(|tool| {
+            tool.result
+                .as_ref()
+                .is_some_and(|result| result.name.as_str() == "read_file" && result.truncated)
+        }));
+        let snapshot = fresh_surface_attachment(&main.surface()).baseline.snapshot;
+        let wait = snapshot
+            .tools
+            .iter()
+            .filter_map(|tool| tool.result.as_ref())
+            .find(|result| result.name.as_str() == "task_wait")
+            .unwrap();
+        let wait: serde_json::Value =
+            serde_json::from_str(wait.output.as_ref().unwrap().as_str()).unwrap();
+        assert_eq!(wait["return_reason"], "target_reached_terminal");
+        assert_eq!(
+            wait["tasks"][0]["result"],
+            "Mock completed after tool execution."
+        );
+        host.shutdown().unwrap();
+    }
+
+    #[test]
     fn main_waits_for_its_kept_agent_after_its_natural_reply() {
         let cwd = tempfile::tempdir().unwrap();
         let host = RuntimeHost::start().unwrap();
@@ -47249,6 +47369,66 @@ mod tests {
             }) if delivered_fence == fence
                 && matches!(steps.as_slice(), [ProviderStep::MessageDelta(text)] if text == "delta")
         ));
+    }
+
+    #[test]
+    fn subagent_activity_ingress_waits_for_parent_mailbox_capacity() {
+        let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+        let fence = recovery_matrix_fence();
+        let (reply, _probe) = mpsc::sync_channel(1);
+        command_tx
+            .blocking_send(ThreadCommand::SurfaceActorTestProbe {
+                operation_id: fence.operation_id.clone(),
+                reply,
+            })
+            .unwrap();
+        let ingress = RuntimeSurfaceSubagentActivityIngress {
+            command_tx,
+            fence: fence.clone(),
+            seen: Default::default(),
+        };
+        let event = SubagentActivityEvent::new(
+            surface::SurfaceTaskId::try_new("task-child").unwrap(),
+            surface::SurfaceSubagentId::try_new("task-child").unwrap(),
+            crate::agent_continuation::AgentAttemptId::new(),
+            TurnId::new(),
+            1,
+            SubagentActivityOwner::Generation {
+                operation_id: fence.operation_id.clone(),
+            },
+            crate::child_agent_types::SubagentActivityPayload::PhaseChanged {
+                phase: surface::SurfaceSubagentPhase::Thinking,
+                turn: None,
+            },
+        );
+        let commit_id = event.surface_commit_id.clone();
+        let (done, result) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            done.send(surface::RuntimeSubagentActivityIngress::commit_activity(
+                &ingress, event,
+            ))
+            .unwrap();
+        });
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            command_rx.blocking_recv(),
+            Some(ThreadCommand::SurfaceActorTestProbe { .. })
+        ));
+        let Some(ThreadCommand::SurfaceCommitSubagentActivity { event, reply, .. }) =
+            command_rx.blocking_recv()
+        else {
+            panic!("the child activity must reach the parent when it has capacity");
+        };
+        assert_eq!(event.surface_commit_id, commit_id);
+        reply.send(Ok(SubagentActivityReceipt::Committed)).unwrap();
+        sender.join().unwrap();
+        assert_eq!(
+            result.recv().unwrap().unwrap(),
+            SubagentActivityReceipt::Committed
+        );
     }
 
     #[test]

@@ -1327,7 +1327,10 @@ impl RuntimeTurnProviderCycleStep {
         ) {
             record_provider_retry(
                 capabilities.task_registry,
-                turn_context.root_task_id,
+                turn_context
+                    .task_id
+                    .as_deref()
+                    .or(turn_context.root_task_id),
                 input.events,
                 input.sink,
             )?;
