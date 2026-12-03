@@ -1,5 +1,6 @@
 use super::actions_tests::ReviewFixture;
 use super::*;
+#[cfg(unix)]
 use crate::console::{ConsoleFocus, DetailsTab};
 
 fn repositories() -> Option<(ReviewFixture, tempfile::TempDir)> {
