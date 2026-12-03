@@ -94,6 +94,7 @@ pub(crate) fn render_console(
                     body,
                     &mut state.console.as_mut().unwrap().review,
                     theme,
+                    state.review_write.is_some(),
                 );
             } else {
                 super::details::render_details(frame, body, state, theme, now, tab);

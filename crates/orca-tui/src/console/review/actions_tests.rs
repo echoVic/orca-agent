@@ -97,7 +97,15 @@ impl ReviewFixture {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(45, 20)).unwrap();
         let review = &mut self.state.console.as_mut().unwrap().review;
         terminal
-            .draw(|frame| render_review(frame, frame.area(), review, &theme))
+            .draw(|frame| {
+                render_review(
+                    frame,
+                    frame.area(),
+                    review,
+                    &theme,
+                    self.state.review_write.is_some(),
+                )
+            })
             .unwrap();
         terminal.backend().to_string()
     }
@@ -499,5 +507,49 @@ fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
             )
         );
         assert!(!review.has_commit_form());
+    });
+}
+
+#[test]
+fn writes_wait_for_a_snapshot_started_after_the_previous_write() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.set_file("notes.txt", "stage this\n");
+    with_worker(|| {
+        fixture.load();
+        refresh(&mut fixture.state);
+        let stale = fixture
+            .events
+            .recv_timeout(std::time::Duration::from_secs(12))
+            .unwrap();
+        fixture.press(KeyCode::Char('s'));
+        fixture.receive();
+        fixture.state.update(stale);
+        let screen = fixture.screen();
+        assert!(!screen.contains("s to stage file"), "{screen}");
+        fixture.press(KeyCode::Char('c'));
+        assert!(fixture.screen().contains("Refreshing Review…"));
+        assert!(
+            !fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .has_commit_form()
+        );
+        fixture.receive();
+        assert!(fixture.screen().contains("c to commit"));
+        fixture.press(KeyCode::Char('c'));
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .has_commit_form()
+        );
     });
 }

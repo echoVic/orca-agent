@@ -121,6 +121,7 @@ pub(crate) struct Review {
     list_scroll: usize,
     diff: Option<DiffView>,
     snapshot_requested: bool,
+    refreshing_after_write: bool,
     pending: Option<u64>,
     page_height: usize,
     notice: Option<Result<String, String>>,
@@ -129,7 +130,26 @@ pub(crate) struct Review {
     fixture_diff: Option<String>,
 }
 
+const REFRESH_NOTICE: &str = "Refreshing Review…";
+
 const WAIT_NOTICE: &str = "Wait for the current git command to finish.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteReadiness {
+    Ready,
+    Working,
+    Refreshing,
+}
+
+impl WriteReadiness {
+    fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::Working => Some(WAIT_NOTICE),
+            Self::Refreshing => Some(REFRESH_NOTICE),
+        }
+    }
+}
 
 struct CommitForm {
     form: SurfaceForm,
@@ -178,12 +198,15 @@ impl CommitForm {
         self.error_scroll = 0;
     }
 
-    fn key(&mut self, key: KeyEvent, working: bool) -> Option<ReviewWrite> {
-        if working {
-            if key.code == KeyCode::Enter {
-                self.set_error(WAIT_NOTICE.into());
+    fn key(&mut self, key: KeyEvent, readiness: WriteReadiness) -> Option<ReviewWrite> {
+        if let Some(notice) = readiness.notice() {
+            if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                self.set_error(notice.into());
+                return None;
             }
-            return None;
+            if readiness == WriteReadiness::Working {
+                return None;
+            }
         }
         if self.error.is_some() && key.modifiers.is_empty() {
             match key.code {
@@ -391,6 +414,12 @@ pub(crate) fn apply_snapshot(
     if let Some(review) = state.console.as_mut().map(|console| &mut console.review)
         && review.pending.take() == Some(token)
     {
+        review.refreshing_after_write = false;
+        if let Some(form) = &mut review.commit
+            && form.error.as_deref() == Some(REFRESH_NOTICE)
+        {
+            form.error = None;
+        }
         let refreshing_diff = review
             .diff
             .take_if(|diff| diff.refreshing && !review.snapshot_requested);
@@ -495,11 +524,24 @@ pub(crate) fn apply_write(state: &mut AppState, token: u64, result: Result<Strin
     state.review_write = None;
     if let Some(console) = &mut state.console {
         console.review.finish_write(result);
+        console.review.refreshing_after_write = true;
+        // The single in-flight read started before this write finished.
+        console.review.pending = None;
     }
     refresh_diff(state);
 }
 
 impl Review {
+    fn write_readiness(&self, working: bool) -> WriteReadiness {
+        if working {
+            WriteReadiness::Working
+        } else if self.refreshing_after_write {
+            WriteReadiness::Refreshing
+        } else {
+            WriteReadiness::Ready
+        }
+    }
+
     pub(crate) fn clear_notice(&mut self) {
         self.notice = None;
     }
@@ -627,10 +669,11 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
     let working = state.review_write.is_some();
     let review = &mut state.console.as_mut().unwrap().review;
     review.clear_notice();
+    let readiness = review.write_readiness(working);
     if let Some(form) = &mut review.commit {
         if let Some(action) = form.key(
             crate::composer_input_actions::normalize_windows_altgr_key(key),
-            working,
+            readiness,
         ) {
             start_write(state, action);
         }
@@ -641,8 +684,8 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
     }
     match key.code {
         KeyCode::Char('r') => return refresh_diff(state),
-        KeyCode::Char('s' | 'c') if working => {
-            review.notice = Some(Err(WAIT_NOTICE.into()));
+        KeyCode::Char('s' | 'c') if let Some(notice) = readiness.notice() => {
+            review.notice = Some(Err(notice.into()));
             return;
         }
         KeyCode::Char('c') => return review.open_commit(),
@@ -738,17 +781,24 @@ pub(crate) fn scroll(
     true
 }
 
-pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, theme: &Theme) {
+pub(crate) fn render_review(
+    frame: &mut Frame,
+    area: Rect,
+    review: &mut Review,
+    theme: &Theme,
+    working: bool,
+) {
     if area.is_empty() || matches!(review.state, ReviewState::NotLoaded) {
         return;
     }
+    let can_write = review.write_readiness(working) == WriteReadiness::Ready;
     if let Some(commit) = &mut review.commit {
-        render_commit(frame, area, commit, theme);
+        render_commit(frame, area, commit, theme, can_write);
         return;
     }
     let mut hints = Vec::new();
     if let Some(diff) = &review.diff {
-        if diff.can_write(review.page_height) {
+        if can_write && diff.can_write(review.page_height) {
             hints.push(if diff.file.staged {
                 "s to unstage hunk"
             } else {
@@ -761,7 +811,7 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
         hints.extend(["PgUp/PgDn to scroll", "Esc to return"]);
     } else if let Some(file) = review.selected_file() {
         hints.push("Enter to view diff");
-        if file.can_write() {
+        if can_write && file.can_write() {
             hints.push(if file.staged {
                 "s to unstage file"
             } else {
@@ -769,7 +819,7 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
             });
         }
     }
-    if review.has_staged() {
+    if can_write && review.has_staged() {
         hints.push("c to commit");
     }
     hints.push("r to refresh");
@@ -839,7 +889,13 @@ fn render_notice(frame: &mut Frame, area: Rect, message: &str, theme: &Theme) {
     );
 }
 
-fn render_commit(frame: &mut Frame, mut area: Rect, commit: &mut CommitForm, theme: &Theme) {
+fn render_commit(
+    frame: &mut Frame,
+    mut area: Rect,
+    commit: &mut CommitForm,
+    theme: &Theme,
+    can_write: bool,
+) {
     const ERROR_ROWS: usize = 3;
     let error_lines = commit.error.as_deref().map_or_else(Vec::new, |error| {
         error
@@ -852,7 +908,11 @@ fn render_commit(frame: &mut Frame, mut area: Rect, commit: &mut CommitForm, the
             })
             .collect::<Vec<_>>()
     });
-    let mut hints = vec!["Enter to commit", "Ctrl+J for a new line", "Esc to cancel"];
+    let mut hints = Vec::new();
+    if can_write {
+        hints.push("Enter to commit");
+    }
+    hints.extend(["Ctrl+J for a new line", "Esc to cancel"]);
     if error_lines.len() > ERROR_ROWS {
         hints.push("PgUp/PgDn for hook output");
     }
@@ -1260,7 +1320,7 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10)).unwrap();
         terminal
-            .draw(|frame| render_review(frame, frame.area(), &mut review, &theme))
+            .draw(|frame| render_review(frame, frame.area(), &mut review, &theme, false))
             .unwrap();
         let screen = terminal.backend().to_string();
         assert!(screen.contains("? todo.md · unreadable"), "{screen}");
@@ -1299,6 +1359,7 @@ mod tests {
                         frame.area(),
                         &mut state.console.as_mut().unwrap().review,
                         &theme,
+                        state.review_write.is_some(),
                     )
                 })
                 .unwrap();
