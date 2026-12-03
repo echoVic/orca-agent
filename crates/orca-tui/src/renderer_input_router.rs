@@ -7197,4 +7197,119 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn running_slash_menu_owns_escape_after_a_console_column_click() {
+        use crate::console::{ConsoleFocus, DetailsTab};
+
+        for task_id in [None, Some("child".into())] {
+            let mut fixture = Fixture::new();
+            fixture.state.update(TuiEvent::ChildFocusChanged {
+                task_id: task_id.clone(),
+            });
+            fixture.state.enter_running();
+            draw_surface_fixture(&mut fixture, 160, 40);
+            console_key(&mut fixture, 't');
+            for ch in "/sta".chars() {
+                surface_key(&mut fixture, KeyCode::Char(ch), KeyModifiers::NONE);
+            }
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(frame.contains("Show session status"), "{frame}");
+            let details = fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .details_area
+                .unwrap();
+            route_surface_event(&mut fixture, mouse_down(details.x, details.y + 1));
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Details);
+            assert_eq!(console.details_tab, DetailsTab::Review);
+            assert!(fixture.state.slash_menu.is_some());
+
+            surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+
+            assert!(fixture.state.slash_menu.is_none());
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Details);
+            assert_eq!(console.details_tab, DetailsTab::Review);
+            assert_eq!(
+                crate::composer_textarea::textarea_text(&fixture.textarea),
+                "/sta"
+            );
+            assert_eq!(
+                fixture.state.conversation_target().task_id(),
+                task_id.as_deref()
+            );
+            assert_eq!(fixture.state.status, AppStatus::Running);
+            assert!(fixture.action_rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn running_slash_commands_keep_their_routes_with_console_keys() {
+        use crate::console::{ConsoleFocus, DetailsTab};
+
+        for task_id in [None, Some("child".to_string())] {
+            for highlighted in [true, false] {
+                let mut fixture = Fixture::new();
+                fixture.state.update(TuiEvent::ChildFocusChanged {
+                    task_id: task_id.clone(),
+                });
+                fixture.state.enter_running();
+                draw_surface_fixture(&mut fixture, 160, 40);
+
+                let status = if highlighted { "/sta" } else { "/status " };
+                for ch in status.chars() {
+                    surface_key(&mut fixture, KeyCode::Char(ch), KeyModifiers::NONE);
+                }
+                for open in [true, false, true] {
+                    console_key(&mut fixture, 't');
+                    assert_eq!(fixture.state.console.is_some(), open);
+                    assert_eq!(fixture.state.slash_menu.is_some(), highlighted);
+                    assert_eq!(
+                        crate::composer_textarea::textarea_text(&fixture.textarea),
+                        status
+                    );
+                }
+                console_key(&mut fixture, 'o');
+                assert!(fixture.state.console.is_some());
+                assert_eq!(fixture.state.slash_menu.is_some(), highlighted);
+                assert_eq!(
+                    crate::composer_textarea::textarea_text(&fixture.textarea),
+                    status
+                );
+                surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+
+                for open in [false, true, false] {
+                    console_key(&mut fixture, 'o');
+                    assert_eq!(fixture.state.console.is_some(), open);
+                    assert_eq!(
+                        fixture.state.command_surface.as_ref().unwrap().kind,
+                        SurfaceKind::UsageStatus
+                    );
+                    assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Usage & status"));
+                }
+                surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+                console_key(&mut fixture, 't');
+                let cost = if highlighted { "/cos" } else { "/cost " };
+                for ch in cost.chars() {
+                    surface_key(&mut fixture, KeyCode::Char(ch), KeyModifiers::NONE);
+                }
+                assert_eq!(fixture.state.slash_menu.is_some(), highlighted);
+                surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+                let console = fixture.state.console.as_ref().unwrap();
+                assert_eq!(console.focus, ConsoleFocus::Details);
+                assert_eq!(console.details_tab, DetailsTab::Usage);
+                assert!(fixture.state.command_surface.is_none());
+                assert_eq!(
+                    fixture.state.conversation_target().task_id(),
+                    task_id.as_deref()
+                );
+                assert_eq!(fixture.state.status, AppStatus::Running);
+                assert!(fixture.action_rx.is_empty());
+            }
+        }
+    }
 }

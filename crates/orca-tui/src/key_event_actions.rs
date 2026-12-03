@@ -1747,6 +1747,75 @@ mod tests {
             Some("MCP prompt /mcp__github__review_pr cancelled")
         );
     }
+
+    fn assert_slash_menu_escape(status: AppStatus) {
+        use crate::vim::VimMode;
+
+        for (enabled, mode) in [
+            (false, VimMode::Insert),
+            (true, VimMode::Insert),
+            (true, VimMode::Normal),
+        ] {
+            for focused_child in [false, true] {
+                let mut fixture = ChildKeys::new();
+                if !focused_child {
+                    fixture
+                        .state
+                        .update(crate::protocol::TuiEvent::ChildFocusChanged { task_id: None });
+                }
+                if status == AppStatus::Running {
+                    fixture.state.enter_running();
+                }
+                assert_eq!(fixture.state.status, status);
+                fixture.vim = VimState::new(enabled);
+                fixture.vim.mode = mode;
+                fixture.textarea.insert_str("/mo");
+                crate::slash_menu_actions::update_slash_menu(
+                    &fixture.textarea,
+                    &mut fixture.state,
+                    &test_run_config(),
+                );
+                assert!(fixture.state.slash_menu.is_some());
+
+                fixture.esc();
+
+                assert!(
+                    fixture.actions.is_empty(),
+                    "{status:?}, Vim {enabled} {mode:?}, child {focused_child}: Esc sent an action with the menu open"
+                );
+                assert_eq!(
+                    (
+                        fixture.state.slash_menu.is_some(),
+                        fixture.vim.mode,
+                        fixture.textarea.lines()
+                    ),
+                    (false, mode, &[String::from("/mo")][..]),
+                    "{status:?}, Vim {enabled} {mode:?}, child {focused_child}",
+                );
+                assert_eq!(fixture.state.status, status);
+                if focused_child {
+                    fixture.still_on_child();
+                    fixture.expect_return();
+                } else if status == AppStatus::Running && !enabled {
+                    fixture.esc();
+                    assert!(matches!(
+                        fixture.actions.try_recv(),
+                        Ok(UserAction::Interrupt)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_slash_menu_esc_closes_without_changing_vim_or_draft() {
+        assert_slash_menu_escape(AppStatus::Idle);
+    }
+
+    #[test]
+    fn running_slash_menu_esc_matches_idle_without_interrupting_or_leaving() {
+        assert_slash_menu_escape(AppStatus::Running);
+    }
 }
 
 fn dismiss_conversation_layer(state: &mut AppState) -> bool {
@@ -1778,7 +1847,10 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
         Some(BlockingLayer::Setup | BlockingLayer::Approval | BlockingLayer::Recovery)
     ) || match state.status {
         AppStatus::Idle | AppStatus::WaitingUserInput => state.slash_menu.is_some() || mention_open,
-        AppStatus::Running => state.panel_mode == PanelMode::Conversation && mention_open,
+        AppStatus::Running => {
+            state.panel_mode == PanelMode::Conversation
+                && (state.slash_menu.is_some() || mention_open)
+        }
         _ => false,
     }
 }
@@ -1811,7 +1883,9 @@ fn status_layer_owns_escape(state: &AppState) -> bool {
 /// 1. Close the image viewer (`focused_child_esc_closes_the_image_viewer`).
 /// 2. Defer Full Access, plan approval, questionnaires, confirmations and
 ///    command surfaces to status-key routing.
-/// 3. Close transcript search, then clear the mouse selection.
+/// 3. Dismiss the running slash menu before changing console focus or the
+///    conversation view. Otherwise close transcript search, then clear the
+///    mouse selection.
 /// 4. Close the task transcript within Agents, leaving the panel open.
 /// 5. Collapse the dock when it is visible.
 /// 6. Close the Agents panel. The Agents steps apply in Idle, Running and
@@ -1869,6 +1943,14 @@ where
         )
     );
     if key.code == KeyCode::Esc && !modal {
+        if layer.is_none()
+            && state.status == AppStatus::Running
+            && state.panel_mode == PanelMode::Conversation
+            && state.slash_menu.take().is_some()
+        {
+            vim_state.cancel_pending_command();
+            return Ok(KeyEventFlow::Continue);
+        }
         if handle_transcript_search_key(key, state) == SearchKeyFlow::Handled
             || dismiss_conversation_layer(state)
         {

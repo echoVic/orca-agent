@@ -1315,29 +1315,24 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             "agents panel did not open",
         );
         process.write(b"s").unwrap();
-        let stopped = wait_for_screen(
+        wait_for_screen(
             &process,
             &mut output,
-            |frame| {
-                frame.contains("Agent stopped: mock_stream_release_marker")
-                    || (frame.contains("Tasks Workspace") && frame.contains("stopped · sub"))
-            },
-            "agent did not stop",
+            |frame| frame.contains("Tasks Workspace") && frame.contains("history stopped by user"),
+            "Tasks Workspace did not show the stopped agent",
         );
-        if stopped.contains("Tasks Workspace") {
-            process.write(b"\x1b").unwrap();
-            wait_for_screen(
-                &process,
-                &mut output,
-                |frame| !frame.contains("Tasks Workspace"),
-                "agents panel did not close",
-            );
-        }
+        process.write(b"\x1b").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| !frame.contains("Tasks Workspace"),
+            "agents panel did not close",
+        );
         assert_screen_has_text(
             &process,
             &mut output,
             "Agent stopped: mock_stream_release_marker",
-            "agent did not stop",
+            "closing Tasks Workspace did not reveal the stop in the transcript",
         );
         let notice = format!(
             "Messages queued for mock_stream_release_marker {} came back to the composer.",
@@ -1358,12 +1353,13 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             },
             "the draft and returned queue were not shown in order",
         );
-        assert_eq!(frame.matches("Messages queued for").count(), 1, "{frame}");
-        assert!(
-            frame.contains(notice.split(" came back").next().unwrap())
-                && frame.contains("came back to the composer."),
+        let transcript = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            transcript.matches("Messages queued for").count(),
+            1,
             "{frame}"
         );
+        assert!(transcript.contains(&notice), "{frame}");
         assert_eq!(user_lines_showing(&frame, first), 0, "{frame}");
         assert_eq!(user_lines_showing(&frame, second), 0, "{frame}");
         process.write(&[0x15]).unwrap();
@@ -5148,6 +5144,181 @@ fn readable(file: &File, timeout: Duration) -> bool {
 fn duplicate_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     // `try_clone` duplicates with close-on-exec.
     fd.try_clone()
+}
+
+#[test]
+fn tui_running_slash_menu_closes_without_interrupting_and_opens_status() {
+    let home = tempfile::tempdir().expect("temporary ORCA_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let release = cwd.path().join("release");
+    let mut process = PtyProcess::spawn_with_prompt(
+        home.path(),
+        cwd.path(),
+        &format!("mock_stream_release_marker {}", release.display()),
+    )
+    .expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    let running = |screen: &str| {
+        screen
+            .lines()
+            .any(|line| line.contains("Running ") && line.contains("Esc interrupt"))
+    };
+    wait_for_screen(
+        &process,
+        &mut output,
+        running,
+        "the mock turn did not start",
+    );
+
+    process.write(b"/sta").expect("type the status prefix");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("/status") && screen.contains("Show session status"),
+        "the running slash menu did not show /status",
+    );
+
+    process.write(b"\x1b").expect("dismiss the slash menu");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("Show session status") && screen.contains("/sta") && running(screen)
+        },
+        "Esc did not leave the draft and the running turn on screen",
+    );
+
+    process
+        .write(b"\x15/sta")
+        .expect("replace the draft with the status prefix");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Show session status",
+        "the menu did not reopen",
+    );
+    process
+        .write(b"\r")
+        .expect("accept the highlighted status command");
+    let status_open =
+        |screen: &str| screen.contains("Usage & status") && screen.contains("Endpoint");
+    wait_for_screen(
+        &process,
+        &mut output,
+        status_open,
+        "highlighted /status did not open the Status tab",
+    );
+    process.write(b"\x1b").expect("close the Status tab");
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !status_open(screen) && running(screen),
+        "the held turn was lost after closing Status",
+    );
+    process
+        .write(b"/status \r")
+        .expect("submit typed /status with the menu closed");
+    wait_for_screen(
+        &process,
+        &mut output,
+        status_open,
+        "typed /status did not open the same tab",
+    );
+
+    cancel_running_turn_and_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
+    use orca_core::conversation::{Message, RawToolCall};
+    use orca_runtime::history::{SessionWriter, create_meta};
+
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    let previous_home = orca_core::home::current_test_orca_home();
+    orca_core::home::install_test_orca_home(Some(home.path().to_path_buf()));
+    let workspace = cwd.path().canonicalize().unwrap();
+    let parent = create_meta(&workspace, "mock", None, "Preview parent");
+    let mut child = create_meta(&workspace, "mock", None, "Preview saved agent");
+    child.parent_id = Some(parent.session_id.clone());
+    drop(SessionWriter::start_from_meta(parent).unwrap());
+    let mut writer = SessionWriter::start_from_meta(child).unwrap();
+    writer.enter_turn(orca_core::thread_identity::TurnId::new());
+    writer
+        .append_message(&Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "preview-call".into(),
+                function_name: "read_file".into(),
+                arguments: r#"{"path":"preview-proof.txt"}"#.into(),
+            }],
+            pinned: false,
+        })
+        .unwrap();
+    writer
+        .append_message(&Message::Tool {
+            tool_call_id: "preview-call".into(),
+            content: "The saved tool result".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        })
+        .unwrap();
+    drop(writer);
+    orca_core::home::install_test_orca_home(previous_home);
+
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process.write(b"/resume Preview parent\r").unwrap();
+    let agent_in_overview = |line: &str| {
+        line.chars()
+            .skip(113)
+            .collect::<String>()
+            .contains("Preview saved agent")
+    };
+    let overview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.lines().any(agent_in_overview),
+        "the parent preview did not list its saved agent in Overview",
+    );
+    let row = overview.lines().position(agent_in_overview).unwrap() + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    let preview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Preview · Agent conversation, read only")
+                && screen.contains("preview-proof.txt")
+        },
+        "the saved agent preview did not show the tool row",
+    );
+    assert_eq!(preview.matches("preview-proof.txt").count(), 1, "{preview}");
+    assert!(
+        !preview.contains("Previous assistant requested tools"),
+        "{preview}"
+    );
+
+    process.write(b"\x1b").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Preview · Agent conversation, read only"),
+        "Esc did not close the saved agent preview",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
 }
 
 const ALARMS_PAUSE_ON_LEAVING: &str =

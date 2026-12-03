@@ -84,21 +84,55 @@ pub(crate) fn handle_slash_menu_key(
     vim_state: &VimState,
     theme: &Theme,
 ) -> bool {
+    match edit_slash_menu(ev, key, state, config, textarea, vim_state, theme) {
+        SlashMenuKey::Unhandled => false,
+        SlashMenuKey::Handled => true,
+        SlashMenuKey::Submit(command) => {
+            select_slash_menu_command(
+                command,
+                state,
+                config,
+                shared_config,
+                action_tx,
+                textarea,
+                vim_state,
+                theme,
+            );
+            true
+        }
+    }
+}
+
+pub(crate) enum SlashMenuKey {
+    Unhandled,
+    Handled,
+    Submit(String),
+}
+
+pub(crate) fn edit_slash_menu(
+    ev: &Event,
+    key: &KeyEvent,
+    state: &mut AppState,
+    config: &RunConfig,
+    textarea: &mut TextArea,
+    vim_state: &VimState,
+    theme: &Theme,
+) -> SlashMenuKey {
     let menu = match &mut state.slash_menu {
         Some(m) => m,
-        None => return false,
+        None => return SlashMenuKey::Unhandled,
     };
 
     match key.code {
         KeyCode::Up => {
             menu.selected = menu.selected.saturating_sub(1);
-            true
+            SlashMenuKey::Handled
         }
         KeyCode::Down => {
             if menu.selected + 1 < menu.items.len() {
                 menu.selected += 1;
             }
-            true
+            SlashMenuKey::Handled
         }
         KeyCode::Tab | KeyCode::Enter => {
             let selected_cmd = menu.items[menu.selected].command.clone();
@@ -114,28 +148,18 @@ pub(crate) fn handle_slash_menu_key(
             if let Some(completion) = completion {
                 *textarea = make_textarea_with_text(&completion, vim_state, theme);
                 state.slash_menu = None;
-                return true;
+                return SlashMenuKey::Handled;
             }
-            select_slash_menu_command(
-                selected_cmd,
-                state,
-                config,
-                shared_config,
-                action_tx,
-                textarea,
-                vim_state,
-                theme,
-            );
-            true
+            SlashMenuKey::Submit(selected_cmd)
         }
         KeyCode::Esc => {
             state.slash_menu = None;
-            true
+            SlashMenuKey::Handled
         }
         _ => {
             composer_input(textarea, Input::from(ev.clone()));
             update_slash_menu(textarea, state, config);
-            true
+            SlashMenuKey::Handled
         }
     }
 }
