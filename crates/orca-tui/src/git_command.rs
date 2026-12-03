@@ -1,7 +1,7 @@
-use std::io::{self, Seek, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Git's repository-local environment (git rev-parse --local-env-vars).
 const GIT_LOCAL_ENV: &[&str] = &[
@@ -50,44 +50,110 @@ pub(crate) fn run_git(
     )
 }
 
+pub(crate) enum GitWrite<'a> {
+    Stage(&'a [&'a str]),
+    RestoreStaged(&'a [&'a str]),
+    RemoveIndex(&'a [&'a str]),
+    StoreBlob {
+        path: Option<&'a str>,
+        bytes: &'a [u8],
+    },
+    SetIndex {
+        mode: &'a str,
+        id: &'a str,
+        path: &'a str,
+        add: bool,
+    },
+    Commit(&'a str),
+}
+
 pub(crate) fn run_git_write(
     workspace: &Path,
-    args: &[&str],
+    operation: GitWrite<'_>,
     label: &'static str,
     timeout: Duration,
 ) -> io::Result<GitCommandResult> {
-    run_git_write_with_stdin(workspace, args, label, timeout, Stdio::null())
-}
-
-pub(crate) fn run_git_write_with_input(
-    workspace: &Path,
-    args: &[&str],
-    label: &'static str,
-    timeout: Duration,
-    input: &[u8],
-) -> io::Result<GitCommandResult> {
-    // Stage the input before launch so a child that stops reading still obeys the deadline.
-    let mut file = tempfile::tempfile()?;
-    file.write_all(input)?;
-    file.rewind()?;
-    run_git_write_with_stdin(workspace, args, label, timeout, file.into())
-}
-
-fn run_git_write_with_stdin(
-    workspace: &Path,
-    args: &[&str],
-    label: &'static str,
-    timeout: Duration,
-    stdin: Stdio,
-) -> io::Result<GitCommandResult> {
-    let mut command = git_command(workspace, args);
+    let argument;
+    let (args, input) = match operation {
+        GitWrite::Stage(paths) => (
+            [&["--literal-pathspecs", "add", "--"][..], paths].concat(),
+            None,
+        ),
+        GitWrite::RestoreStaged(paths) => (
+            [
+                &["--literal-pathspecs", "restore", "--staged", "--"][..],
+                paths,
+            ]
+            .concat(),
+            None,
+        ),
+        // On an unborn branch there's no base to restore. This removes only index entries.
+        GitWrite::RemoveIndex(paths) => (
+            [&["update-index", "--force-remove", "--"][..], paths].concat(),
+            None,
+        ),
+        GitWrite::StoreBlob { path, bytes } => {
+            argument = path.map(|path| format!("--path={path}"));
+            (
+                vec![
+                    "hash-object",
+                    "-w",
+                    argument.as_deref().unwrap_or("--no-filters"),
+                    "--stdin",
+                ],
+                Some(bytes),
+            )
+        }
+        GitWrite::SetIndex {
+            mode,
+            id,
+            path,
+            add,
+        } => {
+            let mut args = vec!["update-index"];
+            if add {
+                args.push("--add");
+            }
+            argument = Some(format!("{mode},{id},{path}"));
+            args.extend(["--cacheinfo", argument.as_deref().unwrap()]);
+            (args, None)
+        }
+        GitWrite::Commit(message) => (vec!["commit", "-F", "-"], Some(message.as_bytes())),
+    };
+    let mut command = git_command(workspace, &args);
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .stdin(stdin);
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let started = Instant::now();
+    let mut launched =
+        orca_tools::process::spawn_user_trusted_without_terminal(command, label, workspace)?;
+    if let Some((input, mut stdin)) = input.zip(launched.0.stdin.take()) {
+        let input = input.to_vec();
+        // Collect output while feeding the pipe. On timeout the collector stops the
+        // process group or job, closing its read end and releasing a blocked write.
+        if let Err(error) = std::thread::Builder::new()
+            .name("orca-tui-git-stdin".into())
+            .spawn(move || {
+                for chunk in input.chunks(16 * 1024) {
+                    if started.elapsed() >= timeout || stdin.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+            })
+        {
+            orca_tools::process::terminate_child_tree(&mut launched.0, &launched.1);
+            let _ = launched.0.wait();
+            return Err(error);
+        }
+    }
     collect_output(
-        orca_tools::process::spawn_user_trusted_without_terminal(command, label, workspace)?,
-        timeout,
+        launched,
+        timeout.saturating_sub(started.elapsed()),
         64 * 1024,
     )
 }
@@ -154,7 +220,7 @@ mod tests {
         }
         let output = run_git_write(
             repo.path(),
-            &["add", "--", "missing-file"],
+            GitWrite::Stage(&["missing-file"]),
             "test:git-write",
             Duration::from_secs(2),
         )
@@ -175,13 +241,16 @@ mod tests {
             assert!(File::open("/dev/tty").is_ok(), "test needs a terminal");
             let output = run_git_write(
                 Path::new(&workspace),
-                &["-c", "alias.tty-probe=!\"$GIT_ASKPASS\"", "tty-probe"],
+                GitWrite::Commit("Test message"),
                 "test:git-write",
                 Duration::from_secs(8),
             )
             .unwrap();
             assert!(!output.timed_out);
-            assert_eq!(output.exit_code, Some(7), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("No controlling terminal"),
+                "{output:?}"
+            );
             return;
         }
         let repo = tempfile::tempdir().unwrap();
@@ -191,10 +260,28 @@ mod tests {
         let askpass = repo.path().join("askpass");
         std::fs::write(
             &askpass,
-            "#!/bin/sh\n[ \"$GIT_TERMINAL_PROMPT/$GCM_INTERACTIVE\" = 0/never ] || exit 8\n(: </dev/tty) 2>/dev/null || exit 7\nexit 0\n",
-        )
-        .unwrap();
+            "#!/bin/sh\n[ \"$GIT_TERMINAL_PROMPT/$GCM_INTERACTIVE\" = 0/never ] || exit 8\n(: </dev/tty) 2>/dev/null && exit 9\necho 'No controlling terminal' >&2\nexit 7\n",
+        ).unwrap();
         std::fs::set_permissions(&askpass, Permissions::from_mode(0o700)).unwrap();
+        let hooks = repo.path().join(".git/tty-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexec \"$GIT_ASKPASS\"\n").unwrap();
+        std::fs::set_permissions(&hook, Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(repo.path().join("notes"), "staged\n").unwrap();
+        for args in [
+            &["config", "core.hooksPath", ".git/tty-hooks"][..],
+            &["config", "user.name", "Orca Test"],
+            &["config", "user.email", "orca@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "notes"],
+        ] {
+            assert!(
+                run_git(repo.path(), args, "test:git", Duration::from_secs(2), 4096)
+                    .unwrap()
+                    .success
+            );
+        }
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: the descriptors are initialized by openpty on success and owned below.
         assert_eq!(

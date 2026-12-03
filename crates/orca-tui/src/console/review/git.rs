@@ -9,7 +9,7 @@ use orca_platform::fs::{FileIdentity, VerifiedDirectory};
 use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
 
 use super::{ReviewFile, ReviewSnapshot, ReviewStatus, ReviewWrite};
-use crate::git_command::{GitCommandResult, run_git, run_git_write, run_git_write_with_input};
+use crate::git_command::{GitCommandResult, GitWrite, run_git, run_git_write};
 use crate::workspace_status::discover_git_identity;
 
 const MAX_FILES: usize = 500;
@@ -22,7 +22,25 @@ pub(super) const TRUNCATED: &str = "\n… diff truncated";
 pub(super) struct WorkspaceRoot {
     directory: VerifiedDirectory,
     identity: FileIdentity,
-    git_dir: Option<PathBuf>,
+    git_dir: Option<GitDirectory>,
+}
+
+struct GitDirectory {
+    path: PathBuf,
+    _directory: VerifiedDirectory,
+    identity: FileIdentity,
+}
+
+impl GitDirectory {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let directory = open_workspace_root(&path)?;
+        let identity = directory.identity()?;
+        Ok(Self {
+            path,
+            _directory: directory,
+            identity,
+        })
+    }
 }
 
 impl WorkspaceRoot {
@@ -37,7 +55,9 @@ impl WorkspaceRoot {
     }
 
     pub(super) fn git_dir(&self) -> Option<&Path> {
-        self.git_dir.as_deref()
+        self.git_dir
+            .as_ref()
+            .map(|directory| directory.path.as_path())
     }
 
     fn verify(&self, workspace: &Path) -> io::Result<()> {
@@ -120,7 +140,8 @@ pub(super) fn read_snapshot(
         return Ok(None);
     }
     let root = root.map(|mut root| {
-        root.git_dir = resolve_git_dir(workspace, &mut run);
+        root.git_dir =
+            resolve_git_dir(workspace, &mut run).and_then(|path| GitDirectory::open(path).ok());
         Arc::new(root)
     });
     let prefix = repository_prefix(workspace, &mut run)?;
@@ -700,7 +721,8 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
     if !file.can_write() {
         return Err("This file cannot be changed from Review.".into());
     }
-    verify_workspace(workspace, file.workspace_root.as_deref())?;
+    let root = file.workspace_root.as_deref();
+    verify_write_root(workspace, root)?;
     let operation = if stage {
         "stage the change"
     } else {
@@ -715,28 +737,26 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
         }
         .into());
     }
-    let mut args = vec!["--literal-pathspecs"];
-    if stage {
-        args.push("add");
+    let mut paths = vec![file.path.as_str()];
+    if file.status == ReviewStatus::Renamed {
+        paths.extend(file.previous_path.as_deref());
+    }
+    let action = if stage {
+        GitWrite::Stage(&paths)
     } else {
         let head = checked(
             git(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]),
             "find the base revision",
         )?;
         if head.exit_code == Some(1) {
-            // Before the first commit there is no HEAD to restore the index from.
-            args.extend(["rm", "--cached", "-f"]);
+            GitWrite::RemoveIndex(&paths)
         } else {
             require_success(head, "find the base revision")?;
-            args.extend(["restore", "--staged"]);
+            GitWrite::RestoreStaged(&paths)
         }
-    }
-    args.extend(["--", &file.path]);
-    if file.status == ReviewStatus::Renamed {
-        args.extend(file.previous_path.as_deref());
-    }
+    };
     write_result(
-        run_git_write(workspace, &args, WRITE_LABEL, WRITE_TIMEOUT),
+        run_git_write(workspace, action, WRITE_LABEL, WRITE_TIMEOUT),
         operation,
     )?;
     Ok(if stage { "Staged" } else { "Unstaged" }.into())
@@ -784,9 +804,7 @@ fn write_hunk(
                 .unwrap_or(missing_mode);
             (entry, mode, Arc::from(contents), None)
         }
-        HunkSource::Untracked { mode, bytes } => {
-            (None, mode.into(), bytes, Some(format!("--path={path}")))
-        }
+        HunkSource::Untracked { mode, bytes } => (None, mode.into(), bytes, Some(path)),
     };
     let remove = contents.is_empty()
         && matches!(
@@ -798,17 +816,14 @@ fn write_hunk(
     } else {
         let output = require_success(
             checked(
-                run_git_write_with_input(
+                run_git_write(
                     workspace,
-                    &[
-                        "hash-object",
-                        "-w",
-                        filter.as_deref().unwrap_or("--no-filters"),
-                        "--stdin",
-                    ],
+                    GitWrite::StoreBlob {
+                        path: filter,
+                        bytes: &contents,
+                    },
                     WRITE_LABEL,
                     WRITE_TIMEOUT,
-                    &contents,
                 ),
                 "store the index blob",
             )?,
@@ -818,33 +833,54 @@ fn write_hunk(
             .ok()
             .filter(|id| is_object_id(id))
             .ok_or("Git could not store the index blob.")?;
-        Some(format!("{mode},{id},{full_path}"))
+        Some(id.to_owned())
     };
+    verify_write_root(workspace, file.workspace_root.as_deref())?;
     if index_entry(workspace, path, &mut git).map_err(|_| FILE_CHANGED)? != expected {
         return Err(FILE_CHANGED.into());
     }
     // Another Git process can still change the entry between this check and update-index.
-    let args = match &entry {
-        Some(entry) if expected.is_none() => vec!["update-index", "--add", "--cacheinfo", entry],
-        Some(entry) => vec!["update-index", "--cacheinfo", entry],
-        None => vec!["update-index", "--force-remove", "--", path],
+    let paths = [path];
+    let action = match &entry {
+        Some(id) => GitWrite::SetIndex {
+            mode: &mode,
+            id,
+            path: &full_path,
+            add: expected.is_none(),
+        },
+        None => GitWrite::RemoveIndex(&paths),
     };
     write_result(
-        run_git_write(workspace, &args, WRITE_LABEL, WRITE_TIMEOUT),
+        run_git_write(workspace, action, WRITE_LABEL, WRITE_TIMEOUT),
         operation,
     )
 }
 
-fn verify_workspace(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(), String> {
-    root.filter(|root| root.verify(workspace).is_ok())
-        .map(|_| ())
-        .ok_or_else(|| {
-            "The workspace directory changed or is unavailable. Refresh Review to continue.".into()
+fn verify_write_root(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(), String> {
+    let root = root
+        .filter(|root| root.verify(workspace).is_ok())
+        .ok_or("The workspace directory changed or is unavailable. Refresh Review to continue.")?;
+    let current =
+        resolve_git_dir(workspace, &mut git).and_then(|path| GitDirectory::open(path).ok());
+    if root
+        .git_dir
+        .as_ref()
+        .zip(current)
+        .is_some_and(|(expected, current)| {
+            expected.path == current.path && expected.identity == current.identity
         })
+    {
+        Ok(())
+    } else {
+        Err(
+            "The repository directory changed or is unavailable. Refresh Review to continue."
+                .into(),
+        )
+    }
 }
 
 fn commit(workspace: &Path, root: Option<&WorkspaceRoot>, message: &str) -> Result<String, String> {
-    verify_workspace(workspace, root)?;
+    verify_write_root(workspace, root)?;
     let branch = checked(
         git(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
         "find the branch",
@@ -859,12 +895,12 @@ fn commit(workspace: &Path, root: Option<&WorkspaceRoot>, message: &str) -> Resu
         _ => return Err("Git could not find the branch.".into()),
     };
     let before = read_commit_ref(workspace, reference)?;
-    let output = run_git_write_with_input(
+    verify_write_root(workspace, root)?;
+    let output = run_git_write(
         workspace,
-        &["commit", "-F", "-"],
+        GitWrite::Commit(message),
         WRITE_LABEL,
         WRITE_TIMEOUT,
-        message.as_bytes(),
     )
     .map_err(|error| format!("Could not commit: {error}"))?;
     if !output.success && !output.timed_out {

@@ -621,3 +621,20 @@ fn switching_conversations_drops_the_old_commit_form_and_its_result() {
         assert!(!fixture.screen().contains("c to commit"));
     });
 }
+
+#[test]
+fn a_replaced_git_directory_cannot_receive_a_review_write() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.set_file("notes.txt", "do not stage in the replacement\n");
+    with_worker(|| {
+        fixture.load();
+        let root = fixture.directory.path();
+        std::fs::rename(root.join(".git"), root.join("original-git")).unwrap();
+        assert!(init_test_repository(root));
+        fixture.write();
+        assert!(fixture.git(&["ls-files"]).is_empty());
+        assert!(fixture.screen().contains("repository directory changed"));
+    });
+}
