@@ -896,6 +896,7 @@ pub(super) fn comment_key(
         "In `{path}` lines {first}–{last}:\n\n```diff\n{}\n```\n\n",
         raw.trim_end_matches('\n')
     );
+    state.review_comment_waits_for_enter = true;
     crate::agent_workspace_actions::return_to_main(state, action_tx);
     super::preview::close_saved_agent(state);
     let console = state.console.as_mut()?;
@@ -929,6 +930,12 @@ pub(crate) fn editor_finished(state: &mut AppState, result: Result<(), String>) 
 pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
     let working = state.review_write.is_some();
     let review = &mut state.console.as_mut().unwrap().review;
+    if review.commit.is_none()
+        && key.kind != KeyEventKind::Press
+        && matches!(key.code, KeyCode::Char('s' | 'c' | 'p'))
+    {
+        return;
+    }
     review.clear_notice();
     let readiness = review.write_readiness(working);
     if let Some(form) = &mut review.commit {

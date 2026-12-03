@@ -268,6 +268,18 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 let Event::Key(key) = &event else {
                     return Ok(None);
                 };
+                if self.state.review_comment_waits_for_enter
+                    && key.code == KeyCode::Enter
+                    && key.modifiers.is_empty()
+                {
+                    match key.kind {
+                        crossterm::event::KeyEventKind::Repeat => return Ok(None),
+                        crossterm::event::KeyEventKind::Press => {
+                            self.state.review_comment_waits_for_enter = false;
+                        }
+                        crossterm::event::KeyEventKind::Release => {}
+                    }
+                }
                 match handle_key_event_preflight(
                     *key,
                     self.state,
@@ -3933,6 +3945,30 @@ mod tests {
             crate::console::ConsoleFocus::Center
         );
         assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn a_repeated_enter_keeps_the_review_quote_in_the_draft() {
+        let mut fixture = review_comment_fixture();
+        fixture.state.enter_running();
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let draft = textarea_text(&fixture.textarea);
+        route_surface_event(
+            &mut fixture,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat,
+            )),
+        );
+        assert!(fixture.action_rx.is_empty());
+        assert!(draft.contains("+new parser"));
+        assert_eq!(textarea_text(&fixture.textarea), draft);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::QueuePrompt { .. })
+        ));
     }
 
     #[test]

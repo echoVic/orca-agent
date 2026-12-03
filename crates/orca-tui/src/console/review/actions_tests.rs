@@ -693,3 +693,39 @@ fn hunk_index_update_refuses_a_split_index() {
         "Hunk staging needs a regular index. Stage the whole file instead."
     );
 }
+
+#[test]
+fn repeated_review_write_keys_do_not_act() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "base\n");
+    fixture.set_file("notes.txt", "change\n");
+    fixture.git(&["add", "notes.txt"]);
+    fixture.git(&["remote", "add", "origin", "."]);
+    with_worker(|| {
+        fixture.load();
+        for character in ['p', 'c', 's'] {
+            handle_key(
+                &mut fixture.state,
+                KeyEvent::new_with_kind(
+                    KeyCode::Char(character),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                ),
+            );
+            assert!(fixture.state.confirm.is_none(), "{character}");
+            assert!(
+                !fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .has_commit_form(),
+                "{character}"
+            );
+            assert!(fixture.state.review_write.is_none(), "{character}");
+        }
+    });
+}
