@@ -593,6 +593,18 @@ The record, as probe 7 pinned it and all four releases skip it: `{"type":"runtim
 
 **S37. A run reaches only what it started.** A run's `task_list`, `task_stop`, `task_send_input`, `task_wait` and `task_read_output` are there for a shell command it put in the background. If they reach the main conversation's agents or another run, scope them the way an ordinary child's are scoped. If an ordinary child reaches as far, change nothing and say so under Concerns.
 
+**S38. Rulings after Task 6's readings (2026-12-04).** Four, each amending the text above and the task's steps where they differ.
+
+*The escape stays as S33 has it, and reading it back is not exact in one case.* Only the two tags are rewritten; `&` is left alone, because a report is read by the model and often holds code. `report_body` returns `Option<Cow<'_, str>>` and puts the `<` back. A text that itself held the literal `&lt;task-notification>` or `&lt;/task-notification>` is therefore shown to the person with `<`; the model's message is untouched. A test pins that case.
+
+*An alarm's delivery is named by its id and the instant it was set:* `alarm-<alarm id>-<set_at_ms>`. An alarm id can be issued a second time after a failed read of the alarms' snapshot (`AlarmStore::restore` falls back to an empty, writable store that counts from 1, `alarms.rs:127`); that fallback is stage 1's and is not changed here. It is noted for later: a failed read also forgets the pending alarms at the next write.
+
+*The record is looked for first.* `append_delivery` reads the file once and decides in this order. A presented record with this id exists: nothing is written, and the call returns the item that record names and the content saved under it. Else a system message with exactly this content exists: only the record is appended, naming it. Else both are appended. The call returns the item and the saved content (`Delivered { item: String, content: String }`), and the caller adds that content to the conversation in memory unless a system message with that content is already there. So an alarm whose notice was saved and presented before a crash, and which is found pending again, gets no second notice though its `late` would now read differently, which stage 1 would have written twice. Between the two appends of one call an alarm's notice can still be written twice after a crash; that window is accepted.
+
+*After a manual compaction the line follows the message by its content.* A compaction's saved list has no item ids (`thread_store/writer.rs:1572`). The loader anchors a delivery to the message with its item id and, where the loaded list has none, to the system message whose content is the one that item had. A report's content is its own (the run's id is in it), an alarm's too. A message the compaction or a rewind removed takes its line with it.
+
+Read and left as it is: a run's `task_` tools reach what an ordinary child's reach, the main conversation's registry (S37's exception). And for Task 6b: no ordered event carries a delivery to the display today; a watch update has no order with the surface's batches.
+
 ---
 
 ### Task 6: Deliveries, in the runtime
@@ -639,7 +651,7 @@ pub struct PresentedDelivery {
 }
 pub(crate) fn report_notice(report: &Report) -> String;           // S33
 pub(crate) fn report_label(pending: &PendingDelivery) -> String;  // S34
-pub(crate) fn report_body(notice: &str) -> Option<&str>;          // report_body(&report_notice(r)) gives r.text back, escapes undone
+pub(crate) fn report_body(notice: &str) -> Option<Cow<'_, str>>;  // report_body(&report_notice(r)) gives r.text back, escapes undone (S38)
 pub(crate) fn alarm_label(note: &str) -> String;                  // S34
 pub struct DeliveryFeed { /* latest 64 of this process, oldest first */ }
 impl DeliveryFeed { pub(crate) fn publish(&self, delivery: PresentedDelivery); pub fn subscribe(&self) -> watch::Receiver<Arc<[PresentedDelivery]>>; }
@@ -650,7 +662,7 @@ impl SessionWriter {
     /// One reading of the file under the transcript's lock. The system message with exactly this content keeps its
     /// item id, or is appended. A presented record with this id is left, or appended naming that item.
     pub(crate) fn append_delivery(&mut self, content: &str, id: &str, kind: DeliveryKind, label: &str,
-                                  run_session: Option<&str>, at_ms: i64) -> io::Result<String /* item id */>;
+                                  run_session: Option<&str>, at_ms: i64) -> io::Result<Delivered>;  // S38
 }
 pub struct TranscriptDelivery { pub message: usize /* index in the transcript's messages */, pub delivery: PresentedDelivery }
 // SessionTranscript and the preview each gain `deliveries: Vec<TranscriptDelivery>`
