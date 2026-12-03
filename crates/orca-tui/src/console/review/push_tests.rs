@@ -536,3 +536,16 @@ fn escape_cancels_a_push_waiting_for_a_credential_helper() {
         );
     });
 }
+
+#[test]
+fn a_tag_with_the_same_name_does_not_change_the_confirmed_branch() {
+    let Some((mut fixture, remote)) = repositories() else {
+        return;
+    };
+    fixture.git(&["-c", "tag.gpgsign=false", "tag", "review-test"]);
+    with_worker(|| push(&mut fixture));
+    assert_eq!(
+        tip(remote.path(), "review-test"),
+        Some(fixture.git(&["rev-parse", "refs/heads/review-test"]))
+    );
+}

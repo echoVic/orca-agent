@@ -105,12 +105,14 @@ pub(crate) fn discover_git_identity(
     workspace: &Path,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Option<GitIdentity> {
-    let symbolic = run(workspace, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    let symbolic = run(workspace, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
     if symbolic.timed_out || symbolic.output_omitted {
         return None;
     }
     if symbolic.success {
-        return valid_single_line(&symbolic).map(GitIdentity::Branch);
+        return valid_single_line(&symbolic)?
+            .strip_prefix("refs/heads/")
+            .map(|branch| GitIdentity::Branch(branch.to_owned()));
     }
     if symbolic.exit_code != Some(1) {
         return None;
@@ -266,7 +268,7 @@ mod tests {
                 cancelled: false,
                 output_omitted: false,
                 stdout_omitted: false,
-                stdout: "feature/footer\n".as_bytes().to_vec(),
+                stdout: "refs/heads/feature/footer\n".as_bytes().to_vec(),
             })
         });
 
@@ -278,7 +280,7 @@ mod tests {
             calls,
             vec![(
                 PathBuf::from("/workspace"),
-                "symbolic-ref --quiet --short HEAD".to_string(),
+                "symbolic-ref --quiet HEAD".to_string(),
             )]
         );
     }
@@ -319,10 +321,7 @@ mod tests {
         );
         assert_eq!(
             calls,
-            [
-                "symbolic-ref --quiet --short HEAD",
-                "rev-parse --short=8 HEAD",
-            ]
+            ["symbolic-ref --quiet HEAD", "rev-parse --short=8 HEAD",]
         );
     }
 
@@ -344,7 +343,7 @@ mod tests {
         });
 
         assert_eq!(identity, None);
-        assert_eq!(calls, ["symbolic-ref --quiet --short HEAD"]);
+        assert_eq!(calls, ["symbolic-ref --quiet HEAD"]);
     }
 
     #[test]
