@@ -229,6 +229,22 @@ fn staging_a_deleted_file_leaves_its_replacement_directory_untracked() {
 }
 
 #[test]
+fn staging_a_deleted_row_refuses_a_file_restored_since_review() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "old\n");
+    std::fs::remove_file(fixture.directory.path().join("notes.txt")).unwrap();
+    with_worker(|| {
+        fixture.load();
+        fixture.set_file("notes.txt", "restored\n");
+        fixture.write();
+        assert_eq!(fixture.git(&["show", ":notes.txt"]), "old\n");
+        assert!(fixture.screen().contains("This file changed"));
+    });
+}
+
+#[test]
 fn s_in_a_diff_stages_only_the_selected_hunk() {
     let Some(mut fixture) = ReviewFixture::new() else {
         return;

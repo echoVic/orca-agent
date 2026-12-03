@@ -1230,6 +1230,15 @@ pub(super) fn write_controlled(
         paths.extend(file.previous_path.as_deref());
     }
     let action = if stage && file.status == ReviewStatus::Deleted {
+        match fs::symlink_metadata(workspace.join(&file.path)) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            _ => return Err(FILE_CHANGED.into()),
+        }
         GitWrite::RemoveIndex(&paths)
     } else if stage {
         GitWrite::Stage(&paths)
