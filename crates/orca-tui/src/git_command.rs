@@ -410,6 +410,75 @@ mod tests {
     }
 
     #[test]
+    fn git_reads_and_updates_a_canonical_index_copy() {
+        let repo = tempfile::tempdir().unwrap();
+        let workspace = repo.path().canonicalize().unwrap();
+        let timeout = Duration::from_secs(5);
+        let run = |args: &[&str], index: Option<&Path>| {
+            let output =
+                run_git_with_index(&workspace, args, "test:git", timeout, 4096, index).unwrap();
+            assert!(output.success, "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(&["init", "-q"], None);
+        std::fs::write(workspace.join("tracked.txt"), "tracked\n").unwrap();
+        run(&["add", "--", "tracked.txt"], None);
+        let git_dir = workspace.join(".git");
+        let temporary = tempfile::tempdir_in(&git_dir).unwrap();
+        let copy = temporary.path().join("index");
+        std::fs::copy(git_dir.join("index"), &copy).unwrap();
+
+        let ls_files = ["ls-files", "-s"];
+        let tracked = run(&ls_files, Some(&copy));
+        let (entry, path) = tracked
+            .trim_end()
+            .split_once('\t')
+            .unwrap_or_else(|| panic!("Git did not list the tracked file: {tracked:?}"));
+        assert_eq!(path, "tracked.txt");
+        let id = entry.split_whitespace().nth(1).unwrap();
+        let tree = run(&["write-tree"], Some(&copy));
+        let tree = tree.trim();
+        assert!(matches!(tree.len(), 40 | 64) && tree.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        let output = run_git_write_with_index(
+            &workspace,
+            GitWrite::SetIndex {
+                mode: "100644",
+                id,
+                path: "added.txt",
+                add: true,
+            },
+            "test:git-write",
+            timeout,
+            Some(&copy),
+        )
+        .unwrap();
+        assert!(output.success, "{output:?}");
+        let updated = run(&ls_files, Some(&copy));
+        let added = format!("100644 {id} 0\tadded.txt");
+        assert!(updated.lines().any(|line| line == added), "{updated:?}");
+        assert_eq!(run(&ls_files, None), tracked);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_index_environment_requires_an_ordinary_windows_path() {
+        let mut command = Command::new("git");
+        set_git_index_file(&mut command, Path::new(r"\\?\C:\work\.git\copy\index")).unwrap();
+        assert_eq!(
+            command.get_envs().next().unwrap(),
+            (
+                std::ffi::OsStr::new("GIT_INDEX_FILE"),
+                Some(std::ffi::OsStr::new(r"C:\work\.git\copy\index"))
+            )
+        );
+
+        let long_path = format!(r"\\?\C:\{}\.git\copy\index", "a".repeat(245));
+        let error = set_git_index_file(&mut command, Path::new(&long_path)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn git_write_returns_stderr() {
         let repo = tempfile::tempdir().unwrap();
         if !init_write_fixture(repo.path()) {
