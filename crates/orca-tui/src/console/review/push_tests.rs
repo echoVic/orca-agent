@@ -162,7 +162,10 @@ fn a_push_needing_credentials_fails_fast() {
         let started = Instant::now();
         push(&mut fixture);
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(fixture.screen().contains("connect"));
+        assert_eq!(
+            notice(&fixture),
+            "Could not reach the remote. Check your network connection and try again."
+        );
 
         // A 401 is needed to reach Git's credential prompt with the same trap.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -230,19 +233,9 @@ fn a_rejected_push_shows_the_refusal() {
     ]);
     with_worker(|| {
         push(&mut fixture);
-        assert!(
-            fixture
-                .state
-                .console
-                .as_ref()
-                .unwrap()
-                .review
-                .notice
-                .as_ref()
-                .unwrap()
-                .as_ref()
-                .unwrap_err()
-                .contains("non-fast-forward")
+        assert_eq!(
+            notice(&fixture),
+            "The remote has commits you don't have. Pull or rebase in a terminal, then push again."
         );
     });
     assert_eq!(tip(remote.path(), "review-test"), remote_tip);
@@ -440,5 +433,32 @@ fn push_is_scoped_to_the_confirmed_ref_despite_mirror_and_submodule_config() {
     assert_eq!(
         tip(remote.path(), "review-test"),
         Some(fixture.git(&["rev-parse", "HEAD"]))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn push_hook_output_omits_url_credentials_in_notice_and_frame() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((mut fixture, remote)) = repositories() else {
+        return;
+    };
+    let hooks = fixture.directory.path().join(".git/review-hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-push");
+    let marker = ["fixture", "marker"].join("-");
+    let script =
+        format!("#!/bin/sh\necho 'https://demo:{marker}@example.invalid/repo' >&2\nexit 1\n");
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.git(&["config", "core.hooksPath", ".git/review-hooks"]);
+    with_worker(|| push(&mut fixture));
+    assert!(tip(remote.path(), "review-test").is_none());
+    let notice_has_marker = notice(&fixture).contains(&marker);
+    let frame_has_marker = fixture.screen().contains(&marker);
+    assert!(
+        !notice_has_marker && !frame_has_marker,
+        "notice leak: {notice_has_marker}, frame leak: {frame_has_marker}"
     );
 }

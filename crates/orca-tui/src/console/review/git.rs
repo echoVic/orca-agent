@@ -868,26 +868,12 @@ fn push(
         Duration::from_secs(120),
     )
     .map_err(|error| format!("Could not push: {error}"))?;
-    if !output.success {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if [
-            "terminal prompts disabled",
-            "could not read username",
-            "could not read password",
-            "unable to get password from user",
-            "unable to get username from user",
-            "authentication failed",
-            "permission denied (publickey",
-        ]
-        .iter()
-        .any(|text| stderr.contains(text))
-        {
-            return Err(
-                "Push needs credentials. Run git push in a terminal once, then try again.".into(),
-            );
-        }
+    if output.timed_out {
+        return Err("Git timed out while trying to push.".into());
     }
-    write_result(Ok(output), "push")?;
+    if !output.success {
+        return Err(push_failure(&output));
+    }
     let mut notice = format!(
         "Pushed {} to {}/{}",
         target.branch, target.remote, target.destination
@@ -910,6 +896,67 @@ fn push(
         }
     }
     Ok(notice)
+}
+
+fn push_failure(output: &GitCommandResult) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reasons = || {
+        stdout.lines().filter_map(|line| {
+            let rejection = line.strip_prefix("!\t")?;
+            rejection.split_once('\t').map(|(_, reason)| reason)
+        })
+    };
+    if reasons().any(|reason| {
+        matches!(
+            reason,
+            "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
+        )
+    }) {
+        return "The remote has commits you don't have. Pull or rebase in a terminal, then push again.".into();
+    }
+    if reasons().any(|reason| reason.starts_with("[remote rejected]") && reason.contains("hook")) {
+        return "A hook on the remote rejected the push.".into();
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostic = stderr.to_ascii_lowercase();
+    if [
+        "terminal prompts disabled",
+        "could not read username",
+        "could not read password",
+        "unable to get password from user",
+        "unable to get username from user",
+        "authentication failed",
+        "permission denied (publickey",
+        "http 401",
+        "returned error: 401",
+    ]
+    .iter()
+    .any(|text| diagnostic.contains(text))
+    {
+        return "Push needs credentials. Run git push in a terminal once, then try again.".into();
+    }
+    if [
+        "failed to connect",
+        "couldn't connect",
+        "could not resolve host",
+        "could not resolve hostname",
+        "connection refused",
+        "connection timed out",
+        "network is unreachable",
+        "no route to host",
+        "connection reset",
+    ]
+    .iter()
+    .any(|text| diagnostic.contains(text))
+    {
+        return "Could not reach the remote. Check your network connection and try again.".into();
+    }
+    stderr
+        .lines()
+        .next()
+        .map(|line| crate::command_surface::single_line(&safe_push_text(line)))
+        .filter(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| "Git could not push.".into())
 }
 
 const WRITE_LABEL: &str = "tui:review-write";

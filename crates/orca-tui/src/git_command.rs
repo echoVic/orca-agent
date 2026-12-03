@@ -166,6 +166,7 @@ pub(crate) fn run_git_write_with_index(
                 "-c",
                 &mirror_config,
                 "push",
+                "--porcelain",
                 "--no-follow-tags",
                 "--no-recurse-submodules",
                 "--no-mirror",
@@ -197,6 +198,7 @@ pub(crate) fn run_git_write_with_index(
     if pushing {
         // Configured credential helpers can supply credentials without a prompt.
         command
+            .env("LC_ALL", "C")
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS_REQUIRE", "never");
     }
