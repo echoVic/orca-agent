@@ -471,6 +471,8 @@ pub(crate) fn preview_banner(other_project: Option<&str>) -> String {
     )
 }
 
+pub(super) const MAIN_BUSY_NOTICE: &str = "Finish or stop the current turn first.";
+
 pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserAction>) {
     let Some((summary, current_project)) = selected_summary(state) else {
         return;
@@ -481,7 +483,7 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     let notice = if !current_project {
         Some(preview_banner(Some(&summary.cwd)))
     } else if !state.main_can_take_action() {
-        Some("Finish or stop the current turn first.".to_owned())
+        Some(MAIN_BUSY_NOTICE.to_owned())
     } else if !available_session_actions_with_health(
         state.current_session_id(),
         &summary.session_id,

@@ -135,11 +135,23 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
     };
     let summary = match row {
         ThreadRow::Current { .. } | ThreadRow::Session { current: true, .. } => {
-            state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
-            state.console.as_mut().unwrap().threads.search = None;
-            state.console.as_mut().unwrap().threads.query.truncate(0);
-            state.console.as_mut().unwrap().threads.query_cursor = 0;
-            state.console.as_mut().unwrap().threads.selected_id = Some(row.identity());
+            let id = row.identity();
+            if state.conversation_target().task_id().is_some() {
+                if !state.main_can_take_action() {
+                    state.console.as_mut().unwrap().threads.notice =
+                        Some(preview::MAIN_BUSY_NOTICE.into());
+                    return false;
+                }
+                crate::agent_workspace_actions::return_to_main(state, action_tx);
+            }
+            let console = state.console.as_mut().unwrap();
+            console.focus = ConsoleFocus::Center;
+            console.overview.shell_output = None;
+            console.threads.search = None;
+            console.threads.query.clear();
+            console.threads.query_cursor = 0;
+            console.threads.notice = None;
+            console.threads.selected_id = Some(id);
             preview::sync_preview(state);
             return true;
         }

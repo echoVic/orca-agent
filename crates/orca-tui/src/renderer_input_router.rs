@@ -2154,6 +2154,43 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_opens_main_from_a_live_child() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("reviewer".into()),
+        });
+        fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Idle);
+        route_surface_event(&mut fixture, Event::Paste("Current conversation".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ReturnToParentThread)
+        ));
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Center);
+        assert!(console.threads.search.is_none());
+    }
+
+    #[test]
+    fn threads_search_stays_open_when_main_is_busy_behind_a_child() {
+        let mut fixture = console_threads_fixture();
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("reviewer".into()),
+        });
+        fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Running);
+        route_surface_event(&mut fixture, Event::Paste("Current conversation".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.is_empty());
+        let console = fixture.state.console.as_ref().unwrap();
+        assert_eq!(console.focus, crate::console::ConsoleFocus::Threads);
+        assert!(console.threads.search.is_some());
+        assert_eq!(
+            console.threads.notice.as_deref(),
+            Some("Finish or stop the current turn first.")
+        );
+    }
+
+    #[test]
     fn threads_search_escape_restores_the_earlier_selection() {
         let mut fixture = console_threads_fixture();
         surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
