@@ -57,6 +57,8 @@ struct PushTarget {
     branch: String,
     destination: String,
     ahead: Option<usize>,
+    fetch_url: Option<String>,
+    up_to_date: bool,
     upstream: String,
     urls: Vec<String>,
 }
@@ -687,7 +689,7 @@ fn show_push_confirmation(
     }
     let destination = format!("{}/{}", target.remote, target.destination);
     let review = &mut state.console.as_mut().unwrap().review;
-    if target.ahead == Some(0) {
+    if target.up_to_date {
         review.notice = Some(Ok(format!(
             "Nothing to push. {} is up to date with {destination}.",
             target.branch
@@ -701,8 +703,14 @@ fn show_push_confirmation(
         None => format!("Ahead count unknown for {destination}"),
     };
     let mut body = vec![body];
-    if target.urls.len() > 1 {
-        body.extend(target.urls.iter().map(|url| git::safe_push_text(url)));
+    for url in &target.urls {
+        let ahead = target
+            .ahead
+            .filter(|_| Some(url) == target.fetch_url.as_ref());
+        if target.urls.len() > 1 || ahead.is_none() {
+            let ahead = ahead.map_or_else(|| "unknown".into(), |count| count.to_string());
+            body.push(format!("{} · ahead: {ahead}", git::safe_push_text(url)));
+        }
     }
     state.confirm = Some(ConfirmRequest {
         title: format!("Push {}", target.branch),
@@ -1064,6 +1072,8 @@ pub(crate) fn fixture_push(state: &mut AppState) {
         branch: "review-demo".into(),
         destination: "review-demo".into(),
         ahead: Some(2),
+        fetch_url: None,
+        up_to_date: false,
         upstream: "origin/review-demo".into(),
         urls: Vec::new(),
     });

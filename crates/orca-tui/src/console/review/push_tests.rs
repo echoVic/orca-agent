@@ -144,6 +144,62 @@ fn p_reports_that_an_up_to_date_branch_has_nothing_to_push() {
 }
 
 #[test]
+fn up_to_date_tracking_ref_does_not_cover_other_push_urls() {
+    let Some((mut fixture, remote)) = repositories() else {
+        return;
+    };
+    fixture.git(&["push", "-u", "origin", "review-test"]);
+    let other = tempfile::tempdir().unwrap();
+    assert!(
+        git(other.path(), &["init", "--bare", "-q"])
+            .unwrap()
+            .success
+    );
+    let other_url = other.path().to_str().unwrap();
+    with_worker(|| {
+        for urls in [
+            vec![other_url],
+            vec![other_url, remote.path().to_str().unwrap()],
+        ] {
+            fixture.git(&["config", "--replace-all", "remote.origin.pushurl", urls[0]]);
+            for url in &urls[1..] {
+                fixture.git(&["config", "--add", "remote.origin.pushurl", url]);
+            }
+            fixture.load();
+            prepare_push(&mut fixture);
+            let body = &fixture
+                .state
+                .confirm
+                .as_ref()
+                .expect("push confirmation")
+                .body;
+            assert!(
+                body.iter()
+                    .any(|line| line == &format!("{other_url} · ahead: unknown")),
+                "{body:?}"
+            );
+            confirm(&mut fixture, false);
+        }
+    });
+}
+
+#[test]
+fn a_tracking_ref_ahead_of_the_local_branch_still_requires_confirmation() {
+    let Some((mut fixture, _remote)) = repositories() else {
+        return;
+    };
+    let original = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.seed("notes.txt", "remote commit\n");
+    fixture.git(&["push", "-u", "origin", "review-test"]);
+    fixture.git(&["reset", "--hard", original.trim_end()]);
+    with_worker(|| {
+        fixture.load();
+        prepare_push(&mut fixture);
+        assert!(fixture.state.confirm.is_some());
+    });
+}
+
+#[test]
 fn confirming_pushes_the_branch() {
     let Some((mut fixture, remote)) = repositories() else {
         return;
@@ -190,7 +246,10 @@ fn a_branch_without_upstream_sets_it_on_push() {
                 .as_ref()
                 .expect("push confirmation")
                 .body,
-            ["Sets the upstream to origin/review-test"]
+            [
+                "Sets the upstream to origin/review-test".to_owned(),
+                format!("{} · ahead: unknown", remote.path().display()),
+            ]
         );
         confirm(&mut fixture, true);
         fixture.receive();
@@ -463,8 +522,8 @@ fn push_confirmation_lists_all_effective_urls_and_pruned_upstream_is_unknown() {
         assert_eq!(
             &body[1..],
             [
-                remote.path().to_str().unwrap(),
-                other.path().to_str().unwrap()
+                format!("{} · ahead: unknown", remote.path().display()),
+                format!("{} · ahead: unknown", other.path().display())
             ]
         );
         confirm(&mut fixture, true);
@@ -644,7 +703,7 @@ fn escape_reports_the_updated_destination_and_refreshes_review() {
         prepare_push(&mut fixture);
         assert_eq!(
             fixture.state.confirm.as_ref().unwrap().body[0],
-            "1 commit to origin/review-test"
+            "Ahead count unknown for origin/review-test"
         );
         confirm(&mut fixture, true);
         let marker = second.path().join("push-blocked");
@@ -673,7 +732,7 @@ fn escape_reports_the_updated_destination_and_refreshes_review() {
         else {
             panic!("expected a refreshed Review snapshot");
         };
-        assert_eq!(snapshot.push.as_ref().unwrap().ahead, Some(0));
+        assert!(!snapshot.push.as_ref().unwrap().up_to_date);
     });
 }
 

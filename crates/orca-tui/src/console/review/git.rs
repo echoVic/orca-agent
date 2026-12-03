@@ -778,7 +778,7 @@ fn push_target(
         .and_then(|text| text.split_once('\0'))
         .filter(|(tip, _)| !output.stdout_omitted && is_object_id(tip))
         .ok_or("Git could not find the upstream branch.")?;
-    let (remote, destination, ahead) = if upstream == "\0\0" {
+    let (remote, destination, tracking) = if upstream == "\0\0" {
         let query = "list git remotes";
         let output = require_success(checked(run(workspace, &["remote"]), query)?, query)?;
         let remotes =
@@ -801,17 +801,7 @@ fn push_target(
             .strip_prefix("refs/heads/")
             .filter(|_| !remote.is_empty() && !tracking.is_empty())
             .ok_or("Set an upstream to push this branch.")?;
-        let range = format!("{tracking}..{tip}");
-        let count = run(workspace, &["rev-list", "--count", &range, "--"])
-            .ok()
-            .filter(|output| output.success && !output.stdout_omitted)
-            .and_then(|output| {
-                std::str::from_utf8(output.stdout.trim_ascii())
-                    .ok()?
-                    .parse()
-                    .ok()
-            });
-        (remote.to_owned(), destination.to_owned(), count)
+        (remote.to_owned(), destination.to_owned(), Some(tracking))
     };
     let query = "read the push URLs";
     let output = require_success(
@@ -824,19 +814,53 @@ fn push_target(
         )?,
         query,
     )?;
-    let urls = std::str::from_utf8(&output.stdout)
+    let urls: Vec<_> = std::str::from_utf8(&output.stdout)
         .ok()
         .filter(|text| !text.trim().is_empty() && !output.stdout_omitted)
         .ok_or("Git could not read the push URLs.")?
         .lines()
         .map(str::to_owned)
         .collect();
+    // Remote-tracking refs describe the fetch endpoint. Other push URLs
+    // do not have a corresponding local ref that can establish their state.
+    let fetch_url = run(workspace, &["remote", "get-url", "--", &remote])
+        .ok()
+        .filter(|output| output.success && !output.stdout_omitted)
+        .and_then(|output| {
+            std::str::from_utf8(&output.stdout)
+                .ok()?
+                .strip_suffix('\n')
+                .map(str::to_owned)
+        })
+        .filter(|url| urls.contains(url));
+    let tracking_tip = tracking
+        .filter(|_| fetch_url.is_some())
+        .and_then(|tracking| read_commit_ref(workspace, tracking, run).ok().flatten());
+    let equal = tracking_tip.as_deref() == Some(tip);
+    let ahead = if equal {
+        Some(0)
+    } else {
+        tracking_tip.and_then(|tracking| {
+            let range = format!("{tracking}..{tip}");
+            let output = run(workspace, &["rev-list", "--count", &range, "--"]).ok()?;
+            if !output.success || output.stdout_omitted {
+                return None;
+            }
+            std::str::from_utf8(output.stdout.trim_ascii())
+                .ok()?
+                .parse()
+                .ok()
+        })
+    };
+    let up_to_date = equal && urls.iter().all(|url| Some(url) == fetch_url.as_ref());
     Ok(PushTarget {
         tip: tip.into(),
         remote,
         branch: branch.clone(),
         destination,
         ahead,
+        fetch_url,
+        up_to_date,
         urls,
         upstream: if upstream == "\0\0" {
             String::new()
