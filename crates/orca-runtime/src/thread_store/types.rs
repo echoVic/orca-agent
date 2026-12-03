@@ -296,6 +296,15 @@ pub(crate) enum SessionRecord {
     AlarmsSnapshot(crate::alarms::AlarmsRecord),
     #[serde(rename = "runtime.schedules.snapshot")]
     SchedulesSnapshot(crate::schedules::SchedulesRecord),
+    #[serde(rename = "runtime.scheduled_run.marker")]
+    ScheduledRunMarker {
+        ignorable: bool,
+        version: u32,
+        owner_session: String,
+        task_id: String,
+        run_id: String,
+        due_at_ms: i64,
+    },
     #[serde(rename = "plan.state")]
     PlanState {
         explanation: Option<String>,

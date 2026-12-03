@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use orca_platform::fs::ExclusiveFileLock;
 use serde::Serialize;
 
-use super::{assets, local, session_index, writer};
+use super::{assets, local, session_index, types::SessionRecord, writer};
 
 const PENDING_SUFFIX: &str = ".pending-delete";
 
@@ -125,6 +125,7 @@ pub struct SessionRetentionReport {
     pub candidates: Vec<SessionRetentionCandidate>,
     pub deleted: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
+    pub kept_scheduled_runs: Vec<PathBuf>,
     pub applied: bool,
 }
 
@@ -207,6 +208,28 @@ fn session_bytes(path: &Path) -> io::Result<u64> {
     Ok(bytes)
 }
 
+fn has_scheduled_run_marker(path: &Path) -> io::Result<bool> {
+    let mut reader = writer::open_history_reader(path)?;
+    let mut line = Vec::new();
+    // Retention also handles quarantined sessions. A malformed line cannot hide a later marker.
+    while let Some((size, terminated)) =
+        writer::read_bounded_line(&mut reader, &mut line, writer::MAX_SESSION_LINE_BYTES)?
+    {
+        if size > writer::MAX_SESSION_LINE_BYTES {
+            if !terminated {
+                reader.skip_until(b'\n')?;
+            }
+        } else if matches!(
+            serde_json::from_slice::<SessionRecord>(&line),
+            Ok(SessionRecord::ScheduledRunMarker { .. })
+        ) {
+            return Ok(true);
+        }
+        line.clear();
+    }
+    Ok(false)
+}
+
 pub(super) fn acquire_idle_owner(
     path: &Path,
 ) -> io::Result<(ExclusiveFileLock, ExclusiveFileLock)> {
@@ -249,9 +272,14 @@ pub fn retain_sessions(
     }
     let mut bytes_before = 0u64;
     let mut candidates = Vec::new();
+    let mut kept_scheduled_runs = Vec::new();
     for path in pending {
         let bytes = pending_bytes(&path);
         bytes_before = bytes_before.saturating_add(bytes);
+        if has_scheduled_run_marker(&pending_path(&path))? {
+            kept_scheduled_runs.push(path);
+            continue;
+        }
         candidates.push(SessionRetentionCandidate {
             modified_at: fs::metadata(pending_path(&path))?.modified()?.into(),
             path,
@@ -288,6 +316,10 @@ pub fn retain_sessions(
                 .max_bytes
                 .is_some_and(|limit| projected_bytes > limit)
         {
+            if has_scheduled_run_marker(&entry.path)? {
+                kept_scheduled_runs.push(entry.path);
+                continue;
+            }
             projected_bytes = projected_bytes.saturating_sub(entry.bytes);
             candidates.push(entry);
         }
@@ -299,6 +331,7 @@ pub fn retain_sessions(
         candidates,
         deleted: Vec::new(),
         skipped: Vec::new(),
+        kept_scheduled_runs,
         applied: apply,
     };
     if apply {
@@ -324,6 +357,15 @@ pub fn retain_sessions(
                 report.skipped.push(candidate.path.clone());
                 continue;
             }
+            // Pending deletions previously only needed an existence check. Inspect the file
+            // again under both locks in case another cleanup replaced it after selection.
+            if resuming
+                && has_scheduled_run_marker(&pending_path(&candidate.path))
+                    .map_err(|error| retention_error(&report, &candidate.path, true, error))?
+            {
+                report.kept_scheduled_runs.push(candidate.path.clone());
+                continue;
+            }
             if let Err(error) = finish_delete(&candidate.path) {
                 let removed = !candidate.path.exists();
                 let failed_path = candidate.path.clone();
@@ -346,4 +388,79 @@ pub fn retain_sessions(
         .max_bytes
         .is_none_or(|limit| report.bytes_after <= limit);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread_store::{JsonlThreadStore, SessionWriter};
+    use std::io::Write;
+
+    fn saved_session(home: &Path, marked: bool) -> String {
+        let writer = SessionWriter::start(home, "mock", None, "retention").unwrap();
+        if marked {
+            writeln!(
+                fs::OpenOptions::new().append(true).open(writer.path()).unwrap(),
+                "{}",
+                r#"{"type":"runtime.scheduled_run.marker","ignorable":true,"version":1,"owner_session":"owner","task_id":"s1","run_id":"run-1","due_at_ms":1800000000000}"#,
+            ).unwrap();
+        }
+        writer.session_id().unwrap()
+    }
+
+    #[test]
+    fn retention_keeps_marked_conversations_and_the_owners_schedule_directory() {
+        crate::history::with_redirected_orca_home("scheduled-retention", |home| {
+            let store = JsonlThreadStore::new();
+            let archived = store.archive_session(&saved_session(home, true)).unwrap();
+            let compressed_id = saved_session(home, true);
+            store.archive_session(&compressed_id).unwrap();
+            let compressed = store.compress_session(&compressed_id).unwrap();
+            let pending_id = saved_session(home, true);
+            store.archive_session(&pending_id).unwrap();
+            let pending = store.compress_session(&pending_id).unwrap();
+            fs::rename(&pending, pending_path(&pending)).unwrap();
+
+            let owner = saved_session(home, false);
+            let owner_path = store.archive_session(&owner).unwrap();
+            let schedule = crate::tasks::scheduled_task_dir(&owner, "s1").unwrap();
+            fs::create_dir_all(&schedule).unwrap();
+            let journal = schedule.join("runs.jsonl");
+            fs::write(&journal, b"schedule history").unwrap();
+
+            let no_policy = retain_sessions(&SessionRetentionPolicy::default(), false).unwrap();
+            assert!(no_policy.candidates.is_empty());
+            assert_eq!(no_policy.kept_scheduled_runs, [pending.clone()]);
+            let age = SessionRetentionPolicy {
+                older_than_days: Some(0),
+                max_bytes: None,
+            };
+            let dry_run = retain_sessions(&age, false).unwrap();
+            assert_eq!(dry_run.candidates.len(), 1);
+            assert_eq!(dry_run.candidates[0].path, owner_path);
+            assert!(dry_run.deleted.is_empty());
+            assert_eq!(dry_run.kept_scheduled_runs.len(), 3);
+            for path in [&archived, &compressed, &pending] {
+                assert!(dry_run.kept_scheduled_runs.contains(path));
+            }
+            let quota = SessionRetentionPolicy {
+                max_bytes: Some(0),
+                older_than_days: None,
+            };
+            let projected = retain_sessions(&quota, false).unwrap();
+            assert_eq!(projected.candidates.len(), 1);
+            assert_eq!(projected.candidates[0].path, owner_path);
+            assert!(!projected.quota_satisfied);
+            assert_eq!(projected.kept_scheduled_runs, dry_run.kept_scheduled_runs);
+            let applied = retain_sessions(&age, true).unwrap();
+            assert_eq!(applied.deleted, [owner_path.clone()]);
+            assert_eq!(applied.bytes_after, dry_run.bytes_after);
+            assert_eq!(applied.kept_scheduled_runs, dry_run.kept_scheduled_runs);
+            assert!(!owner_path.exists());
+            assert!(archived.exists());
+            assert!(compressed.exists());
+            assert!(pending_path(&pending).exists());
+            assert_eq!(fs::read(&journal).unwrap(), b"schedule history");
+        });
+    }
 }

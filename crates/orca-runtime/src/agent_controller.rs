@@ -244,6 +244,7 @@ pub(crate) struct AgentLaunchRequest {
         Option<Arc<dyn crate::lifecycle::RuntimeApprovalHandler + Send + Sync>>,
     pub(crate) permission_handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
     pub(crate) surface_activity: Option<AgentSurfaceActivity>,
+    pub(crate) scheduled_run_marker: Option<crate::thread_store::SessionRecord>,
     pub(crate) batch_id: String,
     pub(crate) batch_size: u32,
 }
@@ -373,6 +374,19 @@ impl AgentController {
                 return Err(io::Error::other(message));
             }
         };
+        if let Some(marker) = request.scheduled_run_marker
+            && let Err(error) = (|| {
+                let session_id = child
+                    .session_id()
+                    .ok_or_else(|| io::Error::other("scheduled child has no recorded session"))?;
+                let path = crate::thread_store::find_session_path(session_id, false)?
+                    .ok_or_else(|| io::Error::other("scheduled child transcript was not found"))?;
+                crate::thread_store::write_durable_record(&path, &marker)
+            })()
+        {
+            let _ = child.shutdown();
+            return Err(error);
+        }
         let thread_id = child.thread_id().to_string();
         let kept_in_process = self.keeps_subagents_in_process();
         if (kept_in_process || crate::tasks::TaskRecord::is_scheduled_run_id(&request.agent_id))

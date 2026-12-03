@@ -3935,6 +3935,91 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn scheduled_child_has_marker_before_first_request() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let parent = host.start_thread(config, "marker owner").unwrap();
+            let store = parent.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&parent);
+            let view = parent
+                .schedule_control(ScheduleControl::RunNow {
+                    id: task.id.clone(),
+                })
+                .unwrap();
+            let live = &view.live[0];
+            let _request = provider.next_with_timeout(AGENT_LIVENESS);
+            let agent = parent.task_registry().get(&live.agent_task_id).unwrap();
+            let child = host
+                .handle()
+                .resolve_live_thread(&agent.subagent_child_thread_id.unwrap())
+                .unwrap();
+            let bytes = fs::read_to_string(transcript(&child).path).unwrap();
+            let expected = format!(
+                "{{\"type\":\"runtime.scheduled_run.marker\",\"ignorable\":true,\"version\":1,\"owner_session\":\"{}\",\"task_id\":\"{}\",\"run_id\":\"{}\",\"due_at_ms\":{START}}}",
+                parent.session_id().unwrap(),
+                task.id,
+                live.run_id,
+            );
+            assert_eq!(bytes.lines().filter(|line| *line == expected).count(), 1);
+            parent
+                .schedule_control(ScheduleControl::StopRun {
+                    run_id: live.run_id.clone(),
+                })
+                .unwrap();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Interrupted);
+            host.shutdown().unwrap();
+            if let Some(path) = std::env::var_os("ORCA_TEST_SCHEDULED_RUN_TRANSCRIPT") {
+                fs::copy(transcript(&child).path, path).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn ordinary_child_has_no_scheduled_run_marker() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let parent = host.start_thread(config, "ordinary parent").unwrap();
+            let turn = parent
+                .start_turn(HostedTurnRequest::new("Ask an agent"), io::sink())
+                .unwrap();
+            provider.next().call(
+                "ordinary",
+                "subagent",
+                json!({
+                    "description": "ordinary child", "prompt": "Find the answer", "mode": "sync"
+                }),
+            );
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(request.last_user(), "Find the answer");
+            let child = host
+                .handle()
+                .agent_registry_snapshot(parent.thread_id())
+                .agents
+                .remove(0);
+            let child = host.handle().resolve_live_thread(&child.thread_id).unwrap();
+            assert!(
+                !fs::read_to_string(transcript(&child).path)
+                    .unwrap()
+                    .contains("runtime.scheduled_run.marker")
+            );
+            request.finish();
+            provider.next().finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn token_cancel_leave_and_shutdown_record_one_interruption() {
         with_orca_home(|_| {
             for reason in ["token", "leave", "shutdown"] {

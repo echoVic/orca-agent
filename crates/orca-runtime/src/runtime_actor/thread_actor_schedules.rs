@@ -180,6 +180,10 @@ impl ThreadActor {
 
     fn start_scheduled_run(&mut self, store: &ScheduleStore, run: DueRun) {
         let prepare = || {
+            let owner_session = self
+                .handle
+                .session_id()
+                .ok_or_else(|| "the recurring task has no recorded owner session".to_string())?;
             let notes = store
                 .notes(&run.task.id)
                 .map_err(|error| error.to_string())?;
@@ -187,7 +191,7 @@ impl ThreadActor {
                 .agent_controller
                 .clone()
                 .ok_or_else(|| "the agent runtime is unavailable".to_string())?;
-            Ok::<_, String>((notes, controller))
+            Ok::<_, String>((owner_session.to_owned(), notes, controller))
         };
         let registry = &self.handle.task_registry;
         let description = format!("{} · scheduled", run.task.name);
@@ -242,7 +246,7 @@ impl ThreadActor {
                 logged_settle_error: false,
             },
         );
-        let started = prepared.and_then(|(notes, controller)| {
+        let started = prepared.and_then(|(owner_session, notes, controller)| {
             let agent = agent.as_ref().expect("prepared admitted run");
             let launch = AgentLaunchRequest {
                 agent_id: agent.id.clone(),
@@ -257,6 +261,16 @@ impl ThreadActor {
                 approval_handler: Some(Arc::new(RefusingApprovalHandler)),
                 permission_handler: Some(Arc::new(RefusingPermissionHandler)),
                 surface_activity: None,
+                scheduled_run_marker: Some(
+                    crate::thread_store::SessionRecord::ScheduledRunMarker {
+                        ignorable: true,
+                        version: 1,
+                        owner_session,
+                        task_id: run.task.id.clone(),
+                        run_id: run.run_id.clone(),
+                        due_at_ms: run.due_at_ms,
+                    },
+                ),
                 batch_id: run.run_id.clone(),
                 batch_size: 1,
             };

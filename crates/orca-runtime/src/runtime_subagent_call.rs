@@ -1435,6 +1435,7 @@ fn run_threaded_agent_worker(
         approval_handler,
         permission_handler,
         surface_activity,
+        scheduled_run_marker: None,
         batch_id: batch_id.clone(),
         batch_size,
     });

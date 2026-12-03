@@ -352,11 +352,13 @@ pub(crate) fn write_record_line(mut writer: impl Write, record: &SessionRecord) 
 
 fn encode_record_line(path: &Path, record: &SessionRecord) -> io::Result<Vec<u8>> {
     let redacted = redact_session_record(record);
-    // Schedule and alarm snapshots contain no image assets. Serialize the typed record so its wire
+    // These records contain no image assets. Serialize the typed record so its wire
     // key order is independent of serde_json::Value's map representation.
     if matches!(
         redacted,
-        SessionRecord::AlarmsSnapshot(_) | SessionRecord::SchedulesSnapshot(_)
+        SessionRecord::AlarmsSnapshot(_)
+            | SessionRecord::SchedulesSnapshot(_)
+            | SessionRecord::ScheduledRunMarker { .. }
     ) {
         return bounded_json_line(&redacted);
     }
@@ -747,10 +749,15 @@ pub(crate) fn open_regular_history_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(test)]
 pub(crate) fn open_history_reader(path: &Path) -> io::Result<Box<dyn BufRead>> {
     let file = open_regular_history_file(path)?;
-    if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
+    if super::retention::original_path(path)
+        .as_deref()
+        .unwrap_or(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        == Some("zst")
+    {
         let decoder = zstd::stream::read::Decoder::new(file)?;
         return Ok(Box::new(BufReader::new(decoder)));
     }
@@ -1606,7 +1613,8 @@ pub(crate) fn transcript_from_records(
             | SessionRecord::SurfaceShutdownBarrier { .. }
             | SessionRecord::PromptQueueSnapshot(_)
             | SessionRecord::AlarmsSnapshot(_)
-            | SessionRecord::SchedulesSnapshot(_) => {}
+            | SessionRecord::SchedulesSnapshot(_)
+            | SessionRecord::ScheduledRunMarker { .. } => {}
             SessionRecord::PlanState { explanation, plan } => {
                 let all_done = !plan.is_empty()
                     && plan.iter().all(|item| item.status == PlanStatus::Completed);
@@ -1773,6 +1781,7 @@ fn redact_session_record(record: &SessionRecord) -> SessionRecord {
             }
         }
         SessionRecord::SchedulesSnapshot(record) => record.ignorable = true,
+        SessionRecord::ScheduledRunMarker { ignorable, .. } => *ignorable = true,
         SessionRecord::PlanState { explanation, plan } => {
             if let Some(explanation) = explanation {
                 redact_string_in_place(explanation);

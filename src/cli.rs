@@ -1306,6 +1306,12 @@ pub fn run() -> i32 {
                             candidate.path.display()
                         );
                     }
+                    if !report.kept_scheduled_runs.is_empty() {
+                        println!(
+                            "Kept {} conversations of recurring tasks' runs.",
+                            report.kept_scheduled_runs.len(),
+                        );
+                    }
                     0
                 }
                 Err(error) => {
