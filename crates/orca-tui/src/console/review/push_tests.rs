@@ -125,6 +125,25 @@ fn p_asks_before_pushing_and_names_the_target() {
 }
 
 #[test]
+fn p_reports_that_an_up_to_date_branch_has_nothing_to_push() {
+    let Some((mut fixture, _remote)) = repositories() else {
+        return;
+    };
+    fixture.git(&["push", "-u", "origin", "review-test:upstream-test"]);
+    with_worker(|| {
+        fixture.load();
+        prepare_push(&mut fixture);
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert_eq!(
+            review.title_status(false),
+            Some("Nothing to push. review-test is up to date with origin/upstream-test.")
+        );
+        assert!(fixture.state.confirm.is_none());
+        assert!(fixture.state.review_write.is_none());
+    });
+}
+
+#[test]
 fn confirming_pushes_the_branch() {
     let Some((mut fixture, remote)) = repositories() else {
         return;

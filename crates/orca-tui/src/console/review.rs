@@ -683,8 +683,15 @@ fn show_push_confirmation(
     if state.confirm.is_some() {
         return;
     }
-    let review = &state.console.as_ref().unwrap().review;
     let destination = format!("{}/{}", target.remote, target.destination);
+    let review = &mut state.console.as_mut().unwrap().review;
+    if target.ahead == Some(0) {
+        review.notice = Some(Ok(format!(
+            "Nothing to push. {} is up to date with {destination}.",
+            target.branch
+        )));
+        return;
+    }
     let body = match target.ahead {
         Some(1) => format!("1 commit to {destination}"),
         Some(count) => format!("{count} commits to {destination}"),
