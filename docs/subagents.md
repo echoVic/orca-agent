@@ -118,9 +118,10 @@ In the TUI:
   conversation with Shift+↑↓ and press Enter, or open `/agents`, select its
   row and press Enter. The hint reads `Enter open conversation`. The first
   message is the task it was given. Its text, tool calls and results follow.
-  Esc returns to main and interrupts nothing. If the Agents panel, an expanded
-  list of agents, search, shortcuts help or a selection is open, Esc closes
-  that first. Press Esc again when the conversation is clear to return.
+  Esc returns to main and interrupts nothing. If the slash menu, Agents
+  panel, an expanded list of agents, search, shortcuts help or a selection is
+  open, Esc closes that first. Press Esc again when the conversation is
+  clear to return.
 - Under the subagent's conversation, `Main is running · Esc return` means
   main is still working. If main needs approval or an answer, the line says
   so. Under a finished agent it reads `Main is idle · Esc return` when main
@@ -165,14 +166,16 @@ In the TUI:
   fail. Do not start it again unless they ask.` A `subagent` call of main's
   that was waiting for the stopped one returns it, and a subagent started in
   the background reads `stopped` in main's `task_wait`, with it as the
-  result. Its completion notice gives the same sentence. If that notice
-  is delivered after a resume, it also tells main to check the evidence.
+  result. Its completion notice gives the same sentence, including if it
+  reaches main after a resume.
 - In a running subagent's conversation, `/stop` stops just that agent. It
   appears only there in the slash menu and help. The running row ends with
   `· /stop`. If you add an argument, Orca shows `/stop takes no arguments.`
   Main's model is told `the person using Orca stopped this subagent from
   its conversation; it was not stopped by you and it did not fail. Do not
-  start it again unless they ask.` In main or Side, typing `/stop` gives
+  start it again unless they ask.` If the stop notice reaches main after a
+  resume, it still says who stopped the agent. In main or Side, typing
+  `/stop` gives
   ``unknown slash command `/stop`. Type / to view available commands.``
   In a finished agent's view it shows the read-only notice.
 - `stop` is reserved. Run a saved workflow named `stop` with
