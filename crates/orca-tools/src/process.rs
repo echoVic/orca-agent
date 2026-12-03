@@ -1446,15 +1446,8 @@ fn kill_process_group_by_pid(child: &mut Child) {
 /// children and run a trap; short enough that a stop stays responsive.
 #[cfg(unix)]
 const PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_millis(50);
-#[cfg(unix)]
-const PROCESS_GROUP_TERM_POLL: Duration = Duration::from_millis(10);
-
-/// Stops a whole process group, preferring a graceful exit.
-///
-/// SIGTERM first so shells, build tools, and test runners can clean up their
-/// own children, then SIGKILL for anything still alive after the grace period.
-/// The grace period ends early as soon as the process is observed to be gone,
-/// and neither signal can undo side effects a command already produced.
+/// Stops the owned process group, including children whose leader exits on TERM.
+/// Descendants that start their own session are outside this group.
 #[cfg(unix)]
 fn kill_process_group(child: &mut Child) {
     unsafe extern "C" {
@@ -1468,14 +1461,7 @@ fn kill_process_group(child: &mut Child) {
     if !terminated {
         return;
     }
-    let deadline = Instant::now() + PROCESS_GROUP_TERM_GRACE;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => thread::sleep(PROCESS_GROUP_TERM_POLL),
-            Err(_) => break,
-        }
-    }
+    thread::sleep(PROCESS_GROUP_TERM_GRACE);
     unsafe {
         let _ = kill(pgid, SIGKILL);
     }
@@ -1486,6 +1472,46 @@ mod cancellation_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_group_stops_a_child_that_ignores_term_after_the_leader_exits() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.current_dir(fixture.path()).arg("-c").arg(
+            "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; echo $$ > child.pid; while :; do sleep 1; done' & wait",
+        );
+        prepare_non_interactive_command(&mut command);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (child, job) = spawn_test(&mut command).expect("spawn group");
+        let group = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(fixture.path().join("child.pid"))
+                && !pid.trim().is_empty()
+            {
+                break pid.trim().to_owned();
+            }
+            assert!(Instant::now() < deadline, "child never became ready");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let output = wait_for_background_child_output(child, job, Duration::from_millis(60), 1024)
+            .expect("collect timed-out group");
+        let status = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        force_kill_process_group(group);
+        assert!(
+            output.timed_out && output.status.success(),
+            "the leader exits on TERM"
+        );
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim_start().starts_with('Z'),
+            "child still running: {state}"
+        );
+    }
 
     #[cfg(unix)]
     #[cfg(unix)]
