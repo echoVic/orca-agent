@@ -2227,13 +2227,15 @@ impl surface::RuntimeSubagentActivityIngress for RuntimeSurfaceSubagentActivityI
         let commit_id = event.surface_commit_id.clone();
         let digest = event.digest.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.command_tx
-            .try_send(ThreadCommand::SurfaceCommitSubagentActivity {
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitSubagentActivity {
                 fence: self.fence.clone(),
                 event,
                 reply: reply_tx,
-            })
-            .map_err(surface_semantic_ingress_send_error)?;
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
         let result = reply_rx
             .recv()
             .map_err(|_| surface_semantic_ingress_ack_error())?;
@@ -47195,6 +47197,66 @@ mod tests {
             }) if delivered_fence == fence
                 && matches!(steps.as_slice(), [ProviderStep::MessageDelta(text)] if text == "delta")
         ));
+    }
+
+    #[test]
+    fn subagent_activity_ingress_waits_for_parent_mailbox_capacity() {
+        let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+        let fence = recovery_matrix_fence();
+        let (reply, _probe) = mpsc::sync_channel(1);
+        command_tx
+            .blocking_send(ThreadCommand::SurfaceActorTestProbe {
+                operation_id: fence.operation_id.clone(),
+                reply,
+            })
+            .unwrap();
+        let ingress = RuntimeSurfaceSubagentActivityIngress {
+            command_tx,
+            fence: fence.clone(),
+            seen: Default::default(),
+        };
+        let event = SubagentActivityEvent::new(
+            surface::SurfaceTaskId::try_new("task-child").unwrap(),
+            surface::SurfaceSubagentId::try_new("task-child").unwrap(),
+            crate::agent_continuation::AgentAttemptId::new(),
+            TurnId::new(),
+            1,
+            SubagentActivityOwner::Generation {
+                operation_id: fence.operation_id.clone(),
+            },
+            crate::child_agent_types::SubagentActivityPayload::PhaseChanged {
+                phase: surface::SurfaceSubagentPhase::Thinking,
+                turn: None,
+            },
+        );
+        let commit_id = event.surface_commit_id.clone();
+        let (done, result) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            done.send(surface::RuntimeSubagentActivityIngress::commit_activity(
+                &ingress, event,
+            ))
+            .unwrap();
+        });
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            command_rx.blocking_recv(),
+            Some(ThreadCommand::SurfaceActorTestProbe { .. })
+        ));
+        let Some(ThreadCommand::SurfaceCommitSubagentActivity { event, reply, .. }) =
+            command_rx.blocking_recv()
+        else {
+            panic!("the child activity must reach the parent when it has capacity");
+        };
+        assert_eq!(event.surface_commit_id, commit_id);
+        reply.send(Ok(SubagentActivityReceipt::Committed)).unwrap();
+        sender.join().unwrap();
+        assert_eq!(
+            result.recv().unwrap().unwrap(),
+            SubagentActivityReceipt::Committed
+        );
     }
 
     #[test]
