@@ -345,12 +345,6 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             !threads.current_project_collapsed
         } else {
             threads.expanded.contains(project.key.as_ref())
-                || opened_row.is_some_and(|opened| {
-                    project
-                        .sessions
-                        .iter()
-                        .any(|session| session.session_id == opened.session_id)
-                })
         };
         rows.push(ThreadRow::Project {
             key: project.key.into_owned(),

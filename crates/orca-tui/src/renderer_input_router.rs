@@ -2331,6 +2331,24 @@ mod tests {
     }
 
     #[test]
+    fn threads_can_collapse_a_project_after_opening_its_search_result() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("other".into()));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let opened = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(opened.contains("▾ /work/tools"), "{opened}");
+        assert!(opened.contains("Other project task"), "{opened}");
+
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+        let collapsed = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(collapsed.contains("▸ /work/tools"), "{collapsed}");
+        assert!(!collapsed.contains("Other project task"), "{collapsed}");
+    }
+
+    #[test]
     fn threads_search_escape_restores_the_earlier_selection() {
         let mut fixture = console_threads_fixture();
         surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);

@@ -211,6 +211,17 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
             {
                 catalog.insert_threads_summary(row);
             }
+            if let Some(row) = &opened.row {
+                if catalog.is_project(row, &state.workspace_path) {
+                    console.threads.current_project_collapsed = false;
+                } else {
+                    console
+                        .threads
+                        .expanded
+                        .insert(catalog.key(&row.cwd).into_owned());
+                }
+            }
+            console.threads.reveal_selection = true;
             console.threads.opened_result = Some(opened);
         }
     }

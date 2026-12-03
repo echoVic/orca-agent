@@ -140,7 +140,7 @@ impl SessionCatalog {
         self.page.backfill_complete
     }
 
-    fn key(&self, cwd: &str) -> Cow<'_, ProjectKey> {
+    pub(crate) fn key(&self, cwd: &str) -> Cow<'_, ProjectKey> {
         self.project_keys.get(cwd).map_or_else(
             || Cow::Owned(ProjectKey::Saved(cwd.to_owned())),
             Cow::Borrowed,
