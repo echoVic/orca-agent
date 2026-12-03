@@ -968,6 +968,27 @@ fn commit_refuses_an_index_changed_since_the_form_opened() {
 }
 
 #[test]
+fn commit_scope_refuses_an_index_changed_while_review_loaded() {
+    let Some(fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "base\n");
+    fixture.set_file("notes.txt", "shown\n");
+    fixture.git(&["add", "notes.txt"]);
+    let snapshot = git::read_snapshot(fixture.directory.path(), |path, args| {
+        let output = git(path, args);
+        if args.first() == Some(&"status") {
+            fixture.set_file("notes.txt", "not shown\n");
+            fixture.git(&["add", "notes.txt"]);
+        }
+        output
+    })
+    .unwrap()
+    .unwrap();
+    assert!(snapshot.commit_scope.is_some_and(|scope| scope.is_err()));
+}
+
+#[test]
 fn commit_form_discloses_staged_files_outside_review() {
     let Some(mut fixture) = ReviewFixture::new() else {
         return;

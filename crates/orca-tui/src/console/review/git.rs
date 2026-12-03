@@ -198,6 +198,7 @@ pub(super) fn read_snapshot(
         Arc::new(root)
     });
     let prefix = repository_prefix(workspace, &mut run)?;
+    let displayed = CommitTarget::read(workspace, &mut run);
     let operation = "list working-tree changes";
     let status = require_success(
         checked(
@@ -271,11 +272,18 @@ pub(super) fn read_snapshot(
         }
         Ok(output)
     });
+    let commit_scope = has_staged.then(|| {
+        let displayed = displayed?;
+        if CommitTarget::read(workspace, &mut run)? != displayed {
+            return Err(STAGED_CHANGED.into());
+        }
+        CommitScope::read(workspace, &prefix, displayed, &mut run)
+    });
     let mut snapshot = ReviewSnapshot {
         push: push_target(workspace, branch.as_ref(), &mut run),
         branch,
         files: Vec::new(),
-        commit_scope: has_staged.then(|| CommitScope::read(workspace, &prefix, &mut run)),
+        commit_scope,
         workspace_root: root.clone(),
         more_files: 0,
         partial_status: status.stdout_omitted,
@@ -1543,6 +1551,7 @@ fn verify_root(
     }
 }
 
+const STAGED_CHANGED: &str = "The staged changes changed. Review them and commit again.";
 const COMMIT_CHANGED: &str =
     "The branch or staged changes changed. Review the changes and commit again.";
 
@@ -1601,9 +1610,9 @@ impl CommitScope {
     fn read(
         workspace: &Path,
         prefix: &str,
+        target: CommitTarget,
         run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
     ) -> Result<Self, String> {
-        let target = CommitTarget::read(workspace, run)?;
         let operation = "find the repository root";
         let root = require_success(
             checked(run(workspace, &["rev-parse", "--show-toplevel"]), operation)?,
@@ -1693,7 +1702,7 @@ pub(super) fn commit_target(
         return Err(COMMIT_CHANGED.into());
     }
     if current.tree != displayed.tree {
-        return Err("The staged changes changed. Review them and commit again.".into());
+        return Err(STAGED_CHANGED.into());
     }
     Ok(displayed)
 }
