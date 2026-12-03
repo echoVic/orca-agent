@@ -582,11 +582,18 @@ impl TerminalDriver for QwerttyDriver {
             .session
             .run_detached(|| {
                 // The editor shares the terminal's foreground process group. A caught
-                // signal resets on exec, so Ctrl+C reaches the editor and Orca stays open.
+                // signal resets on exec, so job-control signals reach the editor
+                // without being queued for Orca.
                 #[cfg(unix)]
                 let _interrupt = SignalDisposition::take(
                     libc::SIGINT,
-                    editor_interrupt as *const () as libc::sighandler_t,
+                    editor_signal_noop as *const () as libc::sighandler_t,
+                )
+                .map_err(|error| format!("Could not start {editor_name}: {error}"))?;
+                #[cfg(unix)]
+                let _stop = SignalDisposition::take(
+                    libc::SIGTSTP,
+                    editor_signal_noop as *const () as libc::sighandler_t,
                 )
                 .map_err(|error| format!("Could not start {editor_name}: {error}"))?;
                 editor.run()
@@ -672,7 +679,7 @@ fn terminal_hung_up(_error: &io::Error) -> bool {
 }
 
 #[cfg(unix)]
-extern "C" fn editor_interrupt(_: libc::c_int) {}
+extern "C" fn editor_signal_noop(_: libc::c_int) {}
 
 /// Installs a signal disposition until dropped, then restores the previous one.
 #[cfg(unix)]

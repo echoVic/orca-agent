@@ -82,10 +82,44 @@ impl EditorCommand {
                 self.command.stderr(terminal);
             }
         }
-        match self.command.status() {
+        match editor_status(&mut self.command) {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(format!("Could not start {}: {status}", self.name)),
             Err(error) => Err(format!("Could not start {}: {error}", self.name)),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn editor_status(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    command.status()
+}
+
+#[cfg(unix)]
+fn editor_status(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    use std::io;
+    use std::os::unix::process::ExitStatusExt;
+
+    let child = command.spawn()?;
+    let pid = child.id() as libc::pid_t;
+    loop {
+        let mut status = 0;
+        // SAFETY: pid identifies our child and status is writable for waitpid.
+        if unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if !libc::WIFSTOPPED(status) {
+            return Ok(std::process::ExitStatus::from_raw(status));
+        }
+        // The shell still sees Orca's job running. Continue the editor and
+        // any helpers in the same group so the terminal stays usable.
+        // SAFETY: process group 0 targets the group Orca and its editor share.
+        if unsafe { libc::kill(0, libc::SIGCONT) } == -1 {
+            return Err(io::Error::last_os_error());
         }
     }
 }

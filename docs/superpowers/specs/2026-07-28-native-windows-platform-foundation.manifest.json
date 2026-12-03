@@ -30,6 +30,18 @@
   ],
   "foundation_exceptions": [
     [
+      "review-unix-editor-wait-status",
+      "crates/orca-tui/src/console/review/editor.rs",
+      "unix_std_api",
+      1
+    ],
+    [
+      "review-unix-editor-continue",
+      "crates/orca-tui/src/console/review/editor.rs",
+      "unix_libc_process",
+      1
+    ],
+    [
       "skill-preview-nonblocking-open",
       "crates/orca-tools/src/skills.rs",
       "unix_libc_process",
@@ -756,7 +768,7 @@
       "tui-pty-contract-signal-libc",
       "tests/tui_pty_contract.rs",
       "unix_libc_process",
-      12,
+      13,
       "windows-test-portability"
     ],
     [
@@ -770,7 +782,7 @@
       "tui-pty-contract-job-control-session",
       "tests/tui_pty_contract.rs",
       "unix_std_api",
-      2,
+      3,
       "windows-test-portability"
     ],
     [
