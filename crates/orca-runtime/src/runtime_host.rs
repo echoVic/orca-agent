@@ -30,6 +30,7 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc::{self as tokio_mpsc, error::TrySendError};
 use tokio::task::JoinHandle;
 
+use crate::alarms::{AlarmError, AlarmHold, AlarmStore, AlarmsView};
 use crate::background_turn::RuntimeTurnContinuation;
 use crate::child_agent_types::{
     SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload, SubagentActivityReceipt,
@@ -151,6 +152,30 @@ pub const CHILD_RESULTS_WAKE_PROMPT: &str = "[Background agents finished; their 
 /// The shortest gap between two such turns, so a wake that keeps failing to
 /// start does not spin the actor.
 const CHILD_RESULTS_WAKE_BACKOFF: Duration = Duration::from_secs(2);
+const ALARM_WAKE_BACKOFF: Duration = Duration::from_secs(2);
+
+pub const ALARM_WAKE_PROMPT: &str = "[At least one alarm you set is due; each note is in an alarm notice above. First say in one line which alarm fired, then do what its note says, and act on any task notifications above, or tell the user why not.]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeWake {
+    ChildResults,
+    Alarm,
+}
+
+pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
+    match text {
+        CHILD_RESULTS_WAKE_PROMPT => Some(RuntimeWake::ChildResults),
+        ALARM_WAKE_PROMPT => Some(RuntimeWake::Alarm),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlarmControl {
+    Cancel { id: String },
+    Continue,
+}
+
 const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
 // Detached workers have a five-second adoption deadline. Allow that startup
 // window to elapse before turning repeated poll failures into durable health.
@@ -2136,6 +2161,15 @@ fn held_agent_ends_before_ingress() -> &'static std::sync::Mutex<HashMap<String,
 }
 
 #[cfg(test)]
+fn held_provider_completion_notifications()
+-> &'static Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>> {
+    static GATES: std::sync::OnceLock<
+        Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>>,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
 fn held_queue_close_for_test() -> &'static Mutex<HashMap<String, HeldAgentEnd>> {
     static GATES: std::sync::OnceLock<Mutex<HashMap<String, HeldAgentEnd>>> =
         std::sync::OnceLock::new();
@@ -2578,6 +2612,7 @@ impl RuntimeThreadStartRequest {
         self.agent_root_thread_id = Some(scope.root_thread_id.clone());
         self.agent_depth = scope.depth;
         self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
         self.agent_type = Some(scope.subagent_type.clone());
         self.agent_task_id = Some(scope.task_id.clone());
         self.agent_task_registry = Some(registry);
@@ -2627,6 +2662,7 @@ impl RuntimeThreadStartRequest {
         agent_task_registry: TaskRegistry,
     ) -> Self {
         self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
         self.config.startup_approval_mode = None;
         self.parent_thread_id = Some(parent_thread_id.into());
         self.agent_root_thread_id = Some(root_thread_id.into());
@@ -2647,6 +2683,7 @@ impl RuntimeThreadStartRequest {
         self.config.approval_mode = ApprovalMode::Plan;
         self.config.startup_approval_mode = None;
         self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
         self.inherited_conversation = Some(conversation);
         self.parent_thread_id = Some(parent_thread_id.into());
         self
@@ -3386,6 +3423,7 @@ impl fmt::Debug for OperationHandle {
 
 #[derive(Clone)]
 pub struct RuntimeThreadHandle {
+    alarms: Option<Arc<AlarmStore>>,
     thread_id: String,
     session_id: Option<String>,
     parent_thread_id: Option<String>,
@@ -3410,6 +3448,7 @@ pub struct RuntimeThreadHandle {
 }
 
 pub struct QueueSurfaceFollow {
+    pub wake: Option<RuntimeWake>,
     pub operation: surface::SurfaceOperationId,
     pub client: surface::RuntimeSurfaceClientHandle,
     pub terminal_failure: mpsc::Receiver<surface::WaitOperationTerminalResult>,
@@ -4344,6 +4383,21 @@ impl RuntimeThreadHandle {
         reply_rx.recv().unwrap_or(Err(
             crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable,
         ))
+    }
+
+    pub fn alarms(&self) -> Option<Arc<AlarmStore>> {
+        self.alarms.clone()
+    }
+
+    pub fn subscribe_alarms(&self) -> Option<tokio::sync::watch::Receiver<AlarmsView>> {
+        self.alarms.as_ref().map(|store| store.subscribe())
+    }
+
+    pub fn alarm_control(&self, action: AlarmControl) -> Result<AlarmsView, AlarmError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::AlarmControl { action, reply })
+            .map_err(|_| AlarmError::RuntimeUnavailable)?;
+        result.recv().unwrap_or(Err(AlarmError::RuntimeUnavailable))
     }
 
     /// Subscribe to authoritative queue revisions. Receivers can always read
@@ -5338,6 +5392,10 @@ enum ThreadCommand {
                 crate::prompt_queue::PromptQueueMutationError,
             >,
         >,
+    },
+    AlarmControl {
+        action: AlarmControl,
+        reply: SyncSender<Result<AlarmsView, AlarmError>>,
     },
     SurfaceDetach {
         client: surface::RuntimeSurfaceClientHandle,
@@ -6399,6 +6457,7 @@ async fn run_host_supervisor(
                 );
                 thread.thread_extensions().insert(Arc::clone(&mcp_startup));
                 let handle = RuntimeThreadHandle {
+                    alarms: None,
                     thread_id: thread_id.clone(),
                     session_id,
                     parent_thread_id,
@@ -6464,6 +6523,7 @@ async fn run_host_supervisor(
                     #[cfg(test)]
                     ephemeral_close_commit_failures,
                 );
+                let handle = actor.handle.clone();
                 actor.settle_stranded_kept_subagents(&handle.task_registry);
                 let join = tokio::spawn(async move {
                     let _actor_exit = actor_exit;
@@ -8654,6 +8714,7 @@ fn reconcile_durable_provider_outcomes_on_start(
             Some(&mcp_registry),
             &config.external_tools,
             apply_patch,
+            config.alarms.interactive,
         );
         // Recorded before the completion named its tool calls: name them the
         // way the completion commits (or committed) them.
@@ -13032,6 +13093,8 @@ struct ThreadActor {
     last_child_results_wake: Option<Instant>,
     /// The results that wake was for, so it is not repeated for them.
     last_child_results_wake_owed: Vec<String>,
+    last_alarm_wake: Option<Instant>,
+    last_alarm_wake_due: Vec<String>,
     recap_cancellations: HashMap<crate::recap::RecapRequestId, CancelToken>,
     recap_workers: HashMap<crate::recap::RecapRequestId, thread::JoinHandle<()>>,
     recap_inflight_keys: HashMap<String, crate::recap::RecapRequestId>,
@@ -15774,6 +15837,7 @@ struct TypedProviderBackground {
     external_tools: Vec<orca_core::external_config::ExternalToolConfig>,
     reply_journal: Option<(Arc<EventFactory>, crate::history::SessionWriter)>,
     apply_patch: bool,
+    alarms_interactive: bool,
     outcome: Arc<Mutex<Option<TypedProviderBackgroundOutcome>>>,
 }
 
@@ -17814,7 +17878,7 @@ impl ThreadActor {
     fn new(
         thread: RuntimeThread,
         config: RunConfig,
-        handle: RuntimeThreadHandle,
+        mut handle: RuntimeThreadHandle,
         executor: Arc<dyn ThreadOperationExecutor>,
         background_capacity: usize,
         resident_surface: Option<ResidentSurfaceState>,
@@ -17822,6 +17886,11 @@ impl ThreadActor {
         #[cfg(test)] ephemeral_close_commit_failures: usize,
     ) -> Self {
         let prompt_queue_path = thread.session().surface_commit_path();
+        if config.alarms.interactive && handle.parent_thread_id.is_none() {
+            let store = AlarmStore::restore(prompt_queue_path.as_deref());
+            thread.thread_extensions().insert(Arc::clone(&store));
+            handle.alarms = Some(store);
+        }
         let prompt_queue_snapshot = prompt_queue_path
             .as_deref()
             .map(crate::thread_store::read_prompt_queue_snapshot)
@@ -17895,6 +17964,8 @@ impl ThreadActor {
             subagent_relay_failure_counts: HashMap::new(),
             last_child_results_wake: None,
             last_child_results_wake_owed: Vec::new(),
+            last_alarm_wake: None,
+            last_alarm_wake_due: Vec::new(),
             recap_cancellations: HashMap::new(),
             recap_workers: HashMap::new(),
             recap_inflight_keys: HashMap::new(),
@@ -17962,6 +18033,11 @@ impl ThreadActor {
         let _ = self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Pause {
             expected_revision: self.prompt_queue.snapshot().revision,
         });
+        if let Some(store) = self.handle.alarms.as_ref()
+            && self.prompt_queue.snapshot().paused
+        {
+            store.set_hold(Some(AlarmHold::Interrupted));
+        }
     }
 
     /// Steer input the finished operation accepted but never showed the
@@ -18076,42 +18152,41 @@ impl ThreadActor {
         })
     }
 
-    /// Starts a turn on the idle main thread when a finished background agent
-    /// still owes it a result, so the main agent reads it and carries on
-    /// instead of waiting for the user's next message. The turn's opening
-    /// drains every pending result, so agents that finish together share one
-    /// turn. It only happens when an interactive surface observes the thread
-    /// (and so shows the turn and routes its approvals), nothing is queued
-    /// (that turn delivers the results too), the queue is not paused (an
-    /// interrupt means the user took over), nothing waits on the user, and
-    /// not again within [`CHILD_RESULTS_WAKE_BACKOFF`].
+    fn can_wake_idle_thread(&self) -> bool {
+        self.handle.parent_thread_id.is_none()
+            && self.active.is_none()
+            && !self.goal_controller.is_blocking()
+            && self
+                .handle
+                .prompt_queue_dispatch_ready
+                .load(Ordering::Acquire)
+            && self
+                .handle
+                .prompt_queue_surface_attached
+                .load(Ordering::Acquire)
+            && self.prompt_queue.snapshot().items.is_empty()
+            && !self.surface_holds_the_thread()
+    }
+
+    fn try_idle_wakes(&mut self, #[cfg(test)] between_checks: impl FnOnce(&RuntimeThreadHandle)) {
+        // A surface can attach from another thread. If it does so after the
+        // alarm check, give due alarms first chance on the next pass.
+        let was_ready = self.can_wake_idle_thread();
+        self.try_wake_for_due_alarms();
+        #[cfg(test)]
+        between_checks(&self.handle);
+        if was_ready {
+            self.try_wake_for_finished_child_results();
+        }
+    }
+
+    /// Deliver all owed child results in one turn when the main thread is idle.
     fn try_wake_for_finished_child_results(&mut self) {
-        // Agent and side threads share or fork the main thread's task tree;
-        // its results belong to the main thread alone.
-        if self.handle.parent_thread_id.is_some()
-            || self.active.is_some()
-            || self.goal_controller.is_blocking()
-        {
-            return;
-        }
-        let queue = self.prompt_queue.snapshot();
-        if !self
-            .handle
-            .prompt_queue_dispatch_ready
-            .load(Ordering::Acquire)
-            || queue.paused
-            || !queue.items.is_empty()
-        {
-            return;
-        }
-        if !self
-            .handle
-            .prompt_queue_surface_attached
-            .load(Ordering::Acquire)
+        if !self.can_wake_idle_thread()
+            || self.prompt_queue.snapshot().paused
             || self
                 .last_child_results_wake
                 .is_some_and(|at| at.elapsed() < CHILD_RESULTS_WAKE_BACKOFF)
-            || self.surface_holds_the_thread()
         {
             return;
         }
@@ -18138,19 +18213,95 @@ impl ThreadActor {
         }
         self.last_child_results_wake = Some(Instant::now());
         self.last_child_results_wake_owed = owed;
+        self.start_idle_wake(
+            CHILD_RESULTS_WAKE_PROMPT,
+            started,
+            "finished background agents could not wake the thread",
+        );
+    }
+
+    fn try_wake_for_due_alarms(&mut self) {
+        let Some(store) = self.handle.alarms.as_ref() else {
+            return;
+        };
+        let due = store.due();
+        if due.is_empty() {
+            store.set_hold(None);
+            return;
+        }
+        if self.prompt_queue.snapshot().paused {
+            store.set_hold(Some(AlarmHold::Interrupted));
+            return;
+        }
+        if store.hold_at_wake_limit() {
+            return;
+        }
+        if store.view().hold.is_some()
+            || !self.can_wake_idle_thread()
+            || self
+                .last_alarm_wake
+                .is_some_and(|at| at.elapsed() < ALARM_WAKE_BACKOFF)
+        {
+            return;
+        }
+        let ids: Vec<_> = due.into_iter().map(|alarm| alarm.id).collect();
+        if ids == self.last_alarm_wake_due {
+            return;
+        }
+        let started = self.runtime_started_turn(None);
+        if started.observer.is_none() || !store.try_count_due_wake() {
+            return;
+        }
+        self.last_alarm_wake = Some(Instant::now());
+        self.last_alarm_wake_due = ids;
+        self.start_idle_wake(
+            ALARM_WAKE_PROMPT,
+            started,
+            "a due alarm could not wake the thread",
+        );
+    }
+
+    fn reset_alarm_wakes(&mut self) {
+        if let Some(store) = &self.handle.alarms {
+            self.last_alarm_wake_due.clear();
+            store.reset_wakes();
+        }
+    }
+
+    fn apply_alarm_control(&mut self, action: AlarmControl) -> Result<AlarmsView, AlarmError> {
+        let store = self.handle.alarms().ok_or(AlarmError::RuntimeUnavailable)?;
+        match action {
+            AlarmControl::Cancel { id } => {
+                store.cancel(&id)?;
+            }
+            AlarmControl::Continue => {
+                let queue = self.prompt_queue.snapshot();
+                if queue.paused && store.view().hold == Some(AlarmHold::Interrupted) {
+                    self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Start {
+                        expected_revision: queue.revision,
+                    })
+                    .map_err(|error| AlarmError::NotSaved(error.to_string()))?;
+                }
+                self.reset_alarm_wakes();
+            }
+        }
+        Ok(store.view())
+    }
+
+    fn start_idle_wake(&mut self, prompt: &str, started: RuntimeStartedTurn, failure: &str) {
         let follows_surface =
             started.surface_observers.is_some() && self.resident_surface.0.is_some();
-        match self.start_runtime_turn_on_surface(CHILD_RESULTS_WAKE_PROMPT, &[], started.clone()) {
+        match self.start_runtime_turn_on_surface(prompt, &[], started.clone()) {
             Ok(_) => return,
             Err(error) if follows_surface => {
-                eprintln!("orca: finished background agents could not wake the thread: {error:?}");
+                eprintln!("orca: {failure}: {error:?}");
                 return;
             }
             Err(_) => {}
         }
         // The surface could not take the turn: it runs unrecorded there, as
         // on a thread that has none.
-        let request = started.apply(HostedTurnRequest::new(CHILD_RESULTS_WAKE_PROMPT));
+        let request = started.apply(HostedTurnRequest::new(prompt));
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.handle_idle_command(ThreadCommand::StartTurn {
             request: Box::new(request),
@@ -18161,7 +18312,7 @@ impl ThreadActor {
         match receive_reply(reply_rx, "background results turn start") {
             Ok(Ok(_)) => {}
             Ok(Err(error)) | Err(error) => {
-                eprintln!("orca: finished background agents could not wake the thread: {error}");
+                eprintln!("orca: {failure}: {error}");
             }
         }
     }
@@ -18414,6 +18565,7 @@ impl ThreadActor {
         if self.close_stopped_idle_task_queue() {
             return;
         }
+        self.reset_alarm_wakes();
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
             &item.input.images,
@@ -19052,7 +19204,10 @@ impl ThreadActor {
                 self.close_stopped_idle_task_queue();
                 self.resume_recovered_continuation_turns();
                 self.try_drain_prompt_queue();
-                self.try_wake_for_finished_child_results();
+                self.try_idle_wakes(
+                    #[cfg(test)]
+                    |_| {},
+                );
             }
             if self.one_shot_close_ready() {
                 match self.close_ephemeral_one_shot(&mut command_rx).await {
@@ -19817,6 +19972,9 @@ impl ThreadActor {
                 ThreadCommand::RegisterTaskPromptQueue { reply, .. } => {
                     let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
                 }
+                ThreadCommand::AlarmControl { reply, .. } => {
+                    let _ = reply.send(Err(AlarmError::RuntimeUnavailable));
+                }
                 ThreadCommand::PromptQueue { reply, .. } => {
                     let _ = reply.send(Err(
                         crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable,
@@ -20322,8 +20480,16 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.register_task_prompt_queue(close, cancel, *turn));
             }
+            ThreadCommand::AlarmControl { action, reply } => {
+                let _ = reply.send(self.apply_alarm_control(action));
+            }
             ThreadCommand::PromptQueue { action, reply } => {
+                let adds_words =
+                    matches!(action, crate::prompt_queue::PromptQueueAction::Add { .. });
                 let result = self.apply_prompt_queue_action(action);
+                if adds_words && result.is_ok() {
+                    self.reset_alarm_wakes();
+                }
                 let should_drain = result
                     .as_ref()
                     .is_ok_and(|snapshot| !snapshot.paused && !snapshot.items.is_empty());
@@ -21119,6 +21285,9 @@ impl ThreadActor {
                 request.root_task_id = Some(root_task_id.clone());
                 let steer_handle = ThreadSteerHandle::default();
                 let execution_policy = RuntimeExecutionPolicyHandle::new(config.clone(), 0);
+                if request.is_backtrack_target() {
+                    self.reset_alarm_wakes();
+                }
                 let goal_turn = request.surface_goal_turn.take();
                 let generation = self.spawn_generation(
                     state,
@@ -21477,8 +21646,17 @@ impl ThreadActor {
                     operation_id: active.operation_id,
                 }));
             }
+            ThreadCommand::AlarmControl { action, reply } => {
+                let _ = reply.send(self.apply_alarm_control(action));
+            }
             ThreadCommand::PromptQueue { action, reply } => {
-                let _ = reply.send(self.apply_prompt_queue_action(action));
+                let adds_words =
+                    matches!(action, crate::prompt_queue::PromptQueueAction::Add { .. });
+                let result = self.apply_prompt_queue_action(action);
+                if adds_words && result.is_ok() {
+                    self.reset_alarm_wakes();
+                }
+                let _ = reply.send(result);
             }
             ThreadCommand::SurfaceDetach {
                 client,
@@ -22604,6 +22782,7 @@ impl ThreadActor {
                     && !self.task_queue_stop_requested()
                     && !active.resume_queued;
                 let result = if accepts && active.steer_handle.push(input) {
+                    self.reset_alarm_wakes();
                     SteerOperationResult::Accepted { generation }
                 } else {
                     SteerOperationResult::Rejected {
@@ -23263,6 +23442,7 @@ impl ThreadActor {
                 external_tools: pending.active.config.external_tools.clone(),
                 reply_journal,
                 apply_patch: pending.active.config.tools.apply_patch,
+                alarms_interactive: pending.active.config.alarms.interactive,
                 outcome: Arc::new(Mutex::new(None)),
             }),
         )
@@ -26013,6 +26193,7 @@ mod tests {
     fn attached_side_context_drops_interactive_computer_capability() {
         let mut config = RunConfig::default();
         config.computer_use.interactive = true;
+        config.alarms.interactive = true;
         let main = RuntimeThreadStartRequest::new(config.clone(), "main");
         assert!(crate::computer_use::visibility::tool_visible(
             &main.config,
@@ -26023,6 +26204,7 @@ mod tests {
         let side = RuntimeThreadStartRequest::new(config, "side")
             .with_attached_side_context("parent", Conversation::new());
         assert!(!side.config.computer_use.interactive);
+        assert!(!side.config.alarms.interactive);
         let provider = crate::tool_invocation::provider_config_for_agent_loop(
             &side.config,
             &std::env::current_dir().expect("cwd"),
@@ -26035,6 +26217,7 @@ mod tests {
         let tools = provider.tools_override.expect("side schemas");
         assert!(tools.iter().any(|tool| tool.name == "read_file"));
         assert!(!tools.iter().any(|tool| tool.name == "computer"));
+        assert!(!tools.iter().any(|tool| tool.name == "alarm"));
     }
 
     #[test]
@@ -26189,6 +26372,7 @@ mod tests {
         let mut config = RunConfig::default();
         config.computer_use.interactive = true;
         config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+        config.alarms.interactive = true;
         let child = RuntimeThreadStartRequest::new(config, "child").with_agent_parent(
             "parent",
             "root",
@@ -26198,6 +26382,14 @@ mod tests {
             TaskRegistry::new("root".to_string()),
         );
         assert!(!child.config.computer_use.interactive);
+        assert!(!child.config.alarms.interactive);
+        let registry = orca_tools::registry::tool_registry_for_session(
+            None,
+            &child.config.external_tools,
+            child.config.tools.apply_patch,
+            child.config.alarms.interactive,
+        );
+        assert!(registry.resolve("alarm").is_none());
         assert_eq!(child.config.startup_approval_mode, None);
     }
 
@@ -26265,12 +26457,14 @@ mod tests {
         let mut config = RunConfig::default();
         config.cwd = Some(home.path().to_path_buf());
         config.computer_use.interactive = true;
+        config.alarms.interactive = true;
         let mut request = RuntimeThreadStartRequest::new(config, "restore child");
         request
             .restore_agent_scope_from_meta(&meta)
             .expect("restored child scope");
         assert_eq!(request.agent_depth, 2);
         assert!(!request.config.computer_use.interactive);
+        assert!(!request.config.alarms.interactive);
     }
 
     #[test]
@@ -27398,6 +27592,201 @@ mod tests {
     #[test]
     fn goal_run_failed_history_reports_actual_unavailable_reason() {
         assert_goal_run_completion_context("mock_fail", false, true, RunStatus::Failed);
+    }
+
+    #[test]
+    fn a_typed_steer_resets_the_shared_alarm_wake_count() {
+        let cwd = tempfile::tempdir().unwrap();
+        let marker = cwd.path().join("release");
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+        config.alarms.interactive = true;
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "steer during a turn").unwrap();
+        let store = thread.alarms().unwrap();
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new(format!("mock_stream_release_marker {}", marker.display())),
+                io::sink(),
+            )
+            .unwrap();
+        let alarm = store.set(60_000, "check CI").unwrap();
+        *now.lock().unwrap() = alarm.due_at_ms;
+        assert!(store.try_count_due_wake());
+        assert_eq!(store.unattended_wakes(), 1);
+        store.set_hold(Some(AlarmHold::Interrupted));
+        let steered = operation.steer("one more thing").unwrap();
+        let after_steer = (store.unattended_wakes(), store.view().hold);
+        std::fs::write(marker, "").unwrap();
+        let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        assert!(matches!(steered, SteerOperationResult::Accepted { .. }));
+        assert_eq!(after_steer, (0, None));
+        assert_eq!(
+            terminal.outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        host.shutdown().unwrap();
+    }
+
+    fn alarm_gate_actor(cwd: &std::path::Path) -> (RuntimeHost, ThreadActor) {
+        let mut config = surface_test_config(cwd.to_path_buf(), HistoryMode::Disabled);
+        config.alarms.interactive = true;
+        let host = RuntimeHost::start().unwrap();
+        let handle = host.start_thread(config.clone(), "fixture handle").unwrap();
+        let thread = RuntimeThread::start(&config, "alarm gate").unwrap();
+        // This actor gets its own alarm store and is driven directly by the test.
+        let actor = ThreadActor::new(
+            thread,
+            config,
+            handle,
+            Arc::new(LegacyThreadOperationExecutor),
+            1,
+            None,
+            Duration::from_secs(30),
+            0,
+        );
+        (host, actor)
+    }
+
+    #[test]
+    fn an_alarm_waits_for_a_blocking_goal() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (host, mut actor) = alarm_gate_actor(cwd.path());
+        let store = actor.handle.alarms().unwrap();
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        actor
+            .handle
+            .prompt_queue_dispatch_ready
+            .store(true, Ordering::Release);
+        let (follows, _received) = mpsc::channel();
+        actor.handle.set_prompt_queue_surface_observer(
+            Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+            follows,
+        );
+        assert!(actor.goal_controller.begin_blocking());
+        *now.lock().unwrap() = alarm.due_at_ms;
+        actor.try_wake_for_due_alarms();
+        assert_eq!(store.due(), [alarm.clone()]);
+        assert_eq!(store.unattended_wakes(), 0);
+        actor.goal_controller.finish_blocking();
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        actor.try_wake_for_due_alarms();
+        assert_eq!(store.unattended_wakes(), 1);
+        assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
+        assert!(actor.active.is_some());
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_alarm_waits_for_a_queued_prompt() {
+        use crate::prompt_queue::{PromptQueueAction, PromptQueueInput};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let (host, mut actor) = alarm_gate_actor(cwd.path());
+        let store = actor.handle.alarms().unwrap();
+        let now = Arc::new(Mutex::new(0));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        actor
+            .handle
+            .prompt_queue_dispatch_ready
+            .store(true, Ordering::Release);
+        let (follows, received) = mpsc::channel();
+        actor.handle.set_prompt_queue_surface_observer(
+            Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+            follows,
+        );
+        assert!(actor.can_wake_idle_thread());
+        // Mutate this actor's queue directly, before its dispatch loop can run.
+        let queue = actor
+            .apply_prompt_queue_action(PromptQueueAction::Add {
+                input: PromptQueueInput::text("queued first"),
+            })
+            .unwrap();
+        assert!(!queue.paused);
+        assert_eq!(queue.items.len(), 1);
+        *now.lock().unwrap() = alarm.due_at_ms;
+        actor.try_wake_for_due_alarms();
+        assert!(actor.active.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(store.unattended_wakes(), 0);
+        assert_eq!(store.due(), [alarm]);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_due_alarm_wakes_before_finished_agents_when_a_surface_attaches() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (host, mut actor) = alarm_gate_actor(cwd.path());
+        let store = actor.handle.alarms().unwrap();
+        store.set_clock(Arc::new(|| 0));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        store.set_clock(Arc::new(move || alarm.due_at_ms));
+        let registry = actor
+            .state
+            .as_ref()
+            .unwrap()
+            .thread
+            .session()
+            .task_registry();
+        let agent = registry.create_subagent("survey the crate".to_string(), None);
+        registry.mark_subagent_result_pending(&agent.id);
+        registry
+            .complete(&agent.id, "survey the crate: done".to_string())
+            .unwrap();
+        assert_eq!(
+            registry.root_subagent_results_that_wake_parent(),
+            [agent.id]
+        );
+        actor
+            .handle
+            .prompt_queue_dispatch_ready
+            .store(true, Ordering::Release);
+        assert!(!actor.can_wake_idle_thread());
+
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        actor.try_idle_wakes(|handle| {
+            handle.set_prompt_queue_event_observer(Arc::new(
+                |_: &orca_core::event_schema::EventEnvelope| Ok(()),
+            ));
+        });
+        assert_eq!(
+            actor
+                .active
+                .as_ref()
+                .map(|active| active.request.prompt.as_str()),
+            None,
+            "attaching between checks must defer the wake to the next pass"
+        );
+        assert_eq!(store.unattended_wakes(), 0);
+
+        actor.try_idle_wakes(|_| {});
+        assert_eq!(
+            actor.active.as_ref().unwrap().request.prompt,
+            ALARM_WAKE_PROMPT
+        );
+        assert_eq!(store.unattended_wakes(), 1);
+        assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
+        host.shutdown().unwrap();
     }
 
     #[test]
@@ -29089,6 +29478,7 @@ mod tests {
             budget: Default::default(),
             subagents: SubagentConfig::default(),
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig {
                 shell_enforcement_decision: Some(
                     orca_core::capability::SandboxEnforcementDecision::new(
@@ -32274,16 +32664,20 @@ mod tests {
             .expect("start durable provider outcome seed thread");
         let surface = thread.surface();
         let attachment = fresh_surface_attachment(&surface);
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let prompt = match mode {
             "completed" | "cancelled-ready" => {
-                "mock_stream_delay_ms 100 test_provider_completion_notify_delay_ms=30000"
+                format!("mock_stream_release_marker {}", release.0.display())
             }
-            "approval" | "approval-reused-id" | "approval-mcp" => {
-                "mock_stream_tool_delay_ms 100 task_list test_provider_completion_notify_delay_ms=30000"
+            "approval"
+            | "approval-finalizing"
+            | "approval-resolved"
+            | "approval-denied"
+            | "approval-reused-id"
+            | "approval-mcp" => {
+                let fixture = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
+                format!("mock_stream_tool_release_marker {fixture}")
             }
-            "approval-finalizing" => "mock_stream_tool_delay_ms 500 task_list",
-            "approval-resolved" => "mock_stream_tool_delay_ms 100 task_list",
-            "approval-denied" => "mock_stream_tool_delay_ms 100 task_list",
             _ => panic!("unknown durable provider outcome mode: {mode}"),
         };
         let mut intent_snapshot = attachment.baseline.snapshot.clone();
@@ -32303,10 +32697,16 @@ mod tests {
                 .client
                 .reserve_operation(
                     surface_request_id(),
-                    surface_user_turn_intent(&intent_snapshot, prompt),
+                    surface_user_turn_intent(&intent_snapshot, &prompt),
                 )
                 .expect("reserve durable provider outcome"),
         );
+        // These scenarios restart from a durable outcome before the actor sees it.
+        let _hold_notification = matches!(
+            mode,
+            "completed" | "cancelled-ready" | "approval" | "approval-reused-id" | "approval-mcp"
+        )
+        .then(|| hold_provider_completion_notification(&reserved.operation_id));
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -32367,19 +32767,18 @@ mod tests {
         } else {
             TaskStatus::ApprovalRequired
         };
-        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
-        while thread
-            .task_registry()
-            .typed_provider_outcome(task_id.as_str())
-            .is_none_or(|outcome| outcome.status != expected_status)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "provider outcome did not become durable before crash"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        release.release();
+        let outcome = wait_for_durable_provider_task_outcome(&thread, &task_id, expected_status);
         if mode == "cancelled-ready" {
+            assert_eq!(
+                outcome
+                    .response
+                    .unwrap()
+                    .response
+                    .assistant_content
+                    .as_deref(),
+                Some(RELEASE_MARKER_REPLY_COMPLETE),
+            );
             let cancelled = committed_surface_value(
                 attachment
                     .client
@@ -32647,7 +33046,7 @@ mod tests {
                     matches!(
                         item,
                         surface::SurfaceItem::AssistantMessage { text, .. }
-                            if text.as_str().contains("Mock slow stream completed.")
+                            if text.as_str() == RELEASE_MARKER_REPLY_COMPLETE
                     )
                 }));
             }
@@ -34570,6 +34969,22 @@ mod tests {
         host.shutdown().expect("shutdown transfer ordering host");
     }
 
+    const RELEASE_MARKER_REPLY_PREFIX: &str = "Mock release-marker stream started.";
+    const RELEASE_MARKER_REPLY_COMPLETE: &str =
+        "Mock release-marker stream started.Mock release-marker stream completed.";
+
+    // Dropping the sender lets the worker report the already durable outcome.
+    fn hold_provider_completion_notification(
+        operation_id: &surface::SurfaceOperationId,
+    ) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        held_provider_completion_notifications()
+            .lock()
+            .unwrap()
+            .insert(operation_id.clone(), gate);
+        release
+    }
+
     #[test]
     fn accepted_provider_background_cancel_wins_a_ready_completion() {
         let cwd = tempfile::tempdir().unwrap();
@@ -34580,6 +34995,7 @@ mod tests {
                 "cancel ready provider completion",
             )
             .expect("start provider cancel race thread");
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let surface = thread.surface();
         let attachment = fresh_surface_attachment(&surface);
         let reserved = committed_surface_value(
@@ -34589,11 +35005,12 @@ mod tests {
                     surface_request_id(),
                     surface_user_turn_intent(
                         &attachment.baseline.snapshot,
-                        "mock_stream_delay_ms 100 test_provider_completion_notify_delay_ms=500",
+                        &format!("mock_stream_release_marker {}", release.0.display()),
                     ),
                 )
                 .expect("reserve provider cancel race operation"),
         );
+        let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -34629,18 +35046,18 @@ mod tests {
             .task_id
             .clone()
             .expect("transferred task");
-        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
-        while thread
-            .task_registry()
-            .typed_provider_outcome(task_id.as_str())
-            .is_none_or(|outcome| outcome.status != TaskStatus::Completed)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "provider outcome did not become durable"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        release.release();
+        let outcome =
+            wait_for_durable_provider_task_outcome(&thread, &task_id, TaskStatus::Completed);
+        assert_eq!(
+            outcome
+                .response
+                .unwrap()
+                .response
+                .assistant_content
+                .as_deref(),
+            Some(RELEASE_MARKER_REPLY_COMPLETE),
+        );
         let cancelled = committed_surface_value(
             attachment
                 .client
@@ -34651,6 +35068,7 @@ mod tests {
             cancelled,
             surface::CancelOperationOutput::Accepted { .. }
         ));
+        drop(hold_notification);
         let terminal = attachment
             .client
             .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
@@ -34685,6 +35103,28 @@ mod tests {
         host.shutdown().expect("shutdown provider cancel race host");
     }
 
+    fn wait_for_durable_provider_task_outcome(
+        thread: &RuntimeThreadHandle,
+        task_id: &surface::SurfaceTaskId,
+        status: TaskStatus,
+    ) -> DurableTypedProviderOutcome {
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            if let Some(outcome) = thread
+                .task_registry()
+                .typed_provider_outcome(task_id.as_str())
+                && outcome.status == status
+            {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "provider outcome did not become durable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_for_background_cancel_race_prefix(
         surface: &surface::RuntimeSurfaceHandle,
         fence: &surface::SurfaceOperationFence,
@@ -34698,7 +35138,7 @@ mod tests {
             .baseline
             .snapshot;
             if snapshot.assistant_streams.iter().any(|stream| {
-                &stream.fence == fence && stream.text.as_str() == "Mock slow stream started."
+                &stream.fence == fence && stream.text.as_str() == RELEASE_MARKER_REPLY_PREFIX
             }) {
                 break;
             }
@@ -34722,7 +35162,7 @@ mod tests {
             })
             .collect();
         let expected = [(
-            "Mock slow stream started.",
+            RELEASE_MARKER_REPLY_PREFIX,
             Some(orca_core::conversation::CutShort::Interrupted),
         )];
         assert_eq!(replies, expected);
@@ -37528,6 +37968,12 @@ mod tests {
                     serde_json::to_vec(&(thread.thread_id(), agent.task_id.as_str())).unwrap(),
                 )
                 .unwrap();
+                // Crash with a saved running agent between task-record writes.
+                // A Windows replacement can briefly leave tasks.json unavailable.
+                let task_session = home.join("task-sessions").join(thread.thread_id());
+                let _record_lock =
+                    orca_platform::fs::ExclusiveFileLock::acquire(&task_session.join("tasks.lock"))
+                        .expect("wait for the saved task records before crashing");
                 std::process::exit(0);
             }
             let (parent, task_id): (String, String) =
@@ -49888,6 +50334,7 @@ mod tests {
         let raw_thread_id = uuid::Uuid::now_v7();
         let thread_id = raw_thread_id.to_string();
         let handle = RuntimeThreadHandle {
+            alarms: None,
             thread_id: thread_id.clone(),
             session_id: None,
             parent_thread_id: None,

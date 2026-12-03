@@ -632,6 +632,7 @@ fn test_config(history_mode: HistoryMode) -> RunConfig {
         budget: Default::default(),
         subagents: Default::default(),
         computer_use: orca_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
         tools: ToolConfig {
             shell_enforcement_decision: Some(
                 orca_core::capability::SandboxEnforcementDecision::new(
@@ -1262,7 +1263,7 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
         let events = event_rx.try_iter().collect::<Vec<_>>();
         assert_eq!(
             events.len(),
-            4 + startup_warnings.len(),
+            5 + startup_warnings.len(),
             "runtime-ready events: {events:?}"
         );
         assert!(
@@ -1275,17 +1276,18 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
             "second runtime-ready event: {:?}",
             events[1]
         );
+        assert!(matches!(events[2], TuiEvent::AlarmsUpdated(None)));
         assert!(
-            matches!(events[2], TuiEvent::SettingsUpdated { .. }),
-            "third runtime-ready event: {:?}",
-            events[2]
-        );
-        assert!(
-            matches!(events[3], TuiEvent::SurfaceProjectionSynced(_)),
+            matches!(events[3], TuiEvent::SettingsUpdated { .. }),
             "fourth runtime-ready event: {:?}",
             events[3]
         );
-        for (event, warning) in events[4..].iter().zip(&startup_warnings) {
+        assert!(
+            matches!(events[4], TuiEvent::SurfaceProjectionSynced(_)),
+            "fifth runtime-ready event: {:?}",
+            events[4]
+        );
+        for (event, warning) in events[5..].iter().zip(&startup_warnings) {
             assert!(
                 matches!(event, TuiEvent::StartupWarning(actual) if actual == warning),
                 "startup warning event: {event:?}"
@@ -1295,6 +1297,59 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
         thread.shutdown().expect("runtime thread shutdown");
         control.shutdown();
         host.shutdown().expect("runtime host shutdown");
+    });
+}
+
+#[test]
+fn the_first_alarm_view_arrives_on_attach() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        config.alarms.interactive = true;
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "main with alarms").unwrap();
+        let store = thread.alarms().unwrap();
+        store.set_clock(Arc::new(|| 0));
+        store.set(60_000, "check CI").unwrap();
+        let expected = store.view();
+        let (event_tx, events) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        announce_runtime_ready(&thread, &event_tx, &control);
+        assert!(
+            events.try_iter().any(
+                |event| matches!(event, TuiEvent::AlarmsUpdated(Some(view)) if view == expected)
+            )
+        );
+        control.shutdown();
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn a_conversation_without_a_store_clears_the_alarm_state() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config, "without alarms").unwrap();
+        assert!(thread.alarms().is_none());
+        let (event_tx, events) = mpsc::unbounded();
+        let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+        let mut state = crate::test_support::test_state();
+        state.update(TuiEvent::AlarmsUpdated(Some(
+            orca_runtime::AlarmsView::default(),
+        )));
+        announce_runtime_ready(&thread, &event_tx, &control);
+        for event in events.try_iter() {
+            if matches!(event, TuiEvent::AlarmsUpdated(_)) {
+                state.update(event);
+            }
+        }
+        assert_eq!(state.alarms, None);
+        control.shutdown();
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
     });
 }
 
@@ -3180,7 +3235,7 @@ fn visiting_background_approval_denies_mains_request() {
             task_id: row.id.clone(),
         });
         assert!(
-            matches!(harness.recv_until(|event|matches!(event,TuiEvent::CommandRefused(_) | TuiEvent::Error(_))), TuiEvent::CommandRefused(text) if text=="this command is unavailable in an agent's conversation; return to main first")
+            matches!(harness.recv_until(|event|matches!(event,TuiEvent::CommandRefused { .. } | TuiEvent::Error(_))), TuiEvent::CommandRefused { text, .. } if text=="this command is unavailable in an agent's conversation; return to main first")
         );
         // Let the controller finish main's foreground turn without closing
         // the visited agent or settling the earlier background approval.
@@ -3947,6 +4002,73 @@ fn hosted_side_switches_project_recorded_parent_and_ephemeral_side_identity() {
                     && projection.title == parent_title
         ));
         harness.shutdown();
+    });
+}
+
+#[test]
+fn refused_side_command_leaves_the_running_console_turn_interruptible() {
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        let mut harness = AttachedHostedTuiHarness::start(config.clone());
+        harness.send(UserAction::Submit("Start Main".into(), Default::default()));
+        harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        harness.send(UserAction::StartSideConversation {
+            prompt: Some(format!(
+                "mock_stream_release_marker {}",
+                home.join("hold-side").display()
+            )),
+        });
+        harness.recv_until(|event| matches!(event, TuiEvent::MessageDelta(text) if text.contains("release-marker stream started")));
+        harness
+            .state
+            .set_frame_area(ratatui::layout::Rect::new(0, 0, 160, 40));
+        harness.state.toggle_console().unwrap();
+        assert_eq!(harness.state.status, AppStatus::Running);
+
+        harness.send(UserAction::stop_task("another-task".into()));
+        let refusal = harness.recv_until(|event| matches!(event, TuiEvent::CommandRefused { .. }));
+        assert!(
+            matches!(refusal, TuiEvent::CommandRefused { text, .. } if text.contains("side conversation"))
+        );
+        assert_eq!(harness.state.status, AppStatus::Running);
+
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut composer = TextArea::default();
+        let mut presentation = TerminalPresentation::new(
+            false,
+            TerminalPresentationProfile {
+                osc9_supported: false,
+                tmux_passthrough: false,
+            },
+        );
+        crate::renderer_input_router::RendererInputRouter::new(
+            &mut harness.state,
+            &mut config,
+            &Arc::new(Mutex::new(test_config(HistoryMode::Record))),
+            &harness.action_tx,
+            &Arc::new(Mutex::new(None)),
+            &mut composer,
+            &mut vim,
+            &theme,
+            &mut presentation,
+            &None,
+        )
+        .route(
+            crate::input_event_actions::BatchedInputEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            ))),
+            Instant::now(),
+            || Ok(()),
+        )
+        .unwrap();
+        let terminal =
+            harness.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        assert!(
+            matches!(&terminal, TuiEvent::SessionCompleted { status } if status == "cancelled"),
+            "{terminal:?}"
+        );
     });
 }
 

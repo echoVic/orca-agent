@@ -25,6 +25,7 @@ use orca_platform::fs::{
 };
 use sha2::Digest;
 
+use crate::alarms::AlarmsRecord;
 use crate::history::{self, CompactionRecord, ContextSummaryRecord};
 
 use super::assets::{self, HydrateImages};
@@ -138,6 +139,22 @@ pub(crate) fn write_prompt_queue_snapshot(
     snapshot: &crate::prompt_queue::PromptQueueSnapshot,
 ) -> io::Result<()> {
     write_durable_record(path, &SessionRecord::PromptQueueSnapshot(snapshot.clone()))
+}
+
+impl SessionWriter {
+    pub(crate) fn read_alarms_snapshot(path: &Path) -> io::Result<Option<AlarmsRecord>> {
+        let mut latest = None;
+        for record in iter_records(path, HydrateImages::NotToolMessages)? {
+            if let SessionRecord::AlarmsSnapshot(snapshot) = record? {
+                latest = Some(snapshot);
+            }
+        }
+        Ok(latest)
+    }
+
+    pub(crate) fn write_alarms_snapshot(path: &Path, snapshot: &AlarmsRecord) -> io::Result<()> {
+        write_durable_record(path, &SessionRecord::AlarmsSnapshot(snapshot.clone()))
+    }
 }
 
 fn open_completion_history_file(path: &Path) -> io::Result<File> {
@@ -317,6 +334,11 @@ pub(crate) fn write_record_line(mut writer: impl Write, record: &SessionRecord) 
 
 fn encode_record_line(path: &Path, record: &SessionRecord) -> io::Result<Vec<u8>> {
     let redacted = redact_session_record(record);
+    // Alarms contain no image assets. Serialize the typed record so its wire
+    // key order is independent of serde_json::Value's map representation.
+    if matches!(redacted, SessionRecord::AlarmsSnapshot(_)) {
+        return bounded_json_line(&redacted);
+    }
     // Validate the hydrated representation too. A small reference envelope
     // must not expand past the reader's allocation bound.
     bounded_json_length(&redacted)?;
@@ -1561,7 +1583,8 @@ pub(crate) fn transcript_from_records(
             | SessionRecord::SurfaceFinalizeIntent { .. }
             | SessionRecord::SurfaceSettlement { .. }
             | SessionRecord::SurfaceShutdownBarrier { .. }
-            | SessionRecord::PromptQueueSnapshot(_) => {}
+            | SessionRecord::PromptQueueSnapshot(_)
+            | SessionRecord::AlarmsSnapshot(_) => {}
             SessionRecord::PlanState { explanation, plan } => {
                 let all_done = !plan.is_empty()
                     && plan.iter().all(|item| item.status == PlanStatus::Completed);
@@ -1721,6 +1744,12 @@ fn redact_session_record(record: &SessionRecord) -> SessionRecord {
         SessionRecord::SurfaceFinalizeIntent { .. }
         | SessionRecord::SurfaceShutdownBarrier { .. } => {}
         SessionRecord::PromptQueueSnapshot(_) => {}
+        SessionRecord::AlarmsSnapshot(record) => {
+            record.ignorable = true;
+            for alarm in &mut record.alarms {
+                redact_string_in_place(&mut alarm.note);
+            }
+        }
         SessionRecord::PlanState { explanation, plan } => {
             if let Some(explanation) = explanation {
                 redact_string_in_place(explanation);
@@ -2645,6 +2674,7 @@ fn append_usage_baseline(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alarms::Alarm;
     use orca_core::approval_rules::PermissionRules;
     use orca_core::event_schema::{EVENT_SCHEMA_VERSION, EventType};
     use orca_core::thread_identity::TurnId;
@@ -2704,6 +2734,85 @@ mod tests {
 
         assert_eq!(recovered, snapshot);
         assert_eq!(recovered.items[0].input.text, recovery_input);
+    }
+
+    fn alarms_record() -> AlarmsRecord {
+        AlarmsRecord {
+            ignorable: true,
+            version: 1,
+            next_id: 2,
+            alarms: vec![Alarm {
+                id: "a1".to_string(),
+                note: "look at CI run 123".to_string(),
+                set_at_ms: 1_796_134_920_000,
+                due_at_ms: 1_796_135_520_000,
+            }],
+        }
+    }
+
+    #[test]
+    fn an_alarms_record_is_written_with_the_skip_mark() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut record = alarms_record();
+        record.ignorable = false;
+        SessionWriter::write_alarms_snapshot(file.path(), &record).unwrap();
+        let bytes = fs::read(file.path()).unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(line["type"], "runtime.alarms.snapshot");
+        assert_eq!(line["ignorable"], true);
+        assert_eq!(line["version"], 1);
+        assert_eq!(bytes, concat!(
+            r#"{"type":"runtime.alarms.snapshot","ignorable":true,"version":1,"next_id":2,"alarms":[{"id":"a1","note":"look at CI run 123","set_at_ms":1796134920000,"due_at_ms":1796135520000}]}"#,
+            "\n",
+        ).as_bytes());
+    }
+
+    #[test]
+    fn the_latest_alarms_record_wins_and_survives_a_rewrite() {
+        let (_directory, path, _writer) = new_transcript();
+        let first = alarms_record();
+        let mut latest = alarms_record();
+        latest.next_id = 3;
+        latest.alarms[0].id = "a2".to_string();
+        latest.alarms[0].note = "latest alarm".to_string();
+
+        assert_eq!(SessionWriter::read_alarms_snapshot(&path).unwrap(), None);
+        SessionWriter::write_alarms_snapshot(&path, &first).unwrap();
+        SessionWriter::write_alarms_snapshot(&path, &latest).unwrap();
+        assert_eq!(
+            SessionWriter::read_alarms_snapshot(&path).unwrap().as_ref(),
+            Some(&latest)
+        );
+
+        let records = iter_records(&path, HydrateImages::All)
+            .unwrap()
+            .require_metadata();
+        rewrite_records_unlocked(&path, records).unwrap();
+        assert_eq!(
+            SessionWriter::read_alarms_snapshot(&path).unwrap(),
+            Some(latest)
+        );
+        assert!(read_transcript(&path).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn an_alarms_note_is_redacted_with_the_session() {
+        let mut record = alarms_record();
+        record.alarms[0].note = "api_key: abc123".to_string();
+        record.alarms.push(Alarm {
+            id: "a2".to_string(),
+            note: "db.password=hunter2".to_string(),
+            ..record.alarms[0].clone()
+        });
+        record.next_id = 3;
+        let SessionRecord::AlarmsSnapshot(redacted) =
+            redact_session_record(&SessionRecord::AlarmsSnapshot(record.clone()))
+        else {
+            panic!("expected an alarms snapshot");
+        };
+        record.alarms[0].note = "api_key: <redacted>".to_string();
+        record.alarms[1].note = "db.password=<redacted>".to_string();
+        assert_eq!(redacted, record);
     }
 
     #[test]

@@ -16,17 +16,21 @@ Press `Ctrl+T` from the conversation to open the console. Press it again to retu
 
 | Terminal size | Layout |
 | --- | --- |
-| At least 140 columns and 30 rows | Threads, conversation, and Details in three columns. |
-| At least 100 columns and 24 rows | Threads and conversation. Details opens over the conversation when focused. |
+| At least 140 columns and 30 rows | Threads, conversation, and Overview in three columns. |
+| At least 100 columns and 24 rows | Threads and conversation. Overview opens over the conversation when focused. |
 | Below 100 columns or below 24 rows | Conversation and command panels. The console returns when the terminal grows again. |
 
-`Tab` cycles from Threads to the conversation to Details and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. Click a column to focus it. While a command page is open, it owns mouse clicks and scrolling, including clicks over Threads.
+`Tab` cycles from Threads to the conversation to Overview and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. A command page handles mouse clicks and scrolling until you close it.
 
-`Esc` dismisses the innermost layer first. In a command page, it steps through the form, search, or preview before closing the page. In a side column, it clears the search or closes a Review diff first, then moves focus to the conversation. In the conversation, it keeps its usual interrupt and editing actions. Use `Ctrl+T` to close the console.
+Threads groups conversations by project. Click a project header to expand or collapse it. Click a conversation to preview it, then click it again or press `Enter` to switch when the current workspace and conversation allow it. Other-project conversations open as read-only previews. `/resume parser` focuses Threads and selects the first match when the search finishes. Conversations over 32 MiB can still be opened when eligible.
 
-Threads groups saved conversations by project. Select a saved conversation to preview its transcript. Press `Enter` to switch to an eligible conversation in the current workspace after any active work ends. `/resume parser` focuses Threads and selects the first match when the search finishes. Other-project conversations and saved agent conversations are read-only previews. Live agents in the current conversation open in the agent view. Conversations over 32 MiB can still be opened when eligible.
+Click `+ New thread` or select it and press `Enter`. While a turn is running, Threads shows a notice beneath the row. Click a shortcut such as Skills or MCP to open it.
 
-In Details, `←` and `→` switch between **Review**, **Plan**, and **Usage**. Review shows changed files and line counts. Press `Enter` on a file to read its diff. Plan shows the current or latest saved plan in the conversation. Usage shows session totals and recent completed foreground turns, including cost, tokens, and cache hits when available.
+Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** lists changed files. Press `r` to refresh or `Enter` on a file to read its diff. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
+
+Expand **Subagents** to see the agents for the conversation in the center. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** shows up to five tasks with their status. Open a task to inspect it, or choose **See all** to open the `/tasks` dock.
+
+`←` or `Esc` backs out of a Review diff or returns from a detail view to Overview. `Esc` from Overview moves focus to the conversation. In Threads, `Esc` clears search before moving focus. In command pages, it closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
 
 ## First run in a folder
 
@@ -223,6 +227,35 @@ With an empty composer, you can also select a subagent in the dock with
 from the agent conversation it returns to main without interrupting it. Press
 `s` on an in-process subagent in `/agents` to stop just that agent. These
 subagents cannot ask for approval, and they stop when the TUI quits.
+
+## Alarms
+
+Send Orca a message like “Check this CI run in 10 minutes.” The main agent uses
+its `alarm` tool to set a one-time reminder for itself with a note and a time
+from 1 minute to 7 days ahead. A conversation can have up to 20 pending alarms.
+
+When an alarm wakes an idle conversation, you see an `Alarm due` row and the
+agent is asked to say first which alarm fired. During a running turn, the agent
+gets the alarm at its next step. Alarms run only in conversations open in the
+terminal UI. If you quit or switch conversations with alarms pending, Orca shows
+how many it paused. When you resume, an overdue alarm wakes the conversation
+after its history appears. If you open it by title at startup, it waits for your
+first message.
+
+The tasks dock shows the next alarm, for example `◷ 14:32 · note · 2 more`.
+Open `/schedule` to list alarms, type to search, or use `Ctrl+D` to cancel one
+with confirmation. After 20 alarm wakes in a row without a message from you,
+Orca holds alarms until you send a message or press `Enter` in `/schedule`.
+Interrupting a turn with `Esc` also makes due alarms wait for your next message.
+Pressing `Enter` in `/schedule` can release that hold too. Notifications for the
+20-wake limit follow your existing settings.
+
+Subagents and side conversations cannot set alarms. While a side conversation
+is open, alarms cannot start a new main turn. A main turn already running can
+still receive them. Alarms are unavailable in `orca exec`, the app server, ACP,
+and the daemon. Orca 0.5.25 through 0.5.30 can open conversations saved with
+alarms and ignore the alarms. Older versions refuse to open them because they
+were saved by a newer version.
 
 ## Plan mode
 

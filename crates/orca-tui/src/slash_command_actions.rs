@@ -267,7 +267,7 @@ fn dispatch_slash_command(
     match command {
         SlashCommand::New => {
             if state.status == AppStatus::Idle {
-                state.enter_running();
+                state.enter_running_for_command(&UserAction::NewSession);
                 let _ = action_tx.send(UserAction::NewSession);
             } else {
                 state.push_message(ChatMessage::Error(
@@ -382,7 +382,7 @@ fn dispatch_slash_command(
                 GoalSlashCommand::Pause => UserAction::GoalPause,
                 GoalSlashCommand::Resume => UserAction::GoalResume,
             };
-            state.enter_running();
+            state.enter_running_for_command(&action);
             let _ = action_tx.send(action);
         }
         SlashCommand::Queue(queue_command) => {
@@ -428,9 +428,11 @@ fn dispatch_slash_command(
             open(state, config, &cwd, WORKFLOWS);
         }
         SlashCommand::SkillList => crate::surfaces::skills::open(state, config),
+        SlashCommand::Schedule => crate::surfaces::schedule::open(state),
         SlashCommand::WorkflowRun { name, args } => {
-            state.enter_running();
-            let _ = action_tx.send(UserAction::RunWorkflow { name, args });
+            let action = UserAction::RunWorkflow { name, args };
+            state.enter_running_for_command(&action);
+            let _ = action_tx.send(action);
         }
         SlashCommand::AgentDashboard => {
             state.show_agents();
@@ -450,7 +452,7 @@ fn dispatch_slash_command(
             let _ = action_tx.send(UserAction::Remember { scope, note });
         }
         SlashCommand::Compact => {
-            state.enter_running();
+            state.enter_running_for_command(&UserAction::Compact);
             let _ = action_tx.send(UserAction::Compact);
         }
         SlashCommand::Recap => request_recap(state, action_tx),
@@ -469,7 +471,7 @@ fn dispatch_slash_command(
             if state.console_layout() != crate::console::ConsoleLayout::Off =>
         {
             state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
-            crate::console::actions::set_threads_query(
+            crate::console::actions::start_resume_search(
                 state,
                 crate::command_surface::single_line(&query),
             );
@@ -477,8 +479,9 @@ fn dispatch_slash_command(
         SlashCommand::Resume(query) => crate::surfaces::sessions::open(state, &query),
         SlashCommand::Fork(title) => {
             if state.status == AppStatus::Idle {
-                state.enter_running();
-                let _ = action_tx.send(UserAction::ForkCurrentSession { title });
+                let action = UserAction::ForkCurrentSession { title };
+                state.enter_running_for_command(&action);
+                let _ = action_tx.send(action);
             } else {
                 state.push_message(ChatMessage::Error(
                     "finish or cancel the current work before forking this conversation"
@@ -506,8 +509,9 @@ fn dispatch_slash_command(
         }
         SlashCommand::Rename(None) => return Some(SlashOutcome::Prefill("/rename ".to_string())),
         SlashCommand::Rename(Some(title)) => {
-            state.enter_running();
-            let _ = action_tx.send(UserAction::RenameCurrentSession { title });
+            let action = UserAction::RenameCurrentSession { title };
+            state.enter_running_for_command(&action);
+            let _ = action_tx.send(action);
         }
         SlashCommand::Status => crate::surfaces::usage_status::open(state, config, 1),
         SlashCommand::Scripts => {

@@ -332,6 +332,9 @@ pub(crate) fn handle_hosted_goal_action(
             match result {
                 Ok(projection) => {
                     let _ = event_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
+                    let _ = event_tx.send(TuiEvent::CommandAccepted(
+                        crate::protocol::OptimisticCommand::GoalEdit,
+                    ));
                 }
                 Err(error) => {
                     let _ = event_tx.send(TuiEvent::Error(format!("failed to edit goal: {error}")));

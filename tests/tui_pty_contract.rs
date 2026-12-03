@@ -1450,6 +1450,16 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert_eq!(user_lines_showing(&finished, second), 1, "{finished}");
         assert!(!finished.contains("↳ mock_stage3"), "{finished}");
         process.write(b"\x1b").unwrap();
+        // Wait for Escape to return to main before sending Ctrl+C. A legacy
+        // terminal can read back-to-back Escape and Ctrl+C as one modified key.
+        wait_for_screen(
+            &process,
+            &mut output,
+            |frame| {
+                user_lines_showing(frame, "subagent async") == 1 && !frame.contains("Esc return")
+            },
+            "Esc did not return to main after the agent finished",
+        );
         arm_idle_exit(&mut process, &mut output);
         let status = process.wait_for_exit(Duration::from_secs(5));
         process.close_io_and_join();
@@ -3786,17 +3796,106 @@ fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
 }
 
 #[test]
+fn tui_console_overview_click_opens_a_running_agents_conversation() {
+    let (mut process, mut output, _home, cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    process.write(b"\x14").unwrap();
+    assert_screen_shows(&process, &mut output, "Threads", "open the console");
+
+    let marker = cwd.path().join("release-overview-agent");
+    process
+        .write(
+            format!(
+                "subagent async mock_stream_release_marker {}\r",
+                marker.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let frame = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("thinking,")
+                && screen.contains("Subagents · 1")
+                && screen.lines().any(|line| {
+                    line.chars()
+                        .skip(113)
+                        .collect::<String>()
+                        .contains("· running")
+                })
+        },
+        "Overview did not show the running agent",
+    );
+    let row = frame
+        .lines()
+        .position(|line| {
+            let right = line.chars().skip(113).collect::<String>();
+            right.contains("mock_stream_release_marker") && right.contains("· running")
+        })
+        .unwrap()
+        + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "← Main · mock_stream_release_marker",
+        "click did not open the running agent conversation",
+    );
+    process.write(b"\x1b[<0;38;2M\x1b[<0;38;2m").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("← Main ·") && screen.contains("Subagents · 1"),
+        "clicking the header did not return to main",
+    );
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "← Main · mock_stream_release_marker",
+        "reopen the agent before main finishes",
+    );
+    std::fs::write(marker, b"release").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.lines().any(|line| {
+                line.contains("← Main · mock_stream_release_marker") && line.contains("· done")
+            }) && screen.contains("Main is idle")
+        },
+        "the agent view did not settle after release",
+    );
+    process.write(b"\x1b[<0;10;3M\x1b[<0;10;3m").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            !screen.contains("← Main ·")
+                && screen.contains("Started a new conversation.")
+                && screen.contains("Idle")
+        },
+        "new thread from agent did not start a conversation and return to idle",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
 fn tui_console_ctrl_t_opens_and_closes() {
     let (mut process, mut output, _home, _cwd) = surface_terminal(None);
     resize_console_wide(&mut process, &mut output);
     process.write(b"\x14").unwrap();
     assert_screen_has_text(&process, &mut output, "Threads", "Ctrl+T opens the console");
-    assert_screen_has_text(
-        &process,
-        &mut output,
-        "Review  Plan  Usage",
-        "details column",
-    );
+    assert_screen_has_text(&process, &mut output, "Overview", "right column");
     process.write(b"\x14").unwrap();
     wait_for_screen(
         &process,
@@ -4223,6 +4322,129 @@ fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
+fn tui_schedule_lists_and_cancels_an_alarm() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    set_schedule_fixture_alarm(&mut process, &mut output);
+    resize_console_wide(&mut process, &mut output);
+
+    process.write(b"/schedule\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Search alarms") && screen.contains("a1 ·") && screen.contains("◷")
+        },
+        "Schedule panel lists a1 with the dock above it",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Threads")
+                && screen.contains("a1 ·")
+                && screen.contains("Check the build")
+                && !screen.contains("◷")
+        },
+        "Schedule page shows the alarm and its note with the dock hidden",
+    );
+    process.write(b"\x0f").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| !screen.contains("Threads") && screen.contains("a1 ·") && screen.contains("◷"),
+        "Ctrl+O restores the panel and dock",
+    );
+
+    process.write(b"\x04").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Cancel alarm a1?",
+        "alarm confirmation",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("No alarms are pending.")
+                && !screen.contains("a1 ·")
+                && !screen.contains("◷")
+        },
+        "confirming the cancellation removes the alarm from the list and the dock",
+    );
+    process.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_schedule_lists_a_saved_alarm_after_launch_resume() {
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    set_schedule_fixture_alarm(&mut process, &mut output);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .arg("--continue");
+    let mut resumed = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    assert_screen_has_text(
+        &resumed,
+        &mut output,
+        "◷",
+        "the saved alarm returns to the dock",
+    );
+    resumed.write(b"/schedule\r").unwrap();
+    wait_for_screen(
+        &resumed,
+        &mut output,
+        |screen| {
+            screen.contains("Search alarms")
+                && screen.contains("a1 ·")
+                && screen.contains("Check the build")
+        },
+        "Schedule lists the saved alarm after resume",
+    );
+    resumed.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut resumed, &mut output);
+    assert_eq!(
+        resumed.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+fn set_schedule_fixture_alarm(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    process
+        .write(
+            b"external alarm {\"action\":\"set\",\"in_minutes\":10,\"note\":\"Check the build\"}\r",
+        )
+        .unwrap();
+    wait_for_screen(
+        process,
+        output,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.contains("◷") && line.contains("Check the build"))
+                && screen.contains("Message Orca")
+        },
+        "the scripted alarm call adds a dock row and the turn ends",
+    );
 }
 
 fn complete_setup(home: &std::path::Path, cwd: &std::path::Path) {
@@ -5073,4 +5295,276 @@ fn tui_console_saved_agent_preview_shows_a_completed_tool_once() {
         process.wait_for_exit(Duration::from_secs(5)).code(),
         Some(130)
     );
+}
+
+const ALARMS_PAUSE_ON_LEAVING: &str =
+    "1 alarm of the previous conversation pauses until it is resumed.";
+const ALARM_PAUSES_ON_EXIT: &str = "1 alarm pauses until this conversation is resumed.";
+
+fn first_alarm_fixture_session(dir: &std::path::Path) -> std::path::PathBuf {
+    fn find_session(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().flatten().find_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                find_session(&path)
+            } else {
+                path.extension()
+                    .is_some_and(|ext| ext == "jsonl")
+                    .then_some(path)
+            }
+        })
+    }
+    find_session(&dir.join("sessions")).expect("the fixture recorded its first conversation")
+}
+
+fn alarm_fixture_session_id(path: &std::path::Path) -> String {
+    let contents = std::fs::read_to_string(path).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
+    assert_eq!(meta["type"], "session.meta");
+    meta["session_id"].as_str().unwrap().to_owned()
+}
+
+fn resume_delivers_an_overdue_alarm_after_the_history(at_launch: bool) {
+    const SEED: &str = "Overdue alarm history seed";
+    const RESUMED: &str = "Resumed saved conversation.";
+    const WAKE: &str = "Alarm due";
+    let home = tempfile::tempdir().unwrap();
+    let cwd = record_a_conversation(home.path(), SEED);
+    let path = first_alarm_fixture_session(home.path());
+    let id = alarm_fixture_session_id(&path);
+    let mut file = File::options().append(true).open(path).unwrap();
+    writeln!(file, r#"{{"type":"runtime.alarms.snapshot","ignorable":true,"version":1,"next_id":2,"alarms":[{{"id":"a1","note":"Check the overdue build","set_at_ms":0,"due_at_ms":60000}}]}}"#).unwrap();
+    drop(file);
+
+    let mut output = Vec::new();
+    let mut process = if at_launch {
+        PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), &id).unwrap()
+    } else {
+        let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+        assert_screen_has_text(&process, &mut output, "Message Orca", "composer ready");
+        process.write(b"/resume\r").unwrap();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Sessions · this project",
+            "the saved conversations picker opened",
+        );
+        process.write(b"\x14").unwrap();
+        wait_for_screen(
+            &process,
+            &mut output,
+            |screen| {
+                screen
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('›') && line.contains(SEED))
+            },
+            "the saved conversation is ready to select",
+        );
+        process.write(b"\r").unwrap();
+        process
+    };
+    let screen = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.matches(ASSISTANT_SENTINEL).count() >= 2 && !screen.contains("Esc interrupt")
+        },
+        "the saved reply and the completed alarm wake reply are visible",
+    );
+    assert_eq!(screen.matches(WAKE).count(), 1, "{screen}");
+    let saved_reply = screen.find(ASSISTANT_SENTINEL).unwrap();
+    let resumed = screen.find(RESUMED).unwrap();
+    let wake = screen.find(WAKE).unwrap();
+    assert!(saved_reply < resumed && resumed < wake, "{screen}");
+    assert!(wake < screen.rfind(ASSISTANT_SENTINEL).unwrap(), "{screen}");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_resume_delivers_an_overdue_alarm_after_the_history() {
+    resume_delivers_an_overdue_alarm_after_the_history(false);
+}
+
+#[test]
+fn tui_launch_resume_delivers_an_overdue_alarm_after_the_history() {
+    resume_delivers_an_overdue_alarm_after_the_history(true);
+}
+
+fn assert_leaving_alarm_pause_notice(process: &PtyProcess, output: &mut Vec<u8>, receipt: &str) {
+    assert_screen_has_text(process, output, receipt, "the conversation switched");
+    let screen = wait_for_screen(
+        process,
+        output,
+        |screen| screen.contains(ALARMS_PAUSE_ON_LEAVING),
+        "the new view must say the previous conversation's alarm pauses",
+    );
+    assert_eq!(
+        screen.matches(ALARMS_PAUSE_ON_LEAVING).count(),
+        1,
+        "{screen}"
+    );
+    assert!(
+        screen.find(receipt).unwrap() < screen.find(ALARMS_PAUSE_ON_LEAVING).unwrap(),
+        "{screen}"
+    );
+    assert!(!screen.contains('◷'), "{screen}");
+}
+
+fn leave_fixture_alarm_pending(process: &mut PtyProcess, output: &mut Vec<u8>) {
+    set_schedule_fixture_alarm(process, output);
+    wait_for_screen(
+        process,
+        output,
+        |screen| {
+            screen.contains("Mock completed after tool execution.")
+                && !screen.contains("Esc interrupt")
+        },
+        "the alarm-setting turn finished before switching conversations",
+    );
+}
+
+#[test]
+fn tui_leaving_a_conversation_says_its_alarms_pause() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    process.write(b"/new\r").unwrap();
+    assert_leaving_alarm_pause_notice(&process, &mut output, "Started a new conversation.");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_leaving_a_conversation_on_fork_says_its_alarms_pause() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    process.write(b"/fork Alarm fork\r").unwrap();
+    assert_leaving_alarm_pause_notice(&process, &mut output, "Forked saved conversation.");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_leaving_a_conversation_through_threads_says_its_alarms_pause() {
+    const TITLE: &str = "Alarm switch destination";
+    let (mut process, mut output, home, cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    resize_console_wide(&mut process, &mut output);
+
+    let workspace = cwd.path().canonicalize().unwrap();
+    let meta = orca_runtime::history::create_meta(&workspace, "mock", None, TITLE);
+    let path = home
+        .path()
+        .join("sessions")
+        .join(format!("{}.jsonl", meta.session_id));
+    let mut record = serde_json::to_value(meta).unwrap();
+    record["type"] = serde_json::json!("session.meta");
+    std::fs::write(path, format!("{record}\n")).unwrap();
+
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console opened");
+    process
+        .write(format!("/resume {TITLE}\r").as_bytes())
+        .unwrap();
+    let preview = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Preview · Enter to switch") && screen.contains(TITLE),
+        "Threads previews the matching conversation",
+    );
+    assert!(!preview.contains(ALARMS_PAUSE_ON_LEAVING), "{preview}");
+    process.write(b"\r").unwrap();
+    assert_leaving_alarm_pause_notice(&process, &mut output, "Resumed saved conversation.");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+fn assert_exit_alarm_pause_notice(process: &mut PtyProcess, output: &mut Vec<u8>, id: &str) {
+    process.close_io_and_join();
+    process.drain_output(output);
+    let rendered = String::from_utf8_lossy(output);
+    let hint = rendered
+        .find(&format!("orca --resume {id}"))
+        .unwrap_or_else(|| panic!("resume hint must name main ({id})"));
+    assert_eq!(
+        rendered.matches(ALARM_PAUSES_ON_EXIT).count(),
+        1,
+        "quit must print a single alarm pause line"
+    );
+    assert!(hint < rendered.find(ALARM_PAUSES_ON_EXIT).unwrap());
+    assert!(!rendered.contains(ALARMS_PAUSE_ON_LEAVING));
+}
+
+#[test]
+fn tui_quitting_from_side_says_mains_alarm_pauses() {
+    let (mut process, mut output, home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    let id = alarm_fixture_session_id(&first_alarm_fixture_session(home.path()));
+    process.write(b"/side\r").unwrap();
+    let side = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("Inherited conversation context.") && screen.contains("Ctrl+/ back")
+        },
+        "Side is on screen",
+    );
+    assert!(!side.contains(ALARMS_PAUSE_ON_LEAVING), "{side}");
+    // Ctrl+C closes Side. SIGTERM quits with that view still open.
+    process.sigterm();
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(143)
+    );
+    assert_exit_alarm_pause_notice(&mut process, &mut output, &id);
+}
+
+#[test]
+fn tui_quitting_from_an_agent_says_mains_alarm_pauses() {
+    let (mut process, mut output, home, _cwd) = surface_terminal(None);
+    leave_fixture_alarm_pending(&mut process, &mut output);
+    let id = alarm_fixture_session_id(&first_alarm_fixture_session(home.path()));
+    process.write(b"subagent sync mock_usage\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Agent completed: mock_usage") && screen.contains("Message Orca"),
+        "main finished delegating",
+    );
+    process.write(b"/agents\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Tasks Workspace") && screen.contains("mock_usage"),
+        "agent row is ready",
+    );
+    process.write(b"\r").unwrap();
+    let agent = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("This agent has finished. Its conversation is read-only.")
+                && screen.contains("Main is idle · Esc return")
+        },
+        "the agent's conversation is on screen",
+    );
+    assert!(!agent.contains(ALARMS_PAUSE_ON_LEAVING), "{agent}");
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    assert_exit_alarm_pause_notice(&mut process, &mut output, &id);
 }

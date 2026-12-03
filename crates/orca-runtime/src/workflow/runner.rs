@@ -4993,6 +4993,7 @@ mod tests {
             budget: Default::default(),
             subagents: Default::default(),
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig::default(),
             workflows: WorkflowConfig::default(),
             theme: Default::default(),

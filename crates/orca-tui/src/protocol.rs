@@ -383,6 +383,8 @@ pub enum TuiEvent {
     #[doc(hidden)]
     ThreadsCatalogLoaded(Box<crate::console::catalog_loading::CatalogCompletion>),
     #[doc(hidden)]
+    SavedCatalogLoaded(Box<crate::surfaces::sessions::SavedCatalogCompletion>),
+    #[doc(hidden)]
     ConversationPreviewLoaded {
         session_id: String,
         token: u64,
@@ -459,6 +461,8 @@ pub enum TuiEvent {
         token: Option<SubmitToken>,
     },
     PromptQueueUpdated(orca_runtime::prompt_queue::PromptQueueSnapshot),
+    AlarmsUpdated(Option<orca_runtime::AlarmsView>),
+    AlarmLimitReached,
     /// The running turn accepted a `SubmitNow` follow-up; the model sees it
     /// before its next request.
     PromptSteered {
@@ -626,6 +630,7 @@ pub enum TuiEvent {
     /// names the turn, the same for each of its rounds.
     RuntimeTurnStarted {
         turn_id: String,
+        wake: Option<orca_runtime::runtime_host::RuntimeWake>,
     },
     /// A turn moved to the background parked on a tool call that needs an
     /// answer before it can continue.
@@ -679,7 +684,12 @@ pub enum TuiEvent {
         message: String,
     },
     OperationRejected(String),
-    CommandRefused(String),
+    AlarmControlRejected(String),
+    CommandAccepted(OptimisticCommand),
+    CommandRefused {
+        text: String,
+        action: Option<OptimisticCommand>,
+    },
     Diagnostic(TuiDiagnostic),
     Error(String),
     /// The ACP attachment behind the TUI ended for good: it could not attach,
@@ -1031,6 +1041,7 @@ pub enum UserAction {
         orca_runtime::prompt_queue::PromptQueueAction,
         SubmissionTarget,
     ),
+    AlarmControl(orca_runtime::runtime_host::AlarmControl),
     SubmitQueued {
         target: SubmissionTarget,
         id: u64,
@@ -1150,7 +1161,48 @@ pub enum UserAction {
     SetupFinished,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimisticCommand {
+    NewSession,
+    ResumeSavedSession,
+    ForkCurrentSession,
+    ForkSavedSession,
+    RenameCurrentSession,
+    Compact,
+    RunWorkflow,
+    GoalSet,
+    GoalEdit,
+    GoalClear,
+    GoalPause,
+    GoalResume,
+}
+
 impl UserAction {
+    pub(crate) fn optimistic_command(&self) -> Option<OptimisticCommand> {
+        Some(match self {
+            Self::NewSession => OptimisticCommand::NewSession,
+            Self::ResumeSavedSession { .. } => OptimisticCommand::ResumeSavedSession,
+            Self::ForkCurrentSession { .. } => OptimisticCommand::ForkCurrentSession,
+            Self::ForkSavedSession { .. } => OptimisticCommand::ForkSavedSession,
+            Self::RenameCurrentSession { .. } => OptimisticCommand::RenameCurrentSession,
+            Self::Compact => OptimisticCommand::Compact,
+            Self::RunWorkflow { .. } => OptimisticCommand::RunWorkflow,
+            Self::GoalSet(_) => OptimisticCommand::GoalSet,
+            Self::GoalEdit(_) => OptimisticCommand::GoalEdit,
+            Self::GoalClear => OptimisticCommand::GoalClear,
+            Self::GoalPause => OptimisticCommand::GoalPause,
+            Self::GoalResume => OptimisticCommand::GoalResume,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn command_refused(&self, text: String) -> TuiEvent {
+        TuiEvent::CommandRefused {
+            text,
+            action: self.optimistic_command(),
+        }
+    }
+
     pub(crate) fn stop_task(task_id: String) -> Self {
         Self::StopTask {
             task_id,

@@ -2470,6 +2470,7 @@ fn mock_run_config(cwd: &std::path::Path) -> RunConfig {
         budget: Default::default(),
         subagents: Default::default(),
         computer_use: orca_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
         tools: ToolConfig::default(),
         workflows: WorkflowConfig::default(),
         theme: Default::default(),

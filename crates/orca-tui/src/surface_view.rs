@@ -19,14 +19,14 @@ const HEADER_ROWS: u16 = 3;
 #[derive(Clone, Copy)]
 pub(crate) enum ListRow {
     Group { item: usize, row: u16 },
-    Item { item: usize, row: u16 },
+    Item { item: usize, row: u16, height: u16 },
 }
 
 impl ListRow {
     pub(crate) fn bottom(self) -> u16 {
         match self {
             Self::Group { row, .. } => row + 1,
-            Self::Item { row, .. } => row + 2,
+            Self::Item { row, height, .. } => row + height,
         }
     }
 }
@@ -72,7 +72,10 @@ impl SurfaceGeometry {
     }
 }
 
-fn full_list_height(items: &[SurfaceItem]) -> usize {
+fn full_list_height(items: &[SurfaceItem], compact: bool) -> usize {
+    if compact {
+        return items.len();
+    }
     let mut group = None;
     let mut height = items.len().saturating_mul(3).saturating_sub(1);
     for item in items {
@@ -84,24 +87,35 @@ fn full_list_height(items: &[SurfaceItem]) -> usize {
     height
 }
 
-fn list_rows(items: &[SurfaceItem], start: usize, height: u16, limit: usize) -> Vec<ListRow> {
+fn list_rows(
+    items: &[SurfaceItem],
+    start: usize,
+    height: u16,
+    limit: usize,
+    compact: bool,
+) -> Vec<ListRow> {
     let mut layout = Vec::new();
     let mut row = 0u16;
     let mut group = None;
+    let (item_height, spacing) = if compact { (1, 0) } else { (2, 1) };
     for (index, item) in items.iter().enumerate().skip(start).take(limit) {
         let remaining = height.saturating_sub(row);
-        if remaining < 2 {
+        if remaining < item_height {
             break;
         }
         if item.group.as_deref() != group {
             group = item.group.as_deref();
-            if group.is_some() && remaining >= 3 {
+            if group.is_some() && remaining > item_height {
                 layout.push(ListRow::Group { item: index, row });
                 row += 1;
             }
         }
-        layout.push(ListRow::Item { item: index, row });
-        row = row.saturating_add(3);
+        layout.push(ListRow::Item {
+            item: index,
+            row,
+            height: item_height,
+        });
+        row = row.saturating_add(item_height + spacing);
     }
     layout
 }
@@ -112,14 +126,21 @@ pub(crate) fn list_window(
     scroll: usize,
     height: u16,
     limit: usize,
+    compact: bool,
 ) -> (usize, Vec<ListRow>) {
     let selected = selected.min(items.len().saturating_sub(1));
-    let capacity = ((usize::from(height) + 1) / 3).min(limit);
+    let height_rows = usize::from(height);
+    let capacity = (if compact {
+        height_rows
+    } else {
+        (height_rows + 1) / 3
+    })
+    .min(limit);
     let mut start = scroll
         .min(selected)
         .max(selected.saturating_sub(capacity.saturating_sub(1)));
     loop {
-        let rows = list_rows(items, start, height, limit);
+        let rows = list_rows(items, start, height, limit, compact);
         if start >= selected
             || matches!(rows.last(), Some(ListRow::Item { item, .. }) if *item >= selected)
         {
@@ -137,8 +158,8 @@ pub(crate) fn has_selected_detail(view: &SurfaceView, surface: &CommandSurface) 
     view.items.get(surface.selected).is_some() && !view.detail.is_empty()
 }
 
-pub(crate) fn narrow_detail_placement(width: u16, external: bool) -> bool {
-    width < DETAIL_MIN_WIDTH && !external
+pub(crate) fn narrow_detail_placement(width: u16, external: bool, kind: SurfaceKind) -> bool {
+    !external && (width < DETAIL_MIN_WIDTH || kind == SurfaceKind::Schedule)
 }
 
 pub(crate) fn can_open_narrow_detail(
@@ -147,7 +168,7 @@ pub(crate) fn can_open_narrow_detail(
     view: &SurfaceView,
     surface: &CommandSurface,
 ) -> bool {
-    narrow_detail_placement(width, external)
+    narrow_detail_placement(width, external, surface.kind)
         && surface.form.is_none()
         && has_selected_detail(view, surface)
 }
@@ -159,7 +180,8 @@ pub(crate) fn preview_replaces_list(
     surface: &CommandSurface,
 ) -> bool {
     surface.detail_open
-        && (surface.query.is_empty() || surface.kind == crate::command_surface::SurfaceKind::Mcp)
+        && (surface.query.is_empty()
+            || matches!(surface.kind, SurfaceKind::Mcp | SurfaceKind::Schedule))
         && can_open_narrow_detail(width, external, view, surface)
 }
 
@@ -171,7 +193,10 @@ fn minimum_body_rows(
 ) -> u16 {
     if surface.form.is_some() {
         1 + u16::from(view.form_error.is_some())
-    } else if view.items.is_empty() || preview_replaces_list(width, external, view, surface) {
+    } else if surface.kind == SurfaceKind::Schedule
+        || view.items.is_empty()
+        || preview_replaces_list(width, external, view, surface)
+    {
         1
     } else {
         2
@@ -216,11 +241,12 @@ pub(crate) fn surface_height(
     width: u16,
 ) -> u16 {
     let hints = chrome::wrap_hint_sentences(width, &hint_texts(view)).len();
-    let list_height = full_list_height(&view.items).max(1);
-    let detail_width = if width >= DETAIL_MIN_WIDTH {
-        width.saturating_sub(width * 55 / 100)
-    } else {
+    let list_height = full_list_height(&view.items, surface.kind == SurfaceKind::Schedule).max(1);
+    let narrow = narrow_detail_placement(width, false, surface.kind);
+    let detail_width = if narrow {
         width.saturating_sub(4)
+    } else {
+        width.saturating_sub(width * 55 / 100)
     };
     let detail_rows = detail_row_count(view, surface, detail_width);
     let body_height = if let Some(form) = &surface.form {
@@ -246,7 +272,7 @@ pub(crate) fn surface_height(
             }
     } else if preview_replaces_list(width, false, view, surface) {
         detail_rows
-    } else if width >= DETAIL_MIN_WIDTH {
+    } else if !narrow {
         list_height.max(detail_rows)
     } else {
         list_height
@@ -295,7 +321,9 @@ pub(crate) fn surface_geometry(
         )
     } else if preview_replaces_list(area.width, detail_area.is_some(), view, surface) {
         (Rect::default(), content)
-    } else if area.width >= DETAIL_MIN_WIDTH && has_selected_detail(view, surface) {
+    } else if !narrow_detail_placement(area.width, false, surface.kind)
+        && has_selected_detail(view, surface)
+    {
         let split = (u32::from(content.width) * 55 / 100) as u16;
         (
             Rect::new(
@@ -323,6 +351,7 @@ pub(crate) fn surface_geometry(
             surface.scroll,
             list.height,
             usize::MAX,
+            surface.kind == SurfaceKind::Schedule,
         )
     };
     SurfaceGeometry {
@@ -350,7 +379,9 @@ pub(crate) fn surface_hit_index(
     }
     let row = row - geometry.list.y;
     geometry.rows.iter().find_map(|entry| match *entry {
-        ListRow::Item { item, row: start } if (start..entry.bottom()).contains(&row) => Some(item),
+        ListRow::Item {
+            item, row: start, ..
+        } if (start..entry.bottom()).contains(&row) => Some(item),
         _ => None,
     })
 }
@@ -433,7 +464,7 @@ pub(crate) fn render_command_surface(
                         Rect::new(list.x, list.y + row, list.width, 1),
                     );
                 }
-                ListRow::Item { item, row } => {
+                ListRow::Item { item, row, height } => {
                     let lines = surface_item_lines(
                         theme,
                         &view.items[item],
@@ -442,7 +473,7 @@ pub(crate) fn render_command_surface(
                     );
                     frame.render_widget(
                         Paragraph::new(Vec::from(lines)),
-                        Rect::new(list.x, list.y + row, list.width, 2),
+                        Rect::new(list.x, list.y + row, list.width, height),
                     );
                 }
             }

@@ -1,7 +1,9 @@
 //! Stateless hosted session snapshot and history event shaping.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crossbeam_channel as mpsc;
 use orca_core::approval_types::{ApprovalDecision, ApprovalResolution};
@@ -18,9 +20,12 @@ use orca_runtime::lifecycle::{
     RuntimeUserInputRequest,
 };
 use orca_runtime::protocol::{PermissionGrantScope, PermissionResponseDecision};
-use orca_runtime::runtime_host::{PromptQueueInteractionHandlers, RuntimeThreadHandle};
+use orca_runtime::runtime_host::{
+    PromptQueueInteractionHandlers, RuntimeThreadHandle, runtime_wake_for_prompt,
+};
 use orca_runtime::runtime_permission::{RuntimePermissionRequest, RuntimePermissionResponse};
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
+use orca_runtime::{AlarmHold, AlarmsView};
 use std::io;
 
 use crate::attachment_routing::send_attached_event;
@@ -32,6 +37,7 @@ use crate::protocol::{
     TuiEvent, TuiInteractionKind, TuiInteractionResponse, TuiMcpElicitationMode,
     TuiPermissionDecision,
 };
+use crate::state_reducer::{ALARM_LIMIT_NOTIFICATION, runtime_wake_message};
 use crate::surface_actions::TuiSurfaceActions;
 use crate::surface_projection::{SessionProjectionPresentation, SurfaceProjectionState};
 use crate::transcript_state::ChatMessage;
@@ -287,6 +293,7 @@ fn runtime_event_to_tui(event: &EventEnvelope) -> Option<TuiEvent> {
         EventType::TurnStarted => Some(match string("turn_id") {
             Some(turn_id) => TuiEvent::RuntimeTurnStarted {
                 turn_id: turn_id.to_string(),
+                wake: string("prompt").and_then(runtime_wake_for_prompt),
             },
             None => TuiEvent::TurnStarted {
                 started_at_ms: None,
@@ -348,11 +355,17 @@ fn runtime_event_to_tui(event: &EventEnvelope) -> Option<TuiEvent> {
             id: string("id")?.to_string(),
             chunk: string("chunk")?.to_string(),
         }),
-        EventType::ToolCallRequested => Some(TuiEvent::ToolRequested {
-            id: string("id")?.to_string(),
-            name: string("name")?.to_string(),
-            target: string("target").map(str::to_string),
-        }),
+        EventType::ToolCallRequested => {
+            let name = string("name")?;
+            let target = string("raw_arguments")
+                .and_then(|arguments| orca_core::alarm_display::alarm_row_target(name, arguments))
+                .or_else(|| string("target").map(str::to_string));
+            Some(TuiEvent::ToolRequested {
+                id: string("id")?.to_string(),
+                name: name.to_string(),
+                target,
+            })
+        }
         EventType::ToolCallCompleted => Some(TuiEvent::ToolCompleted {
             id: string("id")?.to_string(),
             name: string("name")?.to_string(),
@@ -389,6 +402,8 @@ fn runtime_event_to_tui(event: &EventEnvelope) -> Option<TuiEvent> {
     }
 }
 
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 fn start_prompt_queue_watcher(
     mut queue_updates: tokio::sync::watch::Receiver<
         orca_runtime::prompt_queue::PromptQueueSnapshot,
@@ -417,7 +432,7 @@ fn start_prompt_queue_watcher(
                         break;
                     }
                 }
-                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Ok(false) => std::thread::sleep(WATCH_POLL_INTERVAL),
                 Err(_) => break,
             }
         }
@@ -433,6 +448,69 @@ fn start_prompt_queue_watcher(
                 "failed to start prompt queue watcher: {error}"
             )));
         }
+    }
+}
+
+fn start_alarms_watcher(
+    mut updates: tokio::sync::watch::Receiver<AlarmsView>,
+    event_sink: Arc<Mutex<Option<mpsc::Sender<TuiEvent>>>>,
+    stop: Arc<AtomicBool>,
+    notify: impl Fn(&str, &str) + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    let first = updates.borrow_and_update().clone();
+    let mut previous_hold = first.hold;
+    let attached_sender = |sink: &Mutex<Option<mpsc::Sender<TuiEvent>>>, stop: &AtomicBool| {
+        let sender = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The stop token is set before the shared sink is rebound.
+        if stop.load(Ordering::Acquire) {
+            None
+        } else {
+            sender.clone()
+        }
+    };
+    if let Some(sender) = attached_sender(&event_sink, &stop)
+        && sender.send(TuiEvent::AlarmsUpdated(Some(first))).is_err()
+    {
+        stop.store(true, Ordering::Release);
+        return;
+    }
+    let watcher_sink = event_sink.clone();
+    let watcher_stop = stop.clone();
+    let watcher = Box::new(move || {
+        while !watcher_stop.load(Ordering::Acquire) {
+            match updates.has_changed() {
+                Ok(true) => {
+                    let view = updates.borrow_and_update().clone();
+                    let limit_reached =
+                        view.hold == Some(AlarmHold::Limit) && previous_hold != view.hold;
+                    previous_hold = view.hold;
+                    if let Some(sender) = attached_sender(&watcher_sink, &watcher_stop) {
+                        let projection = sender.send(TuiEvent::AlarmsUpdated(Some(view)));
+                        if projection.is_err()
+                            || (limit_reached && sender.send(TuiEvent::AlarmLimitReached).is_err())
+                        {
+                            watcher_stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    if limit_reached && !watcher_stop.load(Ordering::Acquire) {
+                        notify("Orca", ALARM_LIMIT_NOTIFICATION);
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => break,
+            }
+            std::thread::sleep(WATCH_POLL_INTERVAL);
+        }
+    });
+    if let Err(error) = spawn(watcher)
+        && let Some(sender) = attached_sender(&event_sink, &stop)
+    {
+        stop.store(true, Ordering::Release);
+        let _ = sender.send(TuiEvent::Error(format!(
+            "failed to start alarms watcher: {error}"
+        )));
     }
 }
 
@@ -461,6 +539,29 @@ pub(crate) fn announce_runtime_ready(
     let _ = event_tx.send(TuiEvent::MentionRuntimeReady(thread.typed_surface()));
     if let Ok(snapshot) = thread.prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List) {
         let _ = event_tx.send(TuiEvent::PromptQueueUpdated(snapshot));
+    }
+    if let (Some(stop), Some(updates)) = (&watcher_stop, thread.subscribe_alarms()) {
+        let notification_control = control.clone();
+        start_alarms_watcher(
+            updates,
+            control.prompt_queue_event_sender(),
+            stop.clone(),
+            move |title, message| {
+                if notification_control.desktop_notifications_enabled() {
+                    let _ = orca_runtime::notify::notify(title, message);
+                }
+            },
+            |watcher| {
+                std::thread::Builder::new()
+                    .name("orca-tui-alarms".to_string())
+                    .spawn(watcher)
+                    .map(|_| ())
+            },
+        );
+    } else {
+        let _ = event_tx.send(TuiEvent::AlarmsUpdated(
+            thread.alarms().map(|store| store.view()),
+        ));
     }
     if let Some(watcher_stop) = watcher_stop {
         start_prompt_queue_watcher(
@@ -784,11 +885,7 @@ fn attach_history_images(projected: Vec<ChatMessage>, history: &[Message]) -> Ve
         .filter_map(|message| match message {
             // The prompt of a turn the thread woke for is projected as a
             // note, not as a user message, so it is not counted as one.
-            Message::User { content, .. }
-                if content == orca_runtime::runtime_host::CHILD_RESULTS_WAKE_PROMPT =>
-            {
-                None
-            }
+            Message::User { content, .. } if runtime_wake_for_prompt(content).is_some() => None,
             Message::User {
                 content, images, ..
             } => Some((content.as_str(), images.clone())),
@@ -876,6 +973,9 @@ fn chat_messages_from_history(
         Message::User {
             content, images, ..
         } => {
+            if let Some(wake) = runtime_wake_for_prompt(&content) {
+                return vec![runtime_wake_message(wake)];
+            }
             // A persisted image-analysis record is runtime context, not a
             // turn the user took: the runtime's rewindable-user predicate
             // skips it too, so skipping it here keeps their ordinals equal.
@@ -991,6 +1091,9 @@ pub(crate) struct HistoryReplay {
 }
 
 fn tool_target_from_arguments(name: &str, arguments: &str) -> Option<String> {
+    if let Some(target) = orca_core::alarm_display::alarm_row_target(name, arguments) {
+        return Some(target);
+    }
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
     let key = match name {
         "bash" | "bash_wait" => "command",
@@ -1232,12 +1335,155 @@ mod tests {
                 "turn_id": "turn_queued",
                 "turn": 2
             }))),
-            Some(TuiEvent::RuntimeTurnStarted { turn_id }) if turn_id == "turn_queued"
+            Some(TuiEvent::RuntimeTurnStarted { turn_id, wake: None }) if turn_id == "turn_queued"
         ));
         assert!(matches!(
             runtime_event_to_tui(&started(serde_json::json!({ "turn": 2 }))),
             Some(TuiEvent::TurnStarted { turn: 2, .. })
         ));
+    }
+
+    #[test]
+    fn a_raw_turn_start_names_the_wakes_reason() {
+        use orca_runtime::runtime_host::{
+            ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT, RuntimeWake,
+        };
+
+        for (prompt, expected) in [
+            (Some(ALARM_WAKE_PROMPT), Some(RuntimeWake::Alarm)),
+            (
+                Some(CHILD_RESULTS_WAKE_PROMPT),
+                Some(RuntimeWake::ChildResults),
+            ),
+            (Some("typed by the user"), None),
+            (None, None),
+        ] {
+            let mut payload = serde_json::json!({"turn_id": "wake"});
+            if let Some(prompt) = prompt {
+                payload["prompt"] = serde_json::json!(prompt);
+            }
+            let event = EventEnvelope {
+                version: "1".into(),
+                run_id: "run".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event_type: EventType::TurnStarted,
+                payload,
+            };
+            assert!(matches!(runtime_event_to_tui(&event),
+                Some(TuiEvent::RuntimeTurnStarted { turn_id, wake }) if turn_id == "wake" && wake == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn a_previewed_conversation_does_not_show_a_wake_as_the_persons_message() {
+        use orca_runtime::runtime_host::{ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT};
+
+        let mut replay = HistoryReplay::default();
+        for (prompt, expected) in [
+            (ALARM_WAKE_PROMPT, "Alarm due"),
+            (
+                CHILD_RESULTS_WAKE_PROMPT,
+                "Background agents finished; continuing with their results.",
+            ),
+        ] {
+            let messages = replay.convert(Message::user(prompt.into()));
+            assert!(
+                matches!(messages.as_slice(),
+                    [ChatMessage::System { text, expanded: false }] if text == expected
+                ),
+                "{messages:?}"
+            );
+        }
+        assert!(
+            replay
+                .convert(Message::system("<alarm id=\"a1\">check CI</alarm>".into()))
+                .is_empty()
+        );
+    }
+
+    fn observe_alarm_hold_notifications(
+        first_hold: Option<orca_runtime::AlarmHold>,
+    ) -> Vec<(String, String)> {
+        use orca_runtime::{Alarm, AlarmHold, AlarmsView};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let first = AlarmsView {
+            hold: first_hold,
+            ..AlarmsView::default()
+        };
+        let (updates_tx, updates) = tokio::sync::watch::channel(first.clone());
+        let (event_tx, events) = mpsc::unbounded();
+        let (notify_tx, notifications) = mpsc::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut worker = None;
+        start_alarms_watcher(
+            updates,
+            Arc::new(Mutex::new(Some(event_tx))),
+            stop.clone(),
+            move |title, message| {
+                notify_tx
+                    .send((title.to_owned(), message.to_owned()))
+                    .unwrap()
+            },
+            |watch| {
+                worker = Some(std::thread::spawn(watch));
+                Ok(())
+            },
+        );
+        let expect_view = |view| {
+            let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(&event, TuiEvent::AlarmsUpdated(Some(actual)) if *actual == view),
+                "{event:?}"
+            );
+        };
+        expect_view(first);
+        for count in [1, 2] {
+            let held = AlarmsView {
+                alarms: vec![
+                    Alarm {
+                        id: "a1".into(),
+                        note: "check CI".into(),
+                        set_at_ms: 0,
+                        due_at_ms: 60_000
+                    };
+                    count
+                ],
+                hold: Some(AlarmHold::Limit),
+                read_only: false,
+            };
+            updates_tx.send_replace(held.clone());
+            expect_view(held);
+            if count == 1 && first_hold != Some(AlarmHold::Limit) {
+                assert!(matches!(
+                    events.recv_timeout(Duration::from_secs(2)),
+                    Ok(TuiEvent::AlarmLimitReached)
+                ));
+            }
+        }
+        stop.store(true, Ordering::Release);
+        worker.unwrap().join().unwrap();
+        assert!(events.try_recv().is_err());
+        notifications.try_iter().collect()
+    }
+
+    #[test]
+    fn a_hold_at_the_limit_notifies_once() {
+        assert_eq!(
+            observe_alarm_hold_notifications(None),
+            [(
+                "Orca".into(),
+                "Alarms are held after 20 wakes without you.".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_hold_already_set_when_the_watcher_starts_is_not_announced() {
+        assert!(observe_alarm_hold_notifications(Some(orca_runtime::AlarmHold::Limit)).is_empty());
     }
 
     #[test]
@@ -1552,6 +1798,63 @@ mod tests {
             ..event
         };
         assert!(runtime_event_script(&not_json).is_none());
+    }
+
+    #[test]
+    fn alarm_rows_describe_arguments_in_wake_events() {
+        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+            let event = EventEnvelope {
+                version: "1".into(),
+                run_id: "wake".into(),
+                seq: 1,
+                timestamp_ms: 0,
+                event_type: EventType::ToolCallRequested,
+                payload: serde_json::json!({
+                    "id": "call-1",
+                    "name": "alarm",
+                    "target": "alarm",
+                    "raw_arguments": arguments,
+                }),
+            };
+            let projected = runtime_event_to_tui(&event);
+            assert!(
+                matches!(&projected, Some(TuiEvent::ToolRequested { name, target, .. })
+                if name == "alarm" && target.as_deref() == expected.or(Some("alarm"))),
+                "{arguments} {projected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alarm_rows_describe_arguments_in_saved_transcript_replay() {
+        use orca_core::conversation::RawToolCall;
+
+        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+            let mut replay = HistoryReplay::default();
+            replay.convert(Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "call-1".into(),
+                    function_name: "alarm".into(),
+                    arguments: arguments.into(),
+                }],
+                pinned: false,
+            });
+            let rows = replay.convert(Message::Tool {
+                tool_call_id: "call-1".into(),
+                content: "ok".into(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            });
+            assert!(
+                matches!(&rows[0], ChatMessage::ToolCall { name, target, .. }
+                if name == "alarm" && target.as_deref() == expected.or(Some("alarm"))),
+                "{arguments} {rows:?}"
+            );
+        }
     }
 
     #[test]

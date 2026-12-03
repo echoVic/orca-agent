@@ -152,7 +152,7 @@ impl AppState {
     }
 
     /// The task the shell row at `index` reports on, and how its end is known.
-    fn command_row_task(&self, index: usize) -> Option<(String, Option<EndSource>)> {
+    pub(crate) fn command_row_task(&self, index: usize) -> Option<(String, Option<EndSource>)> {
         match self.transcript.messages.get(index)? {
             ChatMessage::ToolCall {
                 name,

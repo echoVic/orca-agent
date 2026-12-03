@@ -76,11 +76,57 @@ mod windows_shell_prompt_contract_tests {
 #[cfg(test)]
 #[test]
 fn apply_patch_catalog_describes_partial_commit_results() {
-    let registry = tool_registry_for_session(None, &[], true);
+    let registry = tool_registry_for_session(None, &[], true, false);
     let tool = registry.resolve("apply_patch").expect("apply_patch tool");
     let description = tool.tool.description();
     assert!(description.contains("preflight"));
     assert!(description.contains("Written") && description.contains("Partially written"));
+}
+
+#[cfg(test)]
+#[test]
+fn alarm_is_registered_only_for_an_enabled_session() {
+    assert!(default_tool_registry().get("alarm").is_none());
+    assert!(
+        tool_registry_with_mcp_and_external(None, &[])
+            .get("alarm")
+            .is_none()
+    );
+    assert!(
+        tool_registry_for_session(None, &[], true, false)
+            .get("alarm")
+            .is_none()
+    );
+    let registry = tool_registry_for_session(None, &[], false, true);
+    let alarm = registry.resolve("alarm").expect("registered alarm");
+    assert_eq!(alarm.spec.name, ToolName::Alarm);
+    assert_eq!(
+        alarm.spec.capabilities,
+        CapabilitySet::new(vec![ToolCapability::Alarm])
+    );
+    assert_eq!(alarm.spec.capabilities.action_kind(), ActionKind::Read);
+    assert_eq!(alarm.spec.exposure, ToolExposure::Direct);
+    assert_eq!(alarm.spec.renderer, RendererHint::State);
+    assert!(!alarm.spec.concurrent_safe);
+    assert_eq!(
+        alarm.spec.description,
+        r#"Set an alarm that wakes you in this conversation later, with a note you write to yourself. Use it instead of waiting or polling when something will be worth another look after a while: a CI run, a deploy, a long job. When the alarm is due you get the note back, even if the conversation was compacted in between, so the note must say what to do then. Alarms fire only while this conversation is open in the terminal UI; one that came due while it was closed fires when it is resumed. action "set" needs note and exactly one of in_minutes (1 to 10080) or at ("HH:MM" local time, or "YYYY-MM-DD HH:MM"). action "cancel" needs id. action "list" shows what is pending. At most 20 pending alarms. Alarms change nothing in the workspace and need no approval, so call this tool in every mode, plan mode included: when asked for a reminder or a later check, set the alarm rather than writing a plan for it."#
+    );
+    assert_eq!(
+        alarm.spec.input_schema,
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["set", "cancel", "list"]},
+                "note": {"type": "string"},
+                "in_minutes": {"type": "integer"},
+                "at": {"type": "string"},
+                "id": {"type": "string"}
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        })
+    );
 }
 
 #[allow(dead_code)]
@@ -526,16 +572,42 @@ pub fn tool_registry_with_mcp_and_external(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
 ) -> ToolRegistry {
-    tool_registry_for_session(mcp_registry, external_tools, false)
+    tool_registry_for_session(mcp_registry, external_tools, false, false)
 }
 
 pub fn tool_registry_for_session(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
     apply_patch: bool,
+    alarms_interactive: bool,
 ) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry, apply_patch);
+    if alarms_interactive {
+        let mut spec = conservative_builtin_spec(
+            "alarm",
+            r#"Set an alarm that wakes you in this conversation later, with a note you write to yourself. Use it instead of waiting or polling when something will be worth another look after a while: a CI run, a deploy, a long job. When the alarm is due you get the note back, even if the conversation was compacted in between, so the note must say what to do then. Alarms fire only while this conversation is open in the terminal UI; one that came due while it was closed fires when it is resumed. action "set" needs note and exactly one of in_minutes (1 to 10080) or at ("HH:MM" local time, or "YYYY-MM-DD HH:MM"). action "cancel" needs id. action "list" shows what is pending. At most 20 pending alarms. Alarms change nothing in the workspace and need no approval, so call this tool in every mode, plan mode included: when asked for a reminder or a later check, set the alarm rather than writing a plan for it."#,
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["set", "cancel", "list"]},
+                    "note": {"type": "string"},
+                    "in_minutes": {"type": "integer"},
+                    "at": {"type": "string"},
+                    "id": {"type": "string"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::Alarm]),
+            ToolExposure::Direct,
+            RendererHint::State,
+            false,
+        );
+        // Resolve the built-in by session rather than reserving its wire name.
+        spec.name = ToolName::Alarm;
+        registry.register(BuiltinTool::new(spec, BuiltinExecutor::Alarm));
+    }
     for tool in external_tools {
         registry.register(ExternalTool::new(tool.clone()));
     }
@@ -2275,6 +2347,11 @@ impl Tool for BuiltinTool {
                 "task_list tool must be executed by the runtime",
                 None,
             ),
+            BuiltinExecutor::Alarm => ToolResult::failed(
+                request,
+                "Alarms are available only in the main conversation of the terminal UI.",
+                None,
+            ),
             BuiltinExecutor::TaskStop => ToolResult::failed(
                 request,
                 "task_stop tool must be executed by the runtime",
@@ -2341,6 +2418,7 @@ impl Tool for BuiltinTool {
 #[derive(Clone, Copy)]
 enum BuiltinExecutor {
     Computer,
+    Alarm,
     ReadFile,
     Glob,
     Grep,

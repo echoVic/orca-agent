@@ -5,6 +5,7 @@ use std::time::Instant;
 use orca_core::approval_types::ApprovalMode;
 use orca_core::conversation::ConversationTarget;
 use orca_core::proposed_plan::{ProposedPlanSegment, ProposedPlanStreamParser};
+use orca_runtime::runtime_host::RuntimeWake;
 
 use crate::diagnostics::{DiagnosticContext, TuiDiagnostic};
 use crate::display_text::truncate_to_display_width;
@@ -59,6 +60,19 @@ fn format_goal_notice(goal: &orca_core::goal_types::ThreadGoal) -> String {
 /// a turn on its own because background agents finished.
 pub(crate) const CHILD_RESULTS_WAKE_NOTE: &str =
     "Background agents finished; continuing with their results.";
+pub(crate) const ALARM_WAKE_NOTE: &str = "Alarm due";
+pub(crate) const ALARM_LIMIT_NOTIFICATION: &str = "Alarms are held after 20 wakes without you.";
+
+pub(crate) fn runtime_wake_message(wake: RuntimeWake) -> ChatMessage {
+    ChatMessage::System {
+        text: match wake {
+            RuntimeWake::ChildResults => CHILD_RESULTS_WAKE_NOTE,
+            RuntimeWake::Alarm => ALARM_WAKE_NOTE,
+        }
+        .to_owned(),
+        expanded: false,
+    }
+}
 
 /// Puts `chunk` at `offset` of `text`, in place of what was there, or at
 /// its end when no offset is given.
@@ -236,6 +250,9 @@ impl AppState {
             TuiEvent::ThreadsCatalogLoaded(completion) => {
                 crate::console::catalog_loading::apply(self, *completion);
             }
+            TuiEvent::SavedCatalogLoaded(completion) => {
+                crate::surfaces::sessions::apply_catalog(self, *completion);
+            }
             TuiEvent::ConversationPreviewLoaded {
                 session_id,
                 token,
@@ -296,6 +313,7 @@ impl AppState {
                 parent_status,
             } => {
                 if active != self.side_conversation_visible {
+                    crate::console::overview::close_shell_output(self);
                     self.invalidate_recap();
                 }
                 if available {
@@ -309,6 +327,7 @@ impl AppState {
                 }
                 if active {
                     self.surface_metrics.discard_turn();
+                    self.alarms = None;
                 }
                 self.side_conversation_visible = active;
             }
@@ -337,6 +356,8 @@ impl AppState {
                 // state is never overwritten with a previous child's projection.
                 if task_id.is_some() && self.conversation_target.task_id().is_none() {
                     self.background_workflow_tasks = self.workflow_panel.task_list();
+                    self.main_session_behind_child
+                        .clone_from(&self.surface_session);
                 }
                 self.focused_workflow_tasks.clear();
                 self.agent_dock_selected_task_id.clone_from(&task_id);
@@ -509,22 +530,20 @@ impl AppState {
             TuiEvent::RuntimeTurnRestored(turn_id) => {
                 self.runtime_turn_id = Some(turn_id.to_string());
             }
-            TuiEvent::RuntimeTurnStarted { turn_id } => {
+            TuiEvent::RuntimeTurnStarted { turn_id, wake } => {
                 self.begin_main_turn_usage(None);
                 self.invalidate_recap();
                 self.suppress_background_main_session_output = false;
                 self.enter_running();
                 if self.runtime_turn_id.as_deref() != Some(turn_id.as_str()) {
                     // Nobody typed this turn here: it answers the next queued
-                    // message, or wakes for agents that finished. Say which,
-                    // so its reply reads as a new one.
+                    // message or wakes on its own. Mark the start of the turn.
                     self.finish_assistant_stream();
                     match self.queued_message_for_turn(&turn_id) {
                         Some((text, images)) => self.push_user_message_with_images(text, &images),
-                        None => self.push_message(ChatMessage::System {
-                            text: CHILD_RESULTS_WAKE_NOTE.to_string(),
-                            expanded: false,
-                        }),
+                        None => self.push_message(runtime_wake_message(
+                            wake.unwrap_or(RuntimeWake::ChildResults),
+                        )),
                     }
                     self.scroll_to_bottom();
                     self.runtime_turn_id = Some(turn_id);
@@ -550,6 +569,16 @@ impl AppState {
                 }
                 self.replace_runtime_queue_projection(snapshot);
             }
+            TuiEvent::AlarmsUpdated(view) => {
+                let previous = self.alarms.take();
+                self.alarms = if self.tracks_main_turn_usage() {
+                    view
+                } else {
+                    None
+                };
+                crate::surfaces::schedule::update_selection(self, previous.as_ref());
+            }
+            TuiEvent::AlarmLimitReached => {}
             TuiEvent::ChildQueueUpdated {
                 thread_id,
                 attachment,
@@ -1134,11 +1163,40 @@ impl AppState {
             }
             // The renderer owns the composer and consumes this delivery.
             TuiEvent::QueuedMessagesReturned { .. } => {}
-            TuiEvent::CommandRefused(text) => {
+            TuiEvent::CommandAccepted(action) => {
+                if self
+                    .pending_console_command
+                    .is_some_and(|(pending, _)| pending == action)
+                {
+                    self.pending_console_command = None;
+                }
+            }
+            TuiEvent::CommandRefused { text, action } => {
+                if let Some((pending, previous)) = self.pending_console_command
+                    && action == Some(pending)
+                {
+                    self.set_status(previous);
+                }
+                if let Some(console) = self.console.as_mut() {
+                    console.threads.notice = Some(text.clone());
+                }
                 self.push_message(ChatMessage::System {
                     text,
                     expanded: false,
                 });
+            }
+            TuiEvent::AlarmControlRejected(message) => {
+                if let Some(surface) = self
+                    .command_surface
+                    .as_mut()
+                    .filter(|surface| surface.kind == crate::command_surface::SurfaceKind::Schedule)
+                {
+                    surface.notice = Some(message.clone());
+                }
+                self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
+                    DiagnosticContext::Operation,
+                    message,
+                )));
             }
             TuiEvent::OperationRejected(message) => {
                 self.surface_metrics.discard_turn();
@@ -1767,6 +1825,10 @@ impl AppState {
             self.returned_queue_notices.clear();
             Some(task_id.clone())
         };
+        if self.conversation_target().task_id().is_none() {
+            self.main_session_behind_child
+                .clone_from(&self.surface_session);
+        }
         let background_tasks = std::mem::take(&mut self.background_workflow_tasks);
         self.clear_command_surface();
         self.reset_view_projection();

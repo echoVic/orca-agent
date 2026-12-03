@@ -7,6 +7,12 @@ pub(crate) mod agent_continuation;
 mod agent_controller;
 pub mod agent_loop;
 pub mod agent_registry;
+mod alarms;
+pub use alarms::{
+    ALARMS_RECORD_VERSION, Alarm, AlarmClock, AlarmError, AlarmHold, AlarmStore, AlarmsView,
+    MAX_ALARM_DELAY_MS, MAX_ALARM_NOTE_CHARS, MAX_PENDING_ALARMS, MAX_UNATTENDED_ALARM_WAKES,
+    MIN_ALARM_DELAY_MS, alarm_notice, resolve_due,
+};
 pub mod approval_resolution;
 pub mod background_turn;
 pub mod budget_controller;

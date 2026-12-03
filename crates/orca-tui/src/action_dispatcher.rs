@@ -286,6 +286,7 @@ fn route_action(
         action,
         UserAction::SetModel(_)
             | UserAction::GoalPause
+            | UserAction::AlarmControl(_)
             | UserAction::StopTask {
                 origin: orca_runtime::surface::StopOrigin::AgentsPanel,
                 ..
@@ -306,7 +307,7 @@ fn route_action(
                     result: Err(reason.to_string()),
                 }
             } else {
-                TuiEvent::CommandRefused(reason.to_string())
+                action.command_refused(reason.to_string())
             },
         );
     }
@@ -517,8 +518,45 @@ fn route_action(
                 }
             }
         }
+        UserAction::AlarmControl(action) => {
+            if let Some(thread) = controller.runtime_thread() {
+                if let Err(error) = thread.alarm_control(action) {
+                    return deliver_dispatcher_outcome(
+                        event_tx,
+                        pending,
+                        TuiEvent::AlarmControlRejected(error.to_string()),
+                    );
+                }
+            } else {
+                match enqueue_action(
+                    UserAction::AlarmControl(action),
+                    command_tx,
+                    &mut pending.commands,
+                    backlog_capacity,
+                ) {
+                    EnqueueResult::Queued => {}
+                    EnqueueResult::Disconnected => {
+                        let _ = event_tx.try_send(TuiEvent::AlarmControlRejected(
+                            orca_runtime::AlarmError::RuntimeUnavailable.to_string(),
+                        ));
+                        return false;
+                    }
+                    EnqueueResult::Overflow(action) => {
+                        return reject_overflowed_action(event_tx, pending, action);
+                    }
+                }
+            }
+        }
         UserAction::GoalPause => match controller.pause_current_goal() {
-            Ok(true) => {}
+            Ok(true) => {
+                if !deliver_dispatcher_outcome(
+                    event_tx,
+                    pending,
+                    TuiEvent::CommandAccepted(crate::protocol::OptimisticCommand::GoalPause),
+                ) {
+                    return false;
+                }
+            }
             Ok(false) => {
                 match enqueue_action(
                     UserAction::GoalPause,
@@ -560,7 +598,10 @@ fn route_action(
                             && disposition
                                 == crate::surface_client::TaskStopDisposition::AlreadyEnded
                         {
-                            TuiEvent::CommandRefused(crate::hosted_view::FINISHED_AGENT.to_owned())
+                            TuiEvent::CommandRefused {
+                                text: crate::hosted_view::FINISHED_AGENT.to_owned(),
+                                action: None,
+                            }
                         } else {
                             TuiEvent::Notice(disposition.notice(&label))
                         },
@@ -962,6 +1003,7 @@ fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> 
             images,
             message,
         },
+        UserAction::AlarmControl(_) => TuiEvent::AlarmControlRejected(message),
         UserAction::PromptQueueControl(..)
         | UserAction::PasteImages { .. }
         | UserAction::ImplementApprovedPlan { .. }
@@ -2098,6 +2140,45 @@ pub(crate) mod tests {
             Ok(TuiEvent::TurnNotStarted { token: Some(got) }) if got == token
         ));
         dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn schedule_dispatcher_applies_alarm_control_and_reports_runtime_errors() {
+        use orca_runtime::AlarmError;
+        use orca_runtime::runtime_host::AlarmControl;
+
+        let _home = crate::test_support::isolate_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.alarms.interactive = true;
+        let thread = host.start_thread(config, "schedule dispatch test").unwrap();
+        let store = thread.alarms().unwrap();
+        store.set_clock(std::sync::Arc::new(|| 1_000_000));
+        let alarm = store.set(1_600_000, "Review the build").unwrap();
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let _stop = control.bind_prompt_queue_runtime(thread, &event_tx);
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).unwrap();
+
+        for _ in 0..2 {
+            raw_tx
+                .send(UserAction::AlarmControl(AlarmControl::Cancel {
+                    id: alarm.id.clone(),
+                }))
+                .unwrap();
+        }
+        let expected = AlarmError::UnknownId(alarm.id).to_string();
+        assert!(matches!(event_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TuiEvent::AlarmControlRejected(message)) if message == expected
+        ));
+        assert!(store.view().alarms.is_empty());
+        assert!(command_rx.is_empty());
+        dispatcher.shutdown().unwrap();
+        host.shutdown().unwrap();
     }
 
     #[test]

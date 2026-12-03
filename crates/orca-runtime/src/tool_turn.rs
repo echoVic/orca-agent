@@ -142,6 +142,7 @@ pub(crate) struct RuntimeNormalToolTurnRequest<'a> {
     pub(crate) headless: bool,
     pub(crate) policy: &'a ApprovalPolicy,
     pub(crate) root_task_id: Option<&'a str>,
+    pub(crate) task_id: Option<&'a str>,
     /// Lease-derived budget bound for subagent children of this tool call.
     pub(crate) child_budget: Option<orca_core::budget::BudgetSpec>,
 }
@@ -283,6 +284,7 @@ pub(crate) fn tool_start_boundary(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
+        config.alarms.interactive,
     );
     let replay = registry
         .control_semantics(&request.name)
@@ -427,6 +429,7 @@ pub(crate) fn run_tool_turns<W: io::Write>(
             Some(mcp_registry),
             &config.external_tools,
             config.tools.apply_patch,
+            config.alarms.interactive,
         );
 
         if cancel.is_cancelled() {
@@ -1152,6 +1155,7 @@ pub(crate) fn run_tool_turns<W: io::Write>(
                 headless: tool_policy.is_headless(),
                 policy,
                 root_task_id: parent_task_id.or(root_task_id),
+                task_id: parent_task_id,
                 child_budget: child_lease.as_ref().map(|lease| *lease.spec()),
             },
             io: RuntimeNormalToolTurnIo {
@@ -1573,6 +1577,7 @@ pub(crate) fn run_normal_tool_turn<W: io::Write>(
         headless,
         policy,
         root_task_id,
+        task_id,
         child_budget,
     } = request;
     let RuntimeNormalToolTurnExecutors {
@@ -1614,6 +1619,7 @@ pub(crate) fn run_normal_tool_turn<W: io::Write>(
             Some(mcp_registry),
             &config.external_tools,
             config.tools.apply_patch,
+            config.alarms.interactive,
         );
         let result = ToolResult::failed_before_start(tool_request, error.clone(), None);
         let event_error = emit_tool_terminal_events(
@@ -1650,6 +1656,7 @@ pub(crate) fn run_normal_tool_turn<W: io::Write>(
         .with_goal_mode(goal_mode)
         .with_headless(headless)
         .with_root_task_id(root_task_id)
+        .with_task_id(task_id)
         .with_steer_handle(steer_handle)
         .with_child_budget(child_budget)
         .with_services(instructions, memory, mcp_registry, hooks)
@@ -2828,6 +2835,7 @@ mod tests {
                 ..SubagentConfig::default()
             },
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig::default(),
             external_tools,
             vim_mode: false,
@@ -3397,6 +3405,7 @@ mod tests {
                 headless: false,
                 policy: &policy,
                 root_task_id: None,
+                task_id: None,
                 child_budget: None,
             },
             io: RuntimeNormalToolTurnIo {
@@ -3547,6 +3556,7 @@ mod tests {
                 headless: false,
                 policy: &policy,
                 root_task_id: None,
+                task_id: None,
                 child_budget: None,
             },
             io: RuntimeNormalToolTurnIo {
@@ -3873,6 +3883,7 @@ mod tests {
                 headless: false,
                 policy: &policy,
                 root_task_id: Some(&root.id),
+                task_id: None,
                 child_budget: None,
             },
             io: RuntimeNormalToolTurnIo {
@@ -5371,6 +5382,7 @@ mod tests {
                 headless: false,
                 policy: &policy,
                 root_task_id: None,
+                task_id: None,
                 child_budget: None,
             },
             io: RuntimeNormalToolTurnIo {

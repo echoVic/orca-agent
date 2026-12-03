@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://orcaagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.5.30";
+export const releaseVersion = "v0.5.31";
 
 export const releases = [
+  {
+    version: "v0.5.31",
+    date: "2026-12-02",
+    title: "A console around the conversation, and alarms",
+    body: "Ctrl+T opens a console with Threads on the left and Details on the right. Search saved conversations by project, preview one while the current one keeps running, and read diffs, the plan and per-turn usage. The main agent can set alarms from 1 minute to 7 days ahead. A due alarm wakes the conversation while it is open in the terminal UI, even during a wait for a background agent, and /schedule lists and cancels pending alarms.",
+    url: "https://github.com/echoVic/orca-agent/releases/tag/v0.5.31",
+  },
   {
     version: "v0.5.30",
     date: "2026-12-01",

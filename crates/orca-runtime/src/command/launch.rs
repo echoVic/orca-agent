@@ -73,7 +73,9 @@ pub struct SubagentWorkerLaunchRequest {
 }
 
 pub fn prepare_interactive(request: InteractiveLaunchRequest) -> Result<RunConfig, String> {
-    prepare_interactive_with_default(request, ApprovalMode::FullAuto)
+    let mut config = prepare_interactive_with_default(request, ApprovalMode::FullAuto)?;
+    config.alarms.interactive = true;
+    Ok(config)
 }
 
 /// A daemon owns shared sessions and retains the non-TUI default policy.
@@ -452,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn the_interactive_launch_marks_computer_use_interactive() {
+    fn alarm_is_enabled_only_by_the_interactive_launch() {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::history::redirect_test_orca_home(home.path());
         let cwd = tempfile::tempdir().expect("temporary workspace");
@@ -471,8 +473,11 @@ mod tests {
             prompt: vec!["hello".to_string()],
         };
 
+        let daemon = prepare_daemon(request.clone()).expect("daemon config");
+        assert!(!daemon.alarms.interactive);
         let config = prepare_interactive(request).expect("interactive config");
         assert!(config.computer_use.interactive);
+        assert!(config.alarms.interactive);
     }
 
     #[test]

@@ -722,7 +722,7 @@ impl TaskStopError {
     pub(crate) fn into_event(self) -> TuiEvent {
         match self {
             Self::RowKeptChanging(line) => TuiEvent::Notice(line),
-            Self::ConversationRefused(line) => TuiEvent::CommandRefused(line),
+            Self::ConversationRefused(text) => TuiEvent::CommandRefused { text, action: None },
             Self::Failed(error) => TuiEvent::Error(error),
         }
     }
@@ -3292,6 +3292,7 @@ pub(crate) fn follow_queue_operation_with_read(
             let event = match (&event, start) {
                 (TuiEvent::TurnStarted { .. }, Some(id)) => TuiEvent::RuntimeTurnStarted {
                     turn_id: id.as_str().to_owned(),
+                    wake: follow.wake,
                 },
                 _ => event,
             };
@@ -3657,7 +3658,8 @@ mod tests {
             if owned {
                 assert!(delivery.send(
                     TuiEvent::RuntimeTurnStarted {
-                        turn_id: "p".into()
+                        turn_id: "p".into(),
+                        wake: None,
                     },
                     &start
                 ));

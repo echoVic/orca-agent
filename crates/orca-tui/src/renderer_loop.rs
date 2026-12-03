@@ -699,9 +699,10 @@ mod tests {
             })
             .unwrap();
         let console = fixture.state.console.as_ref().unwrap();
-        assert_eq!(console.details_tab, DetailsTab::Review);
+        assert_eq!(console.details_tab, DetailsTab::Overview);
         let details = console.details_area.unwrap();
-        fixture.queue_key(KeyCode::Right, KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::Down, KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::Enter, KeyModifiers::NONE);
         fixture
             .input_tx
             .send(Event::Mouse(MouseEvent {

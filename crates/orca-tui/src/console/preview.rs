@@ -16,7 +16,7 @@ use crate::session_picker_actions::{
 use crate::theme::Theme;
 use crate::transcript_state::ChatMessage;
 use crate::transcript_view::{TranscriptRenderCache, TranscriptRenderContext, viewport_paragraph};
-use crate::types::{AppState, AppStatus};
+use crate::types::AppState;
 
 const CACHE_CAPACITY: usize = 8;
 const MAX_MESSAGES: usize = 200;
@@ -122,6 +122,7 @@ struct PreviewKey {
 pub(crate) struct ConversationPreview {
     key: PreviewKey,
     other_project: Option<String>,
+    overview_session_id: String,
     saved_agent: bool,
     token: u64,
     body: PreviewBody,
@@ -225,8 +226,7 @@ fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>,
             summary,
             current: false,
             ..
-        }
-        | ThreadRow::SavedChild { summary } => summary.clone(),
+        } => summary.clone(),
         _ => return None,
     };
     let current_project = console
@@ -237,25 +237,80 @@ fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>,
     Some((summary, current_project))
 }
 
+pub(crate) fn is_previewing(state: &AppState, summary: &SessionSummary) -> bool {
+    state
+        .console
+        .as_ref()
+        .and_then(|console| console.preview.active.as_ref())
+        .is_some_and(|preview| {
+            preview.key.session_id == session_catalog_identity(summary)
+                && preview.key.updated_at == summary.updated_at
+        })
+}
+
+pub(crate) fn overview_session_id(state: &AppState) -> Option<&str> {
+    let active = state.console.as_ref()?.preview.active.as_ref()?;
+    Some(&active.overview_session_id)
+}
+
+pub(crate) fn saved_agent_open(state: &AppState) -> bool {
+    state.console_layout() != ConsoleLayout::Off
+        && state
+            .console
+            .as_ref()
+            .and_then(|console| console.preview.active.as_ref())
+            .is_some_and(|preview| preview.saved_agent)
+}
+
+pub(crate) fn close_saved_agent(state: &mut AppState) -> bool {
+    if !saved_agent_open(state) {
+        return false;
+    }
+    let console = state.console.as_mut().unwrap();
+    console.preview.clear();
+    true
+}
+
 pub(crate) fn sync_preview(state: &mut AppState) {
-    let selected = selected_summary(state).map(|(summary, current)| {
-        (
-            PreviewKey {
-                session_id: session_catalog_identity(&summary).to_owned(),
-                updated_at: summary.updated_at,
-            },
+    let Some(console) = state.console.as_ref() else {
+        return;
+    };
+    if state.blocking_layer().is_none()
+        && (console.focus == ConsoleFocus::Details
+            || (console.focus == ConsoleFocus::Center && saved_agent_open(state)))
+        && console.preview.active.is_some()
+    {
+        start_pending(state);
+        return;
+    }
+    if let Some((summary, current)) = selected_summary(state) {
+        open_preview(
+            state,
+            &summary,
             (!current).then(|| summary.cwd.clone()),
-            summary.is_child_thread(),
-        )
-    });
-    let Some(console) = state.console.as_mut() else {
-        return;
+            false,
+        );
+    } else {
+        state.console.as_mut().unwrap().preview.clear();
+    }
+}
+
+pub(crate) fn open_saved_agent(state: &mut AppState, summary: &SessionSummary) {
+    open_preview(state, summary, None, true);
+}
+
+fn open_preview(
+    state: &mut AppState,
+    summary: &SessionSummary,
+    other_project: Option<String>,
+    saved_agent: bool,
+) {
+    super::overview::close_shell_output(state);
+    let key = PreviewKey {
+        session_id: session_catalog_identity(summary).to_owned(),
+        updated_at: summary.updated_at,
     };
-    let previews = &mut console.preview;
-    let Some((key, other_project, saved_agent)) = selected else {
-        previews.clear();
-        return;
-    };
+    let previews = &mut state.console.as_mut().unwrap().preview;
     if previews
         .active
         .as_ref()
@@ -273,6 +328,12 @@ pub(crate) fn sync_preview(state: &mut AppState) {
     }
     previews.active = Some(ConversationPreview {
         key,
+        overview_session_id: if saved_agent {
+            summary.parent_id.as_ref().unwrap_or(&summary.session_id)
+        } else {
+            &summary.session_id
+        }
+        .clone(),
         other_project,
         saved_agent,
         token: NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed),
@@ -396,7 +457,7 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
     }
     let notice = if !current_project {
         Some(preview_banner(Some(&summary.cwd)))
-    } else if state.status != AppStatus::Idle {
+    } else if !state.main_can_take_action() {
         Some("Finish or stop the current turn first.".to_owned())
     } else if !available_session_actions_with_health(
         state.current_session_id(),
@@ -413,8 +474,14 @@ pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserActio
         }
         state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
         sync_preview(state);
-        state.enter_running();
-        let _ = action_tx.send(UserAction::ResumeSavedSession { session_id });
+        let action = UserAction::ResumeSavedSession { session_id };
+        state.enter_running_for_command(&action);
+        if state.conversation_target().task_id().is_some() {
+            let _ = action_tx.send(UserAction::ReturnToParentThread);
+        } else if state.side_conversation_visible {
+            let _ = action_tx.send(UserAction::CloseSideConversation);
+        }
+        let _ = action_tx.send(action);
         None
     };
     if let Some(notice) = notice
@@ -629,6 +696,7 @@ mod tests {
                 previews.clear();
                 previews.active = Some(ConversationPreview {
                     key,
+                    overview_session_id: session_id.clone(),
                     other_project: None,
                     saved_agent: false,
                     token: 1,

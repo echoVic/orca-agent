@@ -1,16 +1,16 @@
 tmp                                                                                  Idle · deepseek-flash · $0.54 · cache 90% · ctx 15% · Off-peak · half price
-Threads                           │ ›  Read the todo tests and suggest a regression case.                       │Review  Plan  Usage
+Threads                           │ ›  Read the todo tests and suggest a regression case.                       │← Overview · Usage
   + New thread                    │                                                                             │Estimated cost $0.54 · Token spend $0.54
 ⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │Tool fees $0
   ▾ /tmp                          │    │ def test_complete():                                                   │400 input · 40 output · 40 uncached
   ● Release triage                │    │     assert complete(todo).done                                         │Cache hit rate 90.0%
   auto                            │                                                                             │8,500 tokens left before compaction (compacts
-    Review the test case · running│ ●  Completing a finished todo should keep it done.                          │at 10,000)
-  Goals & workflows               │                                                                             │
-  Skills                          │  Task Plan                                                                  │Off-peak · half price until Mon 09:00
-  MCP                             │  ✓ Read the todo tests                                                      │
-  Settings                        │  → Add a regression case                                                    │#2 ████████████ $0.0246 · 90% cached
-  Usage                           │                                                                             │#1 ██████ $0.0123 · 90% cached
+  Goals & workflows               │ ●  Completing a finished todo should keep it done.                          │at 10,000)
+  Skills                          │                                                                             │
+  MCP                             │  Task Plan                                                                  │Off-peak · half price until Mon 09:00
+  Settings                        │  ✓ Read the todo tests                                                      │
+  Usage                           │  → Add a regression case                                                    │#2 ████████████ $0.0246 · 90% cached
+                                  │                                                                             │#1 ██████ $0.0123 · 90% cached
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │

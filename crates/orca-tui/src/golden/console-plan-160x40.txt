@@ -1,16 +1,16 @@
 tmp                                                                                  Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
-Threads                           │ ›  Read the todo tests and suggest a regression case.                       │Review  Plan  Usage
+Threads                           │ ›  Read the todo tests and suggest a regression case.                       │← Overview · Plan
   + New thread                    │                                                                             │Check the todo parser
 ⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │ ✓ Latest archived task
   ▾ /tmp                          │    │ def test_complete():                                                   │
   ● Release triage                │    │     assert complete(todo).done                                         │
   auto                            │                                                                             │
-    Review the test case · running│ ●  Completing a finished todo should keep it done.                          │
-  Goals & workflows               │                                                                             │
-  Skills                          │  Task Plan                                                                  │
-  MCP                             │  Check the todo parser                                                      │
-  Settings                        │  ✓ Old plan contents                                                        │
-  Usage                           │                                                                             │
+  Goals & workflows               │ ●  Completing a finished todo should keep it done.                          │
+  Skills                          │                                                                             │
+  MCP                             │  Task Plan                                                                  │
+  Settings                        │  Check the todo parser                                                      │
+  Usage                           │  ✓ Old plan contents                                                        │
+                                  │                                                                             │
                                   │                                                                             │
                                   │  Task Plan                                                                  │
                                   │  Check the todo parser                                                      │

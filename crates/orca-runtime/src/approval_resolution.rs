@@ -72,6 +72,7 @@ mod tests {
             hooks: Vec::new(),
             subagents: Default::default(),
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: Default::default(),
             workflows: Default::default(),
             theme: orca_core::config::ThemeName::Dark,

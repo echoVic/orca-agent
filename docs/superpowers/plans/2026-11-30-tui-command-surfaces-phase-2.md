@@ -39,14 +39,14 @@ Spec §12 left these open, or the code contradicts the spec. They are binding fo
    - From the console, `Ctrl+T` closes it again when no command page or dialog is open.
 2. **Esc never leaves the console.**
    - In the center, Esc keeps its conversation meanings: interrupt, clear the draft, backtrack.
-   - In Threads or Details, Esc clears that column's search, and otherwise moves focus to the center.
+   - In Threads, Esc clears search before moving focus to the center. In Overview, Esc or Left closes a Review diff or backs out of a detail view. Esc from Overview moves focus to the center.
    - The console is left with `Ctrl+T`, or with `Ctrl+O` from a command page, which shrinks the page back into the panel. The spec's "Esc finally exits" would have taken backtrack away.
-3. **`Tab` moves focus: Threads → center → Details → Threads.**
+3. **`Tab` moves focus through Threads → center → Overview → Threads.**
    - `Shift+Tab` keeps cycling the approval mode, which the status bar advertises.
    - `Tab` yields to the slash menu and `@` completion in the composer, and to tabs and fields inside a command page.
-   - A click focuses a column. While a command page is open it owns the mouse, so clicking Threads keeps focus in the page. Esc closes the page first.
-4. **Two columns (100–139 columns, or fewer than 30 rows):** Details stays a focus stop. While focused, it is drawn over the center column with a one-row tab line. The focus cycle is the same in both layouts.
-5. **Agents of other conversations show their title and last update time.** The session index records a child's parent but not its run status. Live status is shown for the current conversation's agents only.
+   - A click focuses a column and acts on its row. Threads entries open directly, project headers toggle, and a conversation previews on the first click and switches on the next click or Enter. A command page keeps mouse focus until it closes.
+4. **Two columns (100–139 columns, or fewer than 30 rows).** Overview stays a focus stop and draws over the center while focused. Review, Plan, and Usage open from Overview rows. `/cost` and the Threads Usage entry open the Usage view.
+5. **Threads lists conversations.** A running turn puts the New thread notice under its row. Overview lists live agents and up to five background tasks. While a live agent is open, Overview still lists Main’s agents and background tasks, including shell commands. Live agents open their own conversations. Saved child conversations preview read-only. `See all` opens the `/tasks` dock. Parallel conversations remain a separate project.
 6. **No `▾` on the project and branch.** Neither can be switched in phase 2 (spec §7.3), and a dropdown marker that opens nothing misleads.
 7. **No bottom status line in the console.**
    - The top bar carries the status, model, cost, cache hit rate, context and pricing window.

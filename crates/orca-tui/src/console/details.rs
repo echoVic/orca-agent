@@ -22,6 +22,13 @@ pub(crate) struct DetailsScroll {
 }
 
 impl DetailsScroll {
+    pub(crate) fn fit(&mut self, rows: usize, height: u16) -> usize {
+        self.page_height = usize::from(height);
+        self.maximum = rows.saturating_sub(self.page_height);
+        self.offset = self.offset.min(self.maximum);
+        self.offset
+    }
+
     pub(crate) fn scroll(&mut self, step: isize) {
         self.offset = self.offset.saturating_add_signed(step).min(self.maximum);
     }
@@ -44,33 +51,37 @@ pub(crate) fn render_details(
     tab: DetailsTab,
 ) {
     let lines = match tab {
-        DetailsTab::Review => unreachable!("Review owns its rendering"),
+        DetailsTab::Overview | DetailsTab::Review => {
+            unreachable!("Overview and Review have their own rendering")
+        }
         DetailsTab::Plan => plan_tab(state, theme, area.width),
         DetailsTab::Usage => usage_tab(state, theme, now, area.width),
     };
     let console = state.console.as_mut().expect("console is open");
     let scroll = match tab {
-        DetailsTab::Review => unreachable!("Review owns its scrolling"),
+        DetailsTab::Overview | DetailsTab::Review => {
+            unreachable!("Overview and Review have their own scrolling")
+        }
         DetailsTab::Plan => &mut console.plan_scroll,
         DetailsTab::Usage => &mut console.usage_scroll,
     };
-    scroll.page_height = usize::from(area.height);
     let row_count = lines
         .iter()
         .map(|line| crate::transcript_view::wrapped_row_count(line, usize::from(area.width)))
         .sum::<usize>();
-    scroll.maximum = row_count.saturating_sub(scroll.page_height);
-    scroll.offset = scroll.offset.min(scroll.maximum);
+    let offset = scroll.fit(row_count, area.height);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((scroll.offset as u16, 0)),
+            .scroll((offset as u16, 0)),
         area,
     );
 }
 
-fn plan_tab(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
-    let plan = state
+pub(crate) fn latest_plan(
+    state: &AppState,
+) -> Option<(Option<&str>, &[orca_core::plan_types::PlanItem], bool)> {
+    state
         .current_plan()
         .map(|(explanation, plan)| {
             (
@@ -91,8 +102,11 @@ fn plan_tab(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
                     }
                     _ => None,
                 })
-        });
-    if let Some((explanation, plan, failed)) = plan {
+        })
+}
+
+fn plan_tab(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    if let Some((explanation, plan, failed)) = latest_plan(state) {
         crate::ui::plan_lines(explanation, plan, failed, theme, width)
     } else {
         vec![Line::styled(
@@ -157,7 +171,7 @@ fn usage_tab(
     lines
 }
 
-fn cache_percent(cached: u64, input: u64) -> f64 {
+pub(crate) fn cache_percent(cached: u64, input: u64) -> f64 {
     if input == 0 {
         0.0
     } else {

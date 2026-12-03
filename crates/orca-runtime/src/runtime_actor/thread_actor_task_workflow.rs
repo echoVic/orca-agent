@@ -299,6 +299,13 @@ impl ThreadActor {
                 })
             })
             .map(Duration::from_millis);
+        #[cfg(test)]
+        let completion_notification_gate = typed_provider.as_ref().and_then(|typed| {
+            held_provider_completion_notifications()
+                .lock()
+                .unwrap()
+                .remove(&typed.fence.operation_fence.operation_id)
+        });
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
         let completion_tx = self.background_controller.completion_notifier();
@@ -342,6 +349,10 @@ impl ThreadActor {
             #[cfg(test)]
             if let Some(delay) = completion_notify_delay {
                 std::thread::sleep(delay);
+            }
+            #[cfg(test)]
+            if let Some(gate) = completion_notification_gate {
+                let _ = gate.recv();
             }
             let _ = completion_tx.send(completion_task_id);
         });
@@ -634,6 +645,7 @@ impl ThreadActor {
                             Some(&self.handle.mcp_registry),
                             &typed.external_tools,
                             typed.apply_patch,
+                            typed.alarms_interactive,
                         ),
                     )
             })

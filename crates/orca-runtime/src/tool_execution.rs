@@ -110,6 +110,7 @@ pub(crate) struct ToolExecutionContext<'a> {
     goal_runtime: Option<GoalRuntimeHandle>,
     goal_turn: Option<GoalTurnContext>,
     root_task_id: Option<&'a str>,
+    task_id: Option<&'a str>,
     /// Lease-derived budget bound for subagent children of this tool call
     /// (parent remaining minus outstanding reservations).
     child_budget: Option<orca_core::budget::BudgetSpec>,
@@ -351,6 +352,7 @@ impl<'a> ToolExecutionContext<'a> {
             goal_runtime: None,
             goal_turn: None,
             root_task_id: None,
+            task_id: None,
             child_budget: None,
             parent_conversation: None,
         }
@@ -387,6 +389,11 @@ impl<'a> ToolExecutionContext<'a> {
 
     pub(crate) fn with_goal_mode(mut self, goal_mode: bool) -> Self {
         self.goal_mode = goal_mode;
+        self
+    }
+
+    pub(crate) fn with_task_id(mut self, task_id: Option<&'a str>) -> Self {
+        self.task_id = task_id;
         self
     }
 
@@ -1072,6 +1079,7 @@ impl ToolExecutionActor {
             goal_runtime,
             goal_turn,
             root_task_id,
+            task_id,
             child_budget,
             parent_conversation,
         } = context;
@@ -1191,8 +1199,7 @@ impl ToolExecutionActor {
                         sink,
                         &event_request,
                         Some(mcp_registry),
-                        &config.external_tools,
-                        config.tools.apply_patch,
+                        config,
                     ),
                 );
             }
@@ -1262,8 +1269,7 @@ impl ToolExecutionActor {
                                 sink,
                                 &event_request,
                                 Some(mcp_registry),
-                                &config.external_tools,
-                                config.tools.apply_patch,
+                                config,
                             ),
                         );
                     }
@@ -1291,14 +1297,7 @@ impl ToolExecutionActor {
             let mut event_error = None;
             retain_first_io_error(
                 &mut event_error,
-                emit_tool_call_requested(
-                    events,
-                    sink,
-                    &event_request,
-                    Some(mcp_registry),
-                    &config.external_tools,
-                    config.tools.apply_patch,
-                ),
+                emit_tool_call_requested(events, sink, &event_request, Some(mcp_registry), config),
             );
             if event_error.is_some() {
                 let result = tool_types::ToolResult::failed_before_start(
@@ -1472,6 +1471,7 @@ impl ToolExecutionActor {
                 tool_output_ingress: provider_response_ingress,
                 wait_for_background_workflows,
                 root_task_id,
+                task_id,
                 child_budget,
             },
         ) {
@@ -2025,7 +2025,10 @@ fn finish_approval_gate_terminal<W: io::Write>(
     if emit_deltas {
         retain_first_io_error(
             &mut event_error,
-            emit_tool_call_requested(events, sink, tool_request, None, &[], false),
+            sink.emit(RuntimeTaskActor::tool_call_requested_event_for(
+                events,
+                tool_request,
+            )),
         );
     }
     retain_first_io_error(
@@ -2079,11 +2082,14 @@ fn emit_tool_call_requested(
     sink: &mut EventSink<impl io::Write>,
     request: &tool_types::ToolRequest,
     mcp_registry: Option<&McpRegistry>,
-    external_tools: &[orca_core::external_config::ExternalToolConfig],
-    apply_patch: bool,
+    config: &RunConfig,
 ) -> io::Result<()> {
-    let registry =
-        orca_tools::registry::tool_registry_for_session(mcp_registry, external_tools, apply_patch);
+    let registry = orca_tools::registry::tool_registry_for_session(
+        mcp_registry,
+        &config.external_tools,
+        config.tools.apply_patch,
+        config.alarms.interactive,
+    );
     let event =
         RuntimeTaskActor::tool_call_requested_event_with_registry_for(events, request, &registry);
     sink.emit(event)
@@ -2268,6 +2274,7 @@ mod tests {
             budget: Default::default(),
             subagents: SubagentConfig::default(),
             computer_use: orca_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
             tools: ToolConfig::default(),
             workflows: WorkflowConfig::default(),
             theme: ThemeName::Dark,

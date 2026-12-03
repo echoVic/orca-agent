@@ -603,6 +603,7 @@ pub(crate) mod tests {
         };
         let start = || TuiEvent::RuntimeTurnStarted {
             turn_id: "round".into(),
+            wake: None,
         };
         assert!(deliver(&mut route, approval(key)));
         assert!(!deliver(&mut route, start()));
@@ -629,6 +630,7 @@ pub(crate) mod tests {
         let second = operation();
         let start = || TuiEvent::RuntimeTurnStarted {
             turn_id: "reader".into(),
+            wake: None,
         };
         for (event, seq, owner, expected, live) in [
             (start(), 1, &first, true, true),
@@ -723,6 +725,7 @@ pub(crate) mod tests {
             };
             let start = || TuiEvent::RuntimeTurnStarted {
                 turn_id: "round".into(),
+                wake: None,
             };
             assert!(!deliver(TuiEvent::SurfaceRequestSettled(keys[0].clone())));
             assert!(!deliver(start()), "second request is still pending");
@@ -748,6 +751,7 @@ pub(crate) mod tests {
                 3,
                 TuiEvent::RuntimeTurnStarted {
                     turn_id: "blocked".into(),
+                    wake: None,
                 },
             ),
             (4, TuiEvent::SurfaceRequestSettled("current".into())),
@@ -755,6 +759,7 @@ pub(crate) mod tests {
                 5,
                 TuiEvent::RuntimeTurnStarted {
                     turn_id: "next".into(),
+                    wake: None,
                 },
             ),
         ] {
@@ -812,6 +817,7 @@ pub(crate) mod tests {
         let next = op();
         let start = || TuiEvent::RuntimeTurnStarted {
             turn_id: "prior".into(),
+            wake: None,
         };
         let end = || TuiEvent::SessionCompleted {
             status: "success".into(),
@@ -1059,6 +1065,7 @@ pub(crate) mod tests {
         assert!(matches!(
             super::side_parent_status_for_event(&TuiEvent::RuntimeTurnStarted {
                 turn_id: "turn_queued".to_string(),
+                wake: None,
             }),
             Some(SideParentStatus::Running)
         ));
