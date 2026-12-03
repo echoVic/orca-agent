@@ -1205,7 +1205,8 @@ impl AppState {
                     message,
                 )));
             }
-            TuiEvent::OperationRejected(message) => {
+            TuiEvent::OperationRejected(message)
+            | TuiEvent::SideConversationToggleRejected(message) => {
                 self.surface_metrics.discard_turn();
                 self.cancel_latest_queued_edit();
                 self.user_input_dialog = None;

@@ -158,6 +158,23 @@ pub(crate) fn drop_pending_comment(state: &mut AppState) {
     }
 }
 
+pub(crate) fn reject_side_comment(state: &mut AppState, message: &str) {
+    if state.side_conversation_active()
+        && let Some(console) = &mut state.console
+        && console
+            .review
+            .pending_comment
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.origin_task.is_none()
+                    && pending.origin_thread == state.surface_session.thread_id()
+            })
+    {
+        console.review.pending_comment = None;
+        console.review.notice = Some(Ok(message.to_owned()));
+    }
+}
+
 pub(crate) fn take_returned_comment(state: &mut AppState) -> Option<String> {
     let current_thread = state.surface_session.thread_id();
     let current_task = state.conversation_target.task_id();

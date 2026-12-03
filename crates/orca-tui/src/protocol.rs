@@ -694,6 +694,7 @@ pub enum TuiEvent {
         message: String,
     },
     OperationRejected(String),
+    SideConversationToggleRejected(String),
     AlarmControlRejected(String),
     CommandAccepted(OptimisticCommand),
     CommandRefused {

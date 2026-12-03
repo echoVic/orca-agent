@@ -466,10 +466,18 @@ pub(crate) fn hosted_tui_controller_loop(
                     | UserAction::CloseSideConversation)
             )
         {
-            let _ = view.focused_sender().as_ref().unwrap_or(&event_tx).send(TuiEvent::OperationRejected(
-                "side conversations are unavailable while a child is focused; return to parent first"
-                    .to_string(),
-            ));
+            let message = "side conversations are unavailable while a child is focused; return to parent first"
+                .to_string();
+            let refusal = if matches!(&action, Ok(UserAction::ToggleSideConversation)) {
+                TuiEvent::SideConversationToggleRejected(message)
+            } else {
+                TuiEvent::OperationRejected(message)
+            };
+            let _ = view
+                .focused_sender()
+                .as_ref()
+                .unwrap_or(&event_tx)
+                .send(refusal);
             continue;
         }
         if action.as_ref().is_ok_and(supersedes_recap)

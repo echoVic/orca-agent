@@ -4676,6 +4676,17 @@ mod tests {
             Ok(UserAction::ToggleSideConversation)
         ));
         assert_eq!(textarea_text(&fixture.textarea), "side draft");
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 200, 40);
+        assert!(
+            frame
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains("Comment already on its way to main."),
+            "{frame}"
+        );
+        assert!(fixture.action_rx.is_empty());
         receive(
             &mut fixture,
             TuiEvent::SessionProjectionReset(Box::new(main)),
@@ -4687,6 +4698,7 @@ mod tests {
             "{draft:?}"
         );
         assert!(draft.contains("+new parser"));
+        assert!(!draw_surface_fixture(&mut fixture, 200, 40).contains("on its way to main"));
         assert!(matches!(
             fixture.state.submission_target(false).destination,
             crate::protocol::MessageTarget::Main
@@ -4697,6 +4709,49 @@ mod tests {
         );
         receive(&mut fixture, side_changed(true));
         assert_eq!(textarea_text(&fixture.textarea), "side draft");
+    }
+
+    #[test]
+    fn a_refused_side_hunk_comment_is_reported_and_dropped() {
+        let mut fixture = review_comment_fixture();
+        let main_thread = fixture.state.surface_session.thread_id().unwrap();
+        let receive = |fixture: &mut Fixture, event| {
+            crate::runtime_event_actions::handle_runtime_event(
+                event,
+                &mut fixture.state,
+                &fixture.action_tx,
+                &Default::default(),
+                &mut fixture.textarea,
+                &mut fixture.vim,
+                &fixture.theme,
+                &mut fixture.presentation,
+            )
+        };
+        let side_changed = |active| TuiEvent::SideConversationChanged {
+            active,
+            available: true,
+            parent_thread_id: main_thread.clone(),
+            parent_title: "Main".into(),
+            parent_status: crate::types::SideParentStatus::Idle,
+        };
+        receive(&mut fixture, side_changed(true));
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ToggleSideConversation)
+        ));
+
+        let reason = "failed to switch to the main conversation: unavailable";
+        receive(
+            &mut fixture,
+            TuiEvent::SideConversationToggleRejected(reason.into()),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 240, 40);
+        assert!(frame.lines().nth(1).unwrap().contains(reason), "{frame}");
+
+        let draft = textarea_text(&fixture.textarea);
+        receive(&mut fixture, side_changed(false));
+        assert_eq!(textarea_text(&fixture.textarea), draft);
     }
 
     #[test]

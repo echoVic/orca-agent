@@ -32,7 +32,8 @@ pub use git::ReviewDiff;
 use git::{git, read_diff, read_snapshot};
 pub(super) use keys::comment_key;
 pub(crate) use keys::{
-    drop_pending_comment, editor_finished, escape, handle_key, scroll, take_returned_comment,
+    drop_pending_comment, editor_finished, escape, handle_key, reject_side_comment, scroll,
+    take_returned_comment,
 };
 pub(crate) use render::render_review;
 
@@ -899,6 +900,7 @@ impl Review {
         } else {
             match &self.notice {
                 Some(Ok(message)) => Some(message),
+                _ if self.pending_comment.is_some() => Some("Comment already on its way to main."),
                 _ => None,
             }
         }

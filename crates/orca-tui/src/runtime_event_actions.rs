@@ -356,6 +356,9 @@ pub(crate) fn handle_runtime_event(
         }
         _ => None,
     };
+    if let TuiEvent::SideConversationToggleRejected(message) = &tui_event {
+        crate::console::review::reject_side_comment(state, message);
+    }
     state.update(tui_event);
     if let Some(previous) = previous_thread {
         state.side_draft_projection = state
