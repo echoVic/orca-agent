@@ -30,6 +30,13 @@ impl CommitForm {
                 _ => {}
             }
         }
+        if self.error.is_none() && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::PageUp => self.scope_scroll = self.scope_scroll.saturating_sub(3),
+                KeyCode::PageDown => self.scope_scroll = self.scope_scroll.saturating_add(3),
+                _ => {}
+            }
+        }
         if key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL {
             self.message_mut().push('\n');
         } else if matches!(
@@ -199,8 +206,8 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
             readiness,
         ) {
             let root = form.root.clone();
-            let branch = form.branch.clone();
-            start_preparation(state, root, PrepareAction::Commit { branch, message });
+            let displayed = form.scope.target.clone();
+            start_preparation(state, root, PrepareAction::Commit { displayed, message });
         }
         return;
     }

@@ -40,7 +40,7 @@ pub(crate) use render::render_review;
 pub struct ReviewSnapshot {
     pub(crate) branch: Option<GitIdentity>,
     pub(crate) files: Vec<ReviewFile>,
-    has_staged: bool,
+    commit_scope: Option<Result<git::CommitScope, String>>,
     push: Result<PushTarget, String>,
     workspace_root: Option<Arc<git::WorkspaceRoot>>,
     pub(crate) more_files: usize,
@@ -194,7 +194,8 @@ impl WriteReadiness {
 
 struct CommitForm {
     form: SurfaceForm,
-    branch: Option<GitIdentity>,
+    scope: git::CommitScope,
+    scope_scroll: usize,
     root: Option<Arc<git::WorkspaceRoot>>,
     error: Option<String>,
     error_scroll: usize,
@@ -203,7 +204,7 @@ struct CommitForm {
 enum PrepareAction {
     Push,
     Commit {
-        branch: Option<GitIdentity>,
+        displayed: git::CommitTarget,
         message: String,
     },
 }
@@ -234,10 +235,11 @@ enum PreparedAction {
 }
 
 impl CommitForm {
-    fn new(root: Option<Arc<git::WorkspaceRoot>>, branch: Option<GitIdentity>) -> Self {
+    fn new(root: Option<Arc<git::WorkspaceRoot>>, scope: git::CommitScope) -> Self {
         Self {
             root,
-            branch,
+            scope,
+            scope_scroll: 0,
             error: None,
             error_scroll: 0,
             form: SurfaceForm {
@@ -628,8 +630,8 @@ fn start_preparation(
                 PrepareAction::Push => {
                     git::read_push_target(workspace, run).map(PreparedAction::Push)
                 }
-                PrepareAction::Commit { branch, message } => {
-                    git::commit_target(workspace, root.as_deref(), branch.as_ref(), run)
+                PrepareAction::Commit { displayed, message } => {
+                    git::commit_target(workspace, root.as_deref(), displayed, run)
                         .map(|target| PreparedAction::Commit { target, message })
                 }
             };
@@ -863,18 +865,22 @@ impl Review {
     }
 
     fn has_staged(&self) -> bool {
-        matches!(&self.state, ReviewState::Ready(snapshot) if snapshot.has_staged)
+        matches!(&self.state, ReviewState::Ready(snapshot) if matches!(snapshot.commit_scope, Some(Ok(_))))
     }
 
     fn open_commit(&mut self) {
         if let ReviewState::Ready(snapshot) = &self.state {
-            if snapshot.has_staged {
-                self.commit = Some(CommitForm::new(
-                    snapshot.workspace_root.clone(),
-                    snapshot.branch.clone(),
-                ));
-            } else {
-                self.notice = Some(Err("Nothing is staged. s stages the selected file.".into()));
+            match snapshot.commit_scope.as_ref() {
+                Some(Ok(scope)) => {
+                    self.commit = Some(CommitForm::new(
+                        snapshot.workspace_root.clone(),
+                        scope.clone(),
+                    ));
+                }
+                Some(Err(error)) => self.notice = Some(Err(error.clone())),
+                None => {
+                    self.notice = Some(Err("Nothing is staged. s stages the selected file.".into()))
+                }
             }
         }
     }
@@ -1031,7 +1037,7 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
                 workspace_root: None,
                 previous_path: None,
             }],
-            has_staged: false,
+            commit_scope: None,
             push: Err("Set an upstream to push this branch.".into()),
             workspace_root: None,
             more_files: 0,
@@ -1076,7 +1082,7 @@ pub(crate) fn fixture_review_groups(state: &mut AppState) {
         ..snapshot.files[0].clone()
     };
     snapshot.files.insert(0, staged);
-    snapshot.has_staged = true;
+    snapshot.commit_scope = Some(Ok(git::CommitScope::fixture()));
     review.fixture_diff = Some(concat!(
         "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n",
         "@@ -1,2 +1,2 @@\n-old parser\n+new parser\n context\n",

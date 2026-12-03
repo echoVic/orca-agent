@@ -248,7 +248,7 @@ pub(super) fn read_snapshot(
         push: push_target(workspace, branch.as_ref(), &mut run),
         branch,
         files: Vec::new(),
-        has_staged,
+        commit_scope: has_staged.then(|| CommitScope::read(workspace, &prefix, &mut run)),
         workspace_root: root.clone(),
         more_files: 0,
         partial_status: status.stdout_omitted,
@@ -1492,29 +1492,113 @@ impl CommitTarget {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct CommitScope {
+    pub(super) target: CommitTarget,
+    pub(super) repository: String,
+    pub(super) count: usize,
+    pub(super) outside: Vec<String>,
+}
+
+impl CommitScope {
+    fn read(
+        workspace: &Path,
+        prefix: &str,
+        run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+    ) -> Result<Self, String> {
+        let target = CommitTarget::read(workspace, run)?;
+        let operation = "find the repository root";
+        let root = require_success(
+            checked(run(workspace, &["rev-parse", "--show-toplevel"]), operation)?,
+            operation,
+        )?;
+        let repository = String::from_utf8_lossy(&root.stdout);
+        let repository = repository
+            .strip_suffix('\n')
+            .filter(|_| !root.stdout_omitted)
+            .ok_or("Git could not find the repository root.")?;
+        let args = match target.tip.as_deref() {
+            Some(tip) => vec![
+                "diff-tree",
+                "--no-commit-id",
+                "--no-relative",
+                "--no-renames",
+                "--name-only",
+                "-r",
+                "-z",
+                tip,
+                &target.tree,
+                "--",
+            ],
+            None => vec![
+                "ls-tree",
+                "--full-tree",
+                "--name-only",
+                "-r",
+                "-z",
+                &target.tree,
+            ],
+        };
+        let operation = "list the staged files";
+        let files = require_success(checked(run(workspace, &args), operation)?, operation)?;
+        if files.stdout_omitted {
+            return Err("Too many staged files to show in the commit form.".into());
+        }
+        let mut count = 0;
+        let mut outside = Vec::new();
+        for path in files
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            count += 1;
+            if !path.starts_with(prefix.as_bytes()) {
+                outside.push(crate::command_surface::single_line(
+                    &String::from_utf8_lossy(path),
+                ));
+            }
+        }
+        if count == 0 {
+            return Err("Nothing is staged. s stages the selected file.".into());
+        }
+        Ok(Self {
+            target,
+            repository: crate::command_surface::single_line(repository),
+            count,
+            outside,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self {
+            target: CommitTarget {
+                reference: "refs/heads/review-demo".into(),
+                tip: None,
+                tree: "a".repeat(40),
+            },
+            repository: "/workspace/demo".into(),
+            count: 1,
+            outside: Vec::new(),
+        }
+    }
+}
+
 pub(super) fn commit_target(
     workspace: &Path,
     root: Option<&WorkspaceRoot>,
-    displayed_branch: Option<&crate::workspace_status::GitIdentity>,
+    displayed: CommitTarget,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Result<CommitTarget, String> {
-    use crate::workspace_status::GitIdentity;
-
     verify_root(workspace, root, &mut run)?;
-    let target = CommitTarget::read(workspace, &mut run)?;
-    let matches_checkout = match displayed_branch {
-        Some(GitIdentity::Branch(branch)) => {
-            target.reference.strip_prefix("refs/heads/") == Some(branch)
-        }
-        Some(GitIdentity::Detached(id)) => {
-            target.reference == "HEAD"
-                && target.tip.as_deref().is_some_and(|tip| tip.starts_with(id))
-        }
-        None => false,
-    };
-    matches_checkout
-        .then_some(target)
-        .ok_or_else(|| COMMIT_CHANGED.into())
+    let current = CommitTarget::read(workspace, &mut run)?;
+    if current.reference != displayed.reference || current.tip != displayed.tip {
+        return Err(COMMIT_CHANGED.into());
+    }
+    if current.tree != displayed.tree {
+        return Err("The staged changes changed. Review them and commit again.".into());
+    }
+    Ok(displayed)
 }
 
 fn commit(

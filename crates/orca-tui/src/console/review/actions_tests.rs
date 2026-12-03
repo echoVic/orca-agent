@@ -859,6 +859,70 @@ fn commit_refuses_a_checkout_changed_since_the_form_opened() {
 }
 
 #[test]
+fn commit_refuses_an_index_changed_since_the_form_opened() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.seed("notes.txt", "base\n");
+    fixture.set_file("notes.txt", "reviewed\n");
+    fixture.git(&["add", "notes.txt"]);
+    let original = fixture.git(&["rev-parse", "HEAD"]);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "Commit from Review");
+        fixture.set_file("notes.txt", "changed\n");
+        fixture.git(&["add", "notes.txt"]);
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        if fixture.state.review_write.is_some() {
+            fixture.receive();
+        }
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]), original);
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert_eq!(
+            review
+                .commit
+                .as_ref()
+                .and_then(|form| form.error.as_deref()),
+            Some("The staged changes changed. Review them and commit again.")
+        );
+        assert_eq!(fixture.git(&["show", ":notes.txt"]), "changed\n");
+    });
+}
+
+#[test]
+fn commit_form_discloses_staged_files_outside_review() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    std::fs::create_dir(fixture.directory.path().join("app")).unwrap();
+    std::fs::create_dir(fixture.directory.path().join("docs")).unwrap();
+    fixture.seed("app/main.txt", "base\n");
+    fixture.set_file("app/main.txt", "reviewed\n");
+    fixture.set_file("docs/notes.txt", "also staged\n");
+    fixture.git(&["add", "app/main.txt", "docs/notes.txt"]);
+    fixture.state.workspace_path = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("app")
+        .display()
+        .to_string();
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        let screen = fixture.screen();
+        assert!(screen.contains("Commits 2 staged files in"), "{screen}");
+        assert!(screen.contains("Outside this Review"), "{screen}");
+        assert!(screen.contains("docs/notes.txt"), "{screen}");
+        assert!(!screen.contains("app/main.txt"), "{screen}");
+    });
+}
+
+#[test]
 fn a_commit_without_an_attributable_reflog_entry_is_uncertain() {
     let Some(mut fixture) = ReviewFixture::new() else {
         return;

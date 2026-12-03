@@ -153,6 +153,23 @@ fn render_commit(
             })
             .collect::<Vec<_>>()
     });
+    let mut scope_lines = Vec::new();
+    let mut append_scope = |line: String| {
+        scope_lines.extend(crate::transcript_view::wrap_styled_line(
+            Line::styled(line, theme.muted_style()),
+            area.width,
+        ));
+    };
+    append_scope(format!(
+        "Commits {} staged files in {}",
+        commit.scope.count, commit.scope.repository
+    ));
+    if !commit.scope.outside.is_empty() {
+        append_scope("Outside this Review:".into());
+        for path in &commit.scope.outside {
+            append_scope(format!("  {path}"));
+        }
+    }
     let mut hints = Vec::new();
     if can_write {
         hints.push("Enter to commit");
@@ -160,6 +177,8 @@ fn render_commit(
     hints.extend(["Ctrl+J for a new line", "Esc to cancel"]);
     if error_lines.len() > ERROR_ROWS {
         hints.push("PgUp/PgDn for hook output");
+    } else if commit.error.is_none() && scope_lines.len() > 6 {
+        hints.push("PgUp/PgDn for staged files");
     }
     let hints = chrome::hint_sentences(theme, area.width, &hints);
     let hint_height = area.height.saturating_sub(1).min(hints.len() as u16);
@@ -172,6 +191,26 @@ fn render_commit(
         .len()
         .min(ERROR_ROWS)
         .min(usize::from(area.height.saturating_sub(1))) as u16;
+    let scope_height = scope_lines
+        .len()
+        .min(6)
+        .min(usize::from(area.height.saturating_sub(error_height + 3)));
+    commit.scope_scroll = commit.scope_scroll.min(scope_lines.len() - scope_height);
+    frame.render_widget(
+        Paragraph::new(
+            scope_lines
+                .into_iter()
+                .skip(commit.scope_scroll)
+                .take(scope_height)
+                .collect::<Vec<_>>(),
+        ),
+        Rect {
+            height: scope_height as u16,
+            ..area
+        },
+    );
+    area.y += scope_height as u16;
+    area.height -= scope_height as u16;
     let field_height = area.height.saturating_sub(error_height).min(2);
     crate::surface_view::render_form(
         frame,
