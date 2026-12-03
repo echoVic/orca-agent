@@ -1,12 +1,12 @@
 tmp · git:review-demo · +1 −1                                                        Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
 Threads                           │ ›  Read the todo tests and suggest a regression case.                       │← Overview · Review
   + New thread                    │                                                                             │src/parser.rs
-⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │    diff --git a/src/parser.rs b/src/parser.rs
-  ▾ /tmp                          │    │ def test_complete():                                                   │    --- a/src/parser.rs
-  ● Release triage                │    │     assert complete(todo).done                                         │    +++ b/src/parser.rs
-  auto                            │                                                                             │› ⋮ ⋮
-  Goals & workflows               │ ●  Completing a finished todo should keep it done.                          │1   - old parser
-  Skills                          │                                                                             │  1 + new parser
+⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │› ⋮ ⋮
+  ▾ /tmp                          │    │ def test_complete():                                                   │1   - old parser
+  ● Release triage                │    │     assert complete(todo).done                                         │  1 + new parser
+  auto                            │                                                                             │
+  Goals & workflows               │ ●  Completing a finished todo should keep it done.                          │
+  Skills                          │                                                                             │
   MCP                             │                                                                             │
   Settings                        │                                                                             │
   Usage                           │                                                                             │

@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use super::git;
-use crate::diff_highlight::{hunk_ranges, parse_unified_diff};
+use crate::diff_highlight::{hunk_ranges, parse_unified_diff, review_prelude_line_is_visible};
 
 pub(super) struct HunkPosition {
     pub(super) rendered_line: usize,
@@ -31,7 +31,11 @@ pub(super) fn positions(diff: &str) -> Vec<HunkPosition> {
         return Vec::new();
     }
     starts.push(diff.len());
-    let mut rendered_line = parsed.prelude.len();
+    let mut rendered_line = parsed
+        .prelude
+        .iter()
+        .filter(|line| review_prelude_line_is_visible(line))
+        .count();
     starts
         .windows(2)
         .zip(parsed.hunks)
