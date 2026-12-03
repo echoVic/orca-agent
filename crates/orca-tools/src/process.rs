@@ -244,34 +244,38 @@ fn spawn_with_broker(
     };
     launched
         .map(|launched| (launched.child, launched.process_job, launched.receipt))
-        .map_err(|error| match error {
-            LaunchError::Cwd(error) => error,
-            LaunchError::Spawn(error) => error,
-            LaunchError::EnforcementUnavailable { backend, evidence } => io::Error::new(
-                io::ErrorKind::Unsupported,
-                crate::sandbox::enforcement_unavailable_message(&backend, &evidence),
-            ),
-            LaunchError::EnforcementAdvisory => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "process sandbox would be advisory for this process class",
-            ),
-            LaunchError::UntrustedProcessClass => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "trusted process class requires the explicit user-trusted launcher",
-            ),
-            LaunchError::NetworkTargetsUnsupported => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "target-scoped network capabilities are not supported by the selected backend",
-            ),
-            LaunchError::RemoteBackendUnavailable => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "remote sandbox execution requested but no remote backend is available",
-            ),
-            LaunchError::CapabilityCeilingExceeded => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "process capability exceeds the broker hard ceiling",
-            ),
-        })
+        .map_err(map_launch_error)
+}
+
+fn map_launch_error(error: LaunchError) -> io::Error {
+    match error {
+        LaunchError::Cwd(error) => error,
+        LaunchError::Spawn(error) => error,
+        LaunchError::EnforcementUnavailable { backend, evidence } => io::Error::new(
+            io::ErrorKind::Unsupported,
+            crate::sandbox::enforcement_unavailable_message(&backend, &evidence),
+        ),
+        LaunchError::EnforcementAdvisory => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process sandbox would be advisory for this process class",
+        ),
+        LaunchError::UntrustedProcessClass => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "trusted process class requires the explicit user-trusted launcher",
+        ),
+        LaunchError::NetworkTargetsUnsupported => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "target-scoped network capabilities are not supported by the selected backend",
+        ),
+        LaunchError::RemoteBackendUnavailable => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remote sandbox execution requested but no remote backend is available",
+        ),
+        LaunchError::CapabilityCeilingExceeded => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process capability exceeds the broker hard ceiling",
+        ),
+    }
 }
 
 /// Starts one of Orca's own helper processes (git and the clipboard tools). They never need Orca's credentials, and a repository's git hooks
@@ -291,6 +295,22 @@ pub fn spawn_user_trusted(
         EnforcementState::Advisory,
         "user-trusted-integration",
     )
+}
+
+/// Starts a user-owned helper that must run without the application's terminal.
+pub fn spawn_user_trusted_without_terminal(
+    mut command: Command,
+    request_id: impl Into<String>,
+    cwd: &Path,
+) -> io::Result<(Child, ProcessJob, CapabilityReceipt)> {
+    orca_platform::process::remove_credential_env(&mut command);
+    let broker =
+        ExecutionBroker::with_backend(EnforcementState::Advisory, "user-trusted-integration")
+            .with_profile(orca_core::capability::ExecutionProfile::TrustedHost);
+    let launch = broker
+        .launch_user_trusted_without_terminal(command, request_id, cwd, CapabilitySet::read_only())
+        .map_err(map_launch_error)?;
+    Ok((launch.child, launch.process_job, launch.receipt))
 }
 
 pub fn shell_command(shell: &ShellSpec, script: &str) -> Command {

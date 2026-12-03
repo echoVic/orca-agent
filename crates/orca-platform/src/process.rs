@@ -48,6 +48,15 @@ impl ProcessJob {
         Ok((child, Self { platform }))
     }
 
+    /// Spawns a child without the caller's terminal, with the usual process-tree lifetime.
+    #[deprecated(
+        note = "direct process launch bypasses the capability kernel; use ExecutionBroker"
+    )]
+    pub fn spawn_without_terminal(command: &mut Command) -> io::Result<(Child, Self)> {
+        let (child, platform) = platform::ProcessJob::spawn_without_terminal(command)?;
+        Ok((child, Self { platform }))
+    }
+
     /// Spawns a child atomically inside a named Windows Job Object. The name
     /// allows a later Orca process to reopen and verify the ownership boundary.
     #[deprecated(
@@ -281,6 +290,24 @@ mod platform {
             Ok((command.spawn()?, Self))
         }
 
+        pub(super) fn spawn_without_terminal(command: &mut Command) -> io::Result<(Child, Self)> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+
+                // SAFETY: setsid only changes the newly forked child's session.
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            Self::spawn(command, None)
+        }
+
         pub(super) fn spawn_detached(command: &mut Command) -> io::Result<(Child, Self)> {
             Self::spawn(command, None)
         }
@@ -351,7 +378,7 @@ mod platform {
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, GetCurrentProcess, OpenProcess, OpenThread,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenProcess, OpenThread,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ResumeThread,
         THREAD_SUSPEND_RESUME,
     };
@@ -509,11 +536,15 @@ mod platform {
             command: &mut Command,
             name: Option<&str>,
         ) -> io::Result<(Child, Self)> {
-            Self::spawn_with_lifetime(command, name, true)
+            Self::spawn_with_lifetime(command, name, true, 0)
         }
 
         pub(super) fn spawn_detached(command: &mut Command) -> io::Result<(Child, Self)> {
-            Self::spawn_with_lifetime(command, None, false)
+            Self::spawn_with_lifetime(command, None, false, 0)
+        }
+
+        pub(super) fn spawn_without_terminal(command: &mut Command) -> io::Result<(Child, Self)> {
+            Self::spawn_with_lifetime(command, None, true, CREATE_NO_WINDOW)
         }
 
         pub(super) fn create_detached(name: Option<&str>) -> io::Result<Self> {
@@ -524,9 +555,10 @@ mod platform {
             command: &mut Command,
             name: Option<&str>,
             kill_on_close: bool,
+            flags: u32,
         ) -> io::Result<(Child, Self)> {
             let job = Self::create_with_lifetime(name, kill_on_close)?;
-            command.creation_flags(CREATE_SUSPENDED);
+            command.creation_flags(CREATE_SUSPENDED | flags);
             let mut child = command.spawn()?;
             let process = child.as_raw_handle().cast();
 

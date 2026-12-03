@@ -259,6 +259,7 @@ mod tests {
         let identity = discover_git_identity(Path::new("/workspace"), |cwd, args| {
             calls.push((cwd.to_path_buf(), args.join(" ")));
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
@@ -288,6 +289,7 @@ mod tests {
             calls.push(args.join(" "));
             if args[0] == "symbolic-ref" {
                 Ok(GitCommandResult {
+                    stderr: Vec::new(),
                     success: false,
                     exit_code: Some(1),
                     timed_out: false,
@@ -297,6 +299,7 @@ mod tests {
                 })
             } else {
                 Ok(GitCommandResult {
+                    stderr: Vec::new(),
                     success: true,
                     exit_code: Some(0),
                     timed_out: false,
@@ -326,6 +329,7 @@ mod tests {
         let identity = discover_git_identity(Path::new("/workspace"), |_, args| {
             calls.push(args.join(" "));
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: false,
                 exit_code: Some(128),
                 timed_out: false,
@@ -344,6 +348,7 @@ mod tests {
         let cases = [
             Err(io::Error::new(io::ErrorKind::NotFound, "git missing")),
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: true,
@@ -352,6 +357,7 @@ mod tests {
                 stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
@@ -360,6 +366,7 @@ mod tests {
                 stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
@@ -387,6 +394,7 @@ mod tests {
             let identity = discover_git_identity(Path::new("/workspace"), |_, _| {
                 call += 1;
                 Ok(GitCommandResult {
+                    stderr: Vec::new(),
                     success: call == 2,
                     exit_code: Some(if call == 2 { 0 } else { 1 }),
                     timed_out: false,

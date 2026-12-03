@@ -777,6 +777,7 @@ mod tests {
             .map(|index| format!(" M file-{index:05}\0"))
             .collect();
         let output = |stdout: Vec<u8>| crate::git_command::GitCommandResult {
+            stderr: Vec::new(),
             success: true,
             exit_code: Some(0),
             timed_out: false,
@@ -827,6 +828,7 @@ mod tests {
                 _ => (Vec::new(), false),
             };
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
