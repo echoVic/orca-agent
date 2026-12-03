@@ -3898,6 +3898,25 @@ mod tests {
     }
 
     #[test]
+    fn help_and_global_shortcuts_work_with_review_focused() {
+        let mut fixture = review_comment_fixture();
+        surface_key(&mut fixture, KeyCode::F(1), KeyModifiers::NONE);
+        assert_eq!(
+            fixture.state.command_surface.as_ref().unwrap().kind,
+            SurfaceKind::Help
+        );
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+        surface_key(&mut fixture, KeyCode::Char('/'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ToggleSideConversation)
+        ));
+        surface_key(&mut fixture, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert!(fixture.state.console.is_none());
+    }
+
+    #[test]
     fn enter_on_a_hunk_appends_a_quote_to_the_main_draft() {
         let mut fixture = review_comment_fixture();
         let original = textarea_text(&fixture.textarea);
