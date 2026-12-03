@@ -54,7 +54,14 @@ impl EditorCommand {
         {
             command.arg(format!("+{line}"));
         }
-        command.arg(&path);
+        let file_arg = path.as_path();
+        #[cfg(windows)]
+        let ordinary = file_arg
+            .to_str()
+            .and_then(|path| orca_platform::fs::ordinary_windows_path(path).ok());
+        #[cfg(windows)]
+        let file_arg = ordinary.as_deref().map_or(file_arg, Path::new);
+        command.arg(file_arg);
         Ok(Self {
             command,
             name,
@@ -155,6 +162,33 @@ fn split_setting(setting: OsString) -> Option<Vec<OsString>> {
 #[cfg(test)]
 mod windows_tests {
     use super::*;
+
+    #[test]
+    fn editor_passes_ordinary_windows_file_paths_when_possible() {
+        let long_path = format!(r"\\?\C:\{}\notes.txt", "a".repeat(250));
+        for (path, expected) in [
+            (r"\\?\C:\Work\notes.txt", r"C:\Work\notes.txt"),
+            (
+                r"\\?\UNC\server\share\Work\notes.txt",
+                r"\\server\share\Work\notes.txt",
+            ),
+            (long_path.as_str(), long_path.as_str()),
+        ] {
+            let path = PathBuf::from(path);
+            let editor = EditorCommand::from_setting(
+                path.parent().unwrap(),
+                path.clone(),
+                Some(28),
+                "vim.exe -f".into(),
+            )
+            .unwrap();
+            assert_eq!(
+                editor.command.get_args().collect::<Vec<_>>(),
+                ["-f", "+28", expected]
+            );
+            assert_eq!(editor.path, path);
+        }
+    }
 
     #[test]
     fn editor_settings_split_windows_exe_paths_and_arguments() {
