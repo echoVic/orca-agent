@@ -40,8 +40,22 @@ pub(crate) fn run_git(
     timeout: Duration,
     limit: usize,
 ) -> io::Result<GitCommandResult> {
+    run_git_with_index(workspace, args, label, timeout, limit, None)
+}
+
+pub(crate) fn run_git_with_index(
+    workspace: &Path,
+    args: &[&str],
+    label: &'static str,
+    timeout: Duration,
+    limit: usize,
+    index: Option<&Path>,
+) -> io::Result<GitCommandResult> {
     let mut command = git_command(workspace, args);
     command.env("GIT_OPTIONAL_LOCKS", "0");
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     orca_tools::process::prepare_non_interactive_command(&mut command);
     collect_output(
         orca_tools::process::spawn_user_trusted(command, label, workspace)?,
@@ -79,6 +93,16 @@ pub(crate) fn run_git_write(
     operation: GitWrite<'_>,
     label: &'static str,
     timeout: Duration,
+) -> io::Result<GitCommandResult> {
+    run_git_write_with_index(workspace, operation, label, timeout, None)
+}
+
+pub(crate) fn run_git_write_with_index(
+    workspace: &Path,
+    operation: GitWrite<'_>,
+    label: &'static str,
+    timeout: Duration,
+    index: Option<&Path>,
 ) -> io::Result<GitCommandResult> {
     let pushing = matches!(operation, GitWrite::Push { .. });
     let argument;
@@ -155,6 +179,9 @@ pub(crate) fn run_git_write(
         }
     };
     let mut command = git_command(workspace, &args);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")

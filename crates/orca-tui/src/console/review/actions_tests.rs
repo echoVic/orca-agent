@@ -638,3 +638,58 @@ fn a_replaced_git_directory_cannot_receive_a_review_write() {
         assert!(fixture.screen().contains("repository directory changed"));
     });
 }
+
+#[test]
+fn hunk_index_update_excludes_concurrent_git_add() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "base\n");
+    fixture.set_file("notes.txt", "hunk\n");
+    let workspace = fixture.directory.path().to_owned();
+    with_worker(|| {
+        fixture.load();
+        let file = git::read_snapshot(&workspace, git)
+            .unwrap()
+            .unwrap()
+            .files
+            .remove(0);
+        let diff = git::read_diff(&workspace, &file, git).unwrap();
+        let patch = diff.action(hunks::positions(&diff)[0].text(&diff)).unwrap();
+        git::AFTER_HUNK_INDEX_CHECK.with(|hook| {
+            let workspace = workspace.clone();
+            hook.replace(Some(Box::new(move || {
+                std::fs::write(workspace.join("notes.txt"), "concurrent\n").unwrap();
+                let add = git(&workspace, &["add", "--", "notes.txt"]).unwrap();
+                assert!(!add.success, "concurrent git add took the index lock");
+                assert!(String::from_utf8_lossy(&add.stderr).contains("index.lock"));
+            })));
+        });
+        assert!(git::write(&workspace, ReviewWrite::StageHunk { file, patch }).is_ok());
+        assert_eq!(fixture.git(&["show", ":notes.txt"]), "hunk\n");
+        fixture.git(&["add", "--", "notes.txt"]);
+        assert_eq!(fixture.git(&["show", ":notes.txt"]), "concurrent\n");
+    });
+}
+
+#[test]
+fn hunk_index_update_refuses_a_split_index() {
+    let Some(fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "base\n");
+    fixture.git(&["update-index", "--split-index"]);
+    fixture.set_file("notes.txt", "hunk\n");
+    let workspace = fixture.directory.path();
+    let file = git::read_snapshot(workspace, git)
+        .unwrap()
+        .unwrap()
+        .files
+        .remove(0);
+    let diff = git::read_diff(workspace, &file, git).unwrap();
+    let patch = diff.action(hunks::positions(&diff)[0].text(&diff)).unwrap();
+    assert_eq!(
+        git::write(workspace, ReviewWrite::StageHunk { file, patch }).unwrap_err(),
+        "Hunk staging needs a regular index. Stage the whole file instead."
+    );
+}

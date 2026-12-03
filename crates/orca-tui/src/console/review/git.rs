@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +10,10 @@ use orca_platform::fs::{FileIdentity, VerifiedDirectory};
 use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
 
 use super::{PushTarget, ReviewFile, ReviewSnapshot, ReviewStatus, ReviewWrite};
-use crate::git_command::{GitCommandResult, GitWrite, run_git, run_git_write};
+use crate::git_command::{
+    GitCommandResult, GitWrite, run_git, run_git_with_index, run_git_write,
+    run_git_write_with_index,
+};
 use crate::workspace_status::discover_git_identity;
 
 const MAX_FILES: usize = 500;
@@ -895,6 +899,94 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
 
 const FILE_CHANGED: &str = "This file changed since Review read it. Refresh Review.";
 
+struct IndexLock {
+    path: PathBuf,
+    file: Option<File>,
+    published: bool,
+}
+
+impl IndexLock {
+    fn acquire(git_dir: &Path) -> Result<Self, String> {
+        let path = git_dir.join("index.lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::AlreadyExists => {
+                    "Git is busy (index.lock exists). Try again.".into()
+                }
+                _ => format!("Could not lock the Git index: {error}"),
+            })?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            published: false,
+        })
+    }
+
+    fn publish(mut self, copy: &Path, index: &Path) -> io::Result<()> {
+        let mut lock = self.file.take().expect("index lock is open");
+        io::copy(&mut File::open(copy)?, &mut lock)?;
+        lock.sync_all()?;
+        drop(lock);
+        // On Windows std::fs::rename uses the replace-over-existing primitive.
+        fs::rename(&self.path, index)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn require_regular_index(workspace: &Path, git_dir: &Path) -> Result<(), String> {
+    let operation = "check for a split index";
+    let configured = checked(
+        git(
+            workspace,
+            &["config", "--type=bool", "--get", "core.splitIndex"],
+        ),
+        operation,
+    )?;
+    let enabled = if configured.exit_code == Some(1) {
+        false
+    } else {
+        require_success(configured, operation)?.stdout.trim_ascii() == b"true"
+    };
+    let shared = || -> io::Result<bool> {
+        for entry in fs::read_dir(git_dir)? {
+            if entry?
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"sharedindex.")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if enabled || shared().map_err(|error| format!("Could not {operation}: {error}"))? {
+        return Err("Hunk staging needs a regular index. Stage the whole file instead.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type TestHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_HUNK_INDEX_CHECK: TestHook =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn write_hunk(
     workspace: &Path,
     file: &ReviewFile,
@@ -966,11 +1058,44 @@ fn write_hunk(
             .ok_or("Git could not store the index blob.")?;
         Some(id.to_owned())
     };
-    verify_write_root(workspace, file.workspace_root.as_deref())?;
-    if index_entry(workspace, path, &mut git).map_err(|_| FILE_CHANGED)? != expected {
+    let root = file.workspace_root.as_deref();
+    verify_write_root(workspace, root)?;
+    let git_dir = root
+        .and_then(WorkspaceRoot::git_dir)
+        .expect("verified Git directory");
+    let lock = IndexLock::acquire(git_dir)?;
+    require_regular_index(workspace, git_dir)?;
+    let index = git_dir.join("index");
+    // Keep both the working copy and any temporary Git lock inside this directory.
+    let temporary = tempfile::Builder::new()
+        .prefix("orca-review-index-")
+        .tempdir_in(git_dir)
+        .map_err(|error| format!("Could not create an index copy: {error}"))?;
+    let copy = temporary.path().join("index");
+    match fs::copy(&index, &copy) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not copy the Git index: {error}")),
+    }
+    let mut read = |workspace: &Path, args: &[&str]| {
+        run_git_with_index(
+            workspace,
+            args,
+            "tui:review",
+            GIT_TIMEOUT,
+            GIT_LIMIT,
+            Some(&copy),
+        )
+    };
+    if index_entry(workspace, path, &mut read).map_err(|_| FILE_CHANGED)? != expected {
         return Err(FILE_CHANGED.into());
     }
-    // Another Git process can still change the entry between this check and update-index.
+    #[cfg(test)]
+    AFTER_HUNK_INDEX_CHECK.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
     let paths = [path];
     let action = match &entry {
         Some(id) => GitWrite::SetIndex {
@@ -982,9 +1107,11 @@ fn write_hunk(
         None => GitWrite::RemoveIndex(&paths),
     };
     write_result(
-        run_git_write(workspace, action, WRITE_LABEL, WRITE_TIMEOUT),
+        run_git_write_with_index(workspace, action, WRITE_LABEL, WRITE_TIMEOUT, Some(&copy)),
         operation,
-    )
+    )?;
+    lock.publish(&copy, &index)
+        .map_err(|error| format!("Could not publish the Git index: {error}"))
 }
 
 fn verify_write_root(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(), String> {
