@@ -543,11 +543,18 @@ enum HunkSource {
     Tracked {
         entry: Option<IndexEntry>,
         missing_mode: String,
+        base: HunkBase,
     },
     Untracked {
         mode: &'static str,
         bytes: Arc<[u8]>,
     },
+}
+
+#[derive(Clone, Debug)]
+enum HunkBase {
+    Index,
+    Head(Option<String>),
 }
 
 pub(super) struct HunkAction {
@@ -597,7 +604,7 @@ fn is_object_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn tracked_source(text: &str, entry: Option<IndexEntry>, staged: bool) -> Option<HunkSource> {
+fn tracked_source(text: &str, entry: Option<IndexEntry>, base: HunkBase) -> Option<HunkSource> {
     let (old, new) = text
         .lines()
         .take_while(|line| !line.starts_with("@@ "))
@@ -605,7 +612,11 @@ fn tracked_source(text: &str, entry: Option<IndexEntry>, staged: bool) -> Option
         .split_whitespace()
         .next()?
         .split_once("..")?;
-    let shown_id = if staged { new } else { old };
+    let shown_id = if matches!(base, HunkBase::Head(_)) {
+        new
+    } else {
+        old
+    };
     let matches = match &entry {
         Some(entry) => {
             entry.id == shown_id && matches!(entry.mode.as_str(), "100644" | "100755" | "120000")
@@ -625,6 +636,7 @@ fn tracked_source(text: &str, entry: Option<IndexEntry>, staged: bool) -> Option
     matches.then_some(HunkSource::Tracked {
         entry,
         missing_mode,
+        base,
     })
 }
 
@@ -690,6 +702,11 @@ pub(super) fn read_diff(
             "The workspace directory changed or is unavailable. Refresh Review to open this diff.",
         )?;
     let entry = index_entry(workspace, index_path(file), &mut run);
+    let base = if file.staged {
+        read_commit_ref(workspace, "HEAD^{tree}", &mut run).map(HunkBase::Head)
+    } else {
+        Ok(HunkBase::Index)
+    };
     let operation = "read the file diff";
     let mut args = vec![
         "--literal-pathspecs",
@@ -707,14 +724,22 @@ pub(super) fn read_diff(
     ];
     if file.staged {
         args.push("--cached");
+        if let Ok(HunkBase::Head(Some(tree))) = &base {
+            args.push(tree);
+        }
     }
     args.extend(["--", &file.path]);
     args.extend(file.previous_path.as_deref());
     let output = require_success(checked(run(workspace, &args), operation)?, operation)?;
     let text = bounded_diff(&output.stdout, output.output_omitted);
-    let source = entry
-        .ok()
-        .and_then(|entry| tracked_source(&text, entry, file.staged));
+    let source = entry.ok().zip(base.ok()).and_then(|(entry, base)| {
+        if matches!(base, HunkBase::Head(None))
+            && read_commit_ref(workspace, "HEAD^{tree}", &mut run) != Ok(None)
+        {
+            return None;
+        }
+        tracked_source(&text, entry, base)
+    });
     Ok(ReviewDiff { text, source })
 }
 
@@ -1337,10 +1362,11 @@ fn write_hunk(
 ) -> Result<(), String> {
     let path = index_path(file);
     let full_path = format!("{}{path}", repository_prefix(workspace, &mut git)?);
-    let (expected, mode, contents, filter) = match action.source {
+    let (expected, mode, contents, filter, base) = match action.source {
         HunkSource::Tracked {
             entry,
             missing_mode,
+            base,
         } => {
             let blob = match &entry {
                 Some(entry) => read_hunk_blob(workspace, &entry.id)?,
@@ -1351,11 +1377,15 @@ fn write_hunk(
                 .as_ref()
                 .map(|entry| entry.mode.clone())
                 .unwrap_or(missing_mode);
-            (entry, mode, Arc::from(contents), None)
+            (entry, mode, Arc::from(contents), None, base)
         }
-        HunkSource::Untracked { mode, bytes } => {
-            (None, mode.into(), bytes, (mode != "120000").then_some(path))
-        }
+        HunkSource::Untracked { mode, bytes } => (
+            None,
+            mode.into(),
+            bytes,
+            (mode != "120000").then_some(path),
+            HunkBase::Index,
+        ),
     };
     let remove = contents.is_empty()
         && matches!(
@@ -1438,6 +1468,11 @@ fn write_hunk(
         run_git_write_with_index(workspace, action, WRITE_LABEL, WRITE_TIMEOUT, Some(&copy)),
         operation,
     )?;
+    if let HunkBase::Head(tree) = base
+        && read_commit_ref(workspace, "HEAD^{tree}", &mut git).map_err(|_| FILE_CHANGED)? != tree
+    {
+        return Err(FILE_CHANGED.into());
+    }
     lock.publish(&copy, &index)
         .map_err(|error| format!("Could not publish the Git index: {error}"))
 }

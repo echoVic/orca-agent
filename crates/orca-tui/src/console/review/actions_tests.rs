@@ -795,6 +795,41 @@ fn hunk_index_update_excludes_concurrent_git_add() {
 }
 
 #[test]
+fn unstaging_a_hunk_refuses_a_changed_head_base() {
+    let Some(fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed("notes.txt", "first base\n");
+    fixture.seed("notes.txt", "second base\n");
+    fixture.set_file("notes.txt", "staged\n");
+    fixture.git(&["add", "notes.txt"]);
+    let workspace = fixture.directory.path().to_owned();
+    let file = git::read_snapshot(&workspace, git)
+        .unwrap()
+        .unwrap()
+        .files
+        .remove(0);
+    let diff = git::read_diff(&workspace, &file, git).unwrap();
+    let patch = diff.action(hunks::positions(&diff)[0].text(&diff)).unwrap();
+    git::AFTER_HUNK_INDEX_CHECK.with(|hook| {
+        let workspace = workspace.clone();
+        hook.replace(Some(Box::new(move || {
+            assert!(
+                git(&workspace, &["reset", "--soft", "HEAD^"])
+                    .unwrap()
+                    .success
+            );
+        })));
+    });
+    let result = git::write(&workspace, ReviewWrite::UnstageHunk { file, patch });
+    assert_eq!(fixture.git(&["show", ":notes.txt"]), "staged\n");
+    assert_eq!(
+        result.unwrap_err(),
+        "This file changed since Review read it. Refresh Review."
+    );
+}
+
+#[test]
 fn hunk_index_update_refuses_a_split_index() {
     let Some(fixture) = ReviewFixture::new() else {
         return;
