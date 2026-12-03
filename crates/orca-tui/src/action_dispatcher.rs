@@ -1004,6 +1004,7 @@ fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> 
             message,
         },
         UserAction::AlarmControl(_) => TuiEvent::AlarmControlRejected(message),
+        UserAction::ToggleSideConversation => TuiEvent::SideConversationToggleRejected(message),
         UserAction::PromptQueueControl(..)
         | UserAction::PasteImages { .. }
         | UserAction::ImplementApprovedPlan { .. }
@@ -2101,6 +2102,30 @@ pub(crate) mod tests {
             event_rx.recv_timeout(Duration::from_secs(1)),
             Ok(TuiEvent::TurnNotStarted { token: None })
         ));
+        dispatcher.shutdown().expect("shutdown dispatcher");
+    }
+
+    #[test]
+    fn an_overflowed_side_toggle_reports_the_refusal() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).expect("spawn dispatcher");
+
+        for prompt in ["first", "second"] {
+            raw_tx
+                .send(UserAction::Submit(prompt.into(), Default::default()))
+                .unwrap();
+        }
+        raw_tx.send(UserAction::ToggleSideConversation).unwrap();
+
+        let refusal = event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            matches!(&refusal, TuiEvent::SideConversationToggleRejected(message)
+            if message == "TUI command queue is full; command rejected"),
+            "{refusal:?}"
+        );
         dispatcher.shutdown().expect("shutdown dispatcher");
     }
 
