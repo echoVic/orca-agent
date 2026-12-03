@@ -83,7 +83,7 @@ impl fmt::Debug for WorkspaceRoot {
 }
 
 pub(super) fn git(workspace: &Path, args: &[&str]) -> io::Result<GitCommandResult> {
-    run_git(workspace, args, "tui:review", GIT_TIMEOUT, GIT_LIMIT)
+    query_git(workspace, args, || false)
 }
 
 pub(super) fn preparation_query(
@@ -95,15 +95,42 @@ pub(super) fn preparation_query(
     if should_cancel() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    run_git_read(
-        workspace,
-        args,
-        "tui:review",
-        GIT_TIMEOUT,
-        GIT_LIMIT,
-        None,
-        should_cancel,
-    )
+    query_git(workspace, args, should_cancel)
+}
+
+fn query_git(
+    workspace: &Path,
+    args: &[&str],
+    should_cancel: impl Fn() -> bool,
+) -> io::Result<GitCommandResult> {
+    let query = |args: &[&str], index: Option<&Path>| {
+        run_git_read(
+            workspace,
+            args,
+            "tui:review",
+            GIT_TIMEOUT,
+            GIT_LIMIT,
+            index,
+            &should_cancel,
+        )
+    };
+    if args != ["write-tree"] {
+        return query(args, None);
+    }
+    // Git updates its cached tree in the index during write-tree. Keep that
+    // update in a disposable copy so reading Review cannot rewrite the index.
+    let git_dir = resolve_git_dir(workspace, &mut |_, args| query(args, None))
+        .ok_or_else(|| io::Error::other("Git could not find the index directory."))?;
+    let temporary = tempfile::Builder::new()
+        .prefix("orca-review-tree-")
+        .tempdir_in(&git_dir)?;
+    let copy = temporary.path().join("index");
+    match fs::copy(git_dir.join("index"), &copy) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    query(args, Some(&copy))
 }
 
 fn checked(
