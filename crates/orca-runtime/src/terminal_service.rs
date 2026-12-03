@@ -2871,26 +2871,52 @@ mod tests {
 
     #[test]
     fn an_end_sink_leaves_the_model_notification_as_it_was() {
+        use orca_platform::shell::{ShellKind, ShellResolver};
+
         let temp = tempfile::tempdir().expect("tempdir");
         let overlay = TurnPermissionOverlay::default();
         let (without_sink, _) = service(temp.path());
-        let (with_sink, _, _inbox) = service_with_end_sink(temp.path());
+        let (with_sink, _, inbox) = service_with_end_sink(temp.path());
+        let command = match ShellResolver::for_current_host()
+            .resolve_from_environment()
+            .unwrap()
+            .kind()
+        {
+            ShellKind::Posix | ShellKind::GitBash => "read -r line; printf done; exit 3",
+            ShellKind::PowerShell(_) => {
+                "$null = [Console]::ReadLine(); [Console]::Write('done'); exit 3"
+            }
+            ShellKind::Cmd => "set /p line= & echo done & exit /b 3",
+        };
         let mut notifications = Vec::new();
         for service in [&without_sink, &with_sink] {
             let started = start(
                 service,
-                request(
-                    "sleep 0.1; printf done; exit 3",
-                    temp.path(),
-                    &overlay,
-                    ShellTerminalMode::pipe(),
-                ),
-                Duration::from_millis(10),
+                request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+                Duration::ZERO,
                 8 * 1024,
                 || false,
             )
             .expect("start background command");
             assert_eq!(started.status, "running", "{started:?}");
+            // Release the command without observing its completion as a caller.
+            let (response, written) = mpsc::sync_channel(1);
+            service
+                .send(TerminalCommand::Write {
+                    session_id: started.session_id,
+                    chars: if cfg!(windows) {
+                        "finish\r\n"
+                    } else {
+                        "finish\n"
+                    }
+                    .into(),
+                    response,
+                })
+                .expect("release background command");
+            written
+                .recv_timeout(Duration::from_secs(10))
+                .expect("receive background write response")
+                .expect("write to background command");
             let deadline = Instant::now() + Duration::from_secs(10);
             let completions = loop {
                 let completions = service.drain_completions();
@@ -2911,7 +2937,10 @@ mod tests {
             notifications.push((status, output, exit_code, omitted_bytes));
         }
         assert_eq!(notifications[0], notifications[1]);
+        assert_eq!(notifications[0].0, "failed");
+        assert_eq!(notifications[0].1.trim(), "done");
         assert_eq!(notifications[0].2, Some(3));
+        assert_eq!(wait_for_ends(&inbox, 1)[0].exit_code, Some(3));
     }
 
     #[test]
