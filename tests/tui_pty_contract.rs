@@ -4173,7 +4173,7 @@ fn assert_review_editor_ctrl_z(wrapped: bool) {
 
 #[test]
 fn o_runs_the_editor_with_the_line_for_known_editors() {
-    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > .git/editor-args\n";
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > .git/editor-args.tmp && mv .git/editor-args.tmp .git/editor-args\n";
     let Some((mut process, mut output, _home, cwd)) =
         review_editor_terminal(Some("vim"), Some(script))
     else {
