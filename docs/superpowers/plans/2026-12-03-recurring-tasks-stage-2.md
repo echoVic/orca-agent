@@ -690,10 +690,48 @@ impl RuntimeThreadHandle { pub fn subscribe_deliveries(&self) -> Option<watch::R
 
 ---
 
-## Tasks 6b to 8
+## Amendments before Task 6b (2026-12-04)
 
-Each is written in full when the task before it has been accepted, because it names what that task built. Their order:
+Task 6 is accepted at `6467afa3`. The controller read the commit and ran, outside the sandbox at that commit, `cargo test -p orca-runtime --lib` (2,735 passed, 9 ignored; one failure, `workspace_observation::tests::directory_symlink_swap_never_observes_outside_files`, in a file this stage does not touch, which passed three times alone) and `--test runtime_host` (120 passed, in 237 s). As built: `RuntimeThreadHandle::subscribe_deliveries()` gives a watch of the deliveries presented in this process (the latest 64, oldest first); a loaded transcript and a preview carry `deliveries: Vec<TranscriptDelivery { message, delivery }>`, `message` being the index of the saved system message; `PresentedDelivery { id, kind, label, body, run_session, at_ms, item }`, with `body` set for a report. The saved content of a delivery is redacted like any saved message, and the model reads the saved content.
 
-6b. The lines in the terminal UI, from Task 6's feed and loader: a report's label and body, an alarm's line in place of stage 1's fixed `Alarm due` row and for an alarm delivered into a running turn, live at idle, live at a boundary (Step 1's seventh answer), after a reopen and in a preview; the notification when the terminal is not in front, for a report and for a task that paused itself.
-7. The `schedule` tool and the confirmation card. A run is not offered the tool (S28's test names it). The card says that under `auto-edit` shell commands have no network (S30).
+**S39. The line is drawn from the feed, never from the surface's stream.** Task 6's seventh answer: nothing carries a delivery to the display in order with a turn's events, and the only ordered path is the surface's own batches. Putting a delivery into those would add a kind of item to saved surface commits, and an unknown form in a surface commit makes every released version refuse the conversation (S11). So the terminal UI takes deliveries from the watch alone, at idle and during a turn, and the order is kept by a rule of the transcript instead: a delivery's row is added after the last finished row, and when the assistant's reply is streaming it goes in above that reply and does not close it. A row that arrives a moment before the last tool's result is drawn stays where it landed until the conversation is reopened; the reopened order is the file's. This is S7's live half, decided.
+
+**S40. What a line looks like.** A report: the label as a header line, in the style of the conversation's other notes, and under it the body, rendered as the assistant's text is (markdown), indented as a note's continuation. A failure: the same, the body being the reason. An alarm: one line, the label (`Alarm due: <note>`). No line is a message of the person's or of the assistant's: it is not selectable as a rewind point, not counted as a turn, not copied by the commands that copy the last reply.
+
+**S41. The alarm's line replaces stage 1's fixed row where there is one to replace it with.** Stage 1 draws `Alarm due` for a wake's prompt (`hosted_session.rs:1384`, `ALARM_WAKE_NOTE`). From this task a wake's notice has a delivery of its own, which arrives just after. Live: when an alarm's delivery arrives and the last row is the fixed `Alarm due` row, the delivery's row takes its place. Rebuilt: the fixed row is not drawn when the next row is an alarm's delivery. A conversation saved by 0.5.31 or 0.5.32 has no delivery records and shows the fixed row as before. An alarm delivered into a running turn, which showed nothing in stage 1 (A14), now shows its line.
+
+**S42. A notification when the terminal is not in front.** For a report, a failure, and a failure that paused the task, by the means the terminal UI already uses when a turn ends unattended. Its text is the label. Nothing is sent for an alarm: its wake's turn notifies as any turn does. If the terminal UI has no such means today, none is added here; say so and the controller rules.
+
+---
+
+### Task 6b: Deliveries, in the terminal UI
+
+One commit. Report: `task-26b-report.md`. Nothing under `crates/orca-runtime` changes except what the terminal UI needs exported.
+
+**Files:**
+- Modify: `crates/orca-tui/src/hosted_session.rs` (a watcher beside `start_alarms_watcher`, `:454`), `state_reducer.rs` (the event and the row), `types.rs` (the row's type), `ui.rs` or where rows are drawn, the history replay (`surface_projection.rs` and `HistoryReplay`), the preview of the Threads panel
+- Test: `state_integration_tests.rs`, the replay's and the preview's tests, headless frames
+
+**Interfaces — consumes:** Task 6's, as above. **Produces:** `TuiEvent::Delivery(PresentedDelivery)`; a transcript row for a delivery, keyed by the delivery's `id`.
+
+- [ ] **Step 1: Read first, and write the answers into the report.**
+  1. How `start_alarms_watcher` is started and stopped with the main conversation's attachment, and what a watcher of the deliveries has to do differently: it must start before the transcript is hydrated or read the whole list when it starts, and it sends only deliveries whose id the transcript does not hold.
+  2. Where a row is appended while the assistant's reply streams (`TuiEvent::Notice`, `state_reducer.rs:1280`, calls `finish_assistant_stream`), and how a row is put in above an open stream without closing it. If the transcript's structure cannot hold a row above an open stream, stop.
+  3. The replay: where `HistoryReplay` drops a plain system message, where the fixed `Alarm due` row comes from on a rebuild, and how a row is placed at a message's index. The same for the preview (`thread_store/local.rs:556` and the panel that draws it).
+  4. What reads the transcript's rows by kind: rewind points, turn counts, copy, search, the export. For each, what a new kind of row needs so that S40's last sentence holds.
+  5. S42: what the terminal UI does today when a turn ends and the terminal is not in front.
+  6. What the main conversation's transcript does with an event that arrives while an agent's view or a side conversation is on screen: is the row added to the main transcript's state then, and shown on return?
+- [ ] **Step 2: The row.** Type, reducer, drawing (S40). Headless-frame tests: a report with a body of several markdown paragraphs; a failure; a failure that paused; an alarm; a long label on a narrow terminal; the row is skipped by each reader of Step 1's fourth answer.
+- [ ] **Step 3: Live (S39, S41).** The watcher and the event. Tests through `AppState::update`: a delivery at idle adds the row and the reducer stays idle; a delivery while a reply streams goes above the reply, and the reply goes on streaming as one message; the same id twice adds one row; a delivery whose id the hydrated transcript holds adds none; an alarm's delivery after the fixed `Alarm due` row replaces it, and after any other row is added; a delivery that arrives while an agent's view is on screen is in the main transcript on return.
+- [ ] **Step 4: Rebuilt.** The replay and the preview. Tests: a transcript with two reports and an alarm's delivery shows three rows at the positions of their messages, and no row for the system messages themselves; a wake followed by its alarm's delivery shows the delivery's row and not the fixed one; a wake with no delivery (a session of 0.5.31) shows the fixed row; the preview shows the same rows.
+- [ ] **Step 5: The notification (S42).** As Step 1's fifth answer allows. Test: a report while the terminal is not in front notifies with the label; an alarm's delivery does not.
+- [ ] **Step 6: Proof and commit.** `cargo test -p orca-tui --lib -j 4 -- --test-threads 2`; `cargo test -p orca-runtime --lib -j 4 -- --test-threads 2` if anything there changed; `cargo check --tests -j 4` at the root; `cargo fmt --all --check`; clippy still 530; the four validators. For the controller: the whole `orca-tui` target natively, and a real terminal with the real provider: an alarm set for one minute ahead, its line live at the wake, the same line after the conversation is reopened and in the Threads preview; an alarm that comes due during a long turn. A report's line is proved in a real terminal with Task 7, when a task can be made. Commit: `feat(tui): show recurring tasks' reports and alarms' notes as lines of the conversation`.
+
+---
+
+## Tasks 7 and 8
+
+Each is written in full when the task before it has been accepted, because it names what that task built.
+
+7. The `schedule` tool and the confirmation card. A run is not offered the tool (S28's test names it). The card says that under `auto-edit` shell commands have no network (S30). In a real terminal, by the controller: a task made through the card, its report's line live and after a reopen.
 8. `/schedule`, the dock row, the labels in Agents and Overview; the release note; the controller's run in a real terminal with the real provider, and the four released versions opening a conversation that holds a report. To prove there, from Task 4's review: what `/new`, opening another conversation and `/fork` do while a run is under way (the TUI refuses `/new` with background work active, which would keep A19's stop-on-leaving from ever applying to them); what a view shows when the thread under it is closed (S23); and whether a run that takes longer than two seconds to stop when the conversation is left keeps its thread alive in the host afterwards.
