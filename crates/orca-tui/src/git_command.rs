@@ -259,6 +259,18 @@ fn run_git_write_inner(
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS_REQUIRE", "never");
     }
+    if should_cancel() {
+        return Ok(GitCommandResult {
+            success: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            output_omitted: false,
+            stdout_omitted: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+    }
     let started = Instant::now();
     let mut launched =
         orca_tools::process::spawn_user_trusted_without_terminal(command, label, workspace)?;
@@ -447,6 +459,51 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_during_ssh_config_lookup_does_not_launch_push() {
+        const CHILD: &str = "ORCA_TEST_CANCEL_GIT_PUSH";
+        if let Some(workspace) = std::env::var_os(CHILD) {
+            let workspace = Path::new(&workspace);
+            let output = run_git_write_controlled(
+                workspace,
+                GitWrite::Push {
+                    tip: "HEAD",
+                    remote: "origin",
+                    destination: "main",
+                },
+                "test:git-write",
+                Duration::from_secs(3),
+                || workspace.join("lookup-finished").is_file(),
+            )
+            .unwrap();
+            assert!(output.cancelled && !output.success);
+            assert!(workspace.join("lookup-finished").is_file());
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        make_test_program(
+            &repo.path().join("git"),
+            "#!/bin/sh\n[ \"$1\" = config ] || exit 98\n/bin/chmod -x \"$0\"\n: > lookup-finished\nexit 1\n",
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_command::tests::cancelling_during_ssh_config_lookup_does_not_launch_push",
+            ])
+            .env(CHILD, repo.path())
+            .env("PATH", repo.path())
+            .env_remove("GIT_SSH")
+            .env_remove("GIT_SSH_COMMAND")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[cfg(unix)]
