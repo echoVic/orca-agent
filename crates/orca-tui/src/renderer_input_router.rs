@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossbeam_channel as mpsc;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui_textarea::TextArea;
 
 use orca_core::config::RunConfig;
 use orca_runtime::history::SessionTranscript;
 
+use crate::composer_textarea::clear_composer_hint;
 use crate::input_event_actions::{
     BatchedInputEvent, MouseFlow, consume_focus_event, handle_mouse_event, handle_paste_event,
     handle_resize_event, handle_scroll_lines,
@@ -72,6 +73,7 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
         position: Option<ratatui::layout::Position>,
         now: Instant,
     ) {
+        clear_composer_hint(self.textarea);
         let layer = self.state.blocking_layer();
         if layer.is_none() {
             flush_pending_insert_escape_before_non_key(
@@ -165,6 +167,12 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 Ok(None)
             }
             BatchedInputEvent::Event(event) => {
+                if matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release)
+                    || matches!(event, Event::Paste(_))
+                    || matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)))
+                {
+                    clear_composer_hint(self.textarea);
+                }
                 if consume_focus_event(&event, self.presentation) {
                     if matches!(event, Event::FocusGained) && self.state.can_request_auto_recap(now)
                     {
@@ -441,6 +449,35 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         })
+    }
+
+    #[test]
+    fn esc_with_nothing_to_backtrack_shows_a_temporary_composer_hint() {
+        for console in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.state.status = AppStatus::Idle;
+            fixture.state.console = console.then(|| crate::console::ConsoleState {
+                focus: crate::console::ConsoleFocus::Center,
+                ..Default::default()
+            });
+            fixture.textarea =
+                crate::composer_textarea::make_textarea(&fixture.vim, &fixture.theme);
+            draw_surface_fixture(&mut fixture, 120, 30);
+
+            surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+
+            assert!(fixture.action_rx.try_recv().is_err());
+            assert!(fixture.state.transcript.messages.is_empty());
+            let screen = draw_surface_fixture(&mut fixture, 120, 30);
+            assert!(
+                screen.contains("Nothing earlier to go back to."),
+                "{screen}"
+            );
+
+            surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+            let screen = draw_surface_fixture(&mut fixture, 120, 30);
+            assert!(screen.contains("Message Orca"), "{screen}");
+        }
     }
 
     #[test]

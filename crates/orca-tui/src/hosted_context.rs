@@ -125,7 +125,7 @@ pub(crate) fn handle_hosted_context_action(
                     let _ = event_tx.send(TuiEvent::Backtracked { prompt });
                 }
                 Ok(Some(None)) | Ok(None) => {
-                    let _ = event_tx.send(TuiEvent::Error("nothing to backtrack".to_string()));
+                    let _ = event_tx.send(TuiEvent::NothingToBacktrack);
                 }
                 Err(error) => {
                     let _ = event_tx.send(TuiEvent::Error(error.to_string()));
@@ -232,7 +232,71 @@ mod tests {
     use orca_core::config::HistoryMode;
 
     #[test]
-    fn empty_context_actions_preserve_state_and_shape_errors() {
+    fn runtime_with_nothing_to_backtrack_shows_the_composer_hint() {
+        let _home = crate::test_support::isolate_orca_home();
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let cfg = crate::test_support::test_run_config();
+        let mut thread = Some(
+            host.start_thread(cfg.clone(), "empty conversation")
+                .unwrap(),
+        );
+        let config = Arc::new(Mutex::new(cfg));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        handle_hosted_context_action(
+            HostedContextAction::Backtrack,
+            &mut thread,
+            &host,
+            &config,
+            &Arc::new(Mutex::new(None)),
+            &event_tx,
+            &TuiSurfaceTaskControl::isolated_for_test(),
+        );
+        let event = event_rx.try_recv().unwrap();
+        thread.unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
+
+        let (actions, _) = mpsc::unbounded();
+        let mut state = crate::types::AppState::new(
+            actions.clone(),
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        state.status = crate::types::AppStatus::Idle;
+        state.push_message(crate::transcript_state::ChatMessage::User(
+            "earlier prompt".into(),
+        ));
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        let mut vim = crate::vim::VimState::new(false);
+        let mut textarea = crate::composer_textarea::make_textarea(&vim, &theme);
+        let mut presentation = crate::terminal_presentation::TerminalPresentation::new(
+            false,
+            crate::terminal_presentation::TerminalPresentationProfile {
+                osc9_supported: false,
+                tmux_passthrough: false,
+            },
+        );
+        crate::runtime_event_actions::handle_runtime_event(
+            event,
+            &mut state,
+            &actions,
+            &Default::default(),
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert_eq!(
+            textarea.placeholder_text(),
+            "Nothing earlier to go back to."
+        );
+        assert_eq!(state.transcript.messages.len(), 1);
+    }
+
+    #[test]
+    fn empty_context_actions_preserve_state() {
         let mut run_config = crate::test_support::test_run_config();
         run_config.history_mode = HistoryMode::Record;
         let config = Arc::new(Mutex::new(run_config));
@@ -273,7 +337,7 @@ mod tests {
         ));
         assert!(matches!(
             event_rx.try_recv(),
-            Ok(TuiEvent::Error(message)) if message == "nothing to backtrack"
+            Ok(TuiEvent::NothingToBacktrack)
         ));
         assert!(event_rx.try_recv().is_err());
         assert!(thread.is_none());
