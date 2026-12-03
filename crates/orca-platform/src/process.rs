@@ -111,6 +111,11 @@ impl ProcessJob {
         })
     }
 
+    #[cfg(unix)]
+    pub fn process_group_id(&self) -> u32 {
+        self.platform.process_group_id()
+    }
+
     pub fn contains_process(&self, pid: u32) -> io::Result<bool> {
         self.platform.contains_process(pid)
     }
@@ -220,7 +225,10 @@ mod platform {
     use std::time::Duration;
 
     #[derive(Debug)]
-    pub(super) struct ProcessJob;
+    pub(super) struct ProcessJob {
+        #[cfg(unix)]
+        group: u32,
+    }
 
     pub(super) fn clear_current_process_std_handle_inheritance() -> io::Result<()> {
         Ok(())
@@ -287,7 +295,9 @@ mod platform {
             command: &mut Command,
             _name: Option<&str>,
         ) -> io::Result<(Child, Self)> {
-            Ok((command.spawn()?, Self))
+            let child = command.spawn()?;
+            let job = Self::for_child(child.id());
+            Ok((child, job))
         }
 
         pub(super) fn spawn_without_terminal(command: &mut Command) -> io::Result<(Child, Self)> {
@@ -312,8 +322,20 @@ mod platform {
             Self::spawn(command, None)
         }
 
-        pub(super) fn attach(_pid: u32) -> io::Result<Self> {
-            Ok(Self)
+        pub(super) fn attach(pid: u32) -> io::Result<Self> {
+            Ok(Self::for_child(pid))
+        }
+
+        fn for_child(_pid: u32) -> Self {
+            Self {
+                #[cfg(unix)]
+                group: _pid,
+            }
+        }
+
+        #[cfg(unix)]
+        pub(super) fn process_group_id(&self) -> u32 {
+            self.group
         }
 
         pub(super) fn spawn_named_or_inherited(

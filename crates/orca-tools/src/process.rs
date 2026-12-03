@@ -775,7 +775,7 @@ fn wait_for_child_and_readers(
                 CommandTermination::Cancelled
             };
             if status.is_none() {
-                terminate_child_tree(child, process_job);
+                stop_child_tree(child, process_job);
                 status = Some(child.wait()?);
             }
             stop_reader_drain(reader_stop, drain_deadline, drain_timeout);
@@ -797,7 +797,7 @@ fn wait_for_child_and_readers(
                 CommandTermination::TimedOut
             };
             if status.is_none() {
-                terminate_child_tree(child, process_job);
+                stop_child_tree(child, process_job);
                 status = Some(child.wait()?);
             }
             stop_reader_drain(reader_stop, drain_deadline, drain_timeout);
@@ -825,10 +825,9 @@ fn try_observe_child_exit(
 ) -> io::Result<Option<ExitStatus>> {
     match child.try_wait() {
         Ok(Some(exit_status)) => {
-            // Retire the process-group lease while the PID still identifies
-            // this operation, then release readers held by escaped descendants.
             let _ = process_job.terminate(1);
-            kill_process_group_by_pid(child);
+            #[cfg(unix)]
+            signal_process_group(process_job.process_group_id(), libc::SIGTERM);
             stop_reader_drain(reader_stop, drain_deadline, drain_timeout);
             Ok(Some(exit_status))
         }
@@ -1441,46 +1440,54 @@ fn child_setup_error<T>(
 
 pub fn terminate_child_tree(child: &mut Child, process_job: &ProcessJob) {
     let _ = process_job.terminate(1);
-    kill_process_group_by_pid(child);
+    #[cfg(unix)]
+    terminate_process_group(child, process_job.process_group_id());
+    let _ = child.kill();
+}
+
+fn stop_child_tree(child: &mut Child, process_job: &ProcessJob) {
+    let _ = process_job.terminate(1);
+    #[cfg(unix)]
+    {
+        let group = process_job.process_group_id();
+        if signal_process_group(group, libc::SIGTERM) {
+            // The leader may exit on TERM while a descendant keeps running.
+            thread::sleep(PROCESS_GROUP_TERM_GRACE);
+            signal_process_group(group, libc::SIGKILL);
+        }
+    }
     let _ = child.kill();
 }
 
 pub fn kill_child_tree(child: &mut Child) {
-    kill_process_group_by_pid(child);
+    #[cfg(unix)]
+    terminate_process_group(child, child.id());
     let _ = child.kill();
 }
 
-fn kill_process_group_by_pid(child: &mut Child) {
-    #[cfg(unix)]
-    kill_process_group(child);
-    #[cfg(not(unix))]
-    let _ = child;
-}
-
-/// How long a stopped process tree may take to exit on SIGTERM before it is
-/// killed outright. Long enough for a shell to forward the signal to its
-/// children and run a trap; short enough that a stop stays responsive.
 #[cfg(unix)]
 const PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_millis(50);
-/// Stops the owned process group, including children whose leader exits on TERM.
-/// Descendants that start their own session are outside this group.
-#[cfg(unix)]
-fn kill_process_group(child: &mut Child) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
 
-    const SIGTERM: i32 = 15;
-    const SIGKILL: i32 = 9;
-    let pgid = -(child.id() as i32);
-    let terminated = unsafe { kill(pgid, SIGTERM) } == 0;
-    if !terminated {
+#[cfg(unix)]
+fn terminate_process_group(child: &mut Child, group: u32) {
+    if !signal_process_group(group, libc::SIGTERM) {
         return;
     }
-    thread::sleep(PROCESS_GROUP_TERM_GRACE);
-    unsafe {
-        let _ = kill(pgid, SIGKILL);
+    let deadline = Instant::now() + PROCESS_GROUP_TERM_GRACE;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
     }
+    signal_process_group(group, libc::SIGKILL);
+}
+
+#[cfg(unix)]
+fn signal_process_group(group: u32, signal: libc::c_int) -> bool {
+    // SAFETY: signal the group established for this child at launch.
+    unsafe { libc::kill(-(group as libc::pid_t), signal) == 0 }
 }
 
 #[cfg(test)]
@@ -1491,7 +1498,41 @@ mod cancellation_tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_timed_out_group_stops_a_child_that_ignores_term_after_the_leader_exits() {
+    fn ordinary_child_exit_leaves_a_descendant_that_ignores_term_running() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.current_dir(fixture.path()).arg("-c").arg(
+            "sh -c 'trap \"\" TERM; echo $$ > child.pid; exec sleep 10' & while [ ! -s child.pid ]; do sleep 0.01; done",
+        );
+        prepare_non_interactive_command(&mut command);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (child, job) = spawn_test(&mut command).expect("spawn group");
+        let group = child.id();
+        let output =
+            wait_for_background_child_output(child, job, Duration::from_secs(3), 1024).unwrap();
+        let pid = std::fs::read_to_string(fixture.path().join("child.pid")).unwrap();
+        let status = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        force_kill_process_group(group);
+        assert_eq!(output.termination, CommandTermination::Exited);
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            !state.trim().is_empty() && !state.trim_start().starts_with('Z'),
+            "descendant was killed: {state}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadlines_and_cancellation_stop_descendants_after_the_leader_exits() {
+        assert_stopped_group(CommandTermination::TimedOut);
+        assert_stopped_group(CommandTermination::Cancelled);
+    }
+
+    #[cfg(unix)]
+    fn assert_stopped_group(termination: CommandTermination) {
         let fixture = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");
         command.current_dir(fixture.path()).arg("-c").arg(
@@ -1511,15 +1552,21 @@ mod cancellation_tests {
             assert!(Instant::now() < deadline, "child never became ready");
             thread::sleep(Duration::from_millis(10));
         };
-        let output = wait_for_background_child_output(child, job, Duration::from_millis(60), 1024)
-            .expect("collect timed-out group");
+        let output = wait_for_background_child_output_or_cancel(
+            child,
+            job,
+            Duration::from_millis(60),
+            1024,
+            || termination == CommandTermination::Cancelled,
+        )
+        .expect("collect stopped group");
         let status = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid])
             .output()
             .unwrap();
         force_kill_process_group(group);
         assert!(
-            output.timed_out && output.status.success(),
+            output.termination == termination && output.status.success(),
             "the leader exits on TERM"
         );
         let state = String::from_utf8_lossy(&status.stdout);
@@ -1529,7 +1576,6 @@ mod cancellation_tests {
         );
     }
 
-    #[cfg(unix)]
     #[cfg(unix)]
     #[test]
     fn force_kill_stops_a_registered_process_group() {
