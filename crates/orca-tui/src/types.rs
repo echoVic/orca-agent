@@ -1577,6 +1577,7 @@ impl AppState {
 
     pub(crate) fn replace_messages(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
         self.reset_assistant_stream();
+        self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
         self.transcript.messages = messages.into_iter().collect();
         self.turn_diagnostic_seen = self
@@ -1598,6 +1599,7 @@ impl AppState {
 
     pub(crate) fn clear_messages(&mut self) {
         self.reset_assistant_stream();
+        self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
         self.transcript.search.reset();
         self.transcript.messages.clear();
@@ -2196,6 +2198,7 @@ impl AppState {
             | ChatMessage::Image(_)
             | ChatMessage::Diagnostic(_)
             | ChatMessage::Error(_)
+            | ChatMessage::Delivery(_)
             | ChatMessage::System { .. }
             | ChatMessage::PlanUpdate { .. } => true,
         }

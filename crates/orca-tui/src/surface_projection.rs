@@ -785,24 +785,64 @@ fn tool_row_target(request: &SurfaceToolRequest) -> Option<String> {
 pub(crate) fn history_messages_from_surface_snapshot(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
 ) -> Vec<crate::transcript_state::ChatMessage> {
+    positioned_history_from_surface_snapshot(snapshot)
+        .into_iter()
+        .map(|row| row.message)
+        .collect()
+}
+
+pub(crate) struct PositionedHistoryRow<'a> {
+    pub(crate) message: crate::transcript_state::ChatMessage,
+    pub(crate) position: Option<u64>,
+    pub(crate) system_text: Option<&'a str>,
+}
+
+pub(crate) fn positioned_history_from_surface_snapshot(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+) -> Vec<PositionedHistoryRow<'_>> {
+    let mut rows = Vec::new();
     let mut start = 0;
-    let mut messages = Vec::new();
-    for (boundary, text) in crate::subagent_lines::positioned_lines(snapshot) {
-        messages.extend(history_messages_from_surface_items(
-            &snapshot.items[start..boundary],
-            &snapshot.tools,
-        ));
-        messages.push(crate::transcript_state::ChatMessage::System {
-            text,
-            expanded: false,
+    let project_items = |items| {
+        history_rows_from_surface_items(items, &snapshot.tools)
+            .into_iter()
+            .map(|(item, message)| {
+                let id = match item {
+                    SurfaceItem::UserMessage { id, .. }
+                    | SurfaceItem::SystemMessage { id, .. }
+                    | SurfaceItem::AssistantMessage { id, .. }
+                    | SurfaceItem::AssistantReasoning { id, .. }
+                    | SurfaceItem::AssistantPlan { id, .. }
+                    | SurfaceItem::ToolResultMessage { id, .. } => id,
+                };
+                let position = snapshot
+                    .transcript_positions
+                    .get(&format!("item:{}", id.as_str()))
+                    .map(|position| position.get());
+                let system_text = match item {
+                    SurfaceItem::SystemMessage { content, .. } => Some(content.as_str()),
+                    _ => None,
+                };
+                PositionedHistoryRow {
+                    message,
+                    position,
+                    system_text,
+                }
+            })
+    };
+    for (boundary, position, text) in crate::subagent_lines::positioned_lines(snapshot) {
+        rows.extend(project_items(&snapshot.items[start..boundary]));
+        rows.push(PositionedHistoryRow {
+            message: crate::transcript_state::ChatMessage::System {
+                text,
+                expanded: false,
+            },
+            position: position.map(|position| position.get()),
+            system_text: None,
         });
         start = boundary;
     }
-    messages.extend(history_messages_from_surface_items(
-        &snapshot.items[start..],
-        &snapshot.tools,
-    ));
-    messages
+    rows.extend(project_items(&snapshot.items[start..]));
+    rows
 }
 
 #[cfg(test)]
@@ -830,12 +870,22 @@ pub(crate) fn history_messages_from_surface_items(
     items: &[SurfaceItem],
     tools: &[orca_runtime::surface::SurfaceToolView],
 ) -> Vec<crate::transcript_state::ChatMessage> {
+    history_rows_from_surface_items(items, tools)
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect()
+}
+
+fn history_rows_from_surface_items<'a>(
+    items: &'a [SurfaceItem],
+    tools: &[orca_runtime::surface::SurfaceToolView],
+) -> Vec<(&'a SurfaceItem, crate::transcript_state::ChatMessage)> {
     let mut messages = Vec::new();
     let mut index = 0;
     while index < items.len() {
         let Some(turn_id) = assistant_item_turn_id(&items[index]) else {
             if let Some(message) = history_message_from_surface_item(&items[index], tools) {
-                messages.push(message);
+                messages.push((&items[index], message));
             }
             index += 1;
             continue;
@@ -891,7 +941,7 @@ pub(crate) fn history_messages_from_surface_items(
                     None => history_message_from_surface_item(item, tools),
                 };
                 if let Some(message) = message {
-                    messages.push(message);
+                    messages.push((item, message));
                 }
             }
             for item in replies.into_iter().chain(plans) {
@@ -904,8 +954,9 @@ pub(crate) fn history_messages_from_surface_items(
                     ..
                 } = item
                 {
-                    messages.push(crate::transcript_state::ChatMessage::AssistantCutShort(
-                        *reason,
+                    messages.push((
+                        item,
+                        crate::transcript_state::ChatMessage::AssistantCutShort(*reason),
                     ));
                 }
             }
@@ -1663,6 +1714,11 @@ impl TuiSurfaceProjection {
                     }) = &envelope.event
                     {
                         projected.push(TuiEvent::AssistantReplyKept(*reason));
+                    } else if response.message_item.is_some()
+                        || response.reasoning_item.is_some()
+                        || response.plan_item.is_some()
+                    {
+                        projected.push(TuiEvent::AssistantStreamClosed);
                     }
                 }
                 SurfaceEvent::Tool(ToolPatch::Requested { request }) => {
@@ -4897,7 +4953,21 @@ mod tests {
         let mut projection =
             TuiSurfaceProjection::from_snapshot(before, &[reasoning_stream, message_stream]);
 
-        assert!(projection.reduce_typed_batch(&batch).unwrap().is_empty());
+        let mut state = kept_reply_test_state();
+        state.update(TuiEvent::MessageDelta("answer".into()));
+        state.update(TuiEvent::Delivery(crate::test_support::delivery(
+            "report",
+            "Daily report",
+            None,
+        )));
+        for event in projection.reduce_typed_batch(&batch).unwrap() {
+            state.update(event);
+        }
+        assert!(matches!(
+            state.transcript.messages.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text), crate::transcript_state::ChatMessage::Delivery(delivery)]
+                if text == "answer" && delivery.id == "report"
+        ));
         assert!(
             projection
                 .assistant_streams
@@ -4966,6 +5036,7 @@ mod tests {
             [
                 TuiEvent::AssistantResponseCompleted(Some(message), None),
                 TuiEvent::ProposedPlanDelta(plan),
+                TuiEvent::AssistantStreamClosed,
             ] if message == "Preface" && plan == "# Plan\n- inspect\n"
         ));
     }
@@ -5016,12 +5087,13 @@ mod tests {
         );
         let first_batch =
             commit_batch_with_events(cursor(0, 1), cursor(1, 2), vec![first_response], 2);
-        assert!(
+        assert!(matches!(
             projection
                 .reduce_typed_batch(&first_batch)
                 .unwrap()
-                .is_empty()
-        );
+                .as_slice(),
+            [TuiEvent::AssistantStreamClosed]
+        ));
         assert!(
             projection
                 .assistant_streams
@@ -5067,12 +5139,13 @@ mod tests {
         );
         let second_batch =
             commit_batch_with_events(cursor(1, 2), cursor(2, 3), vec![opened, second_response], 3);
-        assert!(
+        assert!(matches!(
             projection
                 .reduce_typed_batch(&second_batch)
                 .unwrap()
-                .is_empty()
-        );
+                .as_slice(),
+            [TuiEvent::AssistantStreamClosed]
+        ));
         assert!(
             projection
                 .assistant_streams
@@ -5101,7 +5174,7 @@ mod tests {
         let batch = commit_batch_with_events(cursor(0, 1), cursor(1, 2), vec![event], 2);
         assert!(matches!(
             projection.reduce_typed_batch(&batch).unwrap().as_slice(),
-            [TuiEvent::AssistantResponseCompleted(Some(message), None)]
+            [TuiEvent::AssistantResponseCompleted(Some(message), None), TuiEvent::AssistantStreamClosed]
                 if message == "completed answer"
         ));
     }

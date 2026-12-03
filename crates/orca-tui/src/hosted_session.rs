@@ -1,6 +1,6 @@
 //! Stateless hosted session snapshot and history event shaping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +24,7 @@ use orca_runtime::runtime_host::{
     PromptQueueInteractionHandlers, RuntimeThreadHandle, runtime_wake_for_prompt,
 };
 use orca_runtime::runtime_permission::{RuntimePermissionRequest, RuntimePermissionResponse};
+use orca_runtime::schedules::delivery::PresentedDelivery;
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
 use orca_runtime::{AlarmHold, AlarmsView};
 use std::io;
@@ -514,6 +515,47 @@ fn start_alarms_watcher(
     }
 }
 
+fn start_deliveries_watcher(
+    mut updates: tokio::sync::watch::Receiver<Arc<[PresentedDelivery]>>,
+    event_sink: Arc<Mutex<Option<mpsc::Sender<TuiEvent>>>>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("orca-tui-deliveries".into())
+        .spawn(move || {
+            let mut last_id = None;
+            while !stop.load(Ordering::Acquire) {
+                let deliveries = updates.borrow_and_update().clone();
+                let start = last_id
+                    .as_ref()
+                    .and_then(|id| deliveries.iter().position(|delivery| &delivery.id == id))
+                    .map_or(0, |index| index + 1);
+                for delivery in &deliveries[start..] {
+                    let sender = event_sink.lock().unwrap_or_else(|error| error.into_inner());
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(sender) = sender.as_ref()
+                        && sender.send(TuiEvent::Delivery(delivery.clone())).is_err()
+                    {
+                        return;
+                    }
+                    last_id = Some(delivery.id.clone());
+                }
+                loop {
+                    match updates.has_changed() {
+                        Ok(true) => break,
+                        Ok(false) if !stop.load(Ordering::Acquire) => {
+                            std::thread::sleep(WATCH_POLL_INTERVAL);
+                        }
+                        _ => return,
+                    }
+                }
+            }
+        })
+        .map(|_| ())
+}
+
 pub(crate) fn announce_runtime_ready(
     thread: &RuntimeThreadHandle,
     event_tx: &mpsc::Sender<TuiEvent>,
@@ -539,6 +581,14 @@ pub(crate) fn announce_runtime_ready(
     let _ = event_tx.send(TuiEvent::MentionRuntimeReady(thread.typed_surface()));
     if let Ok(snapshot) = thread.prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List) {
         let _ = event_tx.send(TuiEvent::PromptQueueUpdated(snapshot));
+    }
+    if let (Some(stop), Some(updates)) = (&watcher_stop, thread.subscribe_deliveries())
+        && let Err(error) =
+            start_deliveries_watcher(updates, control.prompt_queue_event_sender(), stop.clone())
+    {
+        let _ = event_tx.send(TuiEvent::Error(format!(
+            "failed to start deliveries watcher: {error}"
+        )));
     }
     if let (Some(stop), Some(updates)) = (&watcher_stop, thread.subscribe_alarms()) {
         let notification_control = control.clone();
@@ -706,7 +756,38 @@ pub(crate) fn hosted_projection_batch_from_snapshot(
     if let Some(session_id) = thread.session_id()
         && let Ok(transcript) = load_saved_history_fallback(session_id)
     {
-        conversation.messages = attach_history_images(conversation.messages, &transcript.messages);
+        conversation.messages = match target {
+            HistoryTarget::Conversation
+                if snapshot.items.is_empty() && !transcript.deliveries.is_empty() =>
+            {
+                let mut rows = HistoryReplay::default().convert_transcript(
+                    transcript.messages,
+                    transcript
+                        .deliveries
+                        .into_iter()
+                        .map(|entry| (entry.message, entry.delivery)),
+                );
+                rows.extend(conversation.messages);
+                rows
+            }
+            HistoryTarget::Conversation => {
+                project_saved_deliveries(snapshot, conversation.messages, &transcript)
+            }
+            HistoryTarget::Side => {
+                attach_history_images(conversation.messages, &transcript.messages)
+            }
+        };
+    } else if matches!(target, HistoryTarget::Conversation)
+        && thread.session_id().is_none()
+        && let Some(feed) = thread.subscribe_deliveries()
+    {
+        let deliveries = feed.borrow();
+        if !deliveries.is_empty() {
+            conversation.messages = place_deliveries(
+                snapshot,
+                deliveries.iter().map(|delivery| (delivery, None, 0)),
+            );
+        }
     }
     if let Some(message) = crate::surface_projection::latest_terminal_message(snapshot) {
         conversation.messages.push(message);
@@ -841,7 +922,13 @@ fn emit_history_from_snapshot(
         && let HistoryMode::Resume(selector) | HistoryMode::Fork(selector) = mode
     {
         let transcript = load_saved_history_fallback(selector)?;
-        let mut replayed = HistoryReplay::default().convert_all(transcript.messages);
+        let mut replayed = HistoryReplay::default().convert_transcript(
+            transcript.messages,
+            transcript
+                .deliveries
+                .into_iter()
+                .map(|entry| (entry.message, entry.delivery)),
+        );
         replayed.extend(messages);
         messages = replayed;
         if plan.is_none() {
@@ -850,7 +937,7 @@ fn emit_history_from_snapshot(
     } else if let HistoryMode::Resume(selector) | HistoryMode::Fork(selector) = mode
         && let Ok(transcript) = load_saved_history_fallback(selector)
     {
-        messages = attach_history_images(messages, &transcript.messages);
+        messages = project_saved_deliveries(snapshot, messages, &transcript);
     }
     let label = if matches!(mode, HistoryMode::Fork(_)) {
         "Forked saved conversation."
@@ -877,6 +964,103 @@ fn emit_history_from_snapshot(
         )))
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn project_saved_deliveries(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    messages: Vec<ChatMessage>,
+    transcript: &history::SessionTranscript,
+) -> Vec<ChatMessage> {
+    if transcript.deliveries.is_empty() {
+        return attach_history_images(messages, &transcript.messages);
+    }
+    let mut raw_positions = None;
+    let deliveries = transcript.deliveries.iter().map(|entry| {
+        let saved_text = transcript.messages[entry.message].content_str();
+        let raw_position = if entry.delivery.surface_seq.is_none() {
+            // Older records carry a raw message index. Count the drawn raw
+            // rows before it so invisible messages do not move the slot.
+            let positions = raw_positions.get_or_insert_with(|| {
+                let mut count = 0;
+                HistoryReplay::default()
+                    .convert_transcript(
+                        transcript.messages.clone(),
+                        transcript
+                            .deliveries
+                            .iter()
+                            .map(|entry| (entry.message, entry.delivery.clone())),
+                    )
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        ChatMessage::Delivery(delivery) => Some((delivery.id, count)),
+                        _ => {
+                            count += 1;
+                            None
+                        }
+                    })
+                    .collect::<HashMap<_, _>>()
+            });
+            positions
+                .get(&entry.delivery.id)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        (&entry.delivery, saved_text, raw_position)
+    });
+    attach_history_images(place_deliveries(snapshot, deliveries), &transcript.messages)
+}
+
+fn place_deliveries<'a>(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    deliveries: impl IntoIterator<Item = (&'a PresentedDelivery, Option<&'a str>, usize)>,
+) -> Vec<ChatMessage> {
+    let rows = crate::surface_projection::positioned_history_from_surface_snapshot(snapshot);
+    let mut insertions = vec![Vec::new(); rows.len() + 1];
+    let mut replaced = vec![false; rows.len()];
+    let mut seen = HashSet::new();
+    for (delivery, saved_text, raw_position) in deliveries {
+        if !seen.insert(&delivery.id) {
+            continue;
+        }
+        let index = if let Some(index) = rows.iter().enumerate().position(|(index, row)| {
+            !replaced[index] && row.system_text.is_some() && row.system_text == saved_text
+        }) {
+            replaced[index] = true;
+            index
+        } else if let Some(seq) = delivery.surface_seq {
+            rows.iter()
+                .rposition(|row| row.position.is_some_and(|position| position <= seq))
+                .map_or(0, |index| index + 1)
+        } else {
+            raw_position.min(rows.len())
+        };
+        insertions[index].push(ChatMessage::Delivery(delivery.clone()));
+    }
+    let mut result = Vec::with_capacity(rows.len() + seen.len());
+    for (index, row) in rows.into_iter().enumerate() {
+        result.append(&mut insertions[index]);
+        if !replaced[index] {
+            result.push(row.message);
+        }
+    }
+    result.append(insertions.last_mut().expect("trailing insertion slot"));
+    remove_delivered_alarm_wake_notes(&mut result);
+    result
+}
+
+fn remove_delivered_alarm_wake_notes(rows: &mut Vec<ChatMessage>) {
+    let mut source = std::mem::take(rows).into_iter().peekable();
+    let mut previous_was_alarm = false;
+    while let Some(row) = source.next() {
+        let suppress = row.is_alarm_wake_note()
+            && (previous_was_alarm || source.peek().is_some_and(ChatMessage::is_alarm_delivery));
+        previous_was_alarm = row.is_alarm_delivery();
+        if !suppress {
+            rows.push(row);
+        }
+    }
 }
 
 fn attach_history_images(projected: Vec<ChatMessage>, history: &[Message]) -> Vec<ChatMessage> {
@@ -1113,7 +1297,25 @@ impl HistoryReplay {
         }
     }
 
-    pub(crate) fn convert_all(mut self, history: Vec<Message>) -> Vec<ChatMessage> {
+    pub(crate) fn convert_all(self, history: Vec<Message>) -> Vec<ChatMessage> {
+        self.convert_transcript(history, std::iter::empty())
+    }
+
+    pub(crate) fn convert_transcript(
+        mut self,
+        history: Vec<Message>,
+        deliveries: impl IntoIterator<Item = (usize, PresentedDelivery)>,
+    ) -> Vec<ChatMessage> {
+        let mut by_message = HashMap::<_, Vec<_>>::new();
+        let mut seen = HashSet::new();
+        for (index, delivery) in deliveries {
+            if seen.insert(delivery.id.clone()) {
+                by_message
+                    .entry(index)
+                    .or_default()
+                    .push(ChatMessage::Delivery(delivery));
+            }
+        }
         // Collect the last position for each result so an earlier result
         // cannot hide a later call that reused the same ID.
         let last_result_positions: HashMap<_, _> = history
@@ -1125,17 +1327,22 @@ impl HistoryReplay {
             })
             .collect();
 
-        history
+        let mut rows = history
             .into_iter()
             .enumerate()
             .flat_map(|(position, message)| {
+                if let Some(rows) = by_message.remove(&position) {
+                    return rows;
+                }
                 self.convert(message, |id| {
                     last_result_positions
                         .get(id)
                         .is_some_and(|result_position| *result_position > position)
                 })
             })
-            .collect()
+            .collect();
+        remove_delivered_alarm_wake_notes(&mut rows);
+        rows
     }
 
     fn convert(
@@ -1996,5 +2203,353 @@ mod tests {
             ),
             "{rows:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod delivery_history_tests {
+    use super::*;
+    use crate::test_support::{
+        DELIVERY_REPORT_NOTICE, append_saved_delivery, delivery, isolate_orca_home,
+    };
+    use orca_runtime::surface::{
+        DisplayText, SequenceNumber, SurfaceItem, SurfaceItemId, SurfaceItemOrigin, SurfaceTurnId,
+    };
+
+    fn reopen(snapshot: &orca_runtime::surface::SurfaceSnapshot, id: &str) -> Vec<ChatMessage> {
+        let (send, receive) = mpsc::unbounded();
+        emit_history_from_snapshot(snapshot, &HistoryMode::Resume(id.into()), None, &send).unwrap();
+        let TuiEvent::HistoryLoaded { messages, .. } = receive.recv().unwrap() else {
+            panic!("history")
+        };
+        messages
+    }
+
+    #[test]
+    fn delivery_watcher_reads_the_initial_feed_and_uses_the_rebound_sender() {
+        let first = delivery("one", "One", None);
+        let second = delivery("two", "Two", None);
+        let third = delivery("three", "Three", None);
+        let (publish, updates) =
+            tokio::sync::watch::channel(Arc::from([first.clone(), second.clone()]));
+        let (old, old_events) = mpsc::unbounded();
+        let sink = Arc::new(Mutex::new(Some(old)));
+        let stop = Arc::new(AtomicBool::new(false));
+        start_deliveries_watcher(updates, sink.clone(), stop.clone()).unwrap();
+        let recv = |events: &mpsc::Receiver<TuiEvent>| {
+            let TuiEvent::Delivery(delivery) = events.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected a delivery")
+            };
+            delivery.id
+        };
+        assert_eq!(recv(&old_events), "one");
+        assert_eq!(recv(&old_events), "two");
+        let (new, new_events) = mpsc::unbounded();
+        *sink.lock().unwrap() = Some(new);
+        publish.send(Arc::from([first, second, third])).unwrap();
+        assert_eq!(recv(&new_events), "three");
+        assert!(old_events.is_empty());
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn compacted_delivery_replaces_the_saved_notice_or_follows_the_retained_reply() {
+        let home = isolate_orca_home();
+        let _writer =
+            history::SessionWriter::start(home.path(), "mock", None, "compacted").unwrap();
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let mut report = delivery("r1", "Daily report", Some("Findings"));
+        report.surface_seq = Some(12);
+        append_saved_delivery(&saved.path, &report, DELIVERY_REPORT_NOTICE);
+
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let date = SurfaceItemId::new();
+        let reply = SurfaceItemId::new();
+        let later = SurfaceItemId::new();
+        let notice = SurfaceItemId::new();
+        let system = |id, text| SurfaceItem::SystemMessage {
+            id,
+            content: DisplayText::new(text),
+            pinned: false,
+            origin: SurfaceItemOrigin::RuntimeContext,
+        };
+        // The hosted compaction probe found the date at 21 before the retained
+        // reply at 9, then the materialized report notice at 23.
+        snapshot.items = vec![
+            system(date.clone(), "date note"),
+            SurfaceItem::AssistantMessage {
+                id: reply.clone(),
+                turn_id: SurfaceTurnId::new(),
+                text: DisplayText::new("reply"),
+                cut_short: None,
+                pinned: false,
+            },
+            system(later.clone(), "later note"),
+            system(notice.clone(), DELIVERY_REPORT_NOTICE),
+        ];
+        snapshot.transcript_positions = [(&date, 21), (&reply, 9), (&later, 22), (&notice, 23)]
+            .into_iter()
+            .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into();
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::System { text: date, .. }, ChatMessage::Assistant(reply), ChatMessage::System { text: later, .. }, ChatMessage::Delivery(d)] if date == "date note" && reply == "reply" && later == "later note" && d.label == report.label && d.body == report.body),
+            "{rows:?}"
+        );
+        snapshot.items.pop();
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::System { .. }, ChatMessage::Assistant(_), ChatMessage::Delivery(d), ChatMessage::System { .. }] if d.id == report.id),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn typed_rows_place_an_unsaved_delivery_by_sequence_and_an_old_record_by_message_index() {
+        let home = isolate_orca_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "older report").unwrap();
+        writer.enter_turn(orca_core::thread_identity::TurnId::new());
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        writer
+            .append_message(&Message::system("hidden context".into()))
+            .unwrap();
+        writer
+            .append_message(&Message::user("first saved row".into()))
+            .unwrap();
+        append_saved_delivery(
+            &saved.path,
+            &delivery("old", "Older report", None),
+            DELIVERY_REPORT_NOTICE,
+        );
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let dated = SurfaceItemId::new();
+        let retained = SurfaceItemId::new();
+        let system = |id, text| SurfaceItem::SystemMessage {
+            id,
+            content: DisplayText::new(text),
+            pinned: false,
+            origin: SurfaceItemOrigin::RuntimeContext,
+        };
+        snapshot.items = vec![
+            system(dated.clone(), "date note"),
+            system(retained.clone(), "retained"),
+        ];
+        snapshot.transcript_positions = [(&dated, 21), (&retained, 9)]
+            .into_iter()
+            .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into();
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::System { text: first, .. }, ChatMessage::Delivery(old), ChatMessage::System { text: last, .. }]
+            if first == "date note" && old.id == "old" && last == "retained"),
+            "{rows:?}"
+        );
+        let mut unsaved = delivery("unsaved", "Unsaved report", None);
+        unsaved.surface_seq = Some(10);
+        let rows = place_deliveries(&snapshot, [(&unsaved, None, 0)]);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::System { .. }, ChatMessage::System { text, .. }, ChatMessage::Delivery(report)]
+            if text == "retained" && report.id == "unsaved"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn typed_reopen_places_deliveries_after_the_tool_even_when_raw_history_puts_steer_later() {
+        use orca_runtime::surface::{
+            SurfaceInputCorrelationId, SurfaceInputPresentation, SurfaceToolCallId,
+            SurfaceToolResultKind, SurfaceToolTerminal, SurfaceUserInputState,
+            ToolInvocationStarted, ToolTerminalSource,
+        };
+
+        let home = isolate_orca_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "steered").unwrap();
+        writer.enter_turn(orca_core::thread_identity::TurnId::new());
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        writer
+            .append_message(&Message::Tool {
+                tool_call_id: "call".into(),
+                content: "tool output".into(),
+                images: vec![],
+                terminal: None,
+                pinned: false,
+            })
+            .unwrap();
+        for id in ["first", "second"] {
+            let mut report = delivery(id, id, Some("Findings"));
+            report.surface_seq = Some(12);
+            append_saved_delivery(&saved.path, &report, DELIVERY_REPORT_NOTICE);
+        }
+        writer
+            .append_message(&Message::user("steer".into()))
+            .unwrap();
+        let mut first = delivery("before-every-row", "Before", None);
+        first.surface_seq = Some(1);
+        append_saved_delivery(&saved.path, &first, "old report");
+
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let steer = SurfaceItemId::new();
+        let tool = SurfaceItemId::new();
+        let reply = SurfaceItemId::new();
+        let turn = SurfaceTurnId::new();
+        snapshot.items = vec![
+            SurfaceItem::UserMessage {
+                id: steer.clone(),
+                turn_id: turn.clone(),
+                pinned: false,
+                input: SurfaceUserInputState::Pending {
+                    presentation: SurfaceInputPresentation::Visible {
+                        text: DisplayText::new("steer"),
+                    },
+                    correlation_id: SurfaceInputCorrelationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                },
+                origin: SurfaceItemOrigin::UserInput,
+            },
+            SurfaceItem::ToolResultMessage {
+                id: tool.clone(),
+                turn_id: turn.clone(),
+                pinned: false,
+                tool_call_id: SurfaceToolCallId::try_new("call").unwrap(),
+                content: DisplayText::new("tool output"),
+                terminal: SurfaceToolTerminal {
+                    kind: SurfaceToolResultKind::Success,
+                    source: ToolTerminalSource::Observed,
+                    invocation_started: ToolInvocationStarted::Yes,
+                },
+            },
+            SurfaceItem::AssistantMessage {
+                id: reply.clone(),
+                turn_id: turn,
+                pinned: false,
+                text: DisplayText::new("next response"),
+                cut_short: None,
+            },
+        ];
+        snapshot.transcript_positions = [(&steer, 8), (&tool, 12), (&reply, 15)]
+            .into_iter()
+            .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into();
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(rows.as_slice(), [ChatMessage::Delivery(before), ChatMessage::User(steer), ChatMessage::ToolCall { output: Some(tool), .. }, ChatMessage::Delivery(first), ChatMessage::Delivery(second), ChatMessage::Assistant(reply)]
+            if before.id == "before-every-row" && steer == "steer" && tool == "tool output" && first.id == "first" && second.id == "second" && reply == "next response"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn typed_alarm_reopen_replaces_the_wake_note_on_either_side() {
+        use orca_runtime::runtime_host::ALARM_WAKE_PROMPT;
+        use orca_runtime::schedules::delivery::DeliveryKind;
+        use orca_runtime::surface::{
+            SurfaceInputCorrelationId, SurfaceInputPresentation, SurfaceUserInputState,
+        };
+
+        for seq in [9, 11] {
+            let home = isolate_orca_home();
+            let _writer =
+                history::SessionWriter::start(home.path(), "mock", None, "alarm wake").unwrap();
+            let saved = history::list_sessions(1).unwrap().remove(0);
+            let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks.clear();
+            let id = SurfaceItemId::new();
+            snapshot.items = vec![SurfaceItem::UserMessage {
+                id: id.clone(),
+                turn_id: SurfaceTurnId::new(),
+                pinned: false,
+                input: SurfaceUserInputState::Pending {
+                    presentation: SurfaceInputPresentation::Visible {
+                        text: DisplayText::new(ALARM_WAKE_PROMPT),
+                    },
+                    correlation_id: SurfaceInputCorrelationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                },
+                origin: SurfaceItemOrigin::UserInput,
+            }];
+            snapshot.transcript_positions = std::collections::BTreeMap::from([(
+                format!("item:{}", id.as_str()),
+                SequenceNumber::new(10),
+            )])
+            .into();
+            let rows = reopen(&snapshot, &saved.session_id);
+            assert!(
+                matches!(rows.as_slice(), [row] if row.is_alarm_wake_note()),
+                "{rows:?}"
+            );
+
+            let mut alarm = delivery("alarm", "Alarm due: check CI", None);
+            alarm.kind = DeliveryKind::Alarm;
+            alarm.surface_seq = Some(seq);
+            append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+            let rows = reopen(&snapshot, &saved.session_id);
+            assert!(
+                matches!(rows.as_slice(), [ChatMessage::Delivery(row)] if row.label == alarm.label),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_reopen_places_two_reports_and_an_alarm_at_their_saved_messages() {
+        use orca_runtime::{runtime_host::ALARM_WAKE_PROMPT, schedules::delivery::DeliveryKind};
+        for alarm_first in [false, true] {
+            let home = isolate_orca_home();
+            let mut writer =
+                history::SessionWriter::start(home.path(), "mock", None, "raw").unwrap();
+            writer.enter_turn(orca_core::thread_identity::TurnId::new());
+            let saved = history::list_sessions(1).unwrap().remove(0);
+            append_saved_delivery(
+                &saved.path,
+                &delivery("r1", "Report one", None),
+                DELIVERY_REPORT_NOTICE,
+            );
+            let mut alarm = delivery("a1", "Alarm due: check CI", None);
+            alarm.kind = DeliveryKind::Alarm;
+            let wake = Message::user(ALARM_WAKE_PROMPT.into());
+            if !alarm_first {
+                writer.append_message(&wake).unwrap();
+            }
+            append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+            if alarm_first {
+                writer.append_message(&wake).unwrap();
+            }
+            writer
+                .append_message(&Message::user("next".into()))
+                .unwrap();
+            append_saved_delivery(
+                &saved.path,
+                &delivery("r2", "Report two", None),
+                "unreadable report body",
+            );
+            writer.append_message(&wake).unwrap();
+            let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+            snapshot.tasks.clear();
+            let rows = reopen(&snapshot, &saved.session_id);
+            let export = home.path().join("export.jsonl");
+            history::SessionStore::new()
+                .export_session(&saved.session_id, &export)
+                .unwrap();
+            let exported = std::fs::read_to_string(export).unwrap();
+            assert_eq!(exported.matches("runtime.delivery.presented").count(), 3);
+            assert!(exported.contains(DELIVERY_REPORT_NOTICE.lines().next().unwrap()));
+            assert!(
+                matches!(rows.as_slice(), [ChatMessage::Delivery(first), ChatMessage::Delivery(alarm), ChatMessage::User(next), ChatMessage::Delivery(second), ChatMessage::System { text, .. }] if first.label == "Report one" && first.body.as_deref() == Some("Findings") && alarm.label == "Alarm due: check CI" && next == "next" && second.label == "Report two" && second.body.is_none() && text == crate::state_reducer::ALARM_WAKE_NOTE),
+                "{rows:?}"
+            );
+        }
     }
 }

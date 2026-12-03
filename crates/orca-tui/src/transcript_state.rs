@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use orca_core::plan_types::PlanItem;
 use orca_core::proposed_plan::ProposedPlanStreamParser;
+use orca_runtime::schedules::delivery::{DeliveryKind, PresentedDelivery};
 
 use crate::composer_images::TuiImage;
 use crate::diagnostics::TuiDiagnostic;
@@ -45,10 +46,21 @@ pub enum ChatMessage {
     },
     Diagnostic(TuiDiagnostic),
     Error(String),
+    Delivery(PresentedDelivery),
     System {
         text: String,
         expanded: bool,
     },
+}
+
+impl ChatMessage {
+    pub(crate) fn is_alarm_delivery(&self) -> bool {
+        matches!(self, Self::Delivery(delivery) if delivery.kind == DeliveryKind::Alarm)
+    }
+
+    pub(crate) fn is_alarm_wake_note(&self) -> bool {
+        matches!(self, Self::System { text, .. } if text == crate::state_reducer::ALARM_WAKE_NOTE)
+    }
 }
 
 #[derive(Default)]
@@ -76,6 +88,8 @@ pub(crate) struct TranscriptState {
     pub(crate) proposed_plan_parser: ProposedPlanStreamParser,
     pub(crate) assistant_stream: StreamingMarkdownAssembler,
     pub(crate) assistant_stream_tail: Option<usize>,
+    pub(crate) assistant_reply_open: bool,
+    pub(crate) pending_deliveries: Vec<PresentedDelivery>,
 }
 
 impl TranscriptState {

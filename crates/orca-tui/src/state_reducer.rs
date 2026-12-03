@@ -6,6 +6,7 @@ use orca_core::approval_types::ApprovalMode;
 use orca_core::conversation::ConversationTarget;
 use orca_core::proposed_plan::{ProposedPlanSegment, ProposedPlanStreamParser};
 use orca_runtime::runtime_host::RuntimeWake;
+use orca_runtime::schedules::delivery::PresentedDelivery;
 
 use crate::diagnostics::{DiagnosticContext, TuiDiagnostic};
 use crate::display_text::truncate_to_display_width;
@@ -541,9 +542,19 @@ impl AppState {
                     self.finish_assistant_stream();
                     match self.queued_message_for_turn(&turn_id) {
                         Some((text, images)) => self.push_user_message_with_images(text, &images),
-                        None => self.push_message(runtime_wake_message(
-                            wake.unwrap_or(RuntimeWake::ChildResults),
-                        )),
+                        None => {
+                            let row =
+                                runtime_wake_message(wake.unwrap_or(RuntimeWake::ChildResults));
+                            if !row.is_alarm_wake_note()
+                                || !self
+                                    .transcript
+                                    .messages
+                                    .last()
+                                    .is_some_and(ChatMessage::is_alarm_delivery)
+                            {
+                                self.push_message(row);
+                            }
+                        }
                     }
                     self.scroll_to_bottom();
                     self.runtime_turn_id = Some(turn_id);
@@ -568,6 +579,20 @@ impl AppState {
                     self.enter_running();
                 }
                 self.replace_runtime_queue_projection(snapshot);
+            }
+            TuiEvent::Delivery(delivery) => {
+                if self.conversation_target == ConversationTarget::Main
+                    && !self.delivery_already_visible(&delivery.id)
+                {
+                    if self.transcript.assistant_reply_open {
+                        self.transcript.pending_deliveries.push(delivery);
+                    } else {
+                        self.flush_proposed_plan_parser();
+                        self.finish_assistant_stream();
+                        self.append_delivery_row(delivery);
+                    }
+                    self.scroll_to_bottom();
+                }
             }
             TuiEvent::AlarmsUpdated(view) => {
                 let previous = self.alarms.take();
@@ -666,7 +691,8 @@ impl AppState {
                 if self.suppress_background_main_session_output {
                     return;
                 }
-                self.finish_assistant_stream();
+                self.finish_assistant_markdown();
+                self.transcript.assistant_reply_open |= !text.is_empty();
                 let last = self.transcript.messages.len().saturating_sub(1);
                 if last >= self.transcript.call_start
                     && matches!(
@@ -695,6 +721,7 @@ impl AppState {
             }
             TuiEvent::OpenMessageRestored(text) => {
                 self.transcript.assistant_stream.restore_open_reply();
+                self.transcript.assistant_reply_open = true;
                 self.handle_message_delta(&text);
             }
             TuiEvent::ProposedPlanDelta(text) => {
@@ -726,14 +753,24 @@ impl AppState {
                 }
                 self.reconcile_assistant_response(message.as_deref(), reasoning.as_deref());
             }
+            TuiEvent::AssistantStreamClosed => {
+                if !self.suppress_background_main_session_output {
+                    if !self.transcript.pending_deliveries.is_empty() {
+                        self.flush_proposed_plan_parser();
+                        self.finish_assistant_stream();
+                    }
+                    self.transcript.assistant_reply_open = false;
+                }
+            }
             TuiEvent::AssistantReplyKept(reason) => {
                 if self.suppress_background_main_session_output {
                     return;
                 }
                 self.take_trailing_receiving_tool_calls();
                 self.flush_proposed_plan_parser();
-                self.finish_assistant_stream();
+                self.finish_assistant_markdown();
                 self.push_message(ChatMessage::AssistantCutShort(reason));
+                self.flush_pending_deliveries();
                 self.transcript.call_start = self.transcript.messages.len();
             }
             TuiEvent::ToolRequested { id, name, target } => {
@@ -828,7 +865,7 @@ impl AppState {
                         *output = progress_output;
                     });
                 } else {
-                    self.finish_assistant_stream();
+                    self.finish_assistant_markdown();
                     self.push_message(ChatMessage::ToolCall {
                         id,
                         name: name.unwrap_or_else(|| "tool".to_string()),
@@ -1203,6 +1240,7 @@ impl AppState {
                 self.cancel_latest_queued_edit();
                 self.user_input_dialog = None;
                 self.reset_assistant_stream();
+                self.flush_pending_deliveries();
                 self.clear_receiving_tool_progress();
                 self.push_message(ChatMessage::Diagnostic(TuiDiagnostic::from_message(
                     DiagnosticContext::Operation,
@@ -2019,7 +2057,7 @@ impl AppState {
             self.handle_message_delta(message);
         }
         if !receiving.is_empty() {
-            self.finish_assistant_stream();
+            self.finish_assistant_markdown();
             for row in receiving {
                 self.push_message(row);
             }
@@ -2090,9 +2128,11 @@ impl AppState {
         });
         self.transcript.proposed_plan_parser = ProposedPlanStreamParser::default();
         self.reset_assistant_stream();
+        self.flush_pending_deliveries();
     }
 
     pub(crate) fn handle_message_delta(&mut self, text: &str) {
+        self.transcript.assistant_reply_open |= !text.is_empty();
         for segment in self.transcript.proposed_plan_parser.push(text) {
             self.push_proposed_plan_segment(segment);
         }
@@ -2107,11 +2147,13 @@ impl AppState {
     pub(crate) fn push_proposed_plan_segment(&mut self, segment: ProposedPlanSegment) {
         match segment {
             ProposedPlanSegment::Agent(text) => {
+                self.transcript.assistant_reply_open |= !text.is_empty();
                 let actions = self.transcript.assistant_stream.push(&text);
                 self.apply_streaming_markdown_actions(actions);
             }
             ProposedPlanSegment::Plan(text) => {
-                self.finish_assistant_stream();
+                self.transcript.assistant_reply_open |= !text.is_empty();
+                self.finish_assistant_markdown();
                 self.push_proposed_plan_delta(text);
             }
         }
@@ -2192,7 +2234,46 @@ impl AppState {
         }
     }
 
+    pub(crate) fn delivery_already_visible(&self, id: &str) -> bool {
+        self.transcript
+            .pending_deliveries
+            .iter()
+            .any(|delivery| delivery.id == id)
+            || self
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(row, ChatMessage::Delivery(delivery) if delivery.id == id))
+    }
+
+    fn append_delivery_row(&mut self, delivery: PresentedDelivery) {
+        let row = ChatMessage::Delivery(delivery);
+        if row.is_alarm_delivery()
+            && self
+                .transcript
+                .messages
+                .last()
+                .is_some_and(ChatMessage::is_alarm_wake_note)
+        {
+            self.replace_message(self.transcript.messages.len() - 1, row);
+        } else {
+            self.push_message(row);
+        }
+    }
+
+    fn flush_pending_deliveries(&mut self) {
+        self.transcript.assistant_reply_open = false;
+        for delivery in std::mem::take(&mut self.transcript.pending_deliveries) {
+            self.append_delivery_row(delivery);
+        }
+    }
+
     pub(crate) fn finish_assistant_stream(&mut self) {
+        self.finish_assistant_markdown();
+        self.flush_pending_deliveries();
+    }
+
+    fn finish_assistant_markdown(&mut self) {
         let actions = self.transcript.assistant_stream.finish();
         self.apply_streaming_markdown_actions(actions);
         self.transcript.assistant_stream = StreamingMarkdownAssembler::default();
@@ -2218,6 +2299,7 @@ impl AppState {
     }
 
     pub(crate) fn reset_assistant_stream(&mut self) {
+        self.transcript.assistant_reply_open = false;
         self.transcript.assistant_stream = StreamingMarkdownAssembler::default();
         self.transcript.assistant_stream_tail = None;
     }

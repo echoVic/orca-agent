@@ -501,11 +501,6 @@ pub(crate) fn handle_hosted_session_action(
                     Some(attachment_routing),
                 );
                 let _ = event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
-                announce_runtime_ready(
-                    thread.as_ref().expect("forked hosted thread"),
-                    event_tx,
-                    control,
-                );
                 if let Some(runtime_thread) = thread.as_ref() {
                     if let Err(error) = emit_typed_history_snapshot(
                         runtime_thread,
@@ -519,6 +514,7 @@ pub(crate) fn handle_hosted_session_action(
                     } else {
                         announce_leaving(event_tx);
                     }
+                    announce_runtime_ready(runtime_thread, event_tx, control);
                 }
             }
             Err(error) => {
@@ -618,7 +614,6 @@ pub(crate) fn handle_hosted_session_action(
                     if let Some(runtime_thread) = thread.as_ref() {
                         let _ =
                             event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
-                        announce_runtime_ready(runtime_thread, event_tx, control);
                         if let Err(error) = emit_typed_history_snapshot(
                             runtime_thread,
                             &mode,
@@ -631,6 +626,7 @@ pub(crate) fn handle_hosted_session_action(
                         } else {
                             announce_leaving(event_tx);
                         }
+                        announce_runtime_ready(runtime_thread, event_tx, control);
                     }
                 }
                 Err(error) => {

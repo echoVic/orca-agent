@@ -462,6 +462,7 @@ pub enum TuiEvent {
     },
     PromptQueueUpdated(orca_runtime::prompt_queue::PromptQueueSnapshot),
     AlarmsUpdated(Option<orca_runtime::AlarmsView>),
+    Delivery(orca_runtime::schedules::delivery::PresentedDelivery),
     AlarmLimitReached,
     /// The running turn accepted a `SubmitNow` follow-up; the model sees it
     /// before its next request.
@@ -487,6 +488,7 @@ pub enum TuiEvent {
         retry: Option<orca_core::provider_types::ProviderRetry>,
     },
     AssistantResponseCompleted(Option<String>, Option<String>),
+    AssistantStreamClosed,
     AssistantReplyKept(orca_core::conversation::CutShort),
     ToolRequested {
         id: String,

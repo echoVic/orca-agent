@@ -80,7 +80,9 @@ impl AnnouncedAgentLines {
     }
 }
 
-pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String)> {
+pub(crate) fn positioned_lines(
+    snapshot: &SurfaceSnapshot,
+) -> Vec<(usize, Option<SequenceNumber>, String)> {
     if !snapshot
         .tasks
         .iter()
@@ -293,7 +295,7 @@ pub(crate) fn positioned_lines(snapshot: &SurfaceSnapshot) -> Vec<(usize, String
     }
     rows.sort_unstable();
     rows.into_iter()
-        .map(|(boundary, _, _, _, _, text)| (boundary, text))
+        .map(|(boundary, position, _, _, _, text)| (boundary, position, text))
         .collect()
 }
 

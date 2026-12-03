@@ -2436,6 +2436,98 @@ pub(crate) mod live_child_for_test {
     }
 
     #[test]
+    fn returning_to_main_restores_a_delivery_in_typed_order_and_deduplicates_its_event() {
+        use crate::attachment_routing::{AttachmentRouting, accept_attached_tui_event};
+        use crate::test_support::{DELIVERY_REPORT_NOTICE, append_saved_delivery, delivery};
+        use crate::transcript_state::ChatMessage;
+        use orca_runtime::surface::{
+            DisplayText, SequenceNumber, SurfaceItem, SurfaceItemId, SurfaceTurnId,
+        };
+
+        let fixture = ViewOnChild::start();
+        let store = orca_runtime::history::SessionStore::new();
+        let path = store
+            .load_session(fixture.parent.session_id().unwrap())
+            .unwrap()
+            .path;
+        let mut report = delivery("r1", "Report while visiting a child", Some("Findings"));
+        report.surface_seq = Some(10);
+        append_saved_delivery(&path, &report, DELIVERY_REPORT_NOTICE);
+
+        let parent = SessionAttachmentId::new(1);
+        let routing = std::sync::Arc::new(std::sync::Mutex::new(AttachmentRouting::new(parent)));
+        let (root, displayed) = crossbeam_channel::unbounded();
+        AttachmentRouting::switch_attachment(&routing, &root, parent.next(), Some(parent), false);
+        let mut state = fresh_state();
+        for event in displayed.try_iter() {
+            if let Some(event) = accept_attached_tui_event(&mut state, event).unwrap() {
+                state.update(event);
+            }
+        }
+        routing
+            .lock()
+            .unwrap()
+            .route(&root, parent, TuiEvent::Delivery(report.clone()));
+        assert!(displayed.is_empty());
+        assert!(!state.delivery_already_visible(&report.id));
+
+        let snapshot = super::snapshot_for_return(&routing, &root, parent, || {
+            routing
+                .lock()
+                .unwrap()
+                .route(&root, parent, TuiEvent::Delivery(report.clone()));
+            let mut snapshot = super::read_parent_snapshot(&fixture.parent)?;
+            let turn_id = SurfaceTurnId::new();
+            let earlier = SurfaceItemId::new();
+            let later = SurfaceItemId::new();
+            snapshot.items = [(&earlier, "earlier reply"), (&later, "later reply")]
+                .into_iter()
+                .map(|(id, text)| SurfaceItem::AssistantMessage {
+                    id: id.clone(),
+                    turn_id: turn_id.clone(),
+                    text: DisplayText::new(text),
+                    cut_short: None,
+                    pinned: false,
+                })
+                .collect();
+            snapshot.transcript_positions = [(&earlier, 9), (&later, 11)]
+                .into_iter()
+                .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into();
+            Ok(snapshot)
+        })
+        .unwrap();
+        super::project_returned_main(
+            &fixture.parent,
+            &snapshot,
+            parent,
+            &root,
+            &fixture.control,
+            &routing,
+        )
+        .unwrap();
+        AttachmentRouting::release_deferred_parent_events(&routing, &root);
+        let later = delivery("r2", "Report after returning", None);
+        routing
+            .lock()
+            .unwrap()
+            .route(&root, parent, TuiEvent::Delivery(later));
+        for event in displayed.try_iter() {
+            if let Some(event) = accept_attached_tui_event(&mut state, event).unwrap() {
+                state.update(event);
+            }
+        }
+        let rows = state.transcript.messages.as_slice();
+        assert!(
+            matches!(rows, [ChatMessage::Assistant(earlier), ChatMessage::Delivery(report), ChatMessage::Assistant(later), ChatMessage::Delivery(after)]
+            if earlier == "earlier reply" && report.id == "r1" && later == "later reply" && after.id == "r2"),
+            "{rows:?}"
+        );
+        fixture.shutdown();
+    }
+
+    #[test]
     fn queued_tool_committed_during_a_visit_is_rebuilt_in_order() {
         let fixture = ViewOnChild::start();
         let marker = fixture._home.path().join("release-read");

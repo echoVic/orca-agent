@@ -2849,6 +2849,7 @@ fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool 
         | ChatMessage::Diagnostic(_)
         | ChatMessage::Error(_)
         | ChatMessage::System { .. }
+        | ChatMessage::Delivery(_)
         | ChatMessage::ProposedPlan(_)
         | ChatMessage::PlanUpdate { .. } => true,
         ChatMessage::Assistant(_) | ChatMessage::AssistantChunk { .. } => matches!(
@@ -2857,6 +2858,7 @@ fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool 
                 | ChatMessage::Diagnostic(_)
                 | ChatMessage::Error(_)
                 | ChatMessage::System { .. }
+                | ChatMessage::Delivery(_)
                 | ChatMessage::User(_)
                 | ChatMessage::Image(_)
         ),
@@ -3125,6 +3127,15 @@ fn append_message_lines(
         }
         ChatMessage::Diagnostic(diagnostic) => {
             append_diagnostic_lines(lines, diagnostic, theme);
+        }
+        ChatMessage::Delivery(delivery) => {
+            lines.extend(system_notice_lines(&delivery.label, theme.muted_style()));
+            if let Some(body) = &delivery.body {
+                for mut line in render_markdown(body, width.saturating_sub(6), theme) {
+                    line.spans.insert(0, Span::raw("      "));
+                    lines.push(line);
+                }
+            }
         }
         ChatMessage::System { text, expanded } => {
             append_system_lines(lines, text, *expanded, force_expand, width, theme);
@@ -16278,6 +16289,83 @@ mod tests {
 
         assert_eq!(state.transcript.message_revisions[0], before[0]);
         assert_ne!(state.transcript.message_revisions[1], before[1]);
+    }
+
+    #[test]
+    fn delivery_frames_show_labels_and_markdown() {
+        use orca_runtime::schedules::delivery::DeliveryKind;
+
+        for (label, body, kind, width, expected) in [
+            (
+                "Daily report",
+                Some("First **finding**.\n\nSecond paragraph."),
+                DeliveryKind::Report,
+                80,
+                vec![
+                    "Daily report",
+                    "      First finding.",
+                    "      Second paragraph.",
+                ],
+            ),
+            (
+                "Daily failed",
+                Some("Provider timed out."),
+                DeliveryKind::Report,
+                80,
+                vec!["Daily failed", "      Provider timed out."],
+            ),
+            (
+                "Daily failed. Task paused after 3 failed runs.",
+                Some("Provider timed out."),
+                DeliveryKind::Report,
+                80,
+                vec![
+                    "Task paused after 3 failed runs.",
+                    "      Provider timed out.",
+                ],
+            ),
+            (
+                "Alarm due: check CI",
+                None,
+                DeliveryKind::Alarm,
+                80,
+                vec!["Alarm due: check CI"],
+            ),
+            (
+                "A long report label that must wrap without losing words",
+                None,
+                DeliveryKind::Report,
+                32,
+                vec!["A long report label", "without losing", "      words"],
+            ),
+        ] {
+            let mut state = test_state();
+            let theme = Theme::named(orca_core::config::ThemeName::Dark);
+            let mut delivery = crate::test_support::delivery("one", label, body);
+            delivery.kind = kind;
+            state.update(TuiEvent::Delivery(delivery));
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 22)).unwrap();
+            terminal
+                .draw(|frame| render(frame, &mut state, &TextArea::default(), &theme))
+                .unwrap();
+            let drawn = format!("{:?}", terminal.backend().buffer());
+            for text in expected {
+                assert!(drawn.contains(text), "{text:?} in {drawn}");
+            }
+            assert!(!drawn.contains("**finding**"));
+            let query = label.split_whitespace().next().unwrap();
+            state.push_message(ChatMessage::Assistant(format!(
+                "Neighboring reply includes {query}."
+            )));
+            state.open_transcript_search();
+            state.replace_transcript_search_query(query);
+            terminal
+                .draw(|frame| render(frame, &mut state, &TextArea::default(), &theme))
+                .unwrap();
+            state.refresh_transcript_search();
+            assert_eq!(state.transcript.search.match_count(), 1, "{label}");
+        }
     }
 
     #[test]
