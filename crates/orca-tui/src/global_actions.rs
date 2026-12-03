@@ -75,7 +75,7 @@ where
             state.open_transcript_search();
         }
         GlobalShortcut::SearchConversations => {
-            if state.console.is_some() {
+            if state.console_layout() != crate::console::ConsoleLayout::Off {
                 if state.blocking_layer().is_none()
                     && state.slash_menu.is_none()
                     && state.mention.phase.is_none()

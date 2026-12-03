@@ -2456,6 +2456,34 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_s_opens_sessions_when_the_console_is_hidden_after_resize() {
+        let _home = crate::test_support::isolate_orca_home();
+        let mut fixture = console_threads_fixture();
+        draw_surface_fixture(&mut fixture, 90, 30);
+        assert_eq!(
+            fixture.state.console_layout(),
+            crate::console::ConsoleLayout::Off
+        );
+        assert!(fixture.state.console.is_some());
+
+        console_key(&mut fixture, 's');
+        assert_eq!(
+            fixture.state.command_surface.as_ref().map(|page| page.kind),
+            Some(SurfaceKind::Sessions)
+        );
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .threads
+                .search
+                .is_none()
+        );
+    }
+
+    #[test]
     fn ctrl_s_in_goals_and_workflows_stops_the_selected_run() {
         let mut fixture = console_threads_fixture();
         crate::surfaces::goals_workflows::open_workflows_for_test(&mut fixture.state);

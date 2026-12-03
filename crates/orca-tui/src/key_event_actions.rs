@@ -2035,7 +2035,7 @@ where
         && state.slash_menu.is_none()
         && state.mention.phase.is_none()
         && state.mention.candidates.is_empty()
-        && state.console.is_some()
+        && state.console_layout() != crate::console::ConsoleLayout::Off
     {
         crate::console::actions::begin_threads_search(state);
         vim_state.cancel_pending_command();
