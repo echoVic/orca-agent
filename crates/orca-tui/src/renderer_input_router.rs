@@ -2157,12 +2157,16 @@ mod tests {
     fn threads_search_loads_more_matching_conversations_from_the_catalog_worker() {
         let (mut fixture, results) = preview_fixture();
         let timeout = Duration::from_secs(2);
+        let (release_page, wait_for_preview) = mpsc::bounded(1);
         crate::console::catalog_loading::with_catalog_loader(
-            |workspace, offset, query| {
+            move |workspace, offset, query| {
                 assert_eq!(query, Some("login"));
                 match offset {
                     0 => Ok(paged_sessions(&[("login first", workspace)], Some(1), true)),
-                    1 => Ok(paged_sessions(&[("login second", workspace)], None, true)),
+                    1 => {
+                        wait_for_preview.recv_timeout(timeout).unwrap();
+                        Ok(paged_sessions(&[("login second", workspace)], None, true))
+                    }
                     _ => panic!("unexpected catalog offset {offset}"),
                 }
             },
@@ -2170,19 +2174,32 @@ mod tests {
                 route_surface_event(&mut fixture, Event::Paste("login".into()));
                 fixture.state.update(results.recv_timeout(timeout).unwrap());
                 assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("1 matches"));
-                surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
-                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                crate::console::preview::with_loader(
+                    |_| Ok(Vec::new()),
+                    || surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE),
+                );
+                let deadline = std::time::Instant::now() + timeout;
+                let preview = results
+                    .recv_deadline(deadline)
+                    .expect("preview completes first");
+                assert!(matches!(
+                    preview,
+                    TuiEvent::ConversationPreviewLoaded { .. }
+                ));
+                release_page.send(()).unwrap();
+                fixture.state.update(preview);
+                loop {
+                    let event = results
+                        .recv_deadline(deadline)
+                        .expect("second catalog page");
+                    fixture.state.update(event);
+                    let threads = &fixture.state.console.as_ref().unwrap().threads;
+                    if threads.visible_catalog().unwrap().sessions().len() == 2 {
+                        break;
+                    }
+                }
                 let frame = draw_surface_fixture(&mut fixture, 160, 40);
                 assert!(frame.contains("2 matches"), "{frame}");
-                let catalog = fixture
-                    .state
-                    .console
-                    .as_ref()
-                    .unwrap()
-                    .threads
-                    .visible_catalog()
-                    .unwrap();
-                assert_eq!(catalog.sessions().len(), 2);
             },
         );
     }
