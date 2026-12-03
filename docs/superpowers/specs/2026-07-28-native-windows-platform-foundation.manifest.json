@@ -189,6 +189,13 @@
       "review-commit-hook-fixture",
       "crates/orca-tui/src/console/review/actions_tests.rs",
       "unix_std_api",
+      2,
+      "windows-test-portability"
+    ],
+    [
+      "review-push-askpass-fixture",
+      "crates/orca-tui/src/console/review/push_tests.rs",
+      "unix_std_api",
       1,
       "windows-test-portability"
     ],
@@ -196,7 +203,7 @@
       "console-review-link-fixture",
       "crates/orca-tui/src/console/review/git.rs",
       "unix_std_api",
-      4,
+      5,
       "windows-test-portability"
     ],
     [
@@ -637,7 +644,7 @@
       "process-helper-shells",
       "crates/orca-tools/src/process.rs",
       "unix_shell_spawn",
-      8,
+      9,
       "process-ownership-plan"
     ],
     [
@@ -749,7 +756,7 @@
       "tui-pty-contract-signal-libc",
       "tests/tui_pty_contract.rs",
       "unix_libc_process",
-      11,
+      12,
       "windows-test-portability"
     ],
     [
@@ -763,7 +770,7 @@
       "tui-pty-contract-job-control-session",
       "tests/tui_pty_contract.rs",
       "unix_std_api",
-      1,
+      2,
       "windows-test-portability"
     ],
     [

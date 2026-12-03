@@ -37,4 +37,4 @@ Threads                           │ ›  Read the todo tests and suggest a reg
                                   │ › Add the regression case and check that it passes when the todo is already │
                                   │   complete.                                                                 │
                                   │─────────────────────────────────────────────────────────────────────────────│Enter to view diff · s to stage file
-                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │r to refresh
+                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │o to open in editor · r to refresh

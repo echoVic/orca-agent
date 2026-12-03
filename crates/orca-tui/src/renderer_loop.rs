@@ -221,7 +221,9 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     )
                     .route(event, Instant::now(), || clear_terminal(terminal))?;
                     if let Some(offset) = offset
-                        && (resize || before != Some(input_placement(state)))
+                        && (resize
+                            || state.review_editor.is_some()
+                            || before != Some(input_placement(state)))
                     {
                         barrier.set(Some(offset));
                     }
@@ -245,6 +247,12 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         )
                     });
                 }
+            }
+            if let Some(editor) = state.review_editor.take() {
+                deferred_input.clear();
+                let result = input_wake.run_editor(editor);
+                crate::console::review::editor_finished(state, result);
+                frame.resume(terminal, presentation)?;
             }
             runtime.sync_composer(config, workspace_root, state, textarea, Instant::now());
             if let Some(code) = iteration.exit_code {

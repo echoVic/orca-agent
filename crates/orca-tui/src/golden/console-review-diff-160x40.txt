@@ -35,6 +35,6 @@ Threads                           │ ›  Read the todo tests and suggest a reg
                                   │     waiting for activity, turn 1, not started                               │
                                   │─────────────────────────────────────────────────────────────────────────────│
                                   │ › Add the regression case and check that it passes when the todo is already │
-                                  │   complete.                                                                 │
-                                  │─────────────────────────────────────────────────────────────────────────────│s to stage hunk · PgUp/PgDn to scroll
-                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │Esc to return · r to refresh
+                                  │   complete.                                                                 │s to stage hunk · Enter to comment
+                                  │─────────────────────────────────────────────────────────────────────────────│PgUp/PgDn to scroll · Esc to return
+                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │o to open in editor · r to refresh

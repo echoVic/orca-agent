@@ -82,6 +82,7 @@ pub(crate) fn handle_console_key(
     config: &mut RunConfig,
     shared_config: &Arc<Mutex<RunConfig>>,
     action_tx: &Sender<UserAction>,
+    append_comment: impl FnOnce(&mut AppState, String),
 ) -> bool {
     if state.console_layout() == ConsoleLayout::Off {
         return false;
@@ -155,7 +156,13 @@ pub(crate) fn handle_console_key(
                     KeyCode::Enter => overview::open_selected(state, action_tx),
                     _ => {}
                 },
-                DetailsTab::Review => review::handle_key(state, key),
+                DetailsTab::Review => {
+                    if let Some(comment) = review::comment_key(state, key, action_tx) {
+                        append_comment(state, comment);
+                    } else {
+                        review::handle_key(state, key);
+                    }
+                }
                 DetailsTab::Plan | DetailsTab::Usage => {
                     let console = state.console.as_mut().unwrap();
                     let scroll = if tab == DetailsTab::Plan {
@@ -461,6 +468,7 @@ pub(crate) fn handle_column_click(
                 config,
                 shared_config,
                 action_tx,
+                |_, _| {},
             );
         } else {
             preview::sync_preview(state);

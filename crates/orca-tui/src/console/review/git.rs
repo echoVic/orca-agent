@@ -723,7 +723,7 @@ fn push_target(
                 workspace,
                 &[
                     "for-each-ref",
-                    "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
+                    "--format=%(objectname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
                     &reference,
                 ],
             ),
@@ -734,8 +734,11 @@ fn push_target(
     if output.stdout.is_empty() {
         return Err("Commit before pushing this branch.".into());
     }
-    let upstream = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "Git could not find the upstream branch.")?;
+    let (tip, upstream) = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|text| text.split_once('\0'))
+        .filter(|(tip, _)| is_object_id(tip))
+        .ok_or("Git could not find the upstream branch.")?;
     let mut fields = upstream.trim_end_matches('\n').split('\0');
     if let (Some(remote), Some(destination), Some(tracking)) =
         (fields.next(), fields.next(), fields.next())
@@ -743,7 +746,7 @@ fn push_target(
         && !tracking.is_empty()
         && let Some(destination) = destination.strip_prefix("refs/heads/")
     {
-        let range = format!("{tracking}..{reference}");
+        let range = format!("{tracking}..{tip}");
         let query = "count commits to push";
         let output = require_success(
             checked(run(workspace, &["rev-list", "--count", &range]), query)?,
@@ -754,6 +757,7 @@ fn push_target(
             .and_then(|text| text.parse().ok())
             .ok_or("Git could not count commits to push.")?;
         return Ok(PushTarget {
+            tip: tip.into(),
             remote: remote.into(),
             branch: branch.clone(),
             destination: destination.into(),
@@ -774,6 +778,7 @@ fn push_target(
         _ => return Err("Set an upstream to push this branch.".into()),
     };
     Ok(PushTarget {
+        tip: tip.into(),
         remote: remote.into(),
         branch: branch.clone(),
         destination: branch.clone(),
@@ -787,9 +792,14 @@ fn push(
     target: &PushTarget,
 ) -> Result<String, String> {
     verify_write_root(workspace, root)?;
+    let reference = format!("refs/heads/{}", target.branch);
+    if read_commit_ref(workspace, &reference)?.as_deref() != Some(target.tip.as_str()) {
+        return Err("This branch changed. Review and confirm the push again.".into());
+    }
     let output = run_git_write(
         workspace,
         GitWrite::Push {
+            tip: &target.tip,
             remote: &target.remote,
             branch: &target.branch,
             destination: &target.destination,
@@ -805,6 +815,8 @@ fn push(
             "terminal prompts disabled",
             "could not read username",
             "could not read password",
+            "unable to get password from user",
+            "unable to get username from user",
             "authentication failed",
             "permission denied (publickey",
         ]

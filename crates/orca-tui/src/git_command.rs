@@ -66,6 +66,7 @@ pub(crate) enum GitWrite<'a> {
     },
     Commit(&'a str),
     Push {
+        tip: &'a str,
         remote: &'a str,
         branch: &'a str,
         destination: &'a str,
@@ -127,16 +128,28 @@ pub(crate) fn run_git_write(
         }
         GitWrite::Commit(message) => (vec!["commit", "-F", "-"], Some(message.as_bytes())),
         GitWrite::Push {
+            tip,
             remote,
             branch,
             destination,
             set_upstream,
         } => {
-            let mut args = vec!["push", "--no-follow-tags", "--no-mirror"];
-            if set_upstream {
+            let mut args = vec![
+                "-c",
+                "credential.interactive=false",
+                "push",
+                "--no-follow-tags",
+                "--no-mirror",
+            ];
+            let source = if set_upstream {
+                // Git needs the local branch name to record its upstream. It can
+                // still move between the caller's final check and Git reading it.
                 args.push("--set-upstream");
-            }
-            argument = Some(format!("refs/heads/{branch}:refs/heads/{destination}"));
+                format!("refs/heads/{branch}")
+            } else {
+                tip.to_owned()
+            };
+            argument = Some(format!("{source}:refs/heads/{destination}"));
             args.extend(["--", remote, argument.as_deref().unwrap()]);
             (args, None)
         }

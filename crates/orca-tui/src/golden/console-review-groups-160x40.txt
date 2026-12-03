@@ -35,6 +35,6 @@ Threads                           │ ›  Read the todo tests and suggest a reg
                                   │     waiting for activity, turn 1, not started                               │
                                   │─────────────────────────────────────────────────────────────────────────────│
                                   │ › Add the regression case and check that it passes when the todo is already │
-                                  │   complete.                                                                 │
-                                  │─────────────────────────────────────────────────────────────────────────────│Enter to view diff · s to unstage file
-                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │c to commit · r to refresh
+                                  │   complete.                                                                 │Enter to view diff · s to unstage file
+                                  │─────────────────────────────────────────────────────────────────────────────│c to commit · o to open in editor
+                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │r to refresh

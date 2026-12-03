@@ -261,3 +261,39 @@ fn detached_head_cannot_push() {
         assert!(fixture.screen().contains("Check out a branch to push."));
     });
 }
+
+#[test]
+fn a_push_confirmation_expires_when_the_branch_advances() {
+    let Some((mut fixture, remote)) = repositories() else {
+        return;
+    };
+    fixture.git(&["push", "-u", "origin", "review-test"]);
+    let original = tip(remote.path(), "review-test");
+    fixture.seed("notes.txt", "approved commit\n");
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('p'));
+        assert_eq!(
+            fixture.state.confirm.as_ref().unwrap().body,
+            ["1 commit to origin/review-test"]
+        );
+        fixture.seed("notes.txt", "new commit after confirmation\n");
+        confirm(&mut fixture, true);
+        fixture.receive();
+        assert_eq!(tip(remote.path(), "review-test"), original);
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .notice
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .contains("Review and confirm the push again")
+        );
+    });
+}

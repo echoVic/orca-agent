@@ -3871,6 +3871,84 @@ mod tests {
         crate::test_support::assert_golden("console-review-commit-form-160x40", &form);
     }
 
+    fn review_comment_fixture() -> Fixture {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_snapshot(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("new parser"));
+        fixture
+    }
+
+    #[test]
+    fn enter_on_a_hunk_appends_a_quote_to_the_main_draft() {
+        let mut fixture = review_comment_fixture();
+        let original = textarea_text(&fixture.textarea);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let draft = textarea_text(&fixture.textarea);
+        assert!(
+            draft.starts_with(&format!(
+                "{original}\n\nIn `src/parser.rs` lines 1–1:\n\n```diff\n"
+            )),
+            "{draft:?}"
+        );
+        assert!(draft.contains("+new parser\n```\n\n"), "{draft:?}");
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+        assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn a_hunk_comment_from_an_agent_view_returns_to_main_first() {
+        let mut fixture = review_comment_fixture();
+        fixture.state.set_conversation_target(
+            orca_core::conversation::ConversationTarget::subagent("reviewer"),
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ReturnToParentThread)
+        ));
+        assert!(!textarea_text(&fixture.textarea).contains("+new parser"));
+        crate::runtime_event_actions::handle_runtime_event(
+            TuiEvent::ChildFocusChanged { task_id: None },
+            &mut fixture.state,
+            &fixture.action_tx,
+            &Default::default(),
+            &mut fixture.textarea,
+            &mut fixture.vim,
+            &fixture.theme,
+            &mut fixture.presentation,
+        );
+        assert!(textarea_text(&fixture.textarea).contains("+new parser"));
+        assert_eq!(
+            fixture.state.console.as_ref().unwrap().focus,
+            crate::console::ConsoleFocus::Center
+        );
+        assert!(fixture.action_rx.is_empty());
+    }
+
+    #[test]
+    fn a_hunk_comment_while_running_appends_to_the_draft() {
+        let mut fixture = review_comment_fixture();
+        fixture.state.enter_running();
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(textarea_text(&fixture.textarea).contains("+new parser"));
+        assert!(fixture.action_rx.is_empty());
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::QueuePrompt { .. })
+        ));
+    }
+
     #[test]
     fn escape_in_small_screen_fallback_keeps_the_hidden_review_diff_open() {
         let mut fixture = console_conversation_fixture();

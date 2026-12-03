@@ -6,7 +6,9 @@ use orca_core::config::ThemeName;
 use ratatui::backend::CrosstermBackend;
 
 use crate::capability_backend::CapabilityBackend;
-use crate::input_runtime::{InputControl, InputRuntime, InputRuntimeOptions, TerminationTakeover};
+use crate::input_runtime::{
+    DetachRequest, InputControl, InputRuntime, InputRuntimeOptions, TerminationTakeover,
+};
 use crate::presentation::{
     InlineTerminal, clear_terminal, finish_terminal_presentation, initialize_terminal_presentation,
     with_terminal_presentation_cleanup,
@@ -23,6 +25,7 @@ pub(crate) struct TerminalInputReceivers {
     events: mpsc::Receiver<Event>,
     focus_events: mpsc::Receiver<Event>,
     controls: mpsc::Receiver<InputControl>,
+    pub(crate) detach: Option<tokio::sync::mpsc::Sender<DetachRequest>>,
 }
 
 impl TerminalInputReceivers {
@@ -46,6 +49,7 @@ impl TerminalInputReceivers {
             events,
             focus_events,
             controls,
+            detach: None,
         }
     }
 }
@@ -81,6 +85,7 @@ impl PendingTerminalSession {
             events: input_runtime.events().clone(),
             focus_events: input_runtime.focus_events().clone(),
             controls: input_runtime.controls().clone(),
+            detach: Some(input_runtime.detach().clone()),
         };
         let presentation_profile = TerminalPresentationProfile::from_env();
         let presentation = TerminalPresentation::new(terminal_notifications, presentation_profile);

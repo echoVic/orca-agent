@@ -169,6 +169,21 @@ impl AppState {
     }
 }
 
+pub(crate) fn append_to_draft(
+    state: &mut AppState,
+    text: String,
+    textarea: &mut TextArea,
+    vim_state: &mut VimState,
+    theme: &Theme,
+) {
+    vim_state.flush_pending_insert_escape(textarea);
+    vim_state.reset_insert(textarea, theme);
+    sync_vim_mode_label(state, vim_state);
+    let mut draft = textarea_text(textarea);
+    state.append_returned(&mut draft, text, MentionBindings::default(), Vec::new());
+    *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
+}
+
 pub(crate) fn handle_runtime_event(
     tui_event: TuiEvent,
     state: &mut AppState,
@@ -314,6 +329,11 @@ pub(crate) fn handle_runtime_event(
         );
         state.append_returned(&mut draft, text, composer.mention_bindings, composer.images);
         *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
+    }
+    if let Some(comment) = crate::console::review::take_returned_comment(state)
+        && !new_session_started
+    {
+        append_to_draft(state, comment, textarea, vim_state, theme);
     }
     if state.plan_approval_dialog.is_none() {
         if workflow_notification_turn_boundary {

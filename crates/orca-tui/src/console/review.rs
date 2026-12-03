@@ -1,3 +1,4 @@
+mod editor;
 mod git;
 mod hunks;
 
@@ -27,6 +28,7 @@ use crate::surfaces::SurfaceCommand;
 use crate::theme::Theme;
 use crate::types::AppState;
 use crate::workspace_status::GitIdentity;
+pub(crate) use editor::EditorCommand;
 pub use git::ReviewDiff;
 use git::{git, read_diff, read_snapshot};
 
@@ -46,6 +48,7 @@ pub struct ReviewSnapshot {
 
 #[derive(Clone, Debug)]
 struct PushTarget {
+    tip: String,
     remote: String,
     branch: String,
     destination: String,
@@ -149,6 +152,7 @@ pub(crate) struct Review {
     page_height: usize,
     notice: Option<Result<String, String>>,
     commit: Option<CommitForm>,
+    pending_comment: Option<String>,
     #[cfg(test)]
     fixture_diff: Option<String>,
 }
@@ -339,7 +343,7 @@ impl DiffView {
         }
     }
 
-    fn set_result(&mut self, result: Result<ReviewDiff, String>) {
+    fn show_diff_result(&mut self, result: Result<ReviewDiff, String>) {
         self.hunks = result
             .as_ref()
             .map_or_else(|_| Vec::new(), |text| hunks::positions(text));
@@ -349,19 +353,24 @@ impl DiffView {
         self.hunk_rows.clear();
     }
 
+    fn selected_hunk(&self, page: usize) -> Option<&hunks::HunkPosition> {
+        let hunk = self.hunks.get(self.selected_hunk)?;
+        (!self.refreshing
+            && (self.jump_to_hunk
+                || self.hunk_rows.get(self.selected_hunk).is_none_or(|&row| {
+                    (self.scroll..self.scroll.saturating_add(page)).contains(&row)
+                })))
+        .then_some(hunk)
+    }
+
     fn can_write(&self, page: usize) -> bool {
-        !self.refreshing
-            && self.file.can_write()
+        self.file.can_write()
             && self
                 .result
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
                 .is_some_and(ReviewDiff::can_stage)
-            && !self.hunks.is_empty()
-            && (self.jump_to_hunk
-                || self.hunk_rows.get(self.selected_hunk).is_none_or(|&row| {
-                    (self.scroll..self.scroll.saturating_add(page)).contains(&row)
-                }))
+            && self.selected_hunk(page).is_some()
     }
 }
 
@@ -458,7 +467,7 @@ fn start_work(state: &mut AppState) {
             let error = format!("Could not start working-tree review: {error}");
             if diff_request {
                 if let Some(diff) = review.diff.as_mut() {
-                    diff.set_result(Err(error));
+                    diff.show_diff_result(Err(error));
                 }
             } else {
                 review.state = ReviewState::Failed(error);
@@ -553,7 +562,7 @@ pub(crate) fn apply_diff(
             .as_mut()
             .filter(|diff| diff.file.path == path && !diff.requested && !diff.refreshing)
     {
-        diff.set_result(result);
+        diff.show_diff_result(result);
     }
     start_work(state);
 }
@@ -757,6 +766,34 @@ impl Review {
         }
     }
 
+    fn editor_action(&self, workspace: &Path) -> Result<Option<EditorCommand>, String> {
+        let Some(file) = self
+            .diff
+            .as_ref()
+            .map(|diff| &diff.file)
+            .or_else(|| self.selected_file())
+        else {
+            return Ok(None);
+        };
+        if file.status == ReviewStatus::Deleted {
+            return Err("This file was deleted.".into());
+        }
+        if !file.can_write() {
+            return Err("This file cannot be opened from Review.".into());
+        }
+        let line = self.diff.as_ref().and_then(|diff| {
+            let text = diff.result.as_ref()?.as_ref().ok()?;
+            let header = diff
+                .selected_hunk(self.page_height)?
+                .text(text)
+                .split_once('\n')?
+                .0;
+            let [_, (line, _)] = crate::diff_highlight::hunk_ranges(header)?;
+            Some(line.max(1))
+        });
+        EditorCommand::new(workspace, &file.path, line).map(Some)
+    }
+
     fn stage_action(&self) -> Option<ReviewWrite> {
         if let Some(diff) = &self.diff {
             if !diff.can_write(self.page_height) {
@@ -820,6 +857,60 @@ pub(crate) fn escape(state: &mut AppState) -> bool {
     review.diff.take().is_some()
 }
 
+pub(super) fn comment_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    action_tx: &crossbeam_channel::Sender<crate::protocol::UserAction>,
+) -> Option<String> {
+    if key.code != KeyCode::Enter || !key.modifiers.is_empty() || key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let review = &mut state.console.as_mut()?.review;
+    if review.commit.is_some() || review.pending_comment.is_some() {
+        return None;
+    }
+    let diff = review.diff.as_ref()?;
+    let hunk = diff.selected_hunk(review.page_height)?;
+    let text = diff.result.as_ref()?.as_ref().ok()?;
+    let raw = hunk.text(text);
+    let [_, (first, count)] = crate::diff_highlight::hunk_ranges(raw.split_once('\n')?.0)?;
+    let first = first.max(1);
+    let last = first + count.saturating_sub(1);
+    let path = crate::command_surface::single_line(&diff.file.path);
+    let comment = format!(
+        "In `{path}` lines {first}–{last}:\n\n```diff\n{}\n```\n\n",
+        raw.trim_end_matches('\n')
+    );
+    crate::agent_workspace_actions::return_to_main(state, action_tx);
+    super::preview::close_saved_agent(state);
+    let console = state.console.as_mut()?;
+    if state.conversation_target.task_id().is_some() {
+        console.review.pending_comment = Some(comment);
+        return None;
+    }
+    console.focus = ConsoleFocus::Center;
+    Some(comment)
+}
+
+pub(crate) fn take_returned_comment(state: &mut AppState) -> Option<String> {
+    if state.conversation_target().task_id().is_some() {
+        return None;
+    }
+    let console = state.console.as_mut()?;
+    let comment = console.review.pending_comment.take()?;
+    console.focus = ConsoleFocus::Center;
+    Some(comment)
+}
+
+pub(crate) fn editor_finished(state: &mut AppState, result: Result<(), String>) {
+    refresh_diff(state);
+    if let Err(error) = result
+        && let Some(console) = &mut state.console
+    {
+        console.review.notice = Some(Err(error));
+    }
+}
+
 pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
     let working = state.review_write.is_some();
     let review = &mut state.console.as_mut().unwrap().review;
@@ -845,6 +936,13 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
         }
         KeyCode::Char('c') => return review.open_commit(),
         KeyCode::Char('p') => return request_push(state),
+        KeyCode::Char('o') if key.kind == KeyEventKind::Press => {
+            match review.editor_action(Path::new(&state.workspace_path)) {
+                Ok(command) => state.review_editor = command,
+                Err(error) => review.notice = Some(Err(error)),
+            }
+            return;
+        }
         KeyCode::Char('s') => {
             if let Some(action) = review.stage_action() {
                 start_write(state, action);
@@ -881,7 +979,7 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
             let diff = {
                 let mut diff = diff;
                 if let Some(text) = &review.fixture_diff {
-                    diff.set_result(Ok(ReviewDiff::fixture(text.clone())));
+                    diff.show_diff_result(Ok(ReviewDiff::fixture(text.clone())));
                     diff.requested = false;
                 }
                 diff
@@ -961,6 +1059,9 @@ pub(crate) fn render_review(
                 "s to stage hunk"
             });
         }
+        if diff.selected_hunk(review.page_height).is_some() {
+            hints.push("Enter to comment");
+        }
         if diff.hunks.len() > 1 {
             hints.push("↑/↓ to select hunk");
         }
@@ -977,6 +1078,15 @@ pub(crate) fn render_review(
     }
     if can_write && review.has_staged() {
         hints.push("c to commit");
+    }
+    if review
+        .diff
+        .as_ref()
+        .map(|diff| &diff.file)
+        .or_else(|| review.selected_file())
+        .is_some_and(|file| file.status != ReviewStatus::Deleted && file.can_write())
+    {
+        hints.push("o to open in editor");
     }
     if can_write && matches!(&review.state, ReviewState::Ready(snapshot) if snapshot.push.is_ok()) {
         hints.push("p to push");
@@ -1346,6 +1456,7 @@ pub(crate) fn fixture_push(state: &mut AppState) {
         unreachable!()
     };
     snapshot.push = Ok(PushTarget {
+        tip: "a".repeat(40),
         remote: "origin".into(),
         branch: "review-demo".into(),
         destination: "review-demo".into(),
