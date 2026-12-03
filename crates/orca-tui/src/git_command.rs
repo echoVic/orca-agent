@@ -80,7 +80,10 @@ pub(crate) enum GitWrite<'a> {
         path: &'a str,
         add: bool,
     },
-    Commit(&'a str),
+    Commit {
+        message: &'a str,
+        reflog_action: Option<&'a str>,
+    },
     Push {
         tip: &'a str,
         remote: &'a str,
@@ -129,6 +132,10 @@ fn run_git_write_inner(
     index: Option<&Path>,
     should_cancel: impl Fn() -> bool,
 ) -> io::Result<GitCommandResult> {
+    let reflog_action = match operation {
+        GitWrite::Commit { reflog_action, .. } => reflog_action,
+        _ => None,
+    };
     let pushing = matches!(operation, GitWrite::Push { .. });
     let argument;
     let mirror_config;
@@ -176,7 +183,7 @@ fn run_git_write_inner(
             args.extend(["--cacheinfo", argument.as_deref().unwrap()]);
             (args, None)
         }
-        GitWrite::Commit(message) => (vec!["commit", "-F", "-"], Some(message.as_bytes())),
+        GitWrite::Commit { message, .. } => (vec!["commit", "-F", "-"], Some(message.as_bytes())),
         GitWrite::Push {
             tip,
             remote,
@@ -218,6 +225,9 @@ fn run_git_write_inner(
         } else {
             Stdio::null()
         });
+    if let Some(action) = reflog_action {
+        command.env("GIT_REFLOG_ACTION", action);
+    }
     if pushing {
         if std::env::var_os("GIT_SSH_COMMAND").is_none() {
             let configured = run_git(
@@ -357,7 +367,10 @@ mod tests {
             assert!(File::open("/dev/tty").is_ok(), "test needs a terminal");
             let output = run_git_write(
                 Path::new(&workspace),
-                GitWrite::Commit("Test message"),
+                GitWrite::Commit {
+                    message: "Test message",
+                    reflog_action: None,
+                },
                 "test:git-write",
                 Duration::from_secs(8),
             )

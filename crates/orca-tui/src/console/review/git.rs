@@ -1017,10 +1017,15 @@ pub(super) fn write_controlled(
                 cancelled,
             );
         }
-        ReviewWrite::Commit { root, message } => {
+        ReviewWrite::Commit {
+            root,
+            target,
+            message,
+        } => {
             return commit(
                 workspace,
                 root.as_deref(),
+                &target,
                 &message,
                 deadlines.commit,
                 cancelled,
@@ -1311,65 +1316,119 @@ fn verify_write_root(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(
     }
 }
 
+const COMMIT_CHANGED: &str =
+    "The branch or staged changes changed. Review the changes and commit again.";
+
+#[derive(PartialEq, Eq)]
+pub(super) struct CommitTarget {
+    reference: String,
+    tip: Option<String>,
+    tree: String,
+}
+
+impl CommitTarget {
+    fn read(workspace: &Path) -> Result<Self, String> {
+        let branch = checked(
+            git(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
+            "find the branch",
+        )?;
+        let reference = match branch.exit_code {
+            Some(0) => std::str::from_utf8(&branch.stdout)
+                .ok()
+                .and_then(|text| text.strip_suffix('\n'))
+                .filter(|text| text.starts_with("refs/heads/") && !branch.stdout_omitted)
+                .ok_or("Git could not find the branch.")?,
+            Some(1) => "HEAD",
+            _ => return Err("Git could not find the branch.".into()),
+        };
+        let tip = read_commit_ref(workspace, reference)?;
+        let operation = "read the staged tree";
+        let tree = require_success(
+            checked(git(workspace, &["write-tree"]), operation)?,
+            operation,
+        )?;
+        let tree = std::str::from_utf8(tree.stdout.trim_ascii())
+            .ok()
+            .filter(|id| is_object_id(id))
+            .ok_or("Git could not read the staged tree.")?;
+        Ok(Self {
+            reference: reference.into(),
+            tip,
+            tree: tree.into(),
+        })
+    }
+}
+
+pub(super) fn commit_target(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    displayed_branch: Option<&crate::workspace_status::GitIdentity>,
+) -> Result<CommitTarget, String> {
+    use crate::workspace_status::GitIdentity;
+
+    verify_write_root(workspace, root)?;
+    let target = CommitTarget::read(workspace)?;
+    let matches_checkout = match displayed_branch {
+        Some(GitIdentity::Branch(branch)) => {
+            target.reference.strip_prefix("refs/heads/") == Some(branch)
+        }
+        Some(GitIdentity::Detached(id)) => {
+            target.reference == "HEAD"
+                && target.tip.as_deref().is_some_and(|tip| tip.starts_with(id))
+        }
+        None => false,
+    };
+    matches_checkout
+        .then_some(target)
+        .ok_or_else(|| COMMIT_CHANGED.into())
+}
+
 fn commit(
     workspace: &Path,
     root: Option<&WorkspaceRoot>,
+    target: &CommitTarget,
     message: &str,
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<String, String> {
     verify_write_root(workspace, root)?;
-    let branch = checked(
-        git(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
-        "find the branch",
-    )?;
-    let reference = match branch.exit_code {
-        Some(0) => std::str::from_utf8(&branch.stdout)
-            .ok()
-            .and_then(|text| text.strip_suffix('\n'))
-            .filter(|text| text.starts_with("refs/heads/"))
-            .ok_or("Git could not find the branch.")?,
-        Some(1) => "HEAD",
-        _ => return Err("Git could not find the branch.".into()),
-    };
-    let before = read_commit_ref(workspace, reference)?;
-    verify_write_root(workspace, root)?;
+    let reflog_action = format!("orca-review {}", uuid::Uuid::new_v4());
+    if !CommitTarget::read(workspace).is_ok_and(|current| current == *target) {
+        return Err(COMMIT_CHANGED.into());
+    }
     if cancelled.load(Ordering::Relaxed) {
         return Err("Commit cancelled.".into());
     }
     let output = run_git_write_controlled(
         workspace,
-        GitWrite::Commit(message),
+        GitWrite::Commit {
+            message,
+            reflog_action: Some(&reflog_action),
+        },
         WRITE_LABEL,
         timeout,
         || cancelled.load(Ordering::Relaxed),
     )
     .map_err(|error| format!("Could not commit: {error}"))?;
-    if output.cancelled {
+    if !output.success && !output.timed_out && !output.cancelled {
+        return write_result(Ok(output), "commit").and(Err("Git could not commit.".into()));
+    }
+    if let Some((sha, summary)) = attributed_commit(workspace, &target.reference, &reflog_action) {
+        let suffix = if output.timed_out {
+            " (a hook timed out)"
+        } else if output.cancelled {
+            " (cancelled after the commit)"
+        } else {
+            ""
+        };
+        return Ok(format!("Committed {sha} {summary}{suffix}"));
+    }
+    if output.cancelled
+        && read_commit_ref(workspace, &target.reference).ok() == Some(target.tip.clone())
+    {
         return Err("Commit cancelled.".into());
     }
-    if !output.success && !output.timed_out {
-        return write_result(Ok(output), "commit").and(Err("Git could not commit.".into()));
-    }
-    const UNCERTAIN: &str = "The commit may have succeeded. Check git log.";
-    let Ok(after) = read_commit_ref(workspace, reference) else {
-        return Ok(UNCERTAIN.into());
-    };
-    if after == before {
-        return write_result(Ok(output), "commit").and(Err("Git could not commit.".into()));
-    }
-    let Some((sha, summary)) = after
-        .as_deref()
-        .and_then(|id| matching_commit(workspace, id, before.as_deref(), message))
-    else {
-        return Ok(UNCERTAIN.into());
-    };
-    let suffix = if output.timed_out {
-        " (a hook timed out)"
-    } else {
-        ""
-    };
-    Ok(format!("Committed {sha} {summary}{suffix}"))
+    Ok("The commit may have succeeded. Check git log.".into())
 }
 
 fn read_commit_ref(workspace: &Path, reference: &str) -> Result<Option<String>, String> {
@@ -1389,21 +1448,18 @@ fn read_commit_ref(workspace: &Path, reference: &str) -> Result<Option<String>, 
         .ok_or_else(|| format!("Git could not {operation}."))
 }
 
-fn matching_commit(
-    workspace: &Path,
-    id: &str,
-    parent: Option<&str>,
-    message: &str,
-) -> Option<(String, String)> {
+fn attributed_commit(workspace: &Path, reference: &str, action: &str) -> Option<(String, String)> {
     let output = git(
         workspace,
         &[
             "--no-replace-objects",
+            "reflog",
             "show",
-            "-s",
+            "-n",
+            "128",
             "--no-notes",
-            "--format=format:%P%x00%h%x00%s%x00%B",
-            id,
+            "--format=%h%x00%s%x00%gs",
+            reference,
             "--",
         ],
     )
@@ -1411,36 +1467,16 @@ fn matching_commit(
     if !output.success || output.stdout_omitted {
         return None;
     }
-    let text = std::str::from_utf8(&output.stdout).ok()?;
-    let mut fields = text.splitn(4, '\0');
-    let parents = fields.next()?;
-    let sha = fields.next()?;
-    let summary = fields.next()?;
-    let actual = fields.next()?;
-    if parents.split_whitespace().next() != parent || actual != clean_message(message) {
-        return None;
-    }
-    Some((sha.to_owned(), crate::command_surface::single_line(summary)))
-}
-
-// Git's default cleanup for a message supplied on stdin trims trailing whitespace
-// and collapses blank lines. A hook that rewrites the message is reported as uncertain.
-fn clean_message(message: &str) -> String {
-    let mut cleaned = String::new();
-    let mut blank = false;
-    for line in message.lines() {
-        let line = line.trim_end_matches(|ch: char| ch.is_ascii_whitespace());
-        if line.is_empty() {
-            blank = !cleaned.is_empty();
-            continue;
-        }
-        if std::mem::take(&mut blank) {
-            cleaned.push('\n');
-        }
-        cleaned.push_str(line);
-        cleaned.push('\n');
-    }
-    cleaned
+    let prefix = format!("{action}: ");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let (sha, rest) = line.split_once('\0')?;
+            let (summary, reflog_subject) = rest.split_once('\0')?;
+            reflog_subject
+                .starts_with(&prefix)
+                .then(|| (sha.to_owned(), crate::command_surface::single_line(summary)))
+        })
 }
 
 fn write_result(output: io::Result<GitCommandResult>, operation: &str) -> Result<(), String> {

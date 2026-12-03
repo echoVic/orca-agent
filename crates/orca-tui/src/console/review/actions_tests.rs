@@ -479,7 +479,11 @@ fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
     let hooks = fixture.directory.path().join(".git/review-hooks");
     std::fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("post-commit");
-    std::fs::write(&hook, "#!/bin/sh\nsleep 90\n").unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\ntouch .git/post-commit-reached\nsleep 5\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
     fixture.set_file("notes.txt", "staged\n");
     fixture.git(&["add", "notes.txt"]);
@@ -487,12 +491,25 @@ fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
         fixture.load();
         fixture.press(KeyCode::Char('c'));
         type_message(&mut fixture, "Published notes");
+        fixture
+            .state
+            .console
+            .as_mut()
+            .unwrap()
+            .review
+            .deadlines
+            .commit = std::time::Duration::from_secs(1);
+        let started = std::time::Instant::now();
         fixture.press(KeyCode::Enter);
-        let result = fixture
-            .events
-            .recv_timeout(std::time::Duration::from_secs(75))
-            .unwrap();
-        fixture.state.update(result);
+        fixture.receive();
+        assert!(
+            fixture
+                .directory
+                .path()
+                .join(".git/post-commit-reached")
+                .is_file()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
         assert_eq!(fixture.git(&["rev-parse", "HEAD^"]), parent);
         let short = fixture.git(&["rev-parse", "--short", "HEAD"]);
         let review = &fixture.state.console.as_ref().unwrap().review;
@@ -727,5 +744,79 @@ fn repeated_review_write_keys_do_not_act() {
             );
             assert!(fixture.state.review_write.is_none(), "{character}");
         }
+    });
+}
+
+#[test]
+fn commit_refuses_a_checkout_changed_since_the_form_opened() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.seed("notes.txt", "base\n");
+    fixture.git(&["branch", "changed-checkout"]);
+    fixture.set_file("notes.txt", "staged\n");
+    fixture.git(&["add", "notes.txt"]);
+    let original = fixture.git(&["rev-parse", "HEAD"]);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "Commit from Review");
+        fixture.git(&["checkout", "-q", "changed-checkout"]);
+        fixture.press(KeyCode::Enter);
+        if fixture.state.review_write.is_some() {
+            fixture.receive();
+        }
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert_eq!(
+            review
+                .commit
+                .as_ref()
+                .and_then(|form| form.error.as_deref()),
+            Some("The branch or staged changes changed. Review the changes and commit again.")
+        );
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]), original);
+    });
+}
+
+#[test]
+fn a_commit_without_an_attributable_reflog_entry_is_uncertain() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.seed("notes.txt", "base\n");
+    let reference = fixture.git(&["symbolic-ref", "HEAD"]);
+    fixture.git(&["config", "core.logAllRefUpdates", "false"]);
+    let log = fixture
+        .directory
+        .path()
+        .join(".git/logs")
+        .join(reference.trim());
+    if log.exists() {
+        std::fs::remove_file(log).unwrap();
+    }
+    fixture.set_file("notes.txt", "staged\n");
+    fixture.git(&["add", "notes.txt"]);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "Commit from Review");
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        assert_eq!(
+            fixture.git(&["log", "-1", "--format=%s"]),
+            "Commit from Review\n"
+        );
+        assert_eq!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .title_status(false),
+            Some("The commit may have succeeded. Check git log.")
+        );
     });
 }

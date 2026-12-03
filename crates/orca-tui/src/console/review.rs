@@ -183,15 +183,17 @@ impl WriteReadiness {
 
 struct CommitForm {
     form: SurfaceForm,
+    branch: Option<GitIdentity>,
     root: Option<Arc<git::WorkspaceRoot>>,
     error: Option<String>,
     error_scroll: usize,
 }
 
 impl CommitForm {
-    fn new(root: Option<Arc<git::WorkspaceRoot>>) -> Self {
+    fn new(root: Option<Arc<git::WorkspaceRoot>>, branch: Option<GitIdentity>) -> Self {
         Self {
             root,
+            branch,
             error: None,
             error_scroll: 0,
             form: SurfaceForm {
@@ -228,7 +230,12 @@ impl CommitForm {
         self.error_scroll = 0;
     }
 
-    fn key(&mut self, key: KeyEvent, readiness: WriteReadiness) -> Option<ReviewWrite> {
+    fn key(
+        &mut self,
+        key: KeyEvent,
+        readiness: WriteReadiness,
+        workspace: &Path,
+    ) -> Option<ReviewWrite> {
         if let Some(notice) = readiness.notice() {
             if key.code == KeyCode::Enter && key.modifiers.is_empty() {
                 self.set_error(notice.into());
@@ -262,8 +269,17 @@ impl CommitForm {
                 self.set_error("Enter a commit summary.".into());
                 return None;
             }
+            let target =
+                match git::commit_target(workspace, self.root.as_deref(), self.branch.as_ref()) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        self.set_error(error);
+                        return None;
+                    }
+                };
             let action = ReviewWrite::Commit {
                 root: self.root.clone(),
+                target,
                 message: match message.split_once('\n') {
                     Some((summary, body)) if !body.is_empty() && !body.starts_with('\n') => {
                         format!("{summary}\n\n{body}")
@@ -299,6 +315,7 @@ enum ReviewWrite {
     },
     Commit {
         root: Option<Arc<git::WorkspaceRoot>>,
+        target: git::CommitTarget,
         message: String,
     },
 }
@@ -773,7 +790,10 @@ impl Review {
     fn open_commit(&mut self) {
         if let ReviewState::Ready(snapshot) = &self.state {
             if snapshot.has_staged {
-                self.commit = Some(CommitForm::new(snapshot.workspace_root.clone()));
+                self.commit = Some(CommitForm::new(
+                    snapshot.workspace_root.clone(),
+                    snapshot.branch.clone(),
+                ));
             } else {
                 self.notice = Some(Err("Nothing is staged. s stages the selected file.".into()));
             }
@@ -967,6 +987,7 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
         if let Some(action) = form.key(
             crate::composer_input_actions::normalize_windows_altgr_key(key),
             readiness,
+            Path::new(&state.workspace_path),
         ) {
             start_write(state, action);
         }
