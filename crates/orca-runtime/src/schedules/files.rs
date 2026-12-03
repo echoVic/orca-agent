@@ -80,6 +80,24 @@ impl TaskFiles {
         Ok(recent.into_iter().rev().collect())
     }
 
+    pub(super) fn run(&self, id: &str, run_id: &str) -> io::Result<Option<RunRecord>> {
+        let Some(root) = &self.root else {
+            return Ok(self
+                .runs
+                .get(id)
+                .and_then(|runs| runs.iter().find(|row| row.run_id == run_id))
+                .cloned());
+        };
+        let file = File::open(root.join(id).join("runs.jsonl"))?;
+        let mut found = None;
+        scan_records(&file, |row| {
+            if found.is_none() && row.run_id == run_id {
+                found = Some(row);
+            }
+        })?;
+        Ok(found)
+    }
+
     /// The terminal line wins if retrying after the append but before the snapshot.
     /// Also return the latest previous overlap, which may be ahead of the snapshot.
     pub(super) fn record_runs(
@@ -252,6 +270,7 @@ mod tests {
         let finish = || {
             let run = store.run_now("s1", &Utc).unwrap();
             let end = RunEnd {
+                text: None,
                 outcome: Outcome::Nothing,
                 reason: None,
                 ended_at_ms: 10,

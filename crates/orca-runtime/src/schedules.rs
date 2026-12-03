@@ -13,6 +13,8 @@ use tokio::sync::watch;
 use crate::alarms::AlarmClock;
 use crate::thread_store::SessionWriter;
 
+pub mod delivery;
+
 mod files;
 pub mod run;
 
@@ -138,6 +140,8 @@ pub struct SchedulesRecord {
     pub next_id: u64,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_deliveries: Vec<PendingDelivery>,
 }
 
 const fn first_task_id() -> u64 {
@@ -219,8 +223,37 @@ pub struct DueRun {
     pub makes_up: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDelivery {
+    pub run_id: String,
+    pub task_id: String,
+    pub name: String,
+    pub due: String,
+    pub outcome: Outcome,
+    pub run_session: Option<String>,
+    pub paused_after: Option<u32>,
+}
+
+pub struct Report {
+    pub pending: PendingDelivery,
+    pub text: String,
+}
+
+const UNREADABLE_REPORT: &str =
+    "The report could not be read from the task's history. It is in the run's conversation.";
+
+fn cut_report(mut text: String) -> String {
+    const LIMIT: usize = 16_384;
+    if text.len() > LIMIT {
+        text.truncate(text.floor_char_boundary(LIMIT));
+        text.push_str("\n\n[Cut here at 16 KiB. The whole report is in the run's conversation.]");
+    }
+    text
+}
+
 #[derive(Debug, Clone)]
 pub struct RunEnd {
+    pub text: Option<String>,
     pub outcome: Outcome,
     pub reason: Option<String>,
     pub ended_at_ms: i64,
@@ -231,6 +264,8 @@ pub struct RunEnd {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     pub run_id: String,
     pub due_at_ms: i64,
     pub started_at_ms: i64,
@@ -254,6 +289,7 @@ impl RunEnd {
         Self {
             outcome,
             reason: Some(reason.to_owned()),
+            text: None,
             ended_at_ms,
             tokens: 0,
             cost: 0.0,
@@ -265,6 +301,10 @@ impl RunEnd {
 impl RunRecord {
     fn from_end(task: &Task, flight: &InFlight, end: RunEnd) -> Self {
         Self {
+            text: end
+                .text
+                .filter(|_| end.outcome == Outcome::Report)
+                .map(cut_report),
             run_id: flight.run_id.clone(),
             due_at_ms: flight.due_at_ms,
             started_at_ms: flight.started_at_ms,
@@ -337,6 +377,7 @@ impl ScheduleStore {
                 version: SCHEDULES_RECORD_VERSION,
                 next_id: first_task_id(),
                 tasks: Vec::new(),
+                pending_deliveries: Vec::new(),
             });
         let (updates, _) = watch::channel(snapshot.view(read_only));
         Arc::new(Self {
@@ -695,15 +736,16 @@ impl ScheduleStore {
         &self,
         run_id: &str,
         end: RunEnd,
-        _tz: &Tz,
+        tz: &Tz,
     ) -> Result<Task, ScheduleError> {
-        self.settle_run(run_id, end).map(|(task, _)| task)
+        self.settle_run(run_id, end, tz).map(|(task, _)| task)
     }
 
-    pub(crate) fn settle_run(
+    pub(crate) fn settle_run<Tz: TimeZone>(
         &self,
         run_id: &str,
         end: RunEnd,
+        tz: &Tz,
     ) -> Result<(Task, RunRecord), ScheduleError> {
         self.change(|snapshot, files| {
             let task = snapshot
@@ -723,12 +765,38 @@ impl ScheduleStore {
             // The overlap journal may be ahead of the due cursor after a crash.
             task.last_scheduled_due_at_ms = task.last_scheduled_due_at_ms.max(last_overlap);
             let record = records.pop().expect("one terminal record");
+            let before = task.state;
             task.apply_end(&flight, &record)?;
+            if matches!(record.outcome, Outcome::Report | Outcome::Failed) {
+                let due = DateTime::from_timestamp_millis(record.due_at_ms).map_or_else(
+                    || record.due_at_ms.to_string(),
+                    |time| {
+                        time.with_timezone(tz)
+                            .naive_local()
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    },
+                );
+                snapshot.pending_deliveries.push(PendingDelivery {
+                    run_id: record.run_id.clone(),
+                    task_id: task.id.clone(),
+                    name: task.name.clone(),
+                    due,
+                    outcome: record.outcome,
+                    run_session: record.run_session.clone(),
+                    paused_after: (before != task.state
+                        && task.state
+                            == TaskState::Paused {
+                                by: PausedBy::Failures,
+                            })
+                    .then_some(task.failures_in_a_row),
+                });
+            }
             Ok((task.clone(), record))
         })
     }
 
-    pub fn settle_interrupted_on_restore(&self) -> Vec<RunRecord> {
+    pub fn settle_interrupted_on_restore<Tz: TimeZone>(&self, tz: &Tz) -> Vec<RunRecord> {
         let now = self.now_ms();
         let run_ids = {
             let state = self.state.lock().expect("schedule state lock");
@@ -747,7 +815,7 @@ impl ScheduleStore {
             .filter_map(|id| {
                 let interrupted =
                     RunEnd::without_usage(Outcome::Interrupted, "Orca quit during the run", now);
-                match self.settle_run(&id, interrupted) {
+                match self.settle_run(&id, interrupted, tz) {
                     Ok((_, record)) => Some(record),
                     Err(error) => {
                         eprintln!("orca: failed to settle an interrupted schedule: {error}");
@@ -756,6 +824,47 @@ impl ScheduleStore {
                 }
             })
             .collect()
+    }
+
+    pub fn deliverable(&self) -> Vec<Report> {
+        let state = self.state.lock().expect("schedule state lock");
+        if state.read_only {
+            return Vec::new();
+        }
+        state
+            .snapshot
+            .pending_deliveries
+            .iter()
+            .map(|pending| {
+                let text = task_number(&pending.task_id)
+                    .and_then(|_| {
+                        state
+                            .files
+                            .run(&pending.task_id, &pending.run_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|record| match record.outcome {
+                        Outcome::Report => record.text,
+                        Outcome::Failed => record.reason,
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| UNREADABLE_REPORT.to_owned());
+                Report {
+                    pending: pending.clone(),
+                    text,
+                }
+            })
+            .collect()
+    }
+
+    pub fn delivered(&self, run_id: &str) -> Result<(), ScheduleError> {
+        self.change(|snapshot, _| {
+            snapshot
+                .pending_deliveries
+                .retain(|pending| pending.run_id != run_id);
+            Ok(())
+        })
     }
 
     pub fn notes(&self, id: &str) -> Result<String, ScheduleError> {
@@ -1195,6 +1304,7 @@ mod tests {
         RunEnd {
             outcome,
             reason: None,
+            text: None,
             ended_at_ms,
             tokens: 12,
             cost: 0.25,
@@ -1209,6 +1319,7 @@ mod tests {
         let task_dir = home.path().join("schedules");
         let task = create(&ScheduleStore::restore(None, None), interval());
         let mut snapshot = SchedulesRecord {
+            pending_deliveries: Vec::new(),
             ignorable: true,
             version: 2,
             next_id: 2,
@@ -1270,7 +1381,7 @@ mod tests {
             Err(ScheduleError::ReadOnly)
         );
         assert!(restored.take_due(&Utc).is_empty());
-        assert!(restored.settle_interrupted_on_restore().is_empty());
+        assert!(restored.settle_interrupted_on_restore(&Utc).is_empty());
         assert_eq!(std::fs::read(session.path()).unwrap(), before);
         assert!(!task_dir.exists());
     }
@@ -1900,7 +2011,7 @@ mod tests {
         let restored = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
         clock(&restored, 65 * MINUTE);
         assert_eq!(
-            restored.settle_interrupted_on_restore()[0].outcome,
+            restored.settle_interrupted_on_restore(&Utc)[0].outcome,
             Outcome::Interrupted
         );
         assert!(restored.take_due(&Utc).is_empty());
@@ -1926,7 +2037,7 @@ mod tests {
         std::fs::write(session.path(), before_end).unwrap();
         let restored = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
         clock(&restored, 12 * MINUTE);
-        let rows = restored.settle_interrupted_on_restore();
+        let rows = restored.settle_interrupted_on_restore(&Utc);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].outcome, Outcome::Failed);
         assert_eq!(rows[1].outcome, Outcome::Interrupted);
@@ -1934,8 +2045,140 @@ mod tests {
         assert_eq!(restored.runs("s1", 10).unwrap().len(), 1);
         assert_eq!(restored.runs("s2", 10).unwrap().len(), 1);
         assert_eq!(restored.list()[0].failures_in_a_row, 1);
-        assert!(restored.settle_interrupted_on_restore().is_empty());
+        assert!(restored.settle_interrupted_on_restore(&Utc).is_empty());
         let reopened = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
-        assert!(reopened.settle_interrupted_on_restore().is_empty());
+        assert!(reopened.settle_interrupted_on_restore(&Utc).is_empty());
+    }
+
+    #[test]
+    fn pending_deliveries_freeze_fields_and_only_include_reports_and_failures() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        create(&store, interval());
+        let zone = FixedOffset::east_opt(8 * 3600).unwrap();
+        for outcome in [
+            Outcome::Nothing,
+            Outcome::Skipped,
+            Outcome::Interrupted,
+            Outcome::Report,
+            Outcome::Failed,
+            Outcome::Failed,
+            Outcome::Failed,
+        ] {
+            let run = store.run_now("s1", &Utc).unwrap();
+            store
+                .settle(
+                    &run.run_id,
+                    RunEnd {
+                        reason: (outcome == Outcome::Failed).then(|| "reason".into()),
+                        text: Some("details".into()),
+                        ..end(outcome, 0)
+                    },
+                    &zone,
+                )
+                .unwrap();
+        }
+        let renamed = TaskDraft {
+            name: "New name".into(),
+            ..draft(interval())
+        };
+        store
+            .commit(store.normalize(Some("s1"), renamed, &Utc).unwrap())
+            .unwrap();
+        let owed = store.deliverable();
+        assert_eq!(owed.len(), 4);
+        for (index, report) in owed.iter().enumerate() {
+            assert_eq!(report.pending.name, "Check CI");
+            assert_eq!(report.pending.task_id, "s1");
+            assert_eq!(report.pending.due, "1970-01-01 08:00");
+            assert_eq!(report.pending.run_session.as_deref(), Some("child"));
+            assert_eq!(report.pending.paused_after, (index == 3).then_some(3));
+            assert_eq!(report.text, if index == 0 { "details" } else { "reason" });
+        }
+        assert!(
+            store
+                .runs("s1", 10)
+                .unwrap()
+                .iter()
+                .filter(|row| row.outcome != Outcome::Report)
+                .all(|row| row.text.is_none())
+        );
+    }
+
+    #[test]
+    fn task_five_snapshot_restores_without_delivery_field() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(session.path(), concat!(r#"{"type":"runtime.schedules.snapshot","ignorable":true,"version":1,"next_id":2,"tasks":[]}"#, "\n")).unwrap();
+        let snapshot = SessionWriter::read_schedules_snapshot(session.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.next_id, 2);
+        assert!(snapshot.pending_deliveries.is_empty());
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        assert!(!store.view().read_only);
+        assert!(store.deliverable().is_empty());
+    }
+
+    #[test]
+    fn pending_delivery_recovers_from_history_and_acknowledgment_persists() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let restore = || ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        let store = restore();
+        clock(&store, 0);
+        create(&store, interval());
+        create(&store, interval());
+        let expected = "é".repeat(8192);
+        for (task, text, cut) in [
+            ("s1", format!("a{expected}"), true),
+            ("s2", expected.clone(), false),
+        ] {
+            let run = store.run_now(task, &Utc).unwrap();
+            let mut state = store.state.lock().unwrap();
+            let task = state.snapshot.live_task(task).unwrap();
+            let record = RunRecord::from_end(
+                task,
+                task.in_flight.as_ref().unwrap(),
+                RunEnd {
+                    text: Some(text),
+                    ..end(Outcome::Report, 0)
+                },
+            );
+            let expected = if cut {
+                format!(
+                    "a{}\n\n[Cut here at 16 KiB. The whole report is in the run's conversation.]",
+                    "é".repeat(8191)
+                )
+            } else {
+                expected.clone()
+            };
+            assert_eq!(record.text.as_deref(), Some(expected.as_str()));
+            state.files.record_runs(&run.task.id, vec![record]).unwrap();
+        }
+        drop(store);
+        let store = restore();
+        assert_eq!(store.settle_interrupted_on_restore(&Utc).len(), 2);
+        let owed = store.deliverable();
+        assert_eq!(owed.len(), 2);
+        assert_eq!(owed[1].text, expected);
+        std::fs::remove_file(dir.path().join("s1/runs.jsonl")).unwrap();
+        assert_eq!(
+            store.deliverable()[0].text,
+            "The report could not be read from the task's history. It is in the run's conversation."
+        );
+        assert_eq!(store.deliverable()[1].text, expected);
+        store.delivered(&owed[0].pending.run_id).unwrap();
+        assert_eq!(restore().deliverable().len(), 1);
+        let mut snapshot = SessionWriter::read_schedules_snapshot(session.path())
+            .unwrap()
+            .unwrap();
+        snapshot.version += 1;
+        SessionWriter::write_schedules_snapshot(session.path(), &snapshot).unwrap();
+        let store = restore();
+        assert!(store.deliverable().is_empty());
+        assert_eq!(
+            store.delivered(&owed[1].pending.run_id),
+            Err(ScheduleError::ReadOnly)
+        );
     }
 }

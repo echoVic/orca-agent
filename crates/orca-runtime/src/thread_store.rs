@@ -54,7 +54,7 @@ pub use types::{
     StoredThreadProjection, StoredThreadSearchDiagnostic, StoredThreadSearchHit,
     StoredThreadSearchPage, StoredThreadSummary, StoredThreadSummaryPage, StoredThreadTurn,
     StoredThreadTurnPage, ThreadListFilters, ThreadMetadataPatch, ThreadRelationFilter,
-    ThreadSortKey, ThreadStore, TurnItemsView,
+    ThreadSortKey, ThreadStore, TranscriptDelivery, TurnItemsView,
 };
 pub use writer::SessionWriter;
 #[allow(unused_imports)]

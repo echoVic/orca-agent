@@ -95,6 +95,7 @@ use crate::runtime_actor::operation_recovery::{
 };
 use crate::runtime_execution_policy::RuntimeExecutionPolicyHandle;
 use crate::runtime_surface as surface;
+use crate::schedules::delivery::{DeliveryFeed, PresentedDelivery};
 use crate::schedules::{ScheduleError, ScheduleStore, SchedulesView};
 use crate::tasks::{
     DetachedPermissionRequest, DurableTypedProviderOutcome, MainSessionTerminalUpdate,
@@ -3439,6 +3440,7 @@ impl fmt::Debug for OperationHandle {
 pub struct RuntimeThreadHandle {
     alarms: Option<Arc<AlarmStore>>,
     schedules: Option<Arc<ScheduleStore>>,
+    delivery_feed: Option<Arc<DeliveryFeed>>,
     thread_id: String,
     session_id: Option<String>,
     parent_thread_id: Option<String>,
@@ -4421,6 +4423,12 @@ impl RuntimeThreadHandle {
 
     pub fn subscribe_schedules(&self) -> Option<tokio::sync::watch::Receiver<SchedulesView>> {
         self.schedules.as_ref().map(|store| store.subscribe())
+    }
+
+    pub fn subscribe_deliveries(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Arc<[PresentedDelivery]>>> {
+        self.delivery_feed.as_ref().map(|feed| feed.subscribe())
     }
 
     pub fn schedule_control(
@@ -6512,6 +6520,7 @@ async fn run_host_supervisor(
                 let handle = RuntimeThreadHandle {
                     alarms: None,
                     schedules: None,
+                    delivery_feed: None,
                     thread_id: thread_id.clone(),
                     session_id,
                     parent_thread_id,
@@ -17950,7 +17959,7 @@ impl ThreadActor {
                 .and_then(|session| crate::tasks::scheduled_task_dir(session, "s1"))
                 .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
             let store = ScheduleStore::restore(prompt_queue_path.as_deref(), task_dir);
-            store.settle_interrupted_on_restore();
+            store.settle_interrupted_on_restore(&chrono::Local);
             if let Err(error) = store.recompute_at_rules(&chrono::Local)
                 && error != ScheduleError::ReadOnly
             {
@@ -17958,6 +17967,9 @@ impl ThreadActor {
             }
             thread.thread_extensions().insert(Arc::clone(&store));
             handle.schedules = Some(store);
+            let feed = Arc::new(DeliveryFeed::default());
+            thread.thread_extensions().insert(Arc::clone(&feed));
+            handle.delivery_feed = Some(feed);
         }
         let prompt_queue_snapshot = prompt_queue_path
             .as_deref()
@@ -19316,6 +19328,7 @@ impl ThreadActor {
                     biased;
                     _ = subagent_relay_poll.tick() => {
                         self.poll_schedules();
+                        self.deliver_idle_reports();
                         self.drain_subagent_relays_while_idle();
                         self.drain_detached_permission_requests(None);
                         if self.operation_recovery.pending_manual_compaction.is_none() {
@@ -50598,6 +50611,7 @@ mod tests {
         let handle = RuntimeThreadHandle {
             alarms: None,
             schedules: None,
+            delivery_feed: None,
             thread_id: thread_id.clone(),
             session_id: None,
             parent_thread_id: None,

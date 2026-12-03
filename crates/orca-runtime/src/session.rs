@@ -1119,6 +1119,18 @@ impl InteractiveSession {
         self.cost_tracker.set_model(model);
     }
 
+    pub(crate) fn deliver_idle_reports(
+        &mut self,
+        store: &crate::schedules::ScheduleStore,
+        feed: &crate::schedules::delivery::DeliveryFeed,
+    ) -> io::Result<()> {
+        let parts = self.runtime_parts();
+        if parts.recorded && parts.writer.is_none() {
+            return Ok(());
+        }
+        feed.deliver_reports(store, parts.conversation, parts.writer, |_| Ok(()))
+    }
+
     pub fn add_pinned_context(&mut self, content: String) {
         self.conversation.add_user_pinned(content);
         if let Some(message) = self.conversation.messages.last().cloned() {

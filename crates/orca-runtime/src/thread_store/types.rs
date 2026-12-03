@@ -164,9 +164,16 @@ impl SessionSummary {
 }
 
 #[derive(Clone, Debug)]
+pub struct TranscriptDelivery {
+    pub message: usize,
+    pub delivery: crate::schedules::delivery::PresentedDelivery,
+}
+
+#[derive(Clone, Debug)]
 pub struct SessionTranscript {
     pub meta: SessionMeta,
     pub messages: Vec<Message>,
+    pub deliveries: Vec<TranscriptDelivery>,
     pub repeat_tool_streak: Option<orca_core::conversation::RepeatToolStreak>,
     pub compactions: Vec<CompactionRecord>,
     pub summaries: Vec<ContextSummaryRecord>,
@@ -304,6 +311,18 @@ pub(crate) enum SessionRecord {
         task_id: String,
         run_id: String,
         due_at_ms: i64,
+    },
+    #[serde(rename = "runtime.delivery.presented")]
+    DeliveryPresented {
+        ignorable: bool,
+        version: u32,
+        id: String,
+        kind: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_session: Option<String>,
+        at_ms: i64,
+        item: String,
     },
     #[serde(rename = "plan.state")]
     PlanState {

@@ -170,7 +170,7 @@ pub(crate) fn run_end(
     nothing: bool,
     run_limit_secs: u64,
     ended_at_ms: i64,
-) -> (RunEnd, Option<String>) {
+) -> RunEnd {
     let failure = |reason: String| (Outcome::Failed, Some(reason.clone()), Some(reason));
     let interrupted = |reason: &str| (Outcome::Interrupted, Some(reason.to_owned()), None);
     let (outcome, reason, text) = match (cause, &launch) {
@@ -223,17 +223,15 @@ pub(crate) fn run_end(
             end.run_session,
         )
     });
-    (
-        RunEnd {
-            outcome,
-            reason,
-            ended_at_ms,
-            tokens,
-            cost,
-            run_session,
-        },
+    RunEnd {
+        outcome,
+        reason,
         text,
-    )
+        ended_at_ms,
+        tokens,
+        cost,
+        run_session,
+    }
 }
 
 pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> String {
@@ -635,10 +633,10 @@ mod tests {
             ),
         ] {
             let has_usage = launch.is_ok();
-            let (end, report) = run_end(launch, cause.as_ref(), nothing, 1800, 42);
+            let end = run_end(launch, cause.as_ref(), nothing, 1800, 42);
             assert_eq!(end.outcome, expected);
             assert_eq!(end.reason.as_deref(), reason);
-            assert_eq!(report.as_deref(), text);
+            assert_eq!(end.text.as_deref(), text);
             assert_eq!(end.ended_at_ms, 42);
             assert_eq!(end.tokens, if has_usage { 120 } else { 0 });
             assert_eq!(end.cost, if has_usage { 0.25 } else { 0.0 });

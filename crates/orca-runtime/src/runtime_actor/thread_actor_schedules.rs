@@ -6,28 +6,17 @@ use crate::schedules::run::{
     LaunchEnd, Refusal, RunApprovalHandler, RunPermissionHandler, ScheduledRunContext, StopCause,
     run_config, run_end, run_prompt,
 };
-use crate::schedules::{
-    DueRun, LiveRun, RunEnd, RunRecord, ScheduleError, ScheduleStore, SchedulesView, Task,
-};
+use crate::schedules::{DueRun, LiveRun, RunEnd, ScheduleError, ScheduleStore, SchedulesView};
 use crate::tasks::TaskRegistry;
 use chrono::{Local, Offset, TimeZone};
 use orca_core::event_schema::RunStatus;
 use orca_core::subagent_types::SubagentType;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-
-const MAX_SETTLED_RUNS: usize = 64;
-
-#[allow(dead_code)] // Task 6 consumes the delivery queue.
-pub(crate) struct SettledRun {
-    pub task: Task,
-    pub record: RunRecord,
-    pub text: Option<String>,
-}
 
 struct RunningSchedule {
     view: LiveRun,
@@ -35,7 +24,7 @@ struct RunningSchedule {
     context: Arc<ScheduledRunContext>,
     started: Instant,
     cause: Option<StopCause>,
-    pending_end: Option<(RunEnd, Option<String>)>,
+    pending_end: Option<RunEnd>,
     logged_settle_error: bool,
 }
 
@@ -55,7 +44,6 @@ pub(super) struct ScheduleRuns {
     live: HashMap<String, RunningSchedule>,
     ended_tx: mpsc::UnboundedSender<WorkerEnd>,
     ended_rx: mpsc::UnboundedReceiver<WorkerEnd>,
-    settled: VecDeque<SettledRun>,
     ended_threads: HashMap<String, String>,
     closing_threads: Vec<JoinHandle<()>>,
     local_offset: Option<i32>,
@@ -69,7 +57,6 @@ impl ScheduleRuns {
             live: HashMap::new(),
             ended_tx,
             ended_rx,
-            settled: VecDeque::new(),
             ended_threads: HashMap::new(),
             closing_threads: Vec::new(),
             local_offset: None,
@@ -118,7 +105,7 @@ impl ScheduleRuns {
                     &agent.id,
                     &launch,
                     run.cause.as_ref(),
-                    end.0.reason.as_deref(),
+                    end.reason.as_deref(),
                 );
                 agent.control.mark_end_reported();
             }
@@ -130,34 +117,28 @@ impl ScheduleRuns {
         while let Ok(end) = self.ended_rx.try_recv() {
             self.receive_end(store, registry, end);
         }
-        self.live.retain(|id, run| {
-            let Some((end, text)) = &run.pending_end else {
-                return true;
-            };
-            match store.settle_run(id, end.clone()) {
-                Ok((task, record)) => {
-                    if self.settled.len() == MAX_SETTLED_RUNS {
-                        self.settled.pop_front();
-                        eprintln!("orca: dropped the oldest settled recurring task run");
-                    }
-                    self.settled.push_back(SettledRun {
-                        task,
-                        record,
-                        text: text.clone(),
-                    });
-                }
-                Err(ScheduleError::NotFound(_)) => {}
+        let mut ended = self
+            .live
+            .iter()
+            .filter_map(|(id, run)| Some((run.pending_end.as_ref()?.ended_at_ms, id.clone())))
+            .collect::<Vec<_>>();
+        ended.sort_unstable();
+        for (_, id) in ended {
+            let run = self.live.get_mut(&id).expect("run still live");
+            let end = run.pending_end.as_ref().expect("run ended");
+            match store.settle_run(&id, end.clone(), &Local) {
+                Ok(_) | Err(ScheduleError::NotFound(_)) => {}
                 Err(error) => {
                     if !run.logged_settle_error {
                         eprintln!("orca: could not record the end of recurring run {id}: {error}");
                         run.logged_settle_error = true;
                     }
-                    return true;
+                    continue;
                 }
             }
-            store.clear_live(id);
-            false
-        });
+            store.clear_live(&id);
+            self.live.remove(&id);
+        }
     }
 
     fn close_ended_threads(&mut self, store: &ScheduleStore, controller: &AgentController) {
@@ -195,6 +176,20 @@ impl ThreadActor {
                 .handle
                 .prompt_queue_dispatch_ready
                 .load(Ordering::Acquire)
+    }
+
+    pub(super) fn deliver_idle_reports(&mut self) {
+        if self.schedule_runs.leaving {
+            return;
+        }
+        if let (Some(store), Some(feed), Some(state)) = (
+            self.handle.schedules.as_deref(),
+            self.handle.delivery_feed.as_deref(),
+            self.state.as_mut(),
+        ) && let Err(error) = state.thread.session_mut().deliver_idle_reports(store, feed)
+        {
+            tracing::warn!(%error, "recurring task delivery could not be saved");
+        }
     }
 
     pub(super) fn poll_schedules(&mut self) {
@@ -421,6 +416,9 @@ impl ThreadActor {
                 }
             }
             ScheduleControl::Leave => {
+                if let Some(feed) = &self.handle.delivery_feed {
+                    feed.leave();
+                }
                 self.schedule_runs.leave();
                 if let Some(controller) = &self.agent_controller {
                     self.schedule_runs.close_ended_threads(&store, controller);
@@ -434,6 +432,9 @@ impl ThreadActor {
         let Some(store) = self.handle.schedules() else {
             return;
         };
+        if let Some(feed) = &self.handle.delivery_feed {
+            feed.leave();
+        }
         self.schedule_runs.leave();
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
             self.schedule_runs
@@ -653,10 +654,14 @@ mod tests {
                 ))
                 .unwrap();
             runs.settle_ends(&store, &registry);
-            let settled = runs.settled.pop_front().unwrap();
-            assert_eq!(settled.record.outcome, expected);
-            assert_eq!(settled.record.reason.as_deref(), reason);
-            assert_eq!(settled.text.as_deref(), text);
+            let saved = store.runs("s1", 1).unwrap().remove(0);
+            assert_eq!(saved.outcome, expected);
+            assert_eq!(saved.reason.as_deref(), reason);
+            let owed = store.deliverable();
+            if let Some(text) = text {
+                assert_eq!(owed.last().unwrap().text, text);
+            }
+
             let record = registry.get(&agent.id).unwrap();
             assert_eq!(record.status, status);
             match status {

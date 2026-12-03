@@ -2389,14 +2389,22 @@ fn drain_turn_start_notices(
     }
     let alarms = thread_extensions.and_then(ExtensionData::get::<Arc<crate::AlarmStore>>);
     let service = thread_extensions.and_then(ExtensionData::get::<TerminalService>);
+    let schedules =
+        thread_extensions.and_then(ExtensionData::get::<Arc<crate::schedules::ScheduleStore>>);
+    let feed = thread_extensions
+        .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
     let parts = session.runtime_parts();
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,
         parts.writer,
         parts.task_registry,
         None,
-        alarms.as_deref().map(Arc::as_ref),
-        service.as_deref(),
+        crate::runtime_turn_loop::BoundaryNoticeSources {
+            alarms: alarms.as_deref().map(Arc::as_ref),
+            schedules: schedules.as_deref().map(Arc::as_ref),
+            feed: feed.as_deref().map(Arc::as_ref),
+            terminal: service.as_deref(),
+        },
         |_| Ok(()),
     )?;
     Ok(())

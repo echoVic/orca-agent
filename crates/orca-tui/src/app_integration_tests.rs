@@ -2934,6 +2934,7 @@ fn transcript(session_id: &str) -> history::SessionTranscript {
             additional_fields: Default::default(),
         },
         messages: Vec::new(),
+        deliveries: Vec::new(),
         repeat_tool_streak: None,
         compactions: Vec::new(),
         summaries: Vec::new(),
