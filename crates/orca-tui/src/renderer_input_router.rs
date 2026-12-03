@@ -2031,6 +2031,24 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_navigation_previews_the_selected_conversation() {
+        let mut fixture = console_threads_fixture();
+        route_surface_event(&mut fixture, Event::Paste("saved".into()));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .preview
+                .active
+                .is_some()
+        );
+    }
+
+    #[test]
     fn threads_search_shortcut_moves_focus_from_the_composer() {
         let mut fixture = console_threads_fixture();
         fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Center;
