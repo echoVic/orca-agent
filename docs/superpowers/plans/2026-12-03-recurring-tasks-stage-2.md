@@ -279,12 +279,151 @@ pub fn scheduled_task_dir(session_id: &str, task_id: &str) -> Option<PathBuf>; /
 
 ---
 
-## Tasks 4 to 8
+## Amendments after Task 3 (2026-12-03)
+
+Task 3 is `1bcf35ea`; its report is `task-23-report.md`. The controller read `schedules.rs` (to the tests) and `schedules/files.rs` in full and ran `cargo test -p orca-runtime --lib` outside the sandbox at that commit: 2,707 passed, 9 ignored, 1 failed. The failure, `workflow::host::tests::workflow_bootstrap_retries_stdin_and_delivers_agent_results`, is in a file the task did not touch, was run under a load of 13, and passed three times of three alone; it is recorded as intermittent. The 13 cases that fail only in Codex's sandbox and `acp::agent::tests::a_kept_reply_with_split_redaction_is_not_resent` passed. So did `app::tests::hosted_tui_new_session_rejects_active_background_work` of the TUI, three times of three: both failures S9 left unexplained belong to the sandbox.
+
+**S17. The interface as built.** Task 3's listing stands, with these additions. `ScheduleStore::restore`'s second argument is the directory that holds every task's directory (`<task-sessions>/<session>/schedules`, the parent of `scheduled_task_dir(session, "s1")`). `Task` and `InFlight` carry private companions (`last_scheduled_due_at_ms`; the revision, the failure limit and the due time the run was started under). A scheduled run's id is `<task id>-<due ms>`; a manual run's is `<task id>-<now ms>-<uuid>`. `RunEnd::without_usage(outcome, reason, ended_at_ms)` builds an end with no usage. One thing to change in Task 4: `run_now` for a task with a run in flight returns `ScheduleError::Io`, which is not an I/O failure; it gets a variant of its own.
+
+**S18. One `skipped` record per pass, not one per occurrence.** `take_due` writes a record for every occurrence that passed while the last run was in flight. A monotonic clock does not advance while the machine sleeps, so a run can still be in flight when the wall clock is hours later, and a task that runs every five minutes would write a hundred lines in one pass. Ruling: one pass writes one record, for the earliest occurrence that was passed, and moves the due time past now. When more than one occurrence was passed the reason says how many (`the previous run was still under way (and 4 later occurrences)`). Fixed in Task 4.
+
+**S19. One damaged history does not stop the tasks.** Two things in `schedules/files.rs` and `take_due`, fixed in Task 4. A complete line of `runs.jsonl` that this build cannot read (damage, or an outcome a later version adds) is an error today, so every later end of that task fails to be recorded and the task stays in flight for good; such a line is left where it is and passed over. And a failure to write one task's history aborts `take_due` for every task and is printed at every pass of the actor, twenty times a second; it must hold only that task, and be printed once per task until a write succeeds. Noted for stage 3, not fixed now: every append reads the whole file to stay idempotent, which a history of years will make slow; paging will want an index.
+
+**S20. A zone change recomputes; a clock change is treated like sleep.** The spec says the next run is computed again from the rule when the system time or zone changes. A due time saved for an `At` rule is an instant computed in the zone of that moment. Ruling: the scheduler remembers the local offset it last saw and, when it differs, recomputes the due time of every active `At` task whose due time is still in the future. A due time already passed is left to be taken. A wall clock set forward acts like waking from sleep (one run, marked as making up when more than one occurrence passed); set back, the task waits for its saved instant, and `last_scheduled_due_at_ms` keeps an occurrence from running twice.
+
+---
+
+### Task 4: The run
+
+Two commits: the run itself, then keeping runs' conversations. Report: `task-24-report.md`.
+
+**Files:**
+- Create: `crates/orca-runtime/src/schedules/run.rs` (the pure pieces: a run's prompt, a run's configuration, stop causes, the mapping from a launch's result to a `RunEnd`)
+- Create: one file under `crates/orca-runtime/src/runtime_actor/` for the actor's scheduler (live runs, the pass, start, settle, stop), attached the way its neighbours are
+- Modify: `crates/orca-runtime/src/runtime_host.rs`: restore beside the alarms' (`:17891`), the handle's field and accessors (`:3428`, `:4390`), both arms of the 50 ms poll (`:19250` idle, `:19558` active), the two `ShutdownThread` arms (`:19309`, `:19610`), `ScheduleControl` beside `AlarmControl` (`:174`, `:4398`, `:5398`, `:19977`, `:20485`, `:21651`)
+- Modify: `crates/orca-runtime/src/execution_scope.rs` (an admission that never queues, beside `submit_subagent_with_intent`, `:800`)
+- Modify: `crates/orca-runtime/src/schedules.rs`, `schedules/files.rs` (S17, S18, S19, S20, live runs in the view)
+- Modify: `docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json` and its digest (`ScheduleControl` is a private thread command, listed as `AlarmControl` is)
+- Second commit: `crates/orca-runtime/src/thread_store/types.rs`, `writer.rs` (the marker record), `agent_controller.rs` (writing it), `thread_store/retention.rs:230` (the exclusion), `src/cli.rs` near `:1281` (one line in the report)
+- Test: `crates/orca-runtime/tests/runtime_host.rs`, a `mod scheduled_runs` beside `mod alarm_firing` (`:2238`), using its fixtures (`clock` `:2401`, `observe_due_alarm_pass` `:2438`, the fake `Provider`, `with_orca_home` `:5156`); unit tests in `schedules/run.rs`, `schedules.rs`, `execution_scope.rs` and `retention.rs`
+
+No tool, no delivery and no TUI in this task. Tests make tasks by calling the store on the handle (`normalize` then `commit`). A `report` is recorded in the history and its text is handed to nothing yet.
+
+**Interfaces — consumes:** Task 3's, as amended by S17. `AgentController::new_with_registry` and `launch` (`agent_controller.rs:294`, `:314`) with `AgentLaunchRequest` exactly as Task 1's probe built it (`/tmp/orca-stage3/rt1-probes.patch`, `recurring_probe_direct_launch`): `mode: AgentRunMode::Sync`, `subagent_type: SubagentType::General`, `surface_activity: None`, `RefusingApprovalHandler` and `RefusingPermissionHandler`, the task record's own cancel token, and the caller settling the registry record afterwards (`complete_with_usage`, `stop_with_usage` or `fail`, then `control.mark_end_reported()`).
+
+**Interfaces — produces:**
+
+```rust
+// schedules.rs
+pub struct LiveRun { pub task_id: String, pub run_id: String, pub agent_task_id: String,
+                     pub thread_id: Option<String>, pub started_at_ms: i64 }
+pub struct SchedulesView { pub tasks: Vec<Task>, pub read_only: bool, pub live: Vec<LiveRun> } // `live` is not saved
+pub enum ScheduleError { /* Task 3's, and: */ AlreadyRunning(String), NotAttached }
+impl ScheduleStore {
+    pub fn set_live(&self, run: LiveRun);            // inserts or replaces by run id, publishes the view
+    pub fn clear_live(&self, run_id: &str);
+    pub fn recompute_at_rules<Tz: TimeZone>(&self, tz: &Tz) -> Result<(), ScheduleError>; // S20
+}
+
+// schedules/run.rs
+pub enum StopCause { TimeLimit, Person, Leaving }    // Task 5 adds the refusal
+pub(crate) struct LaunchEnd { pub status: RunStatus, pub final_message: Option<String>, pub error: Option<String>,
+                              pub usage: UsageTotals, pub run_session: Option<String> }
+/// The end to record, and the text a delivery would carry (Task 6 uses it).
+pub(crate) fn run_end(launch: Result<LaunchEnd, String>, cause: Option<&StopCause>,
+                      run_limit_secs: u64, ended_at_ms: i64) -> (RunEnd, Option<String>);
+pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> String;
+pub(crate) fn run_config(base: &RunConfig, task: &Task) -> RunConfig;
+
+// runtime_host.rs
+pub enum ScheduleControl { RunNow { id: String }, StopRun { run_id: String } }
+impl RuntimeThreadHandle {
+    pub fn schedules(&self) -> Option<Arc<ScheduleStore>>;
+    pub fn subscribe_schedules(&self) -> Option<watch::Receiver<SchedulesView>>;
+    pub fn schedule_control(&self, action: ScheduleControl) -> Result<SchedulesView, ScheduleError>;
+}
+/// What the actor holds for each settled run until Task 6 delivers it.
+pub(crate) struct SettledRun { pub task: Task, pub record: RunRecord, pub text: Option<String> }
+```
+
+**`run_end`, first match wins:**
+
+| When | Outcome | Reason | Text |
+| --- | --- | --- | --- |
+| cause `TimeLimit` | `Failed` | `The run passed its limit of 30 minutes and was stopped.` (the task's own limit, in minutes; in seconds when under a minute) | the reason |
+| cause `Person` | `Interrupted` | `Stopped by you` | none |
+| cause `Leaving` | `Interrupted` | `The conversation was closed during the run` | none |
+| the launch returned an error | `Failed` | `The run could not start: <error>` | the reason |
+| status `Success` | `Report` | none | the final message, trimmed; `The run ended without a final message.` when it is empty |
+| status `Cancelled`, no cause | `Interrupted` | `The run was stopped` | none |
+| anything else | `Failed` | the launch's error text, or `The run failed.` when there is none | the reason |
+
+`tokens` is the run's input and output tokens and `cost` is `estimated_cost_usd`, from the launch's `UsageTotals`; `run_session` is the child conversation's session id.
+
+**`run_prompt`, exactly** (the task's fields are escaped where they sit inside a tag's attributes; `Last run` is the start of the run before this one, from `in_flight.previous_started_at_ms`, with the task's `last_outcome`):
+
+```text
+<scheduled-run task="s1" name="Daily commit summary">
+This is a run of a recurring task the person scheduled. Nobody is watching it and nobody can answer a question.
+Due: 2026-12-04 09:00 (local time).
+This run makes up for one or more runs that were missed.
+Last run: 2026-12-03 09:00, outcome: report.
+</scheduled-run>
+
+<task-notes>
+(empty)
+</task-notes>
+
+<task>
+Summarise yesterday's commits.
+</task>
+```
+
+The "makes up" line is there only when `makes_up` is true. With no earlier run the line is `Last run: none.`. Empty notes read `(empty)`. Task 5 adds the standing instructions, which name its two tools.
+
+**`run_config`.** The run's configuration is the main conversation's with: `approval_mode` and `startup_approval_mode` set from the task's mode; the model set to the task's pin when it has one, otherwise left as the main conversation's is now; `alarms.interactive` false; `prompt` empty. Task 5 audits what else must not be carried over (session allowances, overlays, a mode override); this task does not.
+
+**Behaviour to build and prove, one test each unless said otherwise:**
+
+- [ ] **Step 1: Read first, and write the answers into the report.**
+  1. How does a conversation opened without owning it (the same session in a second TUI) keep its alarms from firing: does the actor get no store, or a store that never fires? The schedule store does the same.
+  2. What does the main conversation's actor receive on `/new`, on opening another conversation, on `/fork` and on quit (`hosted_controller.rs:1276` and the callers of `ShutdownThread`)? If one of them leaves the actor alive, name it; the run still has to be stopped there, and the report says which later task's call site does it.
+  3. A run's record in the main conversation's task registry: what does the main model see of it (`task_list`, `task_wait`, `task_stop`, a notice at a boundary), and what does a reopen do with a record left `running` by a crash (is a notice or a wake produced for the main conversation)? Required: nothing about a run reaches the main conversation's model or surface from the registry, live or after a reopen, except that its tools may list and stop it. If meeting that needs a new field in `tasks.json` or in a record older versions decode, stop with `NEEDS_CONTEXT`.
+  4. Does `UsageTotals::input_tokens` include `cache_tokens`? Say how `tokens` avoids counting twice.
+  5. Does `chrono::Local` notice a change of the system's zone in a running process on macOS, Linux and Windows (read chrono's source in the cargo registry)? Where it does not, S20's recomputation happens at the next start of Orca; say so.
+
+- [ ] **Step 2: The store's fixes.** S18: after five occurrences passed in one pass with a run in flight, the history gains one `skipped` record with the count in its reason, the due time is past now, and a second pass writes nothing; the recovery of the due cursor after a crash (`record_runs`' second result) still recognises these records. S19: a complete line that does not parse is kept in the file and passed over by `runs` and by an append; with one task's directory made unwritable, another due task is still returned by `take_due`, and the failure is printed once, not at every call. S17: `run_now` with a run in flight returns `AlreadyRunning`. S20: `recompute_at_rules` with a zone fixture moves a future `At` due time and leaves a passed one and every `Every` task alone. `set_live` and `clear_live` publish a view and save nothing (the snapshot's bytes do not change).
+
+- [ ] **Step 3: An admission that never queues.** A method on `ExecutionScope` beside `submit_subagent_with_intent`, deciding under the same lock and arbiter: when a lease is free and no accepted task is waiting for one, it records the subagent (with a thread of its own) and gives it the lease; otherwise it records nothing and says so. A run does not pass work that is already waiting. Tests: with `max_running = 1` and the slot held, nothing is recorded and `running()` and `queued()` are unchanged; with a task queued behind a full scope and the slot then freed, the queued task is not passed; two threads released together by a barrier, one calling this method and one `submit_subagent`, with one slot: exactly one holds the lease afterwards and the other is queued or refused, over 200 rounds.
+
+- [ ] **Step 4: Restore.** Where the alarms' store is restored, and under the same conditions (the launch flag, the root thread, Step 1's first answer): `ScheduleStore::restore` with the session's file and the tasks' directory, `settle_interrupted_on_restore` once, the store in the thread's extensions and on the handle. Tests: a file whose snapshot has a run in flight opens with that run settled `interrupted`, `Orca quit during the run`, once over two opens; a host with the flag off has no store, starts nothing though the file holds a task long overdue, and leaves the snapshot's line in the file byte for byte; a subagent's thread has no store; a fork has no tasks and no `schedules` directory.
+
+- [ ] **Step 5: The pass.** In both arms of the 50 ms poll, in this order: bind each live run's thread id from the registry record once it is known (`set_live`); stop each live run whose limit has passed on the monotonic clock; settle each end that has arrived; when the local offset changed, `recompute_at_rules`; then, only when this is the root thread and its surface is attached and ready (`prompt_queue_surface_attached` and `prompt_queue_dispatch_ready`, the two flags `can_wake_idle_thread` reads), `take_due(&Local)` and start each run. None of `active`, the goal, the prompt queue, its pause, a surface hold, or the alarms' hold and wake limit is read (A19). The monotonic clock is read through a value tests can set, as the wall clock is.
+
+- [ ] **Step 6: Starting a run.** Ask Step 3's admission for a record named `<task name> · scheduled`; with none, `store.skip(run, "no agent slot was free")` and stop. Otherwise read the notes, build the prompt and the configuration, keep a live run (the run, the registry task id, its cancel token, the deadline, no cause yet), `set_live`, and start a worker thread that calls `launch`, settles the registry record as the probe did, and sends the run's id and the launch's result to the actor. A worker that cannot be started ends the run `failed` with `The run could not start: …` and gives the lease back.
+  Tests, each with the wall clock set and the fake provider: (a) main idle: a due task's run takes its turn; the history has one `report` record with tokens, cost, the child's session id and a duration; the child's first request carries `run_prompt`'s text; the main conversation's file gained only `runtime.schedules.snapshot` lines; its surface has the same items, tasks, subagents and interactions; no result is owed; the provider saw no request for the main conversation. (b) the same with the main conversation inside a turn, with its prompt queue paused, and with the alarms held at the wake limit. (c) detached (`detach_prompt_queue_surface`): over a completed actor pass nothing starts and the due time is unchanged; reattached after three occurrences, one run starts with `makes_up` true. (d) no free slot: one `skipped` record with `no agent slot was free`, no registry record, no child thread, `failures_in_a_row` unchanged. (e) a launch that fails (`subagents.max_depth` of 0): `failed`, `The run could not start: …`, `running()` back to 0, the registry record terminal.
+
+- [ ] **Step 7: Ends.** The actor takes the live run, computes `run_end`, calls `store.settle`, `clear_live`, and keeps a `SettledRun` in a queue Task 6 will drain (bounded at 64; the oldest is dropped with a line on stderr). An end for a run that is not live, or that the store says is not in flight, changes nothing. Tests: the time limit (the monotonic clock moved past the task's limit while the provider holds the child) gives `failed` with the limit's reason and a cancelled child; three in a row pause the task `by: Failures`, and a pass after that starts nothing; `ScheduleControl::StopRun` gives `interrupted`, `Stopped by you`, with `failures_in_a_row` unchanged; a stop sent after the end changes nothing and the history has one record; a child cancelled by its token with no cause gives `interrupted`, `The run was stopped`; `run_end`'s table, row by row, as a unit test.
+
+- [ ] **Step 8: `ScheduleControl`.** `RunNow` calls `store.run_now` and starts the run by Step 6; detached it returns `NotAttached` and changes nothing; a paused task runs; a task in flight returns `AlreadyRunning`. `StopRun` sets the cause `Person` if there is none and cancels. Both reply with the view. The command is entered in the contract's inventory as a private addition, with the digests.
+
+- [ ] **Step 9: Leaving.** On `ShutdownThread`, in either arm: every live run gets the cause `Leaving` and is cancelled; ends that arrive within two seconds are settled; the rest stay in flight in the saved snapshot. Test: with the provider holding a run, shut the thread down, reopen the session: the history has exactly one `interrupted` record for the run, whichever of the two reasons it carries, and the child's thread is no longer running.
+
+- [ ] **Step 10: Proof and first commit.** `cargo test -p orca-runtime --lib -j 4 -- --test-threads 2` (whole, because `runtime_host.rs` changes); `cargo test -p orca-runtime --test runtime_host -j 4 -- --test-threads 2`; `cargo check -p orca-tui --tests -j 4` (the view gained a field); `cargo fmt --all --check`; clippy still 530; the four validators. Commit: `feat(runtime): run recurring tasks on their timetable`.
+
+- [ ] **Step 11: A run's conversation is marked.** A session record `SessionRecord::ScheduledRunMarker` (`runtime.scheduled_run.marker`), written as `{"type":"runtime.scheduled_run.marker","ignorable":true,"version":1,"owner_session":…,"task_id":…,"run_id":…,"due_at_ms":…}` into the child's own session file, after the child's thread exists and before its first request to the provider. `AgentLaunchRequest` may gain one optional field for it; every other caller passes `None` and writes nothing. Tests: the first bytes of the line; a run cancelled while the provider holds its first request already has the line; a subagent started by the model has none. With the four released binaries in `/tmp/orca-stage3/rel2/` and the runner of Task 2 (`/tmp/orca-stage3/rt2-probes.py`), a recorded child's session that carries the line opens as `healthy` in each.
+
+- [ ] **Step 12: `orca storage` leaves marked conversations alone (A22, S14).** In `retain_sessions`, a file that carries the marker is not a candidate, archived or archived and compressed, by age or by quota, and a pending deletion that carries it is not finished. The report lists them in a field of their own and the command prints one line (`Kept N conversations of recurring tasks' runs.`) when there are any. Only files that would otherwise be candidates are read for the marker. Tests, cloned from the retention tests: dry run and apply with `older_than_days: Some(0)` over a marked archived session, a marked archived and compressed one, and an unmarked one: only the unmarked one is selected and deleted; a marked pending deletion is still there after an apply; deleting the conversation that owns a task leaves `task-sessions/<session>/schedules/` as it was.
+
+- [ ] **Step 13: Proof and second commit.** The retention and thread-store tests by name, then Step 10's commands again. Commit: `feat(runtime): keep the conversations of recurring tasks' runs out of storage deletion`.
+
+---
+
+## Tasks 5 to 8
 
 Each is written in full when the task before it has been accepted, because it names what that task built. Their order:
 
-4. The run: admission, launch, the 30-minute limit, outcomes, `interrupted` on resume, the pause after failures, usage and cost, keeping runs out of `orca storage` deletion.
 5. A run's permissions and tools: the task's mode, every refusal path, `schedule_notes_write`, `schedule_nothing_to_report`, and no `alarm`, `schedule`, `subagent` or computer use by any name.
-6. Deliveries: the report line, the alarm note line, the mid-turn alarm line, live, after a reopen and in a preview.
+6. Deliveries: the report line, the alarm note line, the mid-turn alarm line, live, after a reopen and in a preview. A report must survive a crash between a run's end and its delivery: Task 4 records the end first and holds the text in memory.
 7. The `schedule` tool and the confirmation card.
 8. `/schedule`, the dock row, the labels in Agents and Overview; the release note; the controller's run in a real terminal with the real provider.
