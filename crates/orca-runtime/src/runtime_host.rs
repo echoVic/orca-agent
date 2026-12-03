@@ -37968,6 +37968,12 @@ mod tests {
                     serde_json::to_vec(&(thread.thread_id(), agent.task_id.as_str())).unwrap(),
                 )
                 .unwrap();
+                // Crash with a saved running agent between task-record writes.
+                // A Windows replacement can briefly leave tasks.json unavailable.
+                let task_session = home.join("task-sessions").join(thread.thread_id());
+                let _record_lock =
+                    orca_platform::fs::ExclusiveFileLock::acquire(&task_session.join("tasks.lock"))
+                        .expect("wait for the saved task records before crashing");
                 std::process::exit(0);
             }
             let (parent, task_id): (String, String) =
