@@ -1708,8 +1708,7 @@ mod tests {
             },
             || {
                 fixture.state.console = Some(Default::default());
-                fixture.state.console.as_mut().unwrap().threads.query = "needle".into();
-                crate::console::catalog_loading::request(&mut fixture.state, false);
+                crate::console::actions::start_resume_search(&mut fixture.state, "needle".into());
                 let timeout = std::time::Duration::from_secs(2);
                 fixture.state.update(results.recv_timeout(timeout).unwrap());
                 assert_eq!(
@@ -1723,8 +1722,7 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .threads
-                        .catalog
-                        .as_ref()
+                        .visible_catalog()
                         .unwrap()
                         .backfill_complete()
                 );
@@ -1742,14 +1740,15 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .threads
-                    .catalog
-                    .as_ref()
+                    .visible_catalog()
                     .unwrap();
                 assert!(catalog.backfill_complete());
                 assert_eq!(catalog.sessions()[0].title, "needle in history");
                 let selection = &fixture.state.console.as_ref().unwrap().threads.selected_id;
+                let identity =
+                    crate::session_picker_actions::session_catalog_identity(&catalog.sessions()[0]);
                 assert!(
-                    matches!(selection, Some(crate::console::threads::RowIdentity::Saved(id)) if id == "needle in history")
+                    matches!(selection, Some(crate::console::threads::RowIdentity::Saved(id)) if id == identity)
                 );
             },
         );
@@ -2311,7 +2310,8 @@ mod tests {
         let row = frame
             .lines()
             .position(|line| {
-                line.contains(text) && (text == "Search threads" || !line.starts_with('⌕'))
+                line.contains(text)
+                    && (column >= 100 || text == "Search threads" || !line.starts_with('⌕'))
             })
             .unwrap_or_else(|| panic!("missing {text} in {frame}"));
         route_surface_event(fixture, mouse_down(column, row as u16));
@@ -2720,9 +2720,13 @@ mod tests {
     }
 
     fn select_saved_preview(fixture: &mut Fixture, query: &str) {
-        for character in query.chars() {
-            surface_key(fixture, KeyCode::Char(character), KeyModifiers::NONE);
-        }
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.query = query.to_owned();
+        threads.query_cursor = query.len();
+        threads.search = None;
+        threads.selected = 0;
+        threads.selected_id = None;
+        threads.scroll = 0;
         for _ in 0..2 {
             surface_key(fixture, KeyCode::Down, KeyModifiers::NONE);
         }
@@ -2854,7 +2858,7 @@ mod tests {
         crate::console::catalog_loading::with_catalog_loader(
             move |_, offset, query| {
                 assert_eq!(offset, 0);
-                assert_eq!(query, Some("saved parser"));
+                assert_eq!(query, None);
                 Ok(revised.clone())
             },
             || {

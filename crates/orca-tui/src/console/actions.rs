@@ -29,7 +29,7 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
     }
     let console = state.console.as_mut().unwrap();
     match console.focus {
-        ConsoleFocus::Threads if console.threads.search.is_some() => close_threads_search(state),
+        ConsoleFocus::Threads if console.threads.search.is_some() => leave_search_mode(state),
         ConsoleFocus::Threads if !console.threads.query.is_empty() => {
             set_threads_query(state, String::new())
         }
@@ -69,6 +69,7 @@ pub(crate) fn set_threads_query(state: &mut AppState, query: String) {
     threads.selected = 0;
     threads.selected_id = None;
     threads.scroll = 0;
+    threads.search_collapsed.clear();
     threads.selection_moved = false;
     threads.resume_query = false;
     catalog_loading::request(state, false);
@@ -98,13 +99,13 @@ pub(crate) fn begin_threads_search(state: &mut AppState) {
     threads.opened_result = None;
 }
 
-pub(crate) fn close_threads_search(state: &mut AppState) {
+pub(crate) fn leave_search_mode(state: &mut AppState) {
     let console = state.console.as_mut().expect("console is open");
     let threads = &mut console.threads;
     let Some(search) = threads.search.take() else {
         return;
     };
-    threads.query.clear();
+    threads.query.truncate(0);
     threads.query_cursor = 0;
     threads.selected_id = search.return_selection;
     threads.selected = search.return_index;
@@ -122,6 +123,9 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
         return false;
     };
     let threads = &console.threads;
+    if catalog_loading::search_pending(state, threads) {
+        return false;
+    }
     let Some(index) = threads.selected_index(&thread_rows(state, threads)) else {
         return false;
     };
@@ -133,7 +137,7 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
         ThreadRow::Current { .. } | ThreadRow::Session { current: true, .. } => {
             state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
             state.console.as_mut().unwrap().threads.search = None;
-            state.console.as_mut().unwrap().threads.query.clear();
+            state.console.as_mut().unwrap().threads.query.truncate(0);
             state.console.as_mut().unwrap().threads.query_cursor = 0;
             state.console.as_mut().unwrap().threads.selected_id = Some(row.identity());
             preview::sync_preview(state);
@@ -157,12 +161,12 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
     if open_search_switch(state, action_tx) {
         let console = state.console.as_mut().unwrap();
         let search = console.threads.search.take();
-        console.threads.query.clear();
+        console.threads.query.truncate(0);
         console.threads.query_cursor = 0;
         console.threads.opened_result = search.as_ref().and_then(|search| search.opening.clone());
         if let Some(summary) = &console.threads.opened_result {
             if let Some(catalog) = console.threads.catalog.as_mut() {
-                catalog.include_session(summary);
+                catalog.insert_threads_summary(summary);
             }
             let selected_id = if summary.is_child_thread() {
                 let parent_id = summary.parent_id.as_deref().unwrap_or(&summary.session_id);
@@ -208,12 +212,16 @@ fn open_search_switch(state: &mut AppState, action_tx: &Sender<UserAction>) -> b
     } else if !current_project {
         preview::open_search_preview(state, &summary, false);
         state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
-    } else if !state.main_can_take_action() {
-        let notice = "Finish or stop the current turn first.".to_owned();
-        state.console.as_mut().unwrap().threads.notice = Some(notice.clone());
-        return false;
     } else {
-        return preview::resume_summary(state, &summary, action_tx);
+        if let Some(search) = state.console.as_mut().unwrap().threads.search.as_mut() {
+            search.preview_requested = true;
+        }
+        preview::sync_preview(state);
+        preview::resume_selected(state, action_tx);
+        return state
+            .console
+            .as_ref()
+            .is_some_and(|console| console.focus == ConsoleFocus::Center);
     }
     true
 }
@@ -354,7 +362,7 @@ pub(crate) fn handle_console_key(
         KeyCode::End if plain => Some(isize::MAX),
         _ => None,
     };
-    if ctrl && key.code == KeyCode::Char(super::threads::SHORTCUTS[0].0) && !searching {
+    if ctrl && key.code == KeyCode::Char(super::threads::SHORTCUTS[0].0) {
         state.console = Some(console);
         catalog_loading::refresh(state);
         return true;
@@ -367,11 +375,10 @@ pub(crate) fn handle_console_key(
     let mut fetch = false;
     if searching
         && plain
-        && (key.code == KeyCode::Esc
-            || key.code == KeyCode::Backspace && threads.query.is_empty())
+        && (key.code == KeyCode::Esc || key.code == KeyCode::Backspace && threads.query.is_empty())
     {
         state.console = Some(console);
-        close_threads_search(state);
+        leave_search_mode(state);
         return true;
     } else if searching && key.code == KeyCode::Enter && plain {
         state.console = Some(console);
@@ -392,6 +399,7 @@ pub(crate) fn handle_console_key(
             search.clicked = None;
             search.preview_requested = true;
         }
+        threads.selection_moved = true;
         if selected != Some(next) {
             threads.new_thread_notice = false;
         }

@@ -323,46 +323,6 @@ pub(crate) fn open_search_preview(
     open_preview(state, summary, other_project, saved_agent);
 }
 
-pub(crate) fn resume_summary(
-    state: &mut AppState,
-    summary: &SessionSummary,
-    action_tx: &Sender<UserAction>,
-) -> bool {
-    if summary.is_child_thread() {
-        return false;
-    }
-    if !state.main_can_take_action() {
-        state.console.as_mut().unwrap().threads.notice =
-            Some("Finish or stop the current turn first.".to_owned());
-        return false;
-    }
-    if !available_session_actions_with_health(
-        state.current_session_id(),
-        &summary.session_id,
-        summary.health,
-    )
-    .contains(&SessionPickerAction::Resume)
-    {
-        state.console.as_mut().unwrap().threads.notice = Some(blocked_storage_message(summary));
-        return false;
-    }
-    let session_id = session_catalog_identity(summary).to_owned();
-    if summary.health == orca_runtime::history::StoredSessionHealth::RecoverableTail {
-        state.push_action_receipt(&recoverable_storage_message(summary, "Resume"));
-    }
-    state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
-    sync_preview(state);
-    let action = UserAction::ResumeSavedSession { session_id };
-    state.enter_running_for_command(&action);
-    if state.conversation_target().task_id().is_some() {
-        let _ = action_tx.send(UserAction::ReturnToParentThread);
-    } else if state.side_conversation_visible {
-        let _ = action_tx.send(UserAction::CloseSideConversation);
-    }
-    let _ = action_tx.send(action);
-    true
-}
-
 fn open_preview(
     state: &mut AppState,
     summary: &SessionSummary,

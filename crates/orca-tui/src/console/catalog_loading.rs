@@ -34,8 +34,7 @@ fn failure_notice() -> String {
 }
 
 pub(crate) fn search_pending(state: &AppState, threads: &super::threads::ThreadsState) -> bool {
-    !threads.query.is_empty()
-        && state.catalog_read.is_some()
+    state.catalog_read.is_some()
         && (threads.loading.loaded_query.as_ref() != Some(&threads.query)
             || threads.loading.pending.is_some())
 }
@@ -184,11 +183,27 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
                     if completion.final_read
                         && threads.search.is_some()
                         && !threads.query.is_empty()
+                        && !threads.selection_moved
                     {
-                        threads.selected = 0;
-                        threads.selected_id = None;
-                        threads.scroll = 0;
-                        threads.reveal_selection = true;
+                        use super::threads::thread_rows;
+                        let rows = thread_rows(state, threads);
+                        if let Some((index, id)) = rows
+                            .iter()
+                            .enumerate()
+                            .find(|(_, row)| {
+                                matches!(
+                                    row,
+                                    super::threads::ThreadRow::Session { .. }
+                                        | super::threads::ThreadRow::Current { .. }
+                                )
+                            })
+                            .map(|(index, row)| (index, row.identity()))
+                        {
+                            threads.selected = index;
+                            threads.selected_id = Some(id);
+                            threads.scroll = 0;
+                            threads.reveal_selection = true;
+                        }
                     }
                     threads.notice = None;
                 }
@@ -281,7 +296,7 @@ mod tests {
                 request(&mut state, true);
                 state.update(results.recv_timeout(timeout).unwrap());
                 let threads = &state.console.as_ref().unwrap().threads;
-                let catalog = threads.catalog.as_ref().unwrap();
+                let catalog = threads.visible_catalog().unwrap();
                 let titles: Vec<_> = catalog
                     .sessions()
                     .iter()

@@ -156,15 +156,19 @@ impl SessionCatalog {
         self.key(&session.cwd) == self.key(workspace_path)
     }
 
-    pub(crate) fn include_session(&mut self, summary: &SessionSummary) {
+    pub(crate) fn insert_threads_summary(&mut self, summary: &SessionSummary) {
         if !self
             .sessions()
             .iter()
             .any(|session| session_catalog_identity(session) == session_catalog_identity(summary))
         {
             self.page.sessions.push(summary.clone());
-            self.seen
-                .insert(session_catalog_identity(summary).to_owned());
+            self.seen = self
+                .page
+                .sessions
+                .iter()
+                .map(|session| session_catalog_identity(session).to_owned())
+                .collect();
             cache_project_key(&mut self.project_keys, &summary.cwd);
             self.rebuild_child_index();
         }
