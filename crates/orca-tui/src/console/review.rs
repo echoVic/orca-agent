@@ -136,7 +136,7 @@ pub(crate) enum ReviewState {
     NotLoaded,
     Loading,
     NotARepository,
-    Ready(ReviewSnapshot),
+    Ready(Box<ReviewSnapshot>),
     Failed(String),
 }
 
@@ -487,7 +487,7 @@ pub(crate) fn apply_snapshot(
                     snapshot.deletions,
                     snapshot.partial_stats,
                 ));
-                review.state = ReviewState::Ready(*snapshot);
+                review.state = ReviewState::Ready(snapshot);
             }
             Ok(None) => {
                 state.workspace_git = None;
@@ -1054,7 +1054,7 @@ mod tests {
         .unwrap();
         assert!(snapshot.partial_stats);
         let mut review = Review {
-            state: ReviewState::Ready(snapshot),
+            state: ReviewState::Ready(Box::new(snapshot)),
             ..Review::default()
         };
         let theme = Theme::named(orca_core::config::ThemeName::Dark);

@@ -316,19 +316,50 @@ pub(crate) fn handle_runtime_event(
     );
 
     let previous_status = state.status;
-    let previous_thread = matches!(
-        tui_event,
-        TuiEvent::SessionProjectionReset(_)
-            | TuiEvent::ReturnedMainProjection(..)
-            | TuiEvent::ChildProjectionReset { .. }
-            | TuiEvent::FinishedChildProjection { .. }
-    )
-    .then(|| state.surface_session.thread_id())
-    .flatten();
+    let previous_thread = match tui_event {
+        TuiEvent::SessionProjectionReset(_) => state.surface_session.thread_id(),
+        TuiEvent::ReturnedMainProjection(..) if state.side_conversation_active() => {
+            state.surface_session.thread_id()
+        }
+        TuiEvent::NewSessionStarted
+        | TuiEvent::ChildProjectionReset { .. }
+        | TuiEvent::FinishedChildProjection { .. } => {
+            state.side_draft_projection = None;
+            None
+        }
+        _ => None,
+    };
+    let side_transition = match &tui_event {
+        TuiEvent::SideConversationChanged {
+            active,
+            parent_thread_id,
+            ..
+        } if *active != state.side_conversation_active() => {
+            let parent = if parent_thread_id.is_empty() {
+                state
+                    .side_conversation
+                    .as_ref()
+                    .map(|side| side.parent_thread_id.as_str())
+            } else {
+                Some(parent_thread_id.as_str())
+            };
+            state
+                .side_draft_projection
+                .take()
+                .filter(|(previous, next)| parent == Some(if *active { previous } else { next }))
+        }
+        _ => None,
+    };
     state.update(tui_event);
-    if let Some(previous) = previous_thread
-        && let Some(next) = state.surface_session.thread_id()
-        && previous != next
+    if let Some(previous) = previous_thread {
+        state.side_draft_projection = state
+            .surface_session
+            .thread_id()
+            .filter(|next| *next != previous)
+            .map(|next| (previous, next));
+    }
+    if let Some((previous, next)) = side_transition
+        && state.surface_session.thread_id().as_deref() == Some(&next)
     {
         restore_conversation_draft(state, &previous, &next, textarea, vim_state, theme);
     }

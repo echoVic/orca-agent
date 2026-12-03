@@ -1638,7 +1638,7 @@ mod tests {
         );
         state.console_event_tx = Some(events);
         state.console = Some(Default::default());
-        state.console.as_mut().unwrap().review.state = ReviewState::Ready(before);
+        state.console.as_mut().unwrap().review.state = ReviewState::Ready(Box::new(before));
         std::fs::rename(&workspace, root.join("moved")).unwrap();
         std::fs::rename(&replacement, &workspace).unwrap();
         let timeout = std::time::Duration::from_secs(4);
