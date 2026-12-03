@@ -110,11 +110,161 @@ No product commit. Report: `task-22-report.md` in the ledger's directory, in the
 
 ---
 
-## Tasks 3 to 8
+## Amendments after Task 1 (2026-12-03)
 
-Written after the amendments that follow Tasks 1 and 2, because the owner of a run and the form of a delivery decide the files of every later task. Their order, from research-3:
+Task 1 ran at `2dbd7188`. Its report, with every patch and log, is `.superpowers/sdd/2026-12-01-alarms-and-recurring-tasks/task-21-report.md`; the probe code is `/tmp/orca-stage3/rt1-probes.patch`.
 
-3. Timetables and the schedule store, with its saved record and the per-task directory (`notes.md`, `runs.jsonl`). No launches.
+**S1. A16 holds: a run is a standalone child.** `AgentController::launch` with `surface_activity: None` and a `RunConfig` of its own starts a kept child that takes its turn and ends, with the main conversation idle or inside a turn. The main conversation's session file is byte-identical afterwards, its surface gains no item, task, subagent or interaction, and nothing is owed to it (`root_subagent_results_that_wake_parent` and `claim_pending_subagent_results` stay empty). While it runs the child is a live thread: a prompt can be queued on it, its operation can be steered, and it is cancelled by its token and by `RuntimeHostHandle::stop_kept_subagents`. `AgentLaunchResult` holds the thread id, the status, the final message, the error and `UsageTotals` with the estimated cost. So no owner is added to `SurfaceSubagentOwner`, and no task of this plan writes into the main conversation's surface records.
+
+**S2. Capacity is checked before a launch.** A launch with no running slot free is queued by the execution scope (`Queued`, `ExecutionCapacity`), not refused. A run must never wait in that queue: the scheduler asks the scope for a slot first and records `skipped` when there is none (Task 4). The check and the launch are made under the scope's own arbitration, so a manual agent started at the same moment cannot take the slot between them.
+
+**S3. The raw fallback is accepted.** When the child's typed surface cannot start, `agent_controller.rs:498` runs the child's turn without one. Its conversation is still recorded and opens by id; it has no live view. A run that takes this branch is an ordinary run whose row cannot be opened until it ends.
+
+**S4. A run's configuration is its own, and that is enough.** The child's tool router sees the mode, rules, profile and working directory of the configuration it was launched with, whatever the main conversation's mode (`full-auto` over `auto-edit`, the reverse, and `plan` over both were run). `bash_sandbox_for_cwd` asks the active permission profile first and falls back to `default_sandbox_mode`: workspace-write with the network off for `auto-edit`, full access for `full-auto`. No allowance of the main conversation's reached the child: a conflicting `bash → allow` rule of the parent's was absent from the child's dispatch. The detached-worker fallback of spec fact 3 is not needed.
+
+**S5. A refusal ends a run; today it does not end a child.** With the refusing handlers a kept child gets a denied result (`This call needs an approval, and a subagent cannot ask for one…`) and its turn goes on to another provider call. A run must stop there instead, with the refused tool and its target as the reason (spec, "What needs asking is refused"). The seam is `RuntimeToolTurnDisposition::StopTurn` in `tool_turn.rs::run_normal_tool_turn`, which returns before the next provider call; the failures before the router and the early approval branches must carry the same disposition. Kept children that are not runs behave as today. A call the general role's tool ceiling disallows (`request_permissions`, `ask_user_question`, an MCP tool outside the ceiling) already fails the child's turn with the tool named; a run reports that as `failed` with the same name. One thing to close in Task 5: under `full-auto`, `RuntimePermissionPolicy::decide_request_permissions_prompt` allows an explicit permission request before the handler is asked.
+
+**S6. A run's row and view are bound by the schedule store.** Opening an agent's view needs a task id, a revision no older than the click, a matching task and subagent, and the bound child thread id, all read from the main conversation's projection, which a run is not in. The prototype adds a second lookup that takes the conversation, the task's id, the run's id and revision and the bound live thread id from the schedule store's view, then goes through the existing `focus_child` and bridge: a stale revision is refused, a rebound row refuses input, a queued message reaches the child and not the main conversation. Agents and Overview rows are `BackgroundTaskSummary` values (`surface_projection.rs:2032`, `console/overview.rs:184`); rows for runs are merged into them from the schedule store's view with the name `<task name> · scheduled`. Stop, from the panel and from inside the run's conversation, needs a route owned by the schedule store, because today's stop goes to the main conversation's task ledger (`operation_controller.rs:405`).
+
+**S7. A delivery's line is anchored to the saved system message's item id.** The writer gives a saved system message a stable conversation item id inside the transcript lock (`thread_store/writer.rs:2198`). The delivery record names that id. The loader carries the id through the transcript and the preview, so the line is drawn where the message is, in order, after a compaction or a rewind too. Live: for an idle conversation a watcher's event appends the row (a fixed row was shown that way with the reducer still idle); for a delivery at a boundary of a running turn the row is fed into the live projection at that boundary under the same id, not as a generic notice, which would close the assistant's stream. The same id removes duplicates between the live path and a rebuild.
+
+**S8. The keys of R3 stand.** `Ctrl+S` and `Ctrl+R` reach the `/schedule` list with the console on and off once they are registered in the surface's shortcuts (`surfaces/schedule.rs`); the terminal's flow control is off in the TUI's raw mode.
+
+**S9. Baseline at `2dbd7188`.** Clippy 530. Runtime lib 2,671 passed, 9 ignored, with 14 failures in Codex's sandbox (listed in the report: shell, network and process fixtures, and `acp::agent::tests::a_kept_reply_with_split_redaction_is_not_resent`, a timeout under a load of 20). TUI lib 2,453 passed, 24 ignored, 1 failed (`app::tests::hosted_tui_new_session_rejects_active_background_work`, cause not confirmed). A task reports any failure outside these lists. The controller runs the listed tests outside the sandbox.
+
+---
+
+### Task 3: Timetables and the schedule store
+
+**Files:**
+- Create: `crates/orca-runtime/src/schedules.rs` (types, timetable arithmetic, `ScheduleStore`)
+- Create: `crates/orca-runtime/src/schedules/files.rs` (the per-task directory: `notes.md`, `runs.jsonl`)
+- Modify: `crates/orca-runtime/src/lib.rs` (the module)
+- Modify: `crates/orca-runtime/src/thread_store/types.rs` near `:295` (the record), `thread_store/writer.rs` near `:145–160` (read and write the snapshot, beside the alarms')
+- Modify: `crates/orca-runtime/src/tasks.rs` near `:7835` (a public function for the per-task directory)
+- Test: in `schedules.rs` and `schedules/files.rs` (`#[cfg(test)]`), and `thread_store/writer.rs` beside the alarms' snapshot tests (`:2739–2811`)
+
+No launch, no tool and no TUI in this task. Nothing calls the store yet except its tests.
+
+**Interfaces — produces** (later tasks rely on these names; the fields may gain private companions, not change meaning):
+
+```rust
+pub const MAX_TASKS: usize = 10;                 // not counting deleted ones
+pub const MIN_INTERVAL_MINUTES: u32 = 5;
+pub const DEFAULT_RUN_LIMIT_SECS: u64 = 30 * 60;
+pub const DEFAULT_FAILURE_LIMIT: u32 = 3;
+pub const MAX_NOTES_BYTES: usize = 8 * 1024;
+pub const MAX_TASK_NAME_CHARS: usize = 80;
+pub const MAX_TASK_PROMPT_CHARS: usize = 4_000;
+pub const SCHEDULES_RECORD_VERSION: u32 = 1;
+
+#[serde(rename_all = "snake_case")] pub enum Unit { Minutes, Hours, Days }
+#[serde(rename_all = "snake_case")] pub enum Days { Every, Weekdays, Named(Vec<chrono::Weekday>) }
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Rule {
+    Every { n: u32, unit: Unit },
+    At { hour: u8, minute: u8, days: Days },
+}
+#[serde(rename_all = "kebab-case")] pub enum TaskMode { AutoEdit, FullAuto }
+#[serde(rename_all = "snake_case")] pub enum PausedBy { Person, Failures }
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum TaskState { Active, Paused { by: PausedBy }, Deleted }
+#[serde(rename_all = "snake_case")]
+pub enum Outcome { Report, Nothing, Failed, Skipped, Interrupted }
+
+pub struct Task {
+    pub id: String,                       // "s1", "s2", …; never reused
+    pub revision: u64,                    // +1 on every confirmed change
+    pub name: String,
+    pub rule: Rule,
+    pub prompt: String,
+    pub mode: TaskMode,
+    pub model: Option<String>,            // None: the main conversation's model at the time of the run
+    pub run_limit_secs: u64,
+    pub failure_limit: u32,
+    pub state: TaskState,
+    pub created_at_ms: i64,
+    pub next_due_at_ms: Option<i64>,      // None while paused or deleted
+    pub last_started_at_ms: Option<i64>,
+    pub last_outcome: Option<Outcome>,
+    pub failures_in_a_row: u32,
+    pub in_flight: Option<InFlight>,      // set before a launch, cleared when the run is settled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<serde_json::Value>, // reserved for a later step; kept as read, never interpreted
+}
+pub struct InFlight { pub run_id: String, pub due_at_ms: i64, pub started_at_ms: i64, pub makes_up: bool,
+                      pub previous_started_at_ms: Option<i64> } // what `last_started_at_ms` was before this run
+pub struct SchedulesRecord { pub ignorable: bool, pub version: u32, pub next_id: u64, pub tasks: Vec<Task> }
+
+/// What a `create` or an `update` proposes. `ScheduleStore::normalize` turns it
+/// into the exact `Task` a card shows; `ScheduleStore::commit` saves that task.
+pub struct TaskDraft { pub name: String, pub rule: Rule, pub prompt: String, pub mode: TaskMode,
+                       pub model: Option<String>, pub run_limit_secs: Option<u64>, pub failure_limit: Option<u32> }
+
+pub enum ScheduleError { ReadOnly, TooMany, NotFound(String), Deleted(String), InvalidRule(String),
+                         NameTooLong, PromptTooLong, EmptyName, EmptyPrompt, Stale { id: String, revision: u64 }, Io(String) }
+
+/// One decision the scheduler acts on. Produced by `ScheduleStore::take_due`.
+pub struct DueRun { pub task: Task, pub run_id: String, pub due_at_ms: i64, pub makes_up: bool }
+
+impl ScheduleStore {
+    pub fn restore(session_file: Option<&Path>, task_dir: Option<PathBuf>) -> Arc<Self>;
+    pub fn now_ms(&self) -> i64;
+    pub fn set_clock(&self, clock: crate::alarms::AlarmClock);
+    pub fn normalize<Tz: TimeZone>(&self, id: Option<&str>, draft: TaskDraft, tz: &Tz) -> Result<Task, ScheduleError>;
+    pub fn commit(&self, task: Task) -> Result<Task, ScheduleError>;   // refuses Stale when the saved revision moved
+    pub fn pause(&self, id: &str, by: PausedBy) -> Result<Task, ScheduleError>;
+    pub fn resume<Tz: TimeZone>(&self, id: &str, tz: &Tz) -> Result<Task, ScheduleError>;
+    pub fn delete(&self, id: &str) -> Result<Task, ScheduleError>;
+    pub fn list(&self) -> Vec<Task>;                                   // not the deleted ones
+    pub fn view(&self) -> SchedulesView;
+    pub fn subscribe(&self) -> watch::Receiver<SchedulesView>;
+    pub fn take_due<Tz: TimeZone>(&self, tz: &Tz) -> Vec<DueRun>;
+    pub fn run_now<Tz: TimeZone>(&self, id: &str, tz: &Tz) -> Result<DueRun, ScheduleError>;
+    pub fn skip<Tz: TimeZone>(&self, run: &DueRun, reason: &str, tz: &Tz) -> Result<(), ScheduleError>;
+    pub fn settle<Tz: TimeZone>(&self, run_id: &str, end: RunEnd, tz: &Tz) -> Result<Task, ScheduleError>;
+    pub fn settle_interrupted_on_restore(&self) -> Vec<RunRecord>;     // called once after `restore`
+    pub fn notes(&self, id: &str) -> Result<String, ScheduleError>;
+    pub fn write_notes(&self, id: &str, text: &str) -> Result<(), ScheduleError>;
+    pub fn runs(&self, id: &str, limit: usize) -> Result<Vec<RunRecord>, ScheduleError>; // newest first
+}
+pub fn next_times<Tz: TimeZone>(rule: &Rule, after_ms: i64, count: usize, tz: &Tz) -> Vec<i64>;
+pub fn describe_rule(rule: &Rule) -> String;   // "every 30 minutes", "every day at 09:00", "weekdays at 09:00", "Mon, Wed, Fri at 18:30"
+pub fn scheduled_task_dir(session_id: &str, task_id: &str) -> Option<PathBuf>; // in tasks.rs: <task-sessions>/<session>/schedules/<task-id>/
+```
+
+`RunEnd` holds what a finished run knows: `outcome`, `reason: Option<String>`, `ended_at_ms`, `tokens` and `cost` as `UsageTotals` gives them, and `run_session: Option<String>` (the child conversation's id). `RunRecord` is one line of `runs.jsonl`: `run_id`, `due_at_ms`, `started_at_ms`, `ended_at_ms`, `outcome`, `reason`, `duration_ms`, `tokens`, `cost`, `run_session`, `makes_up`, `task_revision`. `SchedulesView` holds the tasks ordered for display (active by `next_due_at_ms`, then paused, by id number within each), and `read_only`.
+
+**Behaviour to build and prove, one test each unless said otherwise:**
+
+- [ ] **Step 1: The saved record.** `SessionRecord::SchedulesSnapshot(SchedulesRecord)` with `#[serde(rename = "runtime.schedules.snapshot")]`; `SessionWriter::read_schedules_snapshot` and `write_schedules_snapshot` beside the alarms' (`writer.rs:145`, `:155`), always writing `"ignorable": true` and the version. Tests, cloned from the alarms' (`writer.rs:2739–2811`): the exact first bytes of a written line are `{"type":"runtime.schedules.snapshot","ignorable":true,"version":1,`; the latest snapshot wins; an alarms snapshot and a schedules snapshot in one file are each read by their own reader, in either order; a file with none reads `None`.
+
+- [ ] **Step 2: A version this build does not know.** A snapshot whose `version` is not 1 opens the store read-only: `list` and `view` show what could be read, every method that changes anything returns `ReadOnly`, `take_due` returns nothing, and nothing is written. The doc comment on `SchedulesRecord` says, as `AlarmsRecord`'s does, how a later writer keeps this build read-only.
+
+- [ ] **Step 3: `Every`.** `Rule::Every` is valid when `n >= 1` and, for minutes, `n >= 5`; `n * unit` must not overflow and is at most 365 days. The first due time of a new or resumed task is `now + interval`. After a run that started, the next is `last_started_at_ms + interval`; if that is not after `now`, it is the first `last_started + k * interval` that is. Tests set the clock: the first due time; the next after a start; a start 3.5 intervals ago gives the next half an interval from now.
+
+- [ ] **Step 4: `At`.** `hour < 24`, `minute < 60`, `Named` non-empty with no repeats. The next due time after an instant is the earliest local date-time on an allowed day that is strictly after it, resolved with `tz.from_local_datetime`: `None` (a time the clocks skip) moves forward minute by minute to the first that exists; `Ambiguous` takes the earlier instant, and the later one is not due again that day. Tests with `chrono_tz` if it is already a dev-dependency of the crate, otherwise with a `FixedOffset` for the plain cases and a hand-written `TimeZone` fixture for the two clock-change cases: weekdays skip Saturday and Sunday; named days; 02:30 on a spring-forward day runs at 03:00; 01:30 on a fall-back day runs once.
+
+- [ ] **Step 5: `normalize` and `commit`.** `normalize(None, draft, tz)` checks the limits and returns the task as it would be saved: a new id from `next_id` (not consumed until `commit`), `revision: 1`, defaults filled, `state: Active`, `next_due_at_ms` set. `normalize(Some(id), draft, tz)` returns the saved task with the draft's fields, `revision + 1`, its history fields kept, and `next_due_at_ms` recomputed only when the rule changed. `commit(task)` saves it if the saved revision is `task.revision - 1` (or the id is new), else `Stale`. The eleventh live task is `TooMany`; deleted tasks do not count. A deleted task cannot be updated (`Deleted`).
+
+- [ ] **Step 6: `pause`, `resume`, `delete`.** `pause` clears `next_due_at_ms`. `resume` sets the state active, computes the next due time from now, and zeroes `failures_in_a_row` when the pause was `Failures` (A21). `delete` marks the task deleted and clears its due time; its directory is not touched; `list` no longer returns it and the record still holds it.
+
+- [ ] **Step 7: `take_due`.** For each active task with `next_due_at_ms <= now` and no `in_flight`: mint a `run_id` (the task id, a dash, and the due time in milliseconds), set `in_flight` with `started_at_ms: now` and the old `last_started_at_ms` in `previous_started_at_ms`, set `last_started_at_ms: now`, advance `next_due_at_ms` past now by the rule (for `Every`, counted from this start), save, and return a `DueRun`. `makes_up` is true when at least one further occurrence of the rule lies between the due time and now, so however many were missed, one run is returned (spec, "Missed runs"). A task that is due while its last run is still in flight returns nothing from `take_due`; instead the store appends a `skipped` record with the reason `the previous run was still under way` and advances the due time, once per occurrence. The snapshot is written before `take_due` returns, so a crash after it finds `in_flight` on restore.
+
+- [ ] **Step 8: `run_now`, `skip`, `settle`.** `run_now` returns a `DueRun` for an active or paused task that has none in flight, with `due_at_ms: now` and `makes_up: false`; for `Every` it moves the next due time to `now + interval` when the task is active, for `At` it leaves the timetable alone (A21). `skip(run, reason)` appends a `skipped` record, clears `in_flight`, restores `last_started_at_ms` from `previous_started_at_ms`, and for `Every` recomputes the next due time from that restored start (A21: a skipped occurrence is used up and does not move the start). `settle(run_id, end)` appends the run's record, clears `in_flight`, sets `last_outcome`, and counts: `Failed` adds one to `failures_in_a_row` and pauses the task `by: Failures` at `failure_limit`; `Report` and `Nothing` zero it; `Skipped` and `Interrupted` leave it. `settle` with a run id that is not in flight changes nothing and returns `NotFound`, so two ends of one run cannot both count.
+
+- [ ] **Step 9: Interrupted on restore.** `settle_interrupted_on_restore` settles every task that still has `in_flight` as `Interrupted` with the reason `Orca quit during the run`, and returns the records it wrote. It is idempotent.
+
+- [ ] **Step 10: The files.** `runs.jsonl` is appended a line at a time and synced; a torn last line is dropped on read, not an error. `notes.md` is replaced through `orca_platform::fs::atomic` (`atomic_write`), refused above `MAX_NOTES_BYTES` (bytes, not characters), and reads as empty when absent. Ids used in paths are checked to be this store's own (`s` and digits). With `task_dir: None` the store keeps notes and runs in memory only, for tests and for hosts with no home. No new libc or Unix call; if one is needed, enter it in the Windows inventory.
+
+- [ ] **Step 11: Proof.** `cargo test -p orca-runtime --lib -j 4 schedules -- --test-threads 2` and the writer's snapshot tests by name; `cargo fmt --all --check`; the clippy count is still 530; the four validators. Commit: `feat(runtime): schedule store, timetables and the saved record for recurring tasks`.
+
+---
+
+## Tasks 4 to 8
+
+Each is written in full when the task before it has been accepted, because it names what that task built. Their order:
+
 4. The run: admission, launch, the 30-minute limit, outcomes, `interrupted` on resume, the pause after failures, usage and cost, keeping runs out of `orca storage` deletion.
 5. A run's permissions and tools: the task's mode, every refusal path, `schedule_notes_write`, `schedule_nothing_to_report`, and no `alarm`, `schedule`, `subagent` or computer use by any name.
 6. Deliveries: the report line, the alarm note line, the mid-turn alarm line, live, after a reopen and in a preview.
