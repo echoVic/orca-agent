@@ -27,6 +27,7 @@ pub(crate) struct GitCommandResult {
     pub success: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub output_omitted: bool,
     pub stdout_omitted: bool,
     pub stdout: Vec<u8>,
@@ -61,6 +62,7 @@ pub(crate) fn run_git_with_index(
         orca_tools::process::spawn_user_trusted(command, label, workspace)?,
         timeout,
         limit,
+        || false,
     )
 }
 
@@ -105,6 +107,27 @@ pub(crate) fn run_git_write_with_index(
     label: &'static str,
     timeout: Duration,
     index: Option<&Path>,
+) -> io::Result<GitCommandResult> {
+    run_git_write_inner(workspace, operation, label, timeout, index, || false)
+}
+
+pub(crate) fn run_git_write_controlled(
+    workspace: &Path,
+    operation: GitWrite<'_>,
+    label: &'static str,
+    timeout: Duration,
+    should_cancel: impl Fn() -> bool,
+) -> io::Result<GitCommandResult> {
+    run_git_write_inner(workspace, operation, label, timeout, None, should_cancel)
+}
+
+fn run_git_write_inner(
+    workspace: &Path,
+    operation: GitWrite<'_>,
+    label: &'static str,
+    timeout: Duration,
+    index: Option<&Path>,
+    should_cancel: impl Fn() -> bool,
 ) -> io::Result<GitCommandResult> {
     let pushing = matches!(operation, GitWrite::Push { .. });
     let argument;
@@ -196,6 +219,18 @@ pub(crate) fn run_git_write_with_index(
             Stdio::null()
         });
     if pushing {
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            let configured = run_git(
+                workspace,
+                &["config", "--get", "core.sshCommand"],
+                label,
+                Duration::from_secs(2),
+                1024,
+            )?;
+            if configured.exit_code == Some(1) {
+                command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+            }
+        }
         // Configured credential helpers can supply credentials without a prompt.
         command
             .env("LC_ALL", "C")
@@ -228,6 +263,7 @@ pub(crate) fn run_git_write_with_index(
         launched,
         timeout.saturating_sub(started.elapsed()),
         64 * 1024,
+        should_cancel,
     )
 }
 
@@ -252,9 +288,15 @@ fn collect_output(
     ),
     timeout: Duration,
     limit: usize,
+    should_cancel: impl Fn() -> bool,
 ) -> io::Result<GitCommandResult> {
-    let output =
-        orca_tools::process::wait_for_background_child_output(child, process_job, timeout, limit)?;
+    let output = orca_tools::process::wait_for_background_child_output_or_cancel(
+        child,
+        process_job,
+        timeout,
+        limit,
+        should_cancel,
+    )?;
     let stdout_omitted = output.stdout_omitted_bytes > 0;
     let output_omitted = output.output_was_omitted();
     let mut stdout = output.stdout;
@@ -265,6 +307,7 @@ fn collect_output(
         success: output.status.success(),
         exit_code: output.status.code(),
         timed_out: output.timed_out,
+        cancelled: output.termination == orca_tools::process::CommandTermination::Cancelled,
         output_omitted,
         stdout_omitted,
         stdout,

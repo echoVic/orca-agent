@@ -492,11 +492,27 @@ pub fn wait_for_background_child_output(
     timeout: Duration,
     max_retained_bytes_per_stream: usize,
 ) -> io::Result<CommandOutput> {
+    wait_for_background_child_output_or_cancel(
+        child,
+        process_job,
+        timeout,
+        max_retained_bytes_per_stream,
+        || false,
+    )
+}
+
+pub fn wait_for_background_child_output_or_cancel(
+    child: Child,
+    process_job: ProcessJob,
+    timeout: Duration,
+    max_retained_bytes_per_stream: usize,
+    should_cancel: impl Fn() -> bool,
+) -> io::Result<CommandOutput> {
     wait_for_child_output_with_limit(
         child,
         process_job,
         Some(timeout),
-        || false,
+        should_cancel,
         max_retained_bytes_per_stream,
         PROCESS_IO_DRAIN_TIMEOUT,
         false,

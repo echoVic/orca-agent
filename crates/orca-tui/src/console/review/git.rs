@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use orca_platform::fs::{FileIdentity, VerifiedDirectory};
@@ -12,7 +13,7 @@ use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
 use super::{PushTarget, ReviewFile, ReviewSnapshot, ReviewStatus, ReviewWrite};
 use crate::git_command::{
     GitCommandResult, GitWrite, run_git, run_git_with_index, run_git_write,
-    run_git_write_with_index,
+    run_git_write_controlled, run_git_write_with_index,
 };
 use crate::workspace_status::discover_git_identity;
 
@@ -852,12 +853,17 @@ fn push(
     workspace: &Path,
     root: Option<&WorkspaceRoot>,
     target: &PushTarget,
+    timeout: Duration,
+    cancelled: &AtomicBool,
 ) -> Result<String, String> {
     verify_write_root(workspace, root)?;
     if !push_target_matches(workspace, target) {
         return Err("The push target changed. Press p again.".into());
     }
-    let output = run_git_write(
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Push cancelled.".into());
+    }
+    let output = run_git_write_controlled(
         workspace,
         GitWrite::Push {
             tip: &target.tip,
@@ -865,9 +871,13 @@ fn push(
             destination: &target.destination,
         },
         WRITE_LABEL,
-        Duration::from_secs(120),
+        timeout,
+        || cancelled.load(Ordering::Relaxed),
     )
     .map_err(|error| format!("Could not push: {error}"))?;
+    if output.cancelled {
+        return Err("Push cancelled.".into());
+    }
     if output.timed_out {
         return Err("Git timed out while trying to push.".into());
     }
@@ -962,15 +972,59 @@ fn push_failure(output: &GitCommandResult) -> String {
 const WRITE_LABEL: &str = "tui:review-write";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy)]
+pub(super) struct Deadlines {
+    pub(super) commit: Duration,
+    pub(super) push: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            commit: Duration::from_secs(60),
+            push: Duration::from_secs(120),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, String> {
+    write_controlled(
+        workspace,
+        action,
+        Deadlines::default(),
+        &AtomicBool::new(false),
+    )
+}
+
+pub(super) fn write_controlled(
+    workspace: &Path,
+    action: ReviewWrite,
+    deadlines: Deadlines,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
     let (file, stage, hunk) = match action {
         ReviewWrite::Stage { file } => (file, true, None),
         ReviewWrite::Unstage { file } => (file, false, None),
         ReviewWrite::StageHunk { file, patch } => (file, true, Some(patch)),
         ReviewWrite::UnstageHunk { file, patch } => (file, false, Some(patch)),
-        ReviewWrite::Push { root, target } => return push(workspace, root.as_deref(), &target),
+        ReviewWrite::Push { root, target } => {
+            return push(
+                workspace,
+                root.as_deref(),
+                &target,
+                deadlines.push,
+                cancelled,
+            );
+        }
         ReviewWrite::Commit { root, message } => {
-            return commit(workspace, root.as_deref(), &message);
+            return commit(
+                workspace,
+                root.as_deref(),
+                &message,
+                deadlines.commit,
+                cancelled,
+            );
         }
     };
     if !file.can_write() {
@@ -1257,7 +1311,13 @@ fn verify_write_root(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(
     }
 }
 
-fn commit(workspace: &Path, root: Option<&WorkspaceRoot>, message: &str) -> Result<String, String> {
+fn commit(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    message: &str,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
     verify_write_root(workspace, root)?;
     let branch = checked(
         git(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
@@ -1274,13 +1334,20 @@ fn commit(workspace: &Path, root: Option<&WorkspaceRoot>, message: &str) -> Resu
     };
     let before = read_commit_ref(workspace, reference)?;
     verify_write_root(workspace, root)?;
-    let output = run_git_write(
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Commit cancelled.".into());
+    }
+    let output = run_git_write_controlled(
         workspace,
         GitWrite::Commit(message),
         WRITE_LABEL,
-        WRITE_TIMEOUT,
+        timeout,
+        || cancelled.load(Ordering::Relaxed),
     )
     .map_err(|error| format!("Could not commit: {error}"))?;
+    if output.cancelled {
+        return Err("Commit cancelled.".into());
+    }
     if !output.success && !output.timed_out {
         return write_result(Ok(output), "commit").and(Err("Git could not commit.".into()));
     }
@@ -1753,6 +1820,7 @@ mod tests {
             success: true,
             exit_code: Some(0),
             timed_out: false,
+            cancelled: false,
             output_omitted: false,
             stdout_omitted: false,
             stdout,
@@ -1781,6 +1849,7 @@ mod tests {
         let failure = read_snapshot(workspace, |_, _| {
             Ok(crate::git_command::GitCommandResult {
                 timed_out: true,
+                cancelled: false,
                 ..output(Vec::new())
             })
         })
@@ -1804,6 +1873,7 @@ mod tests {
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
+                cancelled: false,
                 output_omitted,
                 stdout_omitted: output_omitted,
                 stdout,

@@ -462,3 +462,76 @@ fn push_hook_output_omits_url_credentials_in_notice_and_frame() {
         "notice leak: {notice_has_marker}, frame leak: {frame_has_marker}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn escape_cancels_a_push_waiting_for_a_credential_helper() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let Some((mut fixture, _)) = repositories() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+    fixture.git(&["remote", "set-url", "origin", &url]);
+    fixture.git(&["config", "--add", "credential.helper", ""]);
+    fixture.git(&[
+        "config",
+        "--add",
+        "credential.helper",
+        "!f() { echo $$ > helper.pid; sleep 4; }; f",
+    ]);
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut stream = loop {
+            if let Ok((stream, _)) = listener.accept() {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "Git never connected");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let _ = stream.read(&mut [0; 2048]);
+        stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('p'));
+        confirm(&mut fixture, true);
+        server.join().unwrap();
+        let pid_file = fixture.directory.path().join("helper.pid");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file)
+                && !pid.trim().is_empty()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "credential helper never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let console = fixture.state.console.as_mut().unwrap();
+        console.details_tab = DetailsTab::Review;
+        console.focus = ConsoleFocus::Details;
+        let started = Instant::now();
+        let handled = escape(&mut fixture.state);
+        fixture.receive();
+        assert!(handled, "Review should consume Esc while pushing");
+        assert_eq!(notice(&fixture), "Push cancelled.");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let status = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim_start().starts_with('Z'),
+            "helper still running: {state}"
+        );
+    });
+}

@@ -70,7 +70,11 @@ pub(crate) fn render_console(
             super::overview::render(frame, details, state, theme);
         } else {
             let status = if tab == super::DetailsTab::Review {
-                console.review.title_status(state.review_write.is_some())
+                state
+                    .review_write
+                    .as_ref()
+                    .and_then(super::review::PendingWrite::status)
+                    .or_else(|| console.review.title_status(state.review_write.is_some()))
             } else {
                 None
             };

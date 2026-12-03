@@ -155,6 +155,7 @@ pub(crate) struct Review {
     notice: Option<Result<String, String>>,
     commit: Option<CommitForm>,
     pending_comment: Option<String>,
+    deadlines: git::Deadlines,
     #[cfg(test)]
     fixture_diff: Option<String>,
 }
@@ -393,6 +394,13 @@ pub(crate) struct PendingWrite {
     conversation: u64,
     workspace: String,
     git_dir: Option<std::path::PathBuf>,
+    cancel: Option<(Arc<std::sync::atomic::AtomicBool>, &'static str)>,
+}
+
+impl PendingWrite {
+    pub(super) fn status(&self) -> Option<&'static str> {
+        self.cancel.as_ref().map(|(_, status)| *status)
+    }
 }
 
 pub(crate) fn conversation_changed(state: &mut AppState) {
@@ -650,11 +658,19 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
     let token = NEXT_REVIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workspace = state.workspace_path.clone();
     let review = &state.console.as_ref().unwrap().review;
+    let deadlines = review.deadlines;
+    let status = match action {
+        ReviewWrite::Push { .. } => Some("Pushing… Esc to cancel"),
+        ReviewWrite::Commit { .. } => Some("Committing… Esc to cancel"),
+        _ => None,
+    };
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pending = PendingWrite {
         token,
         instance: review.instance.0,
         conversation: review.conversation,
         workspace: workspace.clone(),
+        cancel: status.map(|status| (Arc::clone(&cancelled), status)),
         git_dir: action
             .root()
             .and_then(git::WorkspaceRoot::git_dir)
@@ -663,7 +679,8 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
     match std::thread::Builder::new()
         .name("orca-tui-review-write".into())
         .spawn(move || {
-            let result = git::write(Path::new(&workspace), action);
+            let result =
+                git::write_controlled(Path::new(&workspace), action, deadlines, &cancelled);
             let _ = events.send(TuiEvent::ReviewWriteFinished { token, result });
         }) {
         Ok(_) => state.review_write = Some(pending),
@@ -858,6 +875,14 @@ pub(crate) fn escape(state: &mut AppState) -> bool {
     };
     if console.focus != ConsoleFocus::Details || console.details_tab != DetailsTab::Review {
         return false;
+    }
+    if let Some((cancelled, _)) = state
+        .review_write
+        .as_ref()
+        .and_then(|write| write.cancel.as_ref())
+    {
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        return true;
     }
     let review = &mut console.review;
     review.clear_notice();
