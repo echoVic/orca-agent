@@ -69,13 +69,13 @@ pub(crate) fn render_console(
         if tab == super::DetailsTab::Overview {
             super::overview::render(frame, details, state, theme);
         } else {
-            let mut title = format!("← Overview · {}", tab.label());
-            if tab == super::DetailsTab::Review
-                && let Some(status) = console.review.title_status(state.review_write.is_some())
-            {
-                title.push_str(" · ");
-                title.push_str(status);
-            }
+            let status = if tab == super::DetailsTab::Review {
+                console.review.title_status(state.review_write.is_some())
+            } else {
+                None
+            };
+            let title =
+                status.map_or_else(|| format!("← Overview · {}", tab.label()), str::to_owned);
             frame.render_widget(
                 chrome::preview_banner(theme, &title, details.width),
                 Rect {

@@ -3822,6 +3822,39 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_j_adds_a_body_line() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_review_groups(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('c'), KeyModifiers::NONE);
+        for character in "Update parser".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        surface_key(&mut fixture, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        surface_key(&mut fixture, KeyCode::Char('j'), KeyModifiers::CONTROL);
+        for character in "Handle a missing token".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        let form = draw_surface_fixture(&mut fixture, 160, 40);
+        let summary = form
+            .lines()
+            .position(|line| line.contains("Message  Update parser"));
+        let body = form
+            .lines()
+            .position(|line| line.contains("Handle a missing token"));
+        assert_eq!(
+            summary.zip(body).map(|(summary, body)| body - summary),
+            Some(2),
+            "{form}"
+        );
+        crate::test_support::assert_golden("console-review-commit-form-160x40", &form);
+    }
+
+    #[test]
     fn escape_in_small_screen_fallback_keeps_the_hidden_review_diff_open() {
         let mut fixture = console_conversation_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);

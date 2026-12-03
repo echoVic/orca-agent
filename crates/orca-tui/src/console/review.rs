@@ -7,7 +7,7 @@ mod actions_tests;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -17,7 +17,9 @@ use ratatui::{
 
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use crate::chrome;
+use crate::command_surface::{FormField, FormFieldKind, SurfaceForm};
 use crate::protocol::TuiEvent;
+use crate::surfaces::SurfaceCommand;
 use crate::theme::Theme;
 use crate::types::AppState;
 use crate::workspace_status::GitIdentity;
@@ -27,6 +29,8 @@ use git::{git, read_diff, read_snapshot};
 pub struct ReviewSnapshot {
     pub(crate) branch: Option<GitIdentity>,
     pub(crate) files: Vec<ReviewFile>,
+    has_staged: bool,
+    workspace_root: Option<Arc<git::WorkspaceRoot>>,
     pub(crate) more_files: usize,
     pub(crate) partial_status: bool,
     pub(crate) partial_stats: bool,
@@ -119,8 +123,105 @@ pub(crate) struct Review {
     pending: Option<u64>,
     page_height: usize,
     notice: Option<Result<String, String>>,
+    commit: Option<CommitForm>,
     #[cfg(test)]
     fixture_diff: Option<String>,
+}
+
+const WAIT_NOTICE: &str = "Wait for the current git command to finish.";
+
+struct CommitForm {
+    form: SurfaceForm,
+    root: Option<Arc<git::WorkspaceRoot>>,
+    error: Option<String>,
+    error_scroll: usize,
+}
+
+impl CommitForm {
+    fn new(root: Option<Arc<git::WorkspaceRoot>>) -> Self {
+        Self {
+            root,
+            error: None,
+            error_scroll: 0,
+            form: SurfaceForm {
+                title: "Commit staged changes".into(),
+                fields: vec![FormField {
+                    label: "Message".into(),
+                    kind: FormFieldKind::Text {
+                        value: String::new(),
+                        placeholder: "Commit summary".into(),
+                        masked: false,
+                    },
+                }],
+                focus: 0,
+            },
+        }
+    }
+
+    fn message(&self) -> &String {
+        let FormFieldKind::Text { value, .. } = &self.form.fields[0].kind else {
+            unreachable!("commit message field is text")
+        };
+        value
+    }
+
+    fn message_mut(&mut self) -> &mut String {
+        let FormFieldKind::Text { value, .. } = &mut self.form.fields[0].kind else {
+            unreachable!("commit message field is text")
+        };
+        value
+    }
+
+    fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.error_scroll = 0;
+    }
+
+    fn key(&mut self, key: KeyEvent, working: bool) -> Option<ReviewWrite> {
+        if working {
+            if key.code == KeyCode::Enter {
+                self.set_error(WAIT_NOTICE.into());
+            }
+            return None;
+        }
+        if self.error.is_some() && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::PageUp => self.error_scroll = self.error_scroll.saturating_add(3),
+                KeyCode::PageDown => self.error_scroll = self.error_scroll.saturating_sub(3),
+                _ => {}
+            }
+        }
+        if key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL {
+            self.message_mut().push('\n');
+        } else if matches!(
+            crate::command_surface_actions::handle_form_key(&mut self.form, key),
+            Some(SurfaceCommand::SubmitForm)
+        ) && key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+        {
+            let message = self.message();
+            if message
+                .lines()
+                .next()
+                .is_none_or(|summary| summary.trim().is_empty())
+            {
+                self.set_error("Enter a commit summary.".into());
+                return None;
+            }
+            let action = ReviewWrite::Commit {
+                root: self.root.clone(),
+                message: match message.split_once('\n') {
+                    Some((summary, body)) if !body.is_empty() && !body.starts_with('\n') => {
+                        format!("{summary}\n\n{body}")
+                    }
+                    _ => message.clone(),
+                },
+            };
+            self.error = None;
+            return Some(action);
+        }
+        None
+    }
 }
 
 enum ReviewWrite {
@@ -137,6 +238,10 @@ enum ReviewWrite {
     UnstageHunk {
         file: ReviewFile,
         patch: hunks::HunkPatch,
+    },
+    Commit {
+        root: Option<Arc<git::WorkspaceRoot>>,
+        message: String,
     },
 }
 
@@ -181,8 +286,14 @@ impl DiffView {
         self.hunk_rows.clear();
     }
 
-    fn can_write(&self) -> bool {
-        !self.refreshing && self.file.can_write() && !self.hunks.is_empty()
+    fn can_write(&self, page: usize) -> bool {
+        !self.refreshing
+            && self.file.can_write()
+            && !self.hunks.is_empty()
+            && (self.jump_to_hunk
+                || self.hunk_rows.get(self.selected_hunk).is_none_or(|&row| {
+                    (self.scroll..self.scroll.saturating_add(page)).contains(&row)
+                }))
     }
 }
 
@@ -361,8 +472,12 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
         }) {
         Ok(_) => state.review_write = Some(token),
         Err(error) => {
-            state.console.as_mut().unwrap().review.notice =
-                Some(Err(format!("Could not start Git: {error}")))
+            state
+                .console
+                .as_mut()
+                .unwrap()
+                .review
+                .finish_write(Err(format!("Could not start Git: {error}")));
         }
     }
 }
@@ -373,20 +488,61 @@ pub(crate) fn apply_write(state: &mut AppState, token: u64, result: Result<Strin
     }
     state.review_write = None;
     if let Some(console) = &mut state.console {
-        console.review.notice = Some(result);
+        console.review.finish_write(result);
     }
     refresh_diff(state);
 }
 
 impl Review {
+    pub(crate) fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    pub(super) fn has_commit_form(&self) -> bool {
+        self.commit.is_some()
+    }
+
+    pub(super) fn paste_commit_message(&mut self, text: &str) {
+        if let Some(form) = &mut self.commit {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            form.message_mut().extend(
+                text.chars()
+                    .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')),
+            );
+        }
+    }
+
+    fn finish_write(&mut self, result: Result<String, String>) {
+        match (&mut self.commit, result) {
+            (Some(form), Err(error)) => form.set_error(error),
+            (_, result) => {
+                self.commit = None;
+                self.notice = Some(result);
+            }
+        }
+    }
+
+    fn has_staged(&self) -> bool {
+        matches!(&self.state, ReviewState::Ready(snapshot) if snapshot.has_staged)
+    }
+
+    fn open_commit(&mut self) {
+        if let ReviewState::Ready(snapshot) = &self.state {
+            if snapshot.has_staged {
+                self.commit = Some(CommitForm::new(snapshot.workspace_root.clone()));
+            } else {
+                self.notice = Some(Err("Nothing is staged. s stages the selected file.".into()));
+            }
+        }
+    }
+
     pub(super) fn title_status(&self, working: bool) -> Option<&str> {
         if working {
             Some("Working…")
         } else {
             match &self.notice {
                 Some(Ok(message)) => Some(message),
-                Some(Err(_)) => Some("Git command failed"),
-                None => None,
+                _ => None,
             }
         }
     }
@@ -400,7 +556,7 @@ impl Review {
 
     fn stage_action(&self) -> Option<ReviewWrite> {
         if let Some(diff) = &self.diff {
-            if !diff.can_write() {
+            if !diff.can_write(self.page_height) {
                 return None;
             }
             let file = diff.file.clone();
@@ -445,23 +601,47 @@ pub(crate) fn escape(state: &mut AppState) -> bool {
     let Some(console) = state.console.as_mut() else {
         return false;
     };
-    console.focus == ConsoleFocus::Details
-        && console.details_tab == DetailsTab::Review
-        && console.review.diff.take().is_some()
+    if console.focus != ConsoleFocus::Details || console.details_tab != DetailsTab::Review {
+        return false;
+    }
+    let review = &mut console.review;
+    review.clear_notice();
+    if let Some(form) = &mut review.commit {
+        if state.review_write.is_some() {
+            form.set_error(WAIT_NOTICE.into());
+        } else {
+            review.commit = None;
+        }
+        return true;
+    }
+    review.diff.take().is_some()
 }
 
 pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
+    let working = state.review_write.is_some();
+    let review = &mut state.console.as_mut().unwrap().review;
+    review.clear_notice();
+    if let Some(form) = &mut review.commit {
+        if let Some(action) = form.key(
+            crate::composer_input_actions::normalize_windows_altgr_key(key),
+            working,
+        ) {
+            start_write(state, action);
+        }
+        return;
+    }
     if !key.modifiers.is_empty() {
         return;
     }
-    let review = &mut state.console.as_mut().unwrap().review;
-    review.notice = None;
     match key.code {
         KeyCode::Char('r') => return refresh_diff(state),
+        KeyCode::Char('s' | 'c') if working => {
+            review.notice = Some(Err(WAIT_NOTICE.into()));
+            return;
+        }
+        KeyCode::Char('c') => return review.open_commit(),
         KeyCode::Char('s') => {
-            if state.review_write.is_some() {
-                review.notice = Some(Err("Wait for the current git command to finish.".into()));
-            } else if let Some(action) = review.stage_action() {
+            if let Some(action) = review.stage_action() {
                 start_write(state, action);
             }
             return;
@@ -556,9 +736,13 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
     if area.is_empty() || matches!(review.state, ReviewState::NotLoaded) {
         return;
     }
+    if let Some(commit) = &mut review.commit {
+        render_commit(frame, area, commit, theme);
+        return;
+    }
     let mut hints = Vec::new();
     if let Some(diff) = &review.diff {
-        if diff.can_write() {
+        if diff.can_write(review.page_height) {
             hints.push(if diff.file.staged {
                 "s to unstage hunk"
             } else {
@@ -579,6 +763,9 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
             });
         }
     }
+    if review.has_staged() {
+        hints.push("c to commit");
+    }
     hints.push("r to refresh");
     let lines = chrome::hint_sentences(theme, area.width, &hints);
     let hint_height = area.height.min(lines.len() as u16);
@@ -587,19 +774,8 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
         ..area
     };
     if let Some(Err(error)) = &review.notice {
-        let rows = error
-            .lines()
-            .map(|line| {
-                crate::transcript_view::wrapped_row_count(&Line::raw(line), usize::from(body.width))
-            })
-            .sum::<usize>();
-        let height = rows.min(3).min(usize::from(body.height)) as u16;
-        frame.render_widget(
-            Paragraph::new(error.as_str())
-                .style(theme.muted_style())
-                .wrap(ratatui::widgets::Wrap { trim: true }),
-            Rect { height, ..body },
-        );
+        let height = notice_height(error, body);
+        render_notice(frame, Rect { height, ..body }, error, theme);
         body.y += height;
         body.height -= height;
     }
@@ -635,6 +811,106 @@ pub(crate) fn render_review(frame: &mut Frame, area: Rect, review: &mut Review, 
         Paragraph::new(lines),
         Rect::new(area.x, area.bottom() - hint_height, area.width, hint_height),
     );
+}
+
+fn notice_height(message: &str, area: Rect) -> u16 {
+    message
+        .lines()
+        .map(|line| {
+            crate::transcript_view::wrapped_row_count(&Line::raw(line), usize::from(area.width))
+        })
+        .sum::<usize>()
+        .min(3)
+        .min(usize::from(area.height)) as u16
+}
+
+fn render_notice(frame: &mut Frame, area: Rect, message: &str, theme: &Theme) {
+    frame.render_widget(
+        Paragraph::new(message)
+            .style(theme.muted_style())
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_commit(frame: &mut Frame, mut area: Rect, commit: &mut CommitForm, theme: &Theme) {
+    const ERROR_ROWS: usize = 3;
+    let error_lines = commit.error.as_deref().map_or_else(Vec::new, |error| {
+        error
+            .lines()
+            .flat_map(|line| {
+                crate::transcript_view::wrap_styled_line(
+                    Line::styled(line.to_owned(), theme.muted_style()),
+                    area.width,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut hints = vec!["Enter to commit", "Ctrl+J for a new line", "Esc to cancel"];
+    if error_lines.len() > ERROR_ROWS {
+        hints.push("PgUp/PgDn for hook output");
+    }
+    let hints = chrome::hint_sentences(theme, area.width, &hints);
+    let hint_height = area.height.saturating_sub(1).min(hints.len() as u16);
+    area.height -= hint_height;
+    frame.render_widget(
+        Paragraph::new(hints),
+        Rect::new(area.x, area.bottom(), area.width, hint_height),
+    );
+    let error_height = error_lines
+        .len()
+        .min(ERROR_ROWS)
+        .min(usize::from(area.height.saturating_sub(1))) as u16;
+    let field_height = area.height.saturating_sub(error_height).min(2);
+    crate::surface_view::render_form(
+        frame,
+        Rect {
+            height: field_height,
+            ..area
+        },
+        &commit.form,
+        &[],
+        None,
+        theme,
+        true,
+    );
+    area.y += field_height;
+    area.height -= field_height;
+    let body = commit.message().split_once('\n').map(|(_, body)| body);
+    if let Some(body) = body {
+        let width = area.width.saturating_sub(2);
+        let available = usize::from(area.height.saturating_sub(error_height));
+        let mut lines = body
+            .split('\n')
+            .flat_map(|line| {
+                crate::transcript_view::wrap_styled_line(Line::raw(line.to_owned()), width)
+            })
+            .collect::<Vec<_>>();
+        let first = lines.len().saturating_sub(available);
+        let height = (lines.len() - first) as u16;
+        frame.render_widget(
+            Paragraph::new(lines.split_off(first)),
+            Rect::new(area.x + 2, area.y, width, height),
+        );
+        area.y += height;
+    }
+    if error_height > 0 {
+        let last_page = error_lines.len() - usize::from(error_height);
+        commit.error_scroll = commit.error_scroll.min(last_page);
+        let first = last_page - commit.error_scroll;
+        let lines = error_lines
+            .into_iter()
+            .skip(first)
+            .take(usize::from(error_height))
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect {
+                height: error_height,
+                ..area
+            },
+        );
+    }
 }
 
 fn render_diff(frame: &mut Frame, mut body: Rect, diff: &mut DiffView, theme: &Theme) -> usize {
@@ -823,6 +1099,8 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
                 workspace_root: None,
                 previous_path: None,
             }],
+            has_staged: false,
+            workspace_root: None,
             more_files: 0,
             partial_status: false,
             partial_stats: false,
@@ -848,6 +1126,7 @@ pub(crate) fn fixture_review_groups(state: &mut AppState) {
         ..snapshot.files[0].clone()
     };
     snapshot.files.insert(0, staged);
+    snapshot.has_staged = true;
     review.fixture_diff = Some(concat!(
         "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n",
         "@@ -1,2 +1,2 @@\n-old parser\n+new parser\n context\n",

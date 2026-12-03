@@ -186,6 +186,13 @@
       "windows-test-portability"
     ],
     [
+      "review-commit-hook-fixture",
+      "crates/orca-tui/src/console/review/actions_tests.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "console-review-link-fixture",
       "crates/orca-tui/src/console/review/git.rs",
       "unix_std_api",

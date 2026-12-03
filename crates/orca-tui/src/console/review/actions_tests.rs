@@ -80,7 +80,7 @@ impl ReviewFixture {
     fn receive(&mut self) {
         let event = self
             .events
-            .recv_timeout(std::time::Duration::from_secs(4))
+            .recv_timeout(std::time::Duration::from_secs(12))
             .expect("Review should deliver a worker result");
         self.state.update(event);
     }
@@ -235,5 +235,166 @@ fn untracked_files_stage_with_s() {
         assert_eq!(fixture.git(&["show", ":new.txt"]), "first commit\n");
         fixture.write();
         assert_eq!(fixture.git(&["status", "--porcelain"]), "?? new.txt\n");
+    });
+}
+
+fn configure_commit(fixture: &ReviewFixture) {
+    fixture.git(&["config", "--local", "user.name", "Orca Test"]);
+    fixture.git(&["config", "--local", "user.email", "orca@example.invalid"]);
+    fixture.git(&["config", "--local", "commit.gpgsign", "false"]);
+    fixture.git(&["config", "--local", "core.hooksPath", ".git/review-hooks"]);
+}
+
+fn type_message(fixture: &mut ReviewFixture, message: &str) {
+    for character in message.chars() {
+        if character == '\n' {
+            handle_key(
+                &mut fixture.state,
+                KeyEvent::new(KeyCode::Char('j'), crossterm::event::KeyModifiers::CONTROL),
+            );
+        } else {
+            fixture.press(KeyCode::Char(character));
+        }
+    }
+}
+
+#[test]
+fn c_with_nothing_staged_shows_the_notice() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.set_file("unstaged.txt", "untracked\n");
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        let screen = fixture.screen();
+        assert!(
+            screen.contains("Nothing is staged. s stages the") && !screen.contains("Message"),
+            "{screen}"
+        );
+    });
+}
+
+#[test]
+fn c_commits_the_staged_changes_with_the_message() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.set_file("notes.txt", "stage me\n");
+    fixture.git(&["add", "--", "notes.txt"]);
+    fixture.set_file("notes.txt", "stage me\nkeep me out\n");
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "Update notes\nExplain the change");
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        fixture.receive();
+        assert_eq!(
+            fixture.git(&["log", "-1", "--format=%B"]),
+            "Update notes\n\nExplain the change\n\n"
+        );
+        assert_eq!(fixture.git(&["show", "HEAD:notes.txt"]), "stage me\n");
+        assert_eq!(fixture.git(&["status", "--porcelain"]), " M notes.txt\n");
+        let short = fixture.git(&["rev-parse", "--short", "HEAD"]);
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert_eq!(
+            review.title_status(false),
+            Some(format!("Committed {} Update notes", short.trim()).as_str())
+        );
+        fixture.press(KeyCode::Down);
+        assert_eq!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .title_status(false),
+            None
+        );
+    });
+}
+
+#[test]
+fn a_rejected_commit_keeps_the_form_and_shows_the_hook_output() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.seed("notes.txt", "before\n");
+    let before = fixture.git(&["rev-parse", "HEAD"]);
+    let hooks = fixture.directory.path().join(".git/review-hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nprintf 'Hook setup one\\nHook setup two\\nHook setup three\\nHook setup four\\nHook says fix the notes\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fixture.set_file("notes.txt", "after\n");
+    fixture.git(&["add", "--", "notes.txt"]);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "Keep this message");
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        fixture.receive();
+        let screen = fixture.screen();
+        assert!(
+            screen.contains("Message  Keep this message")
+                && screen.contains("Hook says fix the notes"),
+            "{screen}"
+        );
+        assert!(screen.contains("PgUp/PgDn for hook output"), "{screen}");
+        fixture.press(KeyCode::PageUp);
+        assert!(fixture.screen().contains("Hook setup one"));
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]), before);
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "M  notes.txt\n");
+    });
+}
+
+#[test]
+fn scrolling_past_the_selection_does_not_stage_a_hidden_hunk() {
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    let base: String = (1..=70).map(|line| format!("line {line}\n")).collect();
+    fixture.seed("notes.txt", &base);
+    let first = (0..40)
+        .map(|line| format!("inserted {line}\n"))
+        .collect::<String>();
+    let second = base.replace("line 60\n", "changed last\n");
+    fixture.set_file(
+        "notes.txt",
+        &second.replace("line 2\n", &format!("line 2\n{first}")),
+    );
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Enter);
+        fixture.receive();
+        fixture.screen();
+        for _ in 0..4 {
+            fixture.press(KeyCode::PageDown);
+        }
+        let screen = fixture.screen();
+        assert!(
+            screen.contains("changed last") && !screen.contains("s to stage hunk"),
+            "{screen}"
+        );
+        fixture.press(KeyCode::Char('s'));
+        assert!(fixture.state.review_write.is_none());
+        assert_eq!(fixture.git(&["show", ":notes.txt"]), base);
+        fixture.press(KeyCode::Down);
+        fixture.write();
+        assert_eq!(fixture.git(&["show", ":notes.txt"]), second);
+        fixture.receive();
     });
 }

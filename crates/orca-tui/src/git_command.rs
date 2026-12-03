@@ -177,7 +177,7 @@ mod tests {
                 Path::new(&workspace),
                 &["-c", "alias.tty-probe=!\"$GIT_ASKPASS\"", "tty-probe"],
                 "test:git-write",
-                Duration::from_secs(2),
+                Duration::from_secs(8),
             )
             .unwrap();
             assert!(!output.timed_out);

@@ -242,7 +242,7 @@ fn adjacent(current: usize, len: usize, key: KeyEvent) -> usize {
     }
 }
 
-fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceCommand> {
+pub(crate) fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceCommand> {
     match key.code {
         KeyCode::Enter => return Some(SurfaceCommand::SubmitForm),
         KeyCode::Tab | KeyCode::BackTab if !form.fields.is_empty() => {

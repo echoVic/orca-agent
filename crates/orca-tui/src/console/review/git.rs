@@ -142,6 +142,27 @@ pub(super) fn read_snapshot(
         numstat(complete_records(&stats[0])),
         numstat(complete_records(&stats[1])),
     ];
+    let staged = checked(
+        run(
+            workspace,
+            &[
+                "diff",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-relative",
+                "--",
+            ],
+        ),
+        "check what is staged",
+    )?;
+    let has_staged = if staged.exit_code == Some(1) {
+        true
+    } else {
+        require_success(staged, "check what is staged")?;
+        false
+    };
     let mut snapshot = ReviewSnapshot {
         branch: discover_git_identity(workspace, |path, args| {
             let output = run(path, args)?;
@@ -154,6 +175,8 @@ pub(super) fn read_snapshot(
             Ok(output)
         }),
         files: Vec::new(),
+        has_staged,
+        workspace_root: root.clone(),
         more_files: 0,
         partial_status: status.stdout_omitted,
         partial_stats,
@@ -469,14 +492,14 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
         ReviewWrite::Unstage { file } => (file, false, None),
         ReviewWrite::StageHunk { file, patch } => (file, true, Some(patch)),
         ReviewWrite::UnstageHunk { file, patch } => (file, false, Some(patch)),
+        ReviewWrite::Commit { root, message } => {
+            return commit(workspace, root.as_deref(), &message);
+        }
     };
     if !file.can_write() {
         return Err("This file cannot be changed from Review.".into());
     }
-    file.workspace_root
-        .as_ref()
-        .filter(|root| root.verify(workspace).is_ok())
-        .ok_or("The workspace directory changed or is unavailable. Refresh Review to continue.")?;
+    verify_workspace(workspace, file.workspace_root.as_deref())?;
     let operation = if stage {
         "stage the change"
     } else {
@@ -548,13 +571,46 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
     Ok(if stage { "Staged" } else { "Unstaged" }.into())
 }
 
-fn write_result(
-    output: io::Result<GitCommandResult>,
-    operation: &str,
-) -> Result<GitCommandResult, String> {
-    let output = checked(output, operation)?;
-    if output.success {
-        return Ok(output);
+fn verify_workspace(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(), String> {
+    root.filter(|root| root.verify(workspace).is_ok())
+        .map(|_| ())
+        .ok_or_else(|| {
+            "The workspace directory changed or is unavailable. Refresh Review to continue.".into()
+        })
+}
+
+fn commit(workspace: &Path, root: Option<&WorkspaceRoot>, message: &str) -> Result<String, String> {
+    verify_workspace(workspace, root)?;
+    write_result(
+        run_git_write_with_input(
+            workspace,
+            &["commit", "-F", "-"],
+            WRITE_LABEL,
+            WRITE_TIMEOUT,
+            message.as_bytes(),
+        ),
+        "commit",
+    )?;
+    let log = git(workspace, &["log", "-1", "--format=%h%x00%s"]);
+    if let Ok(log) = log
+        && log.success
+        && !log.output_omitted
+        && let Some((sha, summary)) = String::from_utf8_lossy(&log.stdout)
+            .trim_end()
+            .split_once('\0')
+    {
+        return Ok(format!(
+            "Committed {sha} {}",
+            crate::command_surface::single_line(summary)
+        ));
+    }
+    Ok("Committed".into())
+}
+
+fn write_result(output: io::Result<GitCommandResult>, operation: &str) -> Result<(), String> {
+    let output = output.map_err(|error| format!("Could not {operation}: {error}"))?;
+    if output.success && !output.timed_out {
+        return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr
@@ -562,10 +618,13 @@ fn write_result(
         .map(crate::command_surface::single_line)
         .collect::<Vec<_>>()
         .join("\n");
-    if stderr.trim().is_empty() {
-        Err(format!("Git could not {operation}."))
-    } else {
-        Err(stderr.trim().to_owned())
+    match (output.timed_out, stderr.trim()) {
+        (true, "") => Err(format!("Git timed out while trying to {operation}.")),
+        (true, stderr) => Err(format!(
+            "Git timed out while trying to {operation}.\n{stderr}"
+        )),
+        (false, "") => Err(format!("Git could not {operation}.")),
+        (false, stderr) => Err(stderr.to_owned()),
     }
 }
 
