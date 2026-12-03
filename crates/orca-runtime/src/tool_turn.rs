@@ -943,7 +943,7 @@ pub(crate) fn run_tool_turns<W: io::Write>(
                     hooks,
                     provider_response_ingress,
                     task_registry: Some(task_registry),
-                    root_task_id,
+                    root_task_id: parent_task_id.or(root_task_id),
                 },
             });
             let mut usage_error = None;
