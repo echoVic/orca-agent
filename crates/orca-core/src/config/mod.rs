@@ -43,6 +43,9 @@ pub struct AlarmsConfig {
     /// Set by the terminal UI launch for the main conversation.
     #[serde(skip)]
     pub interactive: bool,
+    /// Set only for a recurring task run.
+    #[serde(skip)]
+    pub scheduled_run: bool,
 }
 
 fn default_true() -> bool {

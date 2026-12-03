@@ -2273,6 +2273,19 @@ mod alarm_firing {
             self.body["messages"].as_array().unwrap()
         }
 
+        pub(super) fn body(&self) -> &Value {
+            &self.body
+        }
+
+        pub(super) fn has_context(&self, text: &str) -> bool {
+            self.messages().iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(text))
+            })
+        }
+
         fn alarm_notices(&self) -> Vec<&str> {
             self.messages()
                 .iter()
@@ -2430,7 +2443,7 @@ mod alarm_firing {
         wait_for_with_timeout(predicate, description, LIVENESS);
     }
 
-    fn wait_for_with_timeout(
+    pub(super) fn wait_for_with_timeout(
         mut predicate: impl FnMut() -> bool,
         description: &str,
         timeout: Duration,
@@ -3443,6 +3456,7 @@ mod alarm_firing {
 mod scheduled_runs {
     use super::alarm_firing::{
         AGENT_LIVENESS, LIVENESS, MINUTE, Provider, START, config, transcript, wait_for,
+        wait_for_with_timeout,
     };
     use super::*;
     use orca_runtime::prompt_queue::PromptQueueAction;
@@ -3455,6 +3469,8 @@ mod scheduled_runs {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     const INTERVAL: i64 = 5 * MINUTE;
+    // Hosted recorded turns sync tool results and terminal events before proceeding.
+    const DURABLE_RUN_WAIT: Duration = Duration::from_secs(30);
 
     fn task(store: &ScheduleStore) -> (Task, Arc<AtomicI64>) {
         let now = Arc::new(AtomicI64::new(START));
@@ -3510,6 +3526,471 @@ mod scheduled_runs {
             panic!("could not attach to inspect the main surface");
         };
         attachment.baseline.snapshot
+    }
+
+    fn run_now(thread: &RuntimeThreadHandle, task: &Task) -> String {
+        thread
+            .schedule_control(ScheduleControl::RunNow {
+                id: task.id.clone(),
+            })
+            .unwrap()
+            .live[0]
+            .agent_task_id
+            .clone()
+    }
+
+    fn set_mode(store: &ScheduleStore, task: Task, mode: TaskMode) -> Task {
+        let draft = TaskDraft {
+            name: task.name,
+            rule: task.rule,
+            prompt: task.prompt,
+            mode,
+            model: task.model,
+            run_limit_secs: Some(task.run_limit_secs),
+            failure_limit: Some(task.failure_limit),
+        };
+        store
+            .commit(
+                store
+                    .normalize(Some(&task.id), draft, &chrono::Local)
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn scheduled_run_writes_under_plan_and_uses_the_live_model() {
+        with_orca_home(|_| {
+            use orca_runtime::surface::{NonEmptyText, NonEmptyVec, RuntimeSettingsPatch};
+            let cwd = tempfile::tempdir().unwrap();
+            orca_core::config::folder_trust::set_trust(
+                cwd.path(),
+                orca_core::config::folder_trust::TrustLevel::Trusted,
+            )
+            .unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::Plan;
+            config.model = ModelSelection::from_unchecked(Some("deepseek-chat".into()));
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "plan owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            run_now(&thread, &task);
+            let first = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(first.body()["model"], "deepseek-chat");
+            assert!(first.has_context(" You are running a recurring task with nobody watching. Your permissions were fixed when the person confirmed the task. A call that needs an approval ends the run, so do not attempt what the task's mode does not allow; say in your final message what you left undone."));
+            first.call(
+                "write",
+                "write_file",
+                json!({"path":"run.txt", "content":"written"}),
+            );
+            let after_write = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            assert!(after_write.last_tool().contains("wrote 7 bytes to run.txt"));
+            after_write.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            assert_eq!(
+                fs::read_to_string(cwd.path().join("run.txt")).unwrap(),
+                "written"
+            );
+            let AttachResult::FreshAttached { attachment } =
+                thread.surface().attach_fresh(FreshAttachRequest {
+                    request_id: SurfaceRequestId::new(),
+                    role: SurfaceAttachmentRole::Tui,
+                    requested_capabilities: BTreeSet::from([
+                        SurfaceCapability::ReadSnapshot,
+                        SurfaceCapability::ManageThreadSettings,
+                    ]),
+                    interaction_capabilities: BTreeSet::new(),
+                })
+            else {
+                panic!("settings attachment")
+            };
+            let reply = attachment
+                .client
+                .update_settings(
+                    SurfaceRequestId::new(),
+                    attachment.baseline.snapshot.settings.thread_revision,
+                    NonEmptyVec::try_new(vec![RuntimeSettingsPatch::SetModel {
+                        model: NonEmptyText::try_new("deepseek-reasoner").unwrap(),
+                    }])
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(matches!(reply, MutationReply::Committed { .. }));
+            run_now(&thread, &task);
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(next.body()["model"], "deepseek-reasoner");
+            next.finish();
+            assert_eq!(end(&store, &task, 2).outcome, Outcome::Report);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_notes_replace_text_and_reject_oversize_or_deleted_task() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "notes owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            run_now(&thread, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "save",
+                "schedule_notes_write",
+                json!({"notes":"keep é"}),
+            );
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(next.last_tool().contains("Saved the notes (7 bytes)."));
+            assert_eq!(store.notes(&task.id).unwrap(), "keep é");
+            next.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            run_now(&thread, &task);
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                next.last_user()
+                    .contains("<task-notes>\nkeep é\n</task-notes>")
+            );
+            next.call(
+                "replace",
+                "schedule_notes_write",
+                json!({"notes":"updated"}),
+            );
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(next.last_tool().contains("Saved the notes (7 bytes)."));
+            assert_eq!(store.notes(&task.id).unwrap(), "updated");
+            next.call(
+                "oversize",
+                "schedule_notes_write",
+                json!({"notes":"x".repeat(8193)}),
+            );
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(next.last_tool().contains("The notes are limited to 8192 bytes and this text is 8193 bytes. Nothing was saved."));
+            assert_eq!(store.notes(&task.id).unwrap(), "updated");
+            store.delete(&task.id).unwrap();
+            next.call(
+                "deleted",
+                "schedule_notes_write",
+                json!({"notes":"replacement"}),
+            );
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                next.last_tool()
+                    .contains("This task was deleted. Nothing was saved.")
+            );
+            assert_eq!(store.notes(&task.id).unwrap(), "updated");
+            next.finish();
+            end(&store, &task, 2);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_silence_applies_only_to_a_successful_run() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "silence owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_secs(clock.load(Ordering::Acquire) as u64)
+            }));
+            attach_interactive_surface(&thread);
+            for (count, expected) in [
+                (1, Outcome::Nothing),
+                (2, Outcome::Failed),
+                (3, Outcome::Failed),
+            ] {
+                run_now(&thread, &task);
+                let first = provider.next_with_timeout(AGENT_LIVENESS);
+                first.call("quiet", "schedule_nothing_to_report", json!({}));
+                let next = provider.next_with_timeout(AGENT_LIVENESS);
+                assert!(next.last_tool().contains("Recorded: this run has nothing to report. End now. What you write after this stays in the run's conversation and is not shown to the person."));
+                let mut pending = Some(next);
+                match count {
+                    1 => pending.take().unwrap().finish(),
+                    2 => pending
+                        .take()
+                        .unwrap()
+                        .reject("provider failed after silence"),
+                    _ => {
+                        elapsed.fetch_add(46, Ordering::Release);
+                    }
+                }
+                let run = end(&store, &task, count);
+                assert_eq!(run.outcome, expected);
+                match count {
+                    1 => assert!(run.reason.is_none()),
+                    2 => assert!(
+                        run.reason
+                            .unwrap()
+                            .contains("provider failed after silence")
+                    ),
+                    _ => assert_eq!(
+                        run.reason.as_deref(),
+                        Some("The run passed its limit of 45 seconds and was stopped.")
+                    ),
+                }
+            }
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_approval_refusal_never_requests_again() {
+        assert_scheduled_approval_refusal(
+            "write_file",
+            "refused.txt",
+            json!({"path":"refused.txt", "content":"refused"}),
+        );
+    }
+
+    #[test]
+    fn scheduled_shell_approval_refusal_never_requests_again_on_native_sandbox() {
+        assert_scheduled_approval_refusal(
+            "bash",
+            "echo requires approval",
+            json!({"command":"echo requires approval"}),
+        );
+    }
+
+    fn assert_scheduled_approval_refusal(tool: &str, target: &str, arguments: serde_json::Value) {
+        with_orca_home(|_| {
+            use orca_core::approval_rules::PermissionRule;
+            use orca_core::approval_types::Decision;
+            for mode in [TaskMode::AutoEdit, TaskMode::FullAuto] {
+                let cwd = tempfile::tempdir().unwrap();
+                orca_core::config::folder_trust::set_trust(
+                    cwd.path(),
+                    orca_core::config::folder_trust::TrustLevel::Trusted,
+                )
+                .unwrap();
+                let mut config = config(&cwd);
+                config
+                    .permission_rules
+                    .rules
+                    .push(PermissionRule::whole_tool(tool, Decision::Prompt));
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config, "refusal owner").unwrap();
+                let store = thread.schedules().unwrap();
+                let (task, _) = task(&store);
+                let task = set_mode(&store, task, mode);
+                attach_interactive_surface(&thread);
+                for attempt in 0..20 {
+                    let id = run_now(&thread, &task);
+                    let request = provider.next_with_timeout(AGENT_LIVENESS);
+                    if attempt == 19 {
+                        request.reply(json!({"choices": [{"delta":{"reasoning_content":"Try two calls.", "tool_calls":[
+                            {"index":0,"id":"refused","type":"function","function":{"name":tool,"arguments":arguments.to_string()}},
+                            {"index":1,"id":"sibling","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"run.txt\"}"}}
+                        ]},"finish_reason":"tool_calls"}]}));
+                    } else {
+                        request.call("refused", tool, arguments.clone());
+                    }
+                    wait_for_with_timeout(
+                        || {
+                            provider.quiet_for(1);
+                            store.view().live.is_empty()
+                        },
+                        "refused run did not settle",
+                        DURABLE_RUN_WAIT,
+                    );
+                    let run = &store.runs(&task.id, 1).unwrap()[0];
+                    let expected = format!(
+                        "The run stopped at a call that needs approval, and a run has nobody to ask: {tool} ({target})."
+                    );
+                    assert_eq!(run.outcome, Outcome::Failed);
+                    assert_eq!(run.reason.as_deref(), Some(expected.as_str()));
+                    let record = thread.task_registry().get(&id).unwrap();
+                    assert_eq!(record.status, TaskStatus::Failed);
+                    assert_eq!(record.error.as_deref(), Some(expected.as_str()));
+                    let view = store.view();
+                    assert_eq!(view.tasks[0].failures_in_a_row, attempt + 1);
+                    if attempt >= 2 {
+                        assert_eq!(
+                            view.tasks[0].state,
+                            TaskState::Paused {
+                                by: PausedBy::Failures
+                            }
+                        );
+                    }
+                    after_pass(&thread, &store, START);
+                    provider.quiet_for(1);
+                }
+                host.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn scheduled_calls_rejected_before_a_handler_fail_promptly() {
+        with_orca_home(|_| {
+            use orca_core::approval_rules::PermissionRule;
+            use orca_core::approval_types::Decision;
+            for mode in [TaskMode::AutoEdit, TaskMode::FullAuto] {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                config.permission_rules.rules.push(PermissionRule::new(
+                    "write_file",
+                    "denied.txt",
+                    Decision::Deny,
+                ));
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                host.handle().keep_subagents_in_process();
+                let thread = host.start_thread(config, "denial owner").unwrap();
+                let store = thread.schedules().unwrap();
+                let (task, _) = task(&store);
+                let task = set_mode(&store, task, mode);
+                attach_interactive_surface(&thread);
+                for (count, (name, args, reason)) in [
+                    (
+                        "request_permissions",
+                        json!({"reason":"need write access"}),
+                        "request_permissions",
+                    ),
+                    ("ask_user_question", json!({}), "ask_user_question"),
+                    ("subagent", json!({}), "subagent"),
+                    ("subagent_message", json!({}), "subagent_message"),
+                    ("mcp__fixture__modify", json!({}), "mcp__fixture__modify"),
+                    (
+                        "write_file",
+                        json!({"path":"denied.txt", "content":"denied"}),
+                        "permission deny rule matches write_file denied.txt",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    run_now(&thread, &task);
+                    provider
+                        .next_with_timeout(AGENT_LIVENESS)
+                        .call("denied", name, args);
+                    wait_for_with_timeout(
+                        || {
+                            provider.quiet_for(1);
+                            store.view().live.is_empty()
+                        },
+                        "run rejected before approval did not settle",
+                        DURABLE_RUN_WAIT,
+                    );
+                    let record = end(&store, &task, count + 1);
+                    assert_eq!(record.outcome, Outcome::Failed);
+                    assert!(
+                        record.reason.as_deref().unwrap().contains(reason),
+                        "{record:?}"
+                    );
+                    after_pass(&thread, &store, START);
+                    provider.quiet_for(1);
+                }
+                host.shutdown().unwrap();
+            }
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn scheduled_git_write_refuses_on_native_sandbox() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .arg("init")
+                    .current_dir(cwd.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mut config = config(&cwd);
+            orca_core::config::folder_trust::set_trust(
+                cwd.path(),
+                orca_core::config::folder_trust::TrustLevel::Trusted,
+            )
+            .unwrap();
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "git owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            let id = run_now(&thread, &task);
+            let command = "git commit -m summary";
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "git",
+                "bash",
+                json!({"command":command}),
+            );
+            let record = end(&store, &task, 1);
+            assert_eq!(record.outcome, Outcome::Failed);
+            assert!(record.reason.as_deref().unwrap().contains(command));
+            assert_eq!(
+                thread.task_registry().get(&id).unwrap().error,
+                record.reason
+            );
+            after_pass(&thread, &store, START);
+            provider.quiet_for(1);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn scheduled_shell_network_fails_and_continues_on_native_sandbox() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut config = config(&cwd);
+            orca_core::config::folder_trust::set_trust(
+                cwd.path(),
+                orca_core::config::folder_trust::TrustLevel::Trusted,
+            )
+            .unwrap();
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "network owner").unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+            run_now(&thread, &task);
+            let command = format!(
+                "curl --noproxy '*' --max-time 2 http://{}",
+                listener.local_addr().unwrap()
+            );
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "network",
+                "bash",
+                json!({"command":command}),
+            );
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(next.last_tool().contains("curl:"), "{}", next.last_tool());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            next.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            host.shutdown().unwrap();
+        });
     }
 
     #[test]
@@ -4137,6 +4618,12 @@ mod scheduled_runs {
             let cwd = tempfile::tempdir().unwrap();
             let mut config = config(&cwd);
             config.approval_mode = ApprovalMode::FullAuto;
+            config.permission_rules.rules.push(
+                orca_core::approval_rules::PermissionRule::whole_tool(
+                    "write_file",
+                    orca_core::approval_types::Decision::Prompt,
+                ),
+            );
             let provider = Provider::new(&mut config);
             let host = RuntimeHost::start().unwrap();
             host.handle().keep_subagents_in_process();
@@ -4164,7 +4651,19 @@ mod scheduled_runs {
                     .unwrap()
                     .contains("runtime.scheduled_run.marker")
             );
-            request.finish();
+            assert!(request.has_context(" Your permissions were fixed when you were started. A call that needs an approval is refused. Do not retry it; say in your reply what you could not do."));
+            request.call(
+                "needs-approval",
+                "write_file",
+                json!({"path":"refused.txt","content":"refused"}),
+            );
+            let next = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                next.last_tool()
+                    .contains("This call needs an approval, and a subagent cannot ask for one.")
+            );
+            assert!(!cwd.path().join("refused.txt").exists());
+            next.finish();
             provider.next().finish();
             turn.wait_timeout(LIVENESS).unwrap();
             host.shutdown().unwrap();

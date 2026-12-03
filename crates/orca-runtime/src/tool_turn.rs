@@ -284,7 +284,7 @@ pub(crate) fn tool_start_boundary(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     let replay = registry
         .control_semantics(&request.name)
@@ -429,7 +429,7 @@ pub(crate) fn run_tool_turns<W: io::Write>(
             Some(mcp_registry),
             &config.external_tools,
             config.tools.apply_patch,
-            config.alarms.interactive,
+            config.alarms,
         );
 
         if cancel.is_cancelled() {
@@ -451,12 +451,14 @@ pub(crate) fn run_tool_turns<W: io::Write>(
                 terminal: None,
             });
         }
-        if let Some(result) = reject_delegation_off(
-            tool_request,
-            config.subagents.delegation,
-            subagent_depth,
-            config.subagents.max_depth,
-        ) {
+        if !config.alarms.scheduled_run
+            && let Some(result) = reject_delegation_off(
+                tool_request,
+                config.subagents.delegation,
+                subagent_depth,
+                config.subagents.max_depth,
+            )
+        {
             let event_error = emit_tool_terminal_events(
                 events,
                 sink,
@@ -1619,7 +1621,7 @@ pub(crate) fn run_normal_tool_turn<W: io::Write>(
             Some(mcp_registry),
             &config.external_tools,
             config.tools.apply_patch,
-            config.alarms.interactive,
+            config.alarms,
         );
         let result = ToolResult::failed_before_start(tool_request, error.clone(), None);
         let event_error = emit_tool_terminal_events(

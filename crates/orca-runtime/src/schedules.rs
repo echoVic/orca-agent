@@ -767,7 +767,7 @@ impl ScheduleStore {
     pub fn write_notes(&self, id: &str, text: &str) -> Result<(), ScheduleError> {
         let mut state = self.state.lock().expect("schedule state lock");
         state.ensure_writable()?;
-        state.snapshot.index(id)?;
+        state.snapshot.live_index(id)?;
         if text.len() > MAX_NOTES_BYTES {
             return Err(ScheduleError::Io(format!(
                 "Task notes can be at most {MAX_NOTES_BYTES} bytes."

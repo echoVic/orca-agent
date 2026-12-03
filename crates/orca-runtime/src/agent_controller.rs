@@ -230,6 +230,11 @@ impl AgentSurfaceActivity {
     }
 }
 
+pub(crate) struct ScheduledRunLaunch {
+    pub marker: crate::thread_store::SessionRecord,
+    pub context: Arc<crate::schedules::run::ScheduledRunContext>,
+}
+
 pub(crate) struct AgentLaunchRequest {
     pub(crate) agent_id: String,
     pub(crate) task_registry: crate::tasks::TaskRegistry,
@@ -244,7 +249,7 @@ pub(crate) struct AgentLaunchRequest {
         Option<Arc<dyn crate::lifecycle::RuntimeApprovalHandler + Send + Sync>>,
     pub(crate) permission_handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
     pub(crate) surface_activity: Option<AgentSurfaceActivity>,
-    pub(crate) scheduled_run_marker: Option<crate::thread_store::SessionRecord>,
+    pub(crate) scheduled_run: Option<ScheduledRunLaunch>,
     pub(crate) batch_id: String,
     pub(crate) batch_size: u32,
 }
@@ -373,6 +378,10 @@ impl AgentController {
             request.task_registry.clone(),
             child_config.clone(),
             request.description.clone(),
+            request
+                .scheduled_run
+                .as_ref()
+                .map(|run| Arc::clone(&run.context)),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -381,14 +390,14 @@ impl AgentController {
                 return Err(io::Error::other(message));
             }
         };
-        if let Some(marker) = request.scheduled_run_marker
+        if let Some(run) = &request.scheduled_run
             && let Err(error) = (|| {
                 let session_id = child
                     .session_id()
                     .ok_or_else(|| io::Error::other("scheduled child has no recorded session"))?;
                 let path = crate::thread_store::find_session_path(session_id, false)?
                     .ok_or_else(|| io::Error::other("scheduled child transcript was not found"))?;
-                crate::thread_store::write_durable_record(&path, &marker)
+                crate::thread_store::write_durable_record(&path, &run.marker)
             })()
         {
             let _ = child.shutdown();
@@ -404,7 +413,9 @@ impl AgentController {
             tracing::warn!(task_id = %request.agent_id, %thread_id, %error, "could not bind the running subagent's thread");
         }
         // A child the host keeps is told that it asks nobody.
-        let unattended = if kept_in_process {
+        let unattended = if request.scheduled_run.is_some() {
+            crate::schedules::run::PINNED_CONTEXT
+        } else if kept_in_process {
             crate::child_refusal::UNATTENDED_CHILD_CONTEXT
         } else {
             ""

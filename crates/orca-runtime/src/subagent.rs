@@ -210,7 +210,7 @@ pub(crate) fn discover_agents(config: &RunConfig, cwd: &Path, mcp: &McpRegistry)
         Some(mcp),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     let tools = registry
         .iter()
@@ -375,7 +375,7 @@ fn canonical_tool_ceiling(
         Some(mcp),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     ceiling
         .iter()

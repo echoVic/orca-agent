@@ -1,7 +1,11 @@
 use super::{RuntimeHostError, ScheduleControl, ThreadActor};
-use crate::agent_controller::{AgentController, AgentLaunchRequest, AgentRunMode};
-use crate::child_refusal::{RefusingApprovalHandler, RefusingPermissionHandler};
-use crate::schedules::run::{LaunchEnd, StopCause, run_config, run_end, run_prompt};
+use crate::agent_controller::{
+    AgentController, AgentLaunchRequest, AgentRunMode, ScheduledRunLaunch,
+};
+use crate::schedules::run::{
+    LaunchEnd, Refusal, RunApprovalHandler, RunPermissionHandler, ScheduledRunContext, StopCause,
+    run_config, run_end, run_prompt,
+};
 use crate::schedules::{
     DueRun, LiveRun, RunEnd, RunRecord, ScheduleError, ScheduleStore, SchedulesView, Task,
 };
@@ -28,11 +32,21 @@ pub(crate) struct SettledRun {
 struct RunningSchedule {
     view: LiveRun,
     run_limit_secs: u64,
-    cancel: orca_core::cancel::CancelToken,
+    context: Arc<ScheduledRunContext>,
     started: Instant,
     cause: Option<StopCause>,
     pending_end: Option<(RunEnd, Option<String>)>,
     logged_settle_error: bool,
+}
+
+impl RunningSchedule {
+    fn observe_refusal(&mut self) {
+        if self.cause.is_none()
+            && let Some(Refusal { tool, target }) = self.context.refusal()
+        {
+            self.cause = Some(StopCause::Refused { tool, target });
+        }
+    }
 }
 
 type WorkerEnd = (String, Result<LaunchEnd, String>);
@@ -71,11 +85,16 @@ impl ScheduleRuns {
             .filter(|run| run.pending_end.is_none())
         {
             run.cause = Some(StopCause::Leaving);
-            run.cancel.cancel();
+            run.context.cancel();
         }
     }
 
-    fn receive_end(&mut self, store: &ScheduleStore, (id, launch): WorkerEnd) {
+    fn receive_end(
+        &mut self,
+        store: &ScheduleStore,
+        registry: &TaskRegistry,
+        (id, launch): WorkerEnd,
+    ) {
         if let Some(run) = self.live.get_mut(&id)
             && run.pending_end.is_none()
         {
@@ -85,18 +104,31 @@ impl ScheduleRuns {
                 self.ended_threads
                     .insert(run.view.task_id.clone(), thread_id.clone());
             }
-            run.pending_end = Some(run_end(
-                launch,
+            run.observe_refusal();
+            let end = run_end(
+                launch.clone(),
                 run.cause.as_ref(),
+                run.context.nothing_to_report(),
                 run.run_limit_secs,
                 store.now_ms(),
-            ));
+            );
+            if let Some(agent) = registry.get(&run.view.agent_task_id) {
+                settle_registry(
+                    registry,
+                    &agent.id,
+                    &launch,
+                    run.cause.as_ref(),
+                    end.0.reason.as_deref(),
+                );
+                agent.control.mark_end_reported();
+            }
+            run.pending_end = Some(end);
         }
     }
 
-    fn settle_ends(&mut self, store: &ScheduleStore) {
+    fn settle_ends(&mut self, store: &ScheduleStore, registry: &TaskRegistry) {
         while let Ok(end) = self.ended_rx.try_recv() {
-            self.receive_end(store, end);
+            self.receive_end(store, registry, end);
         }
         self.live.retain(|id, run| {
             let Some((end, text)) = &run.pending_end else {
@@ -181,16 +213,18 @@ impl ThreadActor {
                 run.view.thread_id = Some(thread_id);
                 store.set_live(run.view.clone());
             }
+            run.observe_refusal();
             if run.cause.is_none()
                 && run.pending_end.is_none()
                 && now.saturating_duration_since(run.started)
                     >= Duration::from_secs(run.run_limit_secs)
             {
                 run.cause = Some(StopCause::TimeLimit);
-                run.cancel.cancel();
+                run.context.cancel();
             }
         }
-        self.schedule_runs.settle_ends(&store);
+        self.schedule_runs
+            .settle_ends(&store, &self.handle.task_registry);
         if let Some(controller) = &self.agent_controller {
             self.schedule_runs.close_ended_threads(&store, controller);
         }
@@ -265,6 +299,12 @@ impl ThreadActor {
             .map_or_else(orca_core::cancel::CancelToken::new, |agent| {
                 agent.control.cancel.clone()
             });
+        let context = Arc::new(ScheduledRunContext::new(
+            self.handle.schedules().expect("scheduled run store"),
+            run.task.id.clone(),
+            run.run_id.clone(),
+            cancel.clone(),
+        ));
         // On admission errors there is no visible agent, but the end still
         // follows the same persistence and delivery path.
         if agent.is_some() {
@@ -275,7 +315,7 @@ impl ThreadActor {
             RunningSchedule {
                 view,
                 run_limit_secs: run.task.run_limit_secs,
-                cancel: cancel.clone(),
+                context: Arc::clone(&context),
                 started: store.monotonic_now(),
                 cause: None,
                 pending_end: None,
@@ -295,19 +335,20 @@ impl ThreadActor {
                 mode: AgentRunMode::Sync,
                 config: run_config(&self.config, &run.task),
                 cancel,
-                approval_handler: Some(Arc::new(RefusingApprovalHandler)),
-                permission_handler: Some(Arc::new(RefusingPermissionHandler)),
+                approval_handler: Some(Arc::new(RunApprovalHandler(Arc::clone(&context)))),
+                permission_handler: Some(Arc::new(RunPermissionHandler(Arc::clone(&context)))),
                 surface_activity: None,
-                scheduled_run_marker: Some(
-                    crate::thread_store::SessionRecord::ScheduledRunMarker {
+                scheduled_run: Some(ScheduledRunLaunch {
+                    marker: crate::thread_store::SessionRecord::ScheduledRunMarker {
                         ignorable: true,
                         version: 1,
                         owner_session,
                         task_id: run.task.id.clone(),
-                        run_id: run.run_id.clone(),
+                        run_id: context.run_id.clone(),
                         due_at_ms: run.due_at_ms,
                     },
-                ),
+                    context,
+                }),
                 batch_id: run.run_id.clone(),
                 batch_size: 1,
             };
@@ -334,21 +375,22 @@ impl ThreadActor {
                         usage: end.usage,
                         run_session: Some(end.thread_id),
                     });
-                    settle_registry(&registry, &task_id, &result);
-                    control.mark_end_reported();
-                    let _ = ended.send((run_id, result));
+                    if let Err(error) = ended.send((run_id, result)) {
+                        // Owner shutdown allows a bounded wait for the history.
+                        // The worker still closes the registry record if it ends later.
+                        let (_, result) = error.0;
+                        settle_registry(&registry, &task_id, &result, None, None);
+                        control.mark_end_reported();
+                    }
                 })
                 .map_err(|error| error.to_string())?;
             Ok(())
         });
         if let Err(error) = started {
             let failed = Err(error);
-            if let Some(agent) = agent {
-                settle_registry(registry, &agent.id, &failed);
-                agent.control.mark_end_reported();
-            }
-            self.schedule_runs.receive_end(store, (run.run_id, failed));
-            self.schedule_runs.settle_ends(store);
+            self.schedule_runs
+                .receive_end(store, registry, (run.run_id, failed));
+            self.schedule_runs.settle_ends(store, registry);
         } else {
             self.schedule_runs.ended_threads.remove(&run.task.id);
         }
@@ -370,10 +412,12 @@ impl ThreadActor {
             ScheduleControl::StopRun { run_id } => {
                 if let Some(run) = self.schedule_runs.live.get_mut(&run_id)
                     && run.pending_end.is_none()
-                    && run.cause.is_none()
                 {
-                    run.cause = Some(StopCause::Person);
-                    run.cancel.cancel();
+                    run.observe_refusal();
+                    if run.cause.is_none() {
+                        run.cause = Some(StopCause::Person);
+                        run.context.cancel();
+                    }
                 }
             }
             ScheduleControl::Leave => {
@@ -392,7 +436,8 @@ impl ThreadActor {
         };
         self.schedule_runs.leave();
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            self.schedule_runs.settle_ends(&store);
+            self.schedule_runs
+                .settle_ends(&store, &self.handle.task_registry);
             if let Some(controller) = &self.agent_controller {
                 self.schedule_runs.close_ended_threads(&store, controller);
             }
@@ -405,8 +450,10 @@ impl ThreadActor {
                 let Some(end) = self.schedule_runs.ended_rx.recv().await else {
                     break;
                 };
-                self.schedule_runs.receive_end(&store, end);
-                self.schedule_runs.settle_ends(&store);
+                self.schedule_runs
+                    .receive_end(&store, &self.handle.task_registry, end);
+                self.schedule_runs
+                    .settle_ends(&store, &self.handle.task_registry);
                 if let Some(controller) = &self.agent_controller {
                     self.schedule_runs.close_ended_threads(&store, controller);
                 }
@@ -416,6 +463,12 @@ impl ThreadActor {
             }
         })
         .await;
+        self.schedule_runs.ended_rx.close();
+        self.schedule_runs
+            .settle_ends(&store, &self.handle.task_registry);
+        if let Some(controller) = &self.agent_controller {
+            self.schedule_runs.close_ended_threads(&store, controller);
+        }
     }
 }
 
@@ -431,26 +484,145 @@ fn close_ended_thread(controller: &AgentController, thread_id: String) {
     }
 }
 
-fn settle_registry(registry: &TaskRegistry, id: &str, result: &Result<LaunchEnd, String>) {
-    let settled = match result {
-        Ok(end) if end.status == RunStatus::Success => registry.complete_with_usage(
+fn settle_registry(
+    registry: &TaskRegistry,
+    id: &str,
+    result: &Result<LaunchEnd, String>,
+    cause: Option<&StopCause>,
+    reason: Option<&str>,
+) {
+    let usage = Some(
+        result
+            .as_ref()
+            .map_or_else(|_| Default::default(), |end| end.usage),
+    );
+    let settled = match (cause, result) {
+        (Some(StopCause::Refused { .. }), _) => {
+            registry.fail_with_usage(id, reason.expect("refused run reason").to_owned(), usage)
+        }
+        (Some(StopCause::Person), _) => {
+            registry.stop_with_usage(id, "Stopped by you".into(), usage)
+        }
+        (_, Ok(end)) if end.status == RunStatus::Success => registry.complete_with_usage(
             id,
             end.final_message.clone().unwrap_or_default(),
             Some(end.usage),
         ),
-        Ok(end) if end.status == RunStatus::Cancelled => {
+        (_, Ok(end)) if end.status == RunStatus::Cancelled => {
             registry.stop_with_usage(id, "the run was stopped".into(), Some(end.usage))
         }
-        Ok(end) => registry.fail_with_usage(
+        (_, Ok(end)) => registry.fail_with_usage(
             id,
             end.error
                 .clone()
                 .unwrap_or_else(|| "The run failed.".into()),
             Some(end.usage),
         ),
-        Err(error) => registry.fail_with_usage(id, error.clone(), Some(Default::default())),
+        (_, Err(error)) => registry.fail_with_usage(id, error.clone(), Some(Default::default())),
     };
     if let Err(error) = settled {
         eprintln!("orca: could not settle recurring agent {id}: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedules::{Outcome, Rule, TaskDraft, TaskMode, Unit};
+    use chrono::Utc;
+
+    #[test]
+    fn scheduled_settlement_queues_text_and_preserves_a_prior_person_stop() {
+        let store = ScheduleStore::restore(None, None);
+        let registry = TaskRegistry::new("owner".into());
+        let draft = TaskDraft {
+            name: "Check changes".into(),
+            rule: Rule::Every {
+                n: 5,
+                unit: Unit::Minutes,
+            },
+            prompt: "Review the changes".into(),
+            mode: TaskMode::AutoEdit,
+            model: None,
+            run_limit_secs: None,
+            failure_limit: None,
+        };
+        let task = store
+            .commit(store.normalize(None, draft, &Utc).unwrap())
+            .unwrap();
+        let mut runs = ScheduleRuns::new();
+        for (silent, stop, expected, reason, text) in [
+            (true, false, Outcome::Nothing, None, None),
+            (
+                false,
+                false,
+                Outcome::Report,
+                None,
+                Some("The run ended without a final message."),
+            ),
+            (
+                true,
+                true,
+                Outcome::Interrupted,
+                Some("Stopped by you"),
+                None,
+            ),
+        ] {
+            let due = store.run_now(&task.id, &Utc).unwrap();
+            let context = Arc::new(ScheduledRunContext::new(
+                Arc::clone(&store),
+                task.id.clone(),
+                due.run_id.clone(),
+                Default::default(),
+            ));
+            if silent {
+                context.mark_nothing_to_report();
+            }
+            let mut run = RunningSchedule {
+                view: LiveRun {
+                    task_id: task.id.clone(),
+                    run_id: due.run_id.clone(),
+                    agent_task_id: String::new(),
+                    thread_id: None,
+                    started_at_ms: due.due_at_ms,
+                },
+                run_limit_secs: due.task.run_limit_secs,
+                context,
+                started: Instant::now(),
+                cause: None,
+                pending_end: None,
+                logged_settle_error: false,
+            };
+            if stop {
+                run.cause = Some(StopCause::Person);
+                run.context.cancel();
+                run.context.refuse(Refusal {
+                    tool: "bash".into(),
+                    target: None,
+                });
+            }
+            runs.live.insert(due.run_id.clone(), run);
+            runs.ended_tx
+                .send((
+                    due.run_id,
+                    Ok(LaunchEnd {
+                        status: if stop {
+                            RunStatus::Cancelled
+                        } else {
+                            RunStatus::Success
+                        },
+                        final_message: Some(" \n".into()),
+                        error: None,
+                        usage: Default::default(),
+                        run_session: None,
+                    }),
+                ))
+                .unwrap();
+            runs.settle_ends(&store, &registry);
+            let settled = runs.settled.pop_front().unwrap();
+            assert_eq!(settled.record.outcome, expected);
+            assert_eq!(settled.record.reason.as_deref(), reason);
+            assert_eq!(settled.text.as_deref(), text);
+        }
     }
 }

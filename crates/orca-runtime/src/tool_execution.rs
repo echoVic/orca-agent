@@ -2088,7 +2088,7 @@ fn emit_tool_call_requested(
         mcp_registry,
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     let event =
         RuntimeTaskActor::tool_call_requested_event_with_registry_for(events, request, &registry);

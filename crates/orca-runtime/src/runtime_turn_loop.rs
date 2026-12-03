@@ -298,8 +298,22 @@ impl RuntimeTurnLoopStep {
             agent_controller,
         )?;
         let mut summary_provider_config = None;
+        let scheduled_run = input
+            .loop_state
+            .runtime
+            .extensions
+            .extension_context()
+            .stores()
+            .thread_store()
+            .get::<Arc<crate::schedules::run::ScheduledRunContext>>();
 
         loop {
+            if scheduled_run
+                .as_ref()
+                .is_some_and(|run| run.refusal().is_some())
+            {
+                input.loop_state.runtime.cancel.cancel();
+            }
             park_pending_task_wait(&mut input)?;
             deliver_loop_notices(&mut input, true)?;
             if let Some(task_id) = input.request.turn_context.task_id.as_deref() {
@@ -410,7 +424,14 @@ impl RuntimeTurnLoopStep {
                     )?;
                     continue;
                 }
-                RuntimeTurnIterationResult::Return(result) => {
+                RuntimeTurnIterationResult::Return(mut result) => {
+                    // A configured deny reaches no handler. The rule's text is
+                    // already in the failed terminal, but a run cannot park.
+                    if scheduled_run.is_some()
+                        && result.status == orca_core::event_schema::RunStatus::ApprovalRequired
+                    {
+                        result.status = orca_core::event_schema::RunStatus::Failed;
+                    }
                     let root_or_main =
                         input
                             .request

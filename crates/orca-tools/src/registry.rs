@@ -76,7 +76,7 @@ mod windows_shell_prompt_contract_tests {
 #[cfg(test)]
 #[test]
 fn apply_patch_catalog_describes_partial_commit_results() {
-    let registry = tool_registry_for_session(None, &[], true, false);
+    let registry = tool_registry_for_session(None, &[], true, Default::default());
     let tool = registry.resolve("apply_patch").expect("apply_patch tool");
     let description = tool.tool.description();
     assert!(description.contains("preflight"));
@@ -93,11 +93,19 @@ fn alarm_is_registered_only_for_an_enabled_session() {
             .is_none()
     );
     assert!(
-        tool_registry_for_session(None, &[], true, false)
+        tool_registry_for_session(None, &[], true, Default::default())
             .get("alarm")
             .is_none()
     );
-    let registry = tool_registry_for_session(None, &[], false, true);
+    let registry = tool_registry_for_session(
+        None,
+        &[],
+        false,
+        orca_core::config::AlarmsConfig {
+            interactive: true,
+            ..Default::default()
+        },
+    );
     let alarm = registry.resolve("alarm").expect("registered alarm");
     assert_eq!(alarm.spec.name, ToolName::Alarm);
     assert_eq!(
@@ -572,18 +580,18 @@ pub fn tool_registry_with_mcp_and_external(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
 ) -> ToolRegistry {
-    tool_registry_for_session(mcp_registry, external_tools, false, false)
+    tool_registry_for_session(mcp_registry, external_tools, false, Default::default())
 }
 
 pub fn tool_registry_for_session(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
     apply_patch: bool,
-    alarms_interactive: bool,
+    alarms: orca_core::config::AlarmsConfig,
 ) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry, apply_patch);
-    if alarms_interactive {
+    if alarms.interactive {
         let mut spec = conservative_builtin_spec(
             "alarm",
             r#"Set an alarm that wakes you in this conversation later, with a note you write to yourself. Use it instead of waiting or polling when something will be worth another look after a while: a CI run, a deploy, a long job. When the alarm is due you get the note back, even if the conversation was compacted in between, so the note must say what to do then. Alarms fire only while this conversation is open in the terminal UI; one that came due while it was closed fires when it is resumed. action "set" needs note and exactly one of in_minutes (1 to 10080) or at ("HH:MM" local time, or "YYYY-MM-DD HH:MM"). action "cancel" needs id. action "list" shows what is pending. At most 20 pending alarms. Alarms change nothing in the workspace and need no approval, so call this tool in every mode, plan mode included: when asked for a reminder or a later check, set the alarm rather than writing a plan for it."#,
@@ -607,6 +615,33 @@ pub fn tool_registry_for_session(
         // Resolve the built-in by session rather than reserving its wire name.
         spec.name = ToolName::Alarm;
         registry.register(BuiltinTool::new(spec, BuiltinExecutor::Alarm));
+    }
+    if alarms.scheduled_run {
+        for (name, description, schema) in [
+            (
+                ToolName::ScheduleNotesWrite,
+                "Replace this recurring task's notes for its next run. The text can be at most 8192 bytes.",
+                json!({"type":"object", "properties":{"notes":{"type":"string"}},
+                    "required":["notes"], "additionalProperties":false}),
+            ),
+            (
+                ToolName::ScheduleNothingToReport,
+                "Mark this run silent if it ends successfully. Call this when there is nothing worth reporting, then end.",
+                json!({"type":"object", "properties":{}, "additionalProperties":false}),
+            ),
+        ] {
+            let mut spec = conservative_builtin_spec(
+                name.as_str(),
+                description,
+                schema,
+                CapabilitySet::new(vec![ToolCapability::ScheduleRunState]),
+                ToolExposure::Direct,
+                RendererHint::State,
+                false,
+            );
+            spec.name = name;
+            registry.register(BuiltinTool::new(spec, BuiltinExecutor::ScheduleRunState));
+        }
     }
     for tool in external_tools {
         registry.register(ExternalTool::new(tool.clone()));
@@ -2347,6 +2382,11 @@ impl Tool for BuiltinTool {
                 "task_list tool must be executed by the runtime",
                 None,
             ),
+            BuiltinExecutor::ScheduleRunState => ToolResult::failed(
+                request,
+                "This tool is only available inside a run of a recurring task.",
+                None,
+            ),
             BuiltinExecutor::Alarm => ToolResult::failed(
                 request,
                 "Alarms are available only in the main conversation of the terminal UI.",
@@ -2419,6 +2459,7 @@ impl Tool for BuiltinTool {
 enum BuiltinExecutor {
     Computer,
     Alarm,
+    ScheduleRunState,
     ReadFile,
     Glob,
     Grep,

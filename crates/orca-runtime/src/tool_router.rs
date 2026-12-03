@@ -221,6 +221,12 @@ impl<'a> RuntimeToolRouter<'a> {
                     cancel,
                 ))
             }
+            RuntimeSpecialToolDispatch::ScheduleRunState => {
+                let thread_store = extension_stores
+                    .map(|stores| stores.thread_store())
+                    .unwrap_or(&self.runtime.thread_extensions);
+                Ok(execute_scheduled_tool(execution_request, thread_store))
+            }
             RuntimeSpecialToolDispatch::Alarm => {
                 let thread_store = extension_stores
                     .map(|stores| stores.thread_store())
@@ -586,6 +592,53 @@ impl<'a> RuntimeToolRouter<'a> {
             status: None,
             child_budget_usage: dispatch_child_budget_usage,
         })
+    }
+}
+
+fn execute_scheduled_tool(
+    request: &tool_types::ToolRequest,
+    thread_store: &crate::extension::ExtensionData,
+) -> tool_types::ToolResult {
+    use crate::schedules::{MAX_NOTES_BYTES, ScheduleError, run::ScheduledRunContext};
+    use tool_types::{ToolName, ToolResult};
+
+    let Some(run) = thread_store.get::<std::sync::Arc<ScheduledRunContext>>() else {
+        return ToolResult::failed(
+            request,
+            "This tool is only available inside a run of a recurring task.",
+            None,
+        );
+    };
+    if request.name == ToolName::ScheduleNothingToReport {
+        run.mark_nothing_to_report();
+        return ToolResult::completed(request, "Recorded: this run has nothing to report. End now. What you write after this stays in the run's conversation and is not shown to the person.".into(), false);
+    }
+    #[derive(serde::Deserialize)]
+    struct Notes {
+        notes: String,
+    }
+    let notes: Notes = match serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
+    {
+        Ok(notes) => notes,
+        Err(error) => return ToolResult::invalid_input(request, error.to_string()),
+    };
+    let bytes = notes.notes.len();
+    if bytes > MAX_NOTES_BYTES {
+        return ToolResult::invalid_input(
+            request,
+            format!(
+                "The notes are limited to 8192 bytes and this text is {bytes} bytes. Nothing was saved."
+            ),
+        );
+    }
+    match run.store.write_notes(&run.task_id, &notes.notes) {
+        Ok(()) => {
+            ToolResult::completed(request, format!("Saved the notes ({bytes} bytes)."), false)
+        }
+        Err(ScheduleError::Deleted(_) | ScheduleError::NotFound(_)) => {
+            ToolResult::failed(request, "This task was deleted. Nothing was saved.", None)
+        }
+        Err(error) => ToolResult::failed(request, error.to_string(), None),
     }
 }
 
@@ -987,6 +1040,34 @@ mod tests {
             })
             .unwrap()
             .result
+    }
+
+    #[test]
+    fn scheduled_tools_require_a_run_at_dispatch() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = RunConfig::default();
+        let extensions = ExtensionData::new("no-run");
+        for name in [
+            ToolName::ScheduleNotesWrite,
+            ToolName::ScheduleNothingToReport,
+        ] {
+            let request = tool_types::ToolRequest {
+                id: "scheduled-tool".into(),
+                name,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".into()),
+            };
+            for (depth, task_id) in [(0, None), (1, Some("ordinary-child"))] {
+                let result =
+                    dispatch_alarm(cwd.path(), &config, &extensions, &request, depth, task_id);
+                assert_eq!(result.status, ToolStatus::Failed);
+                assert_eq!(
+                    result.error.as_deref(),
+                    Some("This tool is only available inside a run of a recurring task.")
+                );
+            }
+        }
     }
 
     #[test]

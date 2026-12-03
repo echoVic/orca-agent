@@ -2578,6 +2578,7 @@ pub struct RuntimeThreadStartRequest {
     agent_type: Option<orca_core::subagent_types::SubagentType>,
     agent_task_id: Option<String>,
     agent_task_registry: Option<TaskRegistry>,
+    scheduled_run: Option<Arc<crate::schedules::run::ScheduledRunContext>>,
     mcp_registry: Option<McpRegistry>,
     prepared_record_meta: Option<SessionMeta>,
     prepared_runtime_thread_id: Option<String>,
@@ -2646,6 +2647,7 @@ impl RuntimeThreadStartRequest {
             agent_type: None,
             agent_task_id: None,
             agent_task_registry: None,
+            scheduled_run: None,
             mcp_registry: None,
             prepared_record_meta: None,
             prepared_runtime_thread_id: None,
@@ -4824,17 +4826,18 @@ impl RuntimeHostHandle {
         agent_task_registry: TaskRegistry,
         config: RunConfig,
         title: impl Into<String>,
+        scheduled_run: Option<Arc<crate::schedules::run::ScheduledRunContext>>,
     ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
-        self.start_thread_with_request(
-            RuntimeThreadStartRequest::new(config, title).with_agent_parent(
-                parent_thread_id,
-                root_thread_id,
-                depth,
-                agent_type,
-                agent_task_id,
-                agent_task_registry,
-            ),
-        )
+        let mut request = RuntimeThreadStartRequest::new(config, title).with_agent_parent(
+            parent_thread_id,
+            root_thread_id,
+            depth,
+            agent_type,
+            agent_task_id,
+            agent_task_registry,
+        );
+        request.scheduled_run = scheduled_run;
+        self.start_thread_with_request(request)
     }
 
     /// Subagents started under this host run on threads of this process
@@ -6221,11 +6224,15 @@ fn prepare_and_start_runtime_thread(
     let agent_task_registry = request.agent_task_registry.clone();
     let actor_config = request.config.clone();
     let mcp_registry_owned = request.mcp_registry.is_none();
+    let scheduled_run = request.scheduled_run.clone();
     let thread = request
         .start()
         .map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: error.to_string(),
         })?;
+    if let Some(run) = scheduled_run {
+        thread.thread_extensions().insert(run);
+    }
     // Surface recovery runs on the host supervisor. Wait on this preparation
     // worker only when a durable response needs the asynchronously loaded MCP
     // catalog, so unrelated host commands stay responsive.
@@ -8761,7 +8768,7 @@ fn reconcile_durable_provider_outcomes_on_start(
             Some(&mcp_registry),
             &config.external_tools,
             apply_patch,
-            config.alarms.interactive,
+            config.alarms,
         );
         // Recorded before the completion named its tool calls: name them the
         // way the completion commits (or committed) them.
@@ -26464,7 +26471,7 @@ mod tests {
             None,
             &child.config.external_tools,
             child.config.tools.apply_patch,
-            child.config.alarms.interactive,
+            child.config.alarms,
         );
         assert!(registry.resolve("alarm").is_none());
         assert_eq!(child.config.startup_approval_mode, None);

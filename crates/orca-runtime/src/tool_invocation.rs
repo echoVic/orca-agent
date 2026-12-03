@@ -193,6 +193,24 @@ fn provider_tool_definitions(
     )
 }
 
+pub(crate) const SCHEDULED_RUN_TOOLS: &[&str] = &[
+    "bash",
+    "edit",
+    "git_status",
+    "glob",
+    "grep",
+    "read_file",
+    "schedule_notes_write",
+    "schedule_nothing_to_report",
+    "task_list",
+    "task_read_output",
+    "task_send_input",
+    "task_stop",
+    "task_wait",
+    "web_search",
+    "write_file",
+];
+
 pub(crate) fn provider_config_for_agent_loop(
     config: &RunConfig,
     cwd: &std::path::Path,
@@ -207,8 +225,19 @@ pub(crate) fn provider_config_for_agent_loop(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
+    let scheduled_tools = config.alarms.scheduled_run.then(|| {
+        SCHEDULED_RUN_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    });
+    let tool_policy = if let Some(allowed) = &scheduled_tools {
+        tool_policy.replace_allowed_tools(Some(allowed), "recurring task run")
+    } else {
+        tool_policy
+    };
     let mut tools_override =
         provider_tool_definitions(subagent_depth, subagent_type, tool_policy, &registry);
     if let Some(tools) = tools_override.as_mut() {
@@ -358,6 +387,16 @@ pub(crate) fn reject_disallowed_child_tool(
     mcp_registry: &McpRegistry,
     config: &RunConfig,
 ) -> Option<ToolResult> {
+    if config.alarms.scheduled_run {
+        let name = tool_request.name.as_str();
+        let canonical = if name == "list_files" { "glob" } else { name };
+        return (!SCHEDULED_RUN_TOOLS.contains(&canonical)).then(|| {
+            ToolResult::invalid_input(
+                tool_request,
+                format!("recurring task run disallows tool '{name}'"),
+            )
+        });
+    }
     if tool_request.name == ToolName::ReportBlocker
         && !matches!(subagent_type, SubagentType::Custom(_))
         && policy.is_headless()
@@ -386,7 +425,7 @@ fn child_tool_policy_failure(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     let allowed_canonical_names = allowed_tools
         .iter()
@@ -423,7 +462,7 @@ pub fn prepare_tool_invocation(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     let effective =
         normalize_tool_request(&registry, tool_request).unwrap_or_else(|_| tool_request.clone());
@@ -506,7 +545,7 @@ pub fn validate_tool_invocation(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     orca_tools::registry::validate_tool_request(&registry, &invocation.effective).map_err(|error| {
         ToolExecutionFailure {
@@ -1159,7 +1198,7 @@ mod tests {
                 Some(&registry),
                 &[],
                 enabled,
-                false,
+                Default::default(),
             );
             let tools = super::provider_tool_definitions(
                 0,
@@ -1777,6 +1816,100 @@ mod tests {
         assert!(names.contains(&"read_file"));
         assert!(!names.contains(&"bash"));
         assert!(!names.contains(&"subagent"));
+    }
+
+    #[test]
+    fn scheduled_provider_catalog_is_exact_in_both_modes() {
+        let registry = McpRegistry::from_tools_for_test(vec![McpTool {
+            server: "fixture".into(),
+            name: "modify".into(),
+            schema_name: "mcp__fixture__modify".into(),
+            description: None,
+            input_schema: json!({"type":"object"}),
+            read_only: false,
+        }]);
+        let mut config = config_with_external(Vec::new());
+        config
+            .mcp_servers
+            .push(orca_core::mcp_types::McpServerConfig {
+                name: "fixture".into(),
+                ..Default::default()
+            });
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join(".git")).unwrap();
+        std::fs::write(cwd.path().join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        config.cwd = Some(cwd.path().into());
+        let role = SubagentType::General;
+        let allowed = crate::child_agent_entrypoints::role_tool_ceiling(&role);
+        let policy = AgentToolPolicyContext::new(Some(&allowed), Some("general"));
+        let extensions = crate::extension::ExtensionData::new("schema-test");
+        let names = |config: &RunConfig, depth, policy| {
+            let mut names: Vec<_> = provider_config_for_agent_loop(
+                config,
+                cwd.path(),
+                depth,
+                &role,
+                policy,
+                &registry,
+                &extensions,
+            )
+            .tools_override
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+            names.sort();
+            names
+        };
+        for mode in [ApprovalMode::AutoEdit, ApprovalMode::FullAuto] {
+            config.approval_mode = mode;
+            let ordinary = names(&config, 1, policy);
+            assert_eq!(
+                ordinary,
+                [
+                    "bash",
+                    "edit",
+                    "git_status",
+                    "glob",
+                    "grep",
+                    "read_file",
+                    "subagent",
+                    "subagent_message",
+                    "task_list",
+                    "task_read_output",
+                    "task_send_input",
+                    "task_stop",
+                    "task_wait",
+                    "web_search",
+                    "write_file"
+                ]
+            );
+            let main = names(&config, 0, AgentToolPolicyContext::unrestricted());
+            assert!(main.iter().any(|name| name == "mcp__fixture__modify"));
+            assert!(main.iter().all(|name| !name.starts_with("schedule_")));
+            config.alarms.scheduled_run = true;
+            assert_eq!(
+                names(&config, 1, policy),
+                [
+                    "bash",
+                    "edit",
+                    "git_status",
+                    "glob",
+                    "grep",
+                    "read_file",
+                    "schedule_notes_write",
+                    "schedule_nothing_to_report",
+                    "task_list",
+                    "task_read_output",
+                    "task_send_input",
+                    "task_stop",
+                    "task_wait",
+                    "web_search",
+                    "write_file"
+                ]
+            );
+            config.alarms.scheduled_run = false;
+        }
     }
 
     #[test]
