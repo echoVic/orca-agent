@@ -119,7 +119,8 @@ Full Access on resume. Headless `exec` and shared daemons default to `auto-edit`
   `Ctrl+O` expands the latest collapsed output and `Ctrl+Shift+O` all of them.
   The status bar shows the approval mode, the model and reasoning effort, the
   context left, and usage.
-- **Steer a running turn.** `Esc` interrupts. `Enter` queues a follow-up for
+- **Steer a running turn.** `Esc` first closes an open slash menu or
+  `@` mention popup. It interrupts the turn only when neither is open. `Enter` queues a follow-up for
   the next turn, `Ctrl+Enter` sends it into the running turn (in terminals
   with the kitty keyboard protocol), and `Ctrl+B` moves the turn to the
   background unless it has subagents running inside the TUI.

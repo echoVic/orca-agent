@@ -123,7 +123,9 @@ A running turn shows an activity line above the input:
  ↳ then run the whole test suite
 ~~~
 
-- `Esc` (or `Ctrl+G`) interrupts the turn. If the reply already shows text,
+- `Esc` first closes an open slash menu or `@` mention popup and keeps the
+  draft. When neither is open, `Esc` interrupts the turn. `Ctrl+G` also interrupts
+  the turn. If the reply already shows text,
   Orca keeps what it received and adds `(interrupted)`. If the reply reaches
   the model's output limit, Orca keeps it with `(stopped at the output limit)`.
   You can ask Orca to continue, including after you reopen the session.
@@ -353,8 +355,9 @@ conversation says so. Until the server answers, `Esc` cancels the prompt:
 the conversation says `MCP prompt /mcp__<server>__<prompt> cancelled`, and
 what the server returns is dropped. The server's own request still runs to
 its end. This `Esc` comes before the ones that clear a draft or take back a
-message, and the draft stays; while a turn runs, `Esc` interrupts the turn
-first, and the prompt runs on. The text
+message, and the draft stays. During a turn, `Esc` first closes an open
+slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
+turn and the prompt runs on. The text
 goes out as the server wrote it: an `@path` in it is not a mention, and Orca
 reads no file for it. When the server reports an error, or its answer is
 empty or more than one message can carry (over 1,048,576 characters of
