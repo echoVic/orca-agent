@@ -32664,16 +32664,20 @@ mod tests {
             .expect("start durable provider outcome seed thread");
         let surface = thread.surface();
         let attachment = fresh_surface_attachment(&surface);
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let prompt = match mode {
             "completed" | "cancelled-ready" => {
-                "mock_stream_delay_ms 100 test_provider_completion_notify_delay_ms=30000"
+                format!("mock_stream_release_marker {}", release.0.display())
             }
-            "approval" | "approval-reused-id" | "approval-mcp" => {
-                "mock_stream_tool_delay_ms 100 task_list test_provider_completion_notify_delay_ms=30000"
+            "approval"
+            | "approval-finalizing"
+            | "approval-resolved"
+            | "approval-denied"
+            | "approval-reused-id"
+            | "approval-mcp" => {
+                let fixture = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
+                format!("mock_stream_tool_release_marker {fixture}")
             }
-            "approval-finalizing" => "mock_stream_tool_delay_ms 500 task_list",
-            "approval-resolved" => "mock_stream_tool_delay_ms 100 task_list",
-            "approval-denied" => "mock_stream_tool_delay_ms 100 task_list",
             _ => panic!("unknown durable provider outcome mode: {mode}"),
         };
         let mut intent_snapshot = attachment.baseline.snapshot.clone();
@@ -32693,10 +32697,16 @@ mod tests {
                 .client
                 .reserve_operation(
                     surface_request_id(),
-                    surface_user_turn_intent(&intent_snapshot, prompt),
+                    surface_user_turn_intent(&intent_snapshot, &prompt),
                 )
                 .expect("reserve durable provider outcome"),
         );
+        // These scenarios restart from a durable outcome before the actor sees it.
+        let _hold_notification = matches!(
+            mode,
+            "completed" | "cancelled-ready" | "approval" | "approval-reused-id" | "approval-mcp"
+        )
+        .then(|| hold_provider_completion_notification(&reserved.operation_id));
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -32714,11 +32724,7 @@ mod tests {
             panic!("durable provider outcome operation was queued");
         };
         if mode == "cancelled-ready" {
-            wait_for_background_cancel_race_prefix(
-                &surface,
-                &first_generation,
-                "Mock slow stream started.",
-            );
+            wait_for_background_cancel_race_prefix(&surface, &first_generation);
         }
         let _ = committed_surface_value(
             attachment
@@ -32761,19 +32767,18 @@ mod tests {
         } else {
             TaskStatus::ApprovalRequired
         };
-        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
-        while thread
-            .task_registry()
-            .typed_provider_outcome(task_id.as_str())
-            .is_none_or(|outcome| outcome.status != expected_status)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "provider outcome did not become durable before crash"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        release.release();
+        let outcome = wait_for_durable_provider_task_outcome(&thread, &task_id, expected_status);
         if mode == "cancelled-ready" {
+            assert_eq!(
+                outcome
+                    .response
+                    .unwrap()
+                    .response
+                    .assistant_content
+                    .as_deref(),
+                Some(RELEASE_MARKER_REPLY_COMPLETE),
+            );
             let cancelled = committed_surface_value(
                 attachment
                     .client
@@ -33028,11 +33033,7 @@ mod tests {
                     })
                 ));
                 assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
-                assert_background_cancel_race_reply(
-                    &snapshot,
-                    &thread,
-                    "Mock slow stream started.",
-                );
+                assert_background_cancel_race_reply(&snapshot, &thread);
             }
             "completed" => {
                 assert!(snapshot.background_operations.is_empty());
@@ -33045,7 +33046,7 @@ mod tests {
                     matches!(
                         item,
                         surface::SurfaceItem::AssistantMessage { text, .. }
-                            if text.as_str().contains("Mock slow stream completed.")
+                            if text.as_str() == RELEASE_MARKER_REPLY_COMPLETE
                     )
                 }));
             }
@@ -35026,11 +35027,7 @@ mod tests {
         else {
             panic!("provider cancel race operation was queued");
         };
-        wait_for_background_cancel_race_prefix(
-            &surface,
-            &first_generation,
-            RELEASE_MARKER_REPLY_PREFIX,
-        );
+        wait_for_background_cancel_race_prefix(&surface, &first_generation);
         let _ = committed_surface_value(
             attachment
                 .client
@@ -35102,7 +35099,7 @@ mod tests {
             .find(|task| task.parent_operation.as_ref() == Some(&reserved.operation_id))
             .expect("cancelled provider task remains projected");
         assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
-        assert_background_cancel_race_reply(&snapshot, &thread, RELEASE_MARKER_REPLY_PREFIX);
+        assert_background_cancel_race_reply(&snapshot, &thread);
         host.shutdown().expect("shutdown provider cancel race host");
     }
 
@@ -35131,7 +35128,6 @@ mod tests {
     fn wait_for_background_cancel_race_prefix(
         surface: &surface::RuntimeSurfaceHandle,
         fence: &surface::SurfaceOperationFence,
-        expected_prefix: &str,
     ) {
         let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
         loop {
@@ -35141,11 +35137,9 @@ mod tests {
             )
             .baseline
             .snapshot;
-            if snapshot
-                .assistant_streams
-                .iter()
-                .any(|stream| &stream.fence == fence && stream.text.as_str() == expected_prefix)
-            {
+            if snapshot.assistant_streams.iter().any(|stream| {
+                &stream.fence == fence && stream.text.as_str() == RELEASE_MARKER_REPLY_PREFIX
+            }) {
                 break;
             }
             assert!(Instant::now() < deadline, "provider prefix did not arrive");
@@ -35156,7 +35150,6 @@ mod tests {
     fn assert_background_cancel_race_reply(
         snapshot: &surface::SurfaceSnapshot,
         thread: &RuntimeThreadHandle,
-        expected_prefix: &str,
     ) {
         let replies: Vec<_> = snapshot
             .items
@@ -35169,7 +35162,7 @@ mod tests {
             })
             .collect();
         let expected = [(
-            expected_prefix,
+            RELEASE_MARKER_REPLY_PREFIX,
             Some(orca_core::conversation::CutShort::Interrupted),
         )];
         assert_eq!(replies, expected);
