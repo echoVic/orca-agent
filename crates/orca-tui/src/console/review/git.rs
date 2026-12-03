@@ -1138,6 +1138,8 @@ pub(super) fn write_controlled(
     }
     let root = file.workspace_root.as_deref();
     verify_write_root(workspace, root)?;
+    let verb = if stage { "Staged" } else { "Unstaged" };
+    let path = crate::command_surface::single_line(&file.path);
     let operation = if stage {
         "stage the change"
     } else {
@@ -1145,12 +1147,7 @@ pub(super) fn write_controlled(
     };
     if let Some(hunk) = hunk {
         write_hunk(workspace, &file, stage, hunk, operation)?;
-        return Ok(if stage {
-            "Staged hunk"
-        } else {
-            "Unstaged hunk"
-        }
-        .into());
+        return Ok(format!("{verb} a hunk in {path}"));
     }
     let mut paths = vec![file.path.as_str()];
     if file.status == ReviewStatus::Renamed {
@@ -1174,7 +1171,7 @@ pub(super) fn write_controlled(
         run_git_write(workspace, action, WRITE_LABEL, WRITE_TIMEOUT),
         operation,
     )?;
-    Ok(if stage { "Staged" } else { "Unstaged" }.into())
+    Ok(format!("{verb} {path}"))
 }
 
 const FILE_CHANGED: &str = "This file changed since Review read it. Refresh Review.";

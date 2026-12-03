@@ -91,6 +91,15 @@ impl ReviewFixture {
         self.receive();
     }
 
+    fn title_status(&self) -> Option<&str> {
+        self.state
+            .console
+            .as_ref()
+            .unwrap()
+            .review
+            .title_status(false)
+    }
+
     pub(super) fn screen(&mut self) -> String {
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let mut terminal =
@@ -183,8 +192,10 @@ fn s_stages_and_unstages_a_file() {
     with_worker(|| {
         fixture.load();
         fixture.write();
+        assert_eq!(fixture.title_status(), Some("Staged note[1].txt"));
         assert_eq!(fixture.git(&["show", ":note[1].txt"]), "after\n");
         fixture.write();
+        assert_eq!(fixture.title_status(), Some("Unstaged note[1].txt"));
         assert_eq!(fixture.git(&["show", ":note[1].txt"]), "before\n");
         assert_eq!(
             std::fs::read_to_string(fixture.directory.path().join("note[1].txt")).unwrap(),
@@ -215,6 +226,10 @@ fn s_in_a_diff_stages_only_the_selected_hunk() {
         fixture.write();
         fixture.receive();
         assert_eq!(
+            fixture.title_status(),
+            Some("Staged a hunk in notes file.txt")
+        );
+        assert_eq!(
             fixture.git(&["show", ":nested dir/notes file.txt"]),
             second_only
         );
@@ -223,6 +238,10 @@ fn s_in_a_diff_stages_only_the_selected_hunk() {
         fixture.press(KeyCode::Enter);
         fixture.receive();
         fixture.write();
+        assert_eq!(
+            fixture.title_status(),
+            Some("Unstaged a hunk in notes file.txt")
+        );
         assert_eq!(fixture.git(&["show", ":nested dir/notes file.txt"]), base);
         assert_eq!(
             std::fs::read_to_string(fixture.directory.path().join(path)).unwrap(),
