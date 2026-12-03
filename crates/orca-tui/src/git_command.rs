@@ -274,18 +274,26 @@ fn run_git_write_inner(
     let started = Instant::now();
     let mut launched =
         orca_tools::process::spawn_user_trusted_without_terminal(command, label, workspace)?;
+    let mut stdin_written = None;
+    let (collector_done, wait_for_collector) = std::sync::mpsc::channel::<()>();
     if let Some((input, mut stdin)) = input.zip(launched.0.stdin.take()) {
         let input = input.to_vec();
-        // Collect output while feeding the pipe. On timeout the collector stops the
-        // process group or job, closing its read end and releasing a blocked write.
+        let (report, written) = std::sync::mpsc::channel();
+        stdin_written = Some(written);
+        // The collector stops the child tree on a timeout or cancellation,
+        // which releases a blocked write.
         if let Err(error) = std::thread::Builder::new()
             .name("orca-tui-git-stdin".into())
             .spawn(move || {
-                for chunk in input.chunks(16 * 1024) {
-                    if started.elapsed() >= timeout || stdin.write_all(chunk).is_err() {
-                        break;
-                    }
+                let result = stdin.write_all(&input);
+                if started.elapsed() >= timeout {
+                    // Keep EOF from reaching Git while the collector is
+                    // enforcing the deadline.
+                    let _ = wait_for_collector.recv();
+                } else {
+                    let _ = report.send(result);
                 }
+                drop(stdin);
             })
         {
             orca_tools::process::terminate_child_tree(&mut launched.0, &launched.1);
@@ -293,12 +301,33 @@ fn run_git_write_inner(
             return Err(error);
         }
     }
-    collect_output(
+    let mut output = collect_output(
         launched,
         timeout.saturating_sub(started.elapsed()),
         64 * 1024,
         should_cancel,
-    )
+    )?;
+    drop(collector_done);
+    if output.success
+        && !output.timed_out
+        && !output.cancelled
+        && let Some(written) = stdin_written
+    {
+        match written.try_recv() {
+            Ok(result) => result?,
+            Err(_) if started.elapsed() >= timeout => {
+                output.success = false;
+                output.timed_out = true;
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Git closed before reading its input.",
+                ));
+            }
+        }
+    }
+    Ok(output)
 }
 
 fn git_command(workspace: &Path, args: &[&str]) -> Command {
@@ -504,6 +533,75 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_stdin_requires_the_full_payload() {
+        const CHILD: &str = "ORCA_TEST_GIT_STDIN";
+        if let Some(workspace) = std::env::var_os(CHILD) {
+            let workspace = Path::new(&workspace);
+            let mode = std::env::var("ORCA_TEST_STDIN_MODE").unwrap();
+            let timeout = if mode == "deadline" {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(5)
+            };
+            let payload = vec![b'x'; 8 * 1024 * 1024];
+            let result = run_git_write_controlled(
+                workspace,
+                GitWrite::StoreBlob {
+                    path: None,
+                    bytes: &payload,
+                },
+                "test:git-write",
+                timeout,
+                || mode == "cancel" && workspace.join("reading-input").is_file(),
+            );
+            match mode.as_str() {
+                "deadline" => assert!(result.unwrap().timed_out),
+                "cancel" => assert!(result.unwrap().cancelled),
+                _ => assert!(result.is_err() || !result.unwrap().success),
+            }
+            assert_eq!(
+                std::fs::read(workspace.join("index")).unwrap(),
+                b"original index"
+            );
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("index"), b"original index").unwrap();
+        for (mode, script) in [
+            (
+                "short",
+                "#!/bin/sh\n/bin/dd bs=1 count=1 >/dev/null 2>&1\nexit 0\n",
+            ),
+            (
+                "deadline",
+                "#!/bin/sh\n/bin/dd bs=1 count=1 >/dev/null 2>&1\nexec /bin/sleep 20\n",
+            ),
+            (
+                "cancel",
+                "#!/bin/sh\n/bin/dd bs=1 count=1 >/dev/null 2>&1\n: > reading-input\nexec /bin/sleep 20\n",
+            ),
+        ] {
+            make_test_program(&repo.path().join("git"), script);
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "git_command::tests::git_stdin_requires_the_full_payload",
+                ])
+                .env(CHILD, repo.path())
+                .env("PATH", repo.path())
+                .env("ORCA_TEST_STDIN_MODE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
     }
 
     #[cfg(unix)]
