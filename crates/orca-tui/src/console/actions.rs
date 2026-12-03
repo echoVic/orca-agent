@@ -328,7 +328,7 @@ pub(crate) fn handle_console_key(
 
     let key = crate::composer_input_actions::normalize_windows_altgr_key(key);
     if console.threads.search.is_none()
-        && key.modifiers.is_empty()
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
         && matches!(key.code, KeyCode::Char(character) if !character.is_control())
     {
         let character = match key.code {

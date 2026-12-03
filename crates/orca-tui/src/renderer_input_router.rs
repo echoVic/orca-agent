@@ -2020,9 +2020,13 @@ mod tests {
 
     #[test]
     fn threads_search_starts_with_slash_or_printable_input() {
-        for (key, query) in [('/', ""), ('登', "登")] {
+        for (key, modifiers, query) in [
+            ('/', KeyModifiers::NONE, ""),
+            ('登', KeyModifiers::NONE, "登"),
+            ('L', KeyModifiers::SHIFT, "L"),
+        ] {
             let mut fixture = console_threads_fixture();
-            surface_key(&mut fixture, KeyCode::Char(key), KeyModifiers::NONE);
+            surface_key(&mut fixture, KeyCode::Char(key), modifiers);
             assert_eq!(fixture.state.console.as_ref().unwrap().threads.query, query);
             let frame = draw_surface_fixture(&mut fixture, 160, 40);
             assert!(!frame.contains("+ New thread"), "{frame}");

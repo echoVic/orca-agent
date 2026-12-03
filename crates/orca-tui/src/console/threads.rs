@@ -286,8 +286,15 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
 
     let mut rows = vec![ThreadRow::NewThread];
     let current_id = main_session(state).session_id();
+    let current_title = main_session(state)
+        .title()
+        .unwrap_or("Current conversation");
+    let needle = threads.query.to_lowercase();
+    let matches = |title: &str| title.to_lowercase().contains(&needle);
     let projects = threads.catalog.as_ref().map_or_else(Vec::new, |catalog| {
-        catalog.threads_projects(threads.opened_result.as_deref())
+        catalog.threads_projects(threads.opened_result.as_deref(), |session| {
+            matches(&session.title)
+        })
     });
     let unique_current_id = current_id.filter(|&id| {
         projects
@@ -298,7 +305,7 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
             .count()
             == 1
     });
-    if !projects.iter().any(|project| project.current) {
+    if !projects.iter().any(|project| project.current) && matches(current_title) {
         let expanded = !threads.current_project_collapsed;
         rows.push(ThreadRow::Project {
             key: ProjectKey::Saved(state.workspace_path.clone()),
@@ -315,11 +322,14 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
     }
     for project in projects {
         let show_live = project.current
+            && matches(current_title)
             && !project
                 .sessions
                 .iter()
                 .any(|session| Some(session.session_id.as_str()) == unique_current_id);
-        let expanded = if project.current {
+        let expanded = if !needle.is_empty() {
+            !threads.search_collapsed.contains(project.key.as_ref())
+        } else if project.current {
             !threads.current_project_collapsed
         } else {
             threads.expanded.contains(project.key.as_ref())

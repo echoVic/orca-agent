@@ -177,8 +177,9 @@ impl SessionCatalog {
     pub(crate) fn threads_projects<'a>(
         &'a self,
         opened: Option<&'a SessionSummary>,
+        include: impl Fn(&SessionSummary) -> bool,
     ) -> Vec<CatalogProject<'a>> {
-        let mut projects = self.projects_matching(&self.workspace_path, |_| true);
+        let mut projects = self.projects_matching(&self.workspace_path, include);
         if let Some(opened) = opened.filter(|opened| {
             !opened.is_child_thread()
                 && !self.sessions().iter().any(|session| {
