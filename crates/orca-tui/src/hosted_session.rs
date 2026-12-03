@@ -1380,7 +1380,6 @@ mod tests {
     fn a_previewed_conversation_does_not_show_a_wake_as_the_persons_message() {
         use orca_runtime::runtime_host::{ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT};
 
-        let mut replay = HistoryReplay::default();
         for (prompt, expected) in [
             (ALARM_WAKE_PROMPT, "Alarm due"),
             (
@@ -1388,7 +1387,7 @@ mod tests {
                 "Background agents finished; continuing with their results.",
             ),
         ] {
-            let messages = replay.convert(Message::user(prompt.into()));
+            let messages = HistoryReplay::default().convert_all(vec![Message::user(prompt.into())]);
             assert!(
                 matches!(messages.as_slice(),
                     [ChatMessage::System { text, expanded: false }] if text == expected
@@ -1397,8 +1396,10 @@ mod tests {
             );
         }
         assert!(
-            replay
-                .convert(Message::system("<alarm id=\"a1\">check CI</alarm>".into()))
+            HistoryReplay::default()
+                .convert_all(vec![Message::system(
+                    "<alarm id=\"a1\">check CI</alarm>".into()
+                )])
                 .is_empty()
         );
     }
@@ -1830,8 +1831,7 @@ mod tests {
         use orca_core::conversation::RawToolCall;
 
         for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
-            let mut replay = HistoryReplay::default();
-            replay.convert(Message::Assistant {
+            let call = Message::Assistant {
                 cut_short: None,
                 content: None,
                 reasoning_content: None,
@@ -1841,16 +1841,17 @@ mod tests {
                     arguments: arguments.into(),
                 }],
                 pinned: false,
-            });
-            let rows = replay.convert(Message::Tool {
+            };
+            let result = Message::Tool {
                 tool_call_id: "call-1".into(),
                 content: "ok".into(),
                 images: Vec::new(),
                 terminal: None,
                 pinned: false,
-            });
+            };
+            let rows = HistoryReplay::default().convert_all(vec![call, result]);
             assert!(
-                matches!(&rows[0], ChatMessage::ToolCall { name, target, .. }
+                matches!(rows.as_slice(), [ChatMessage::ToolCall { name, target, .. }]
                 if name == "alarm" && target.as_deref() == expected.or(Some("alarm"))),
                 "{arguments} {rows:?}"
             );
