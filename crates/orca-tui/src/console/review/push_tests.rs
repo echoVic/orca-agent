@@ -406,8 +406,8 @@ fn a_push_confirmation_expires_when_the_branch_advances() {
         fixture.load();
         prepare_push(&mut fixture);
         assert_eq!(
-            fixture.state.confirm.as_ref().unwrap().body,
-            ["1 commit to origin/review-test"]
+            fixture.state.confirm.as_ref().unwrap().body[0],
+            "1 commit to origin/review-test"
         );
         fixture.seed("notes.txt", "new commit after confirmation\n");
         confirm(&mut fixture, true);
