@@ -2285,6 +2285,33 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_keeps_mains_saved_subagent_in_overview() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let mut page = paged_sessions(&[("Main’s saved helper", &workspace)], None, true);
+        page.sessions[0].parent_id = Some("current".into());
+        fixture
+            .state
+            .console
+            .as_mut()
+            .unwrap()
+            .threads
+            .catalog
+            .as_mut()
+            .unwrap()
+            .insert_threads_summary(&page.sessions[0]);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Main’s saved helper"));
+        route_surface_event(&mut fixture, Event::Paste("unrelated".into()));
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        let page = paged_sessions(&[("unrelated", &workspace)], None, true);
+        threads.search.as_mut().unwrap().catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Main’s saved helper"), "{frame}");
+    }
+
+    #[test]
     fn threads_search_escape_restores_the_earlier_selection() {
         let mut fixture = console_threads_fixture();
         surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);

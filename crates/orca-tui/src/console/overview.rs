@@ -118,9 +118,12 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
         .iter()
         .filter_map(|task| task.subagent_child_thread_id.as_deref())
         .collect();
-    let saved: Vec<_> = console
-        .threads
-        .visible_catalog()
+    let catalog = if previewed_id.is_some() {
+        console.threads.visible_catalog()
+    } else {
+        console.threads.catalog.as_ref()
+    };
+    let saved: Vec<_> = catalog
         .into_iter()
         .zip(previewed_id.or_else(|| crate::console::threads::main_session(state).session_id()))
         .flat_map(|(catalog, id)| catalog.children_of(id))
