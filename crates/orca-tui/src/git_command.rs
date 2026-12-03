@@ -82,9 +82,11 @@ pub(crate) enum GitWrite<'a> {
     Push {
         tip: &'a str,
         remote: &'a str,
-        branch: &'a str,
         destination: &'a str,
-        set_upstream: bool,
+    },
+    SetUpstream {
+        upstream: &'a str,
+        branch: &'a str,
     },
 }
 
@@ -106,6 +108,7 @@ pub(crate) fn run_git_write_with_index(
 ) -> io::Result<GitCommandResult> {
     let pushing = matches!(operation, GitWrite::Push { .. });
     let argument;
+    let mirror_config;
     let (args, input) = match operation {
         GitWrite::Stage(paths) => (
             [&["--literal-pathspecs", "add", "--"][..], paths].concat(),
@@ -154,28 +157,29 @@ pub(crate) fn run_git_write_with_index(
         GitWrite::Push {
             tip,
             remote,
-            branch,
             destination,
-            set_upstream,
         } => {
+            mirror_config = format!("remote.{remote}.mirror=false");
             let mut args = vec![
                 "-c",
                 "credential.interactive=false",
+                "-c",
+                &mirror_config,
                 "push",
                 "--no-follow-tags",
+                "--no-recurse-submodules",
                 "--no-mirror",
             ];
-            let source = if set_upstream {
-                // Git needs the local branch name to record its upstream. It can
-                // still move between the caller's final check and Git reading it.
-                args.push("--set-upstream");
-                format!("refs/heads/{branch}")
-            } else {
-                tip.to_owned()
-            };
-            argument = Some(format!("{source}:refs/heads/{destination}"));
+            argument = Some(format!("{tip}:refs/heads/{destination}"));
             args.extend(["--", remote, argument.as_deref().unwrap()]);
             (args, None)
+        }
+        GitWrite::SetUpstream { upstream, branch } => {
+            argument = Some(format!("--set-upstream-to={upstream}"));
+            (
+                vec!["branch", argument.as_deref().unwrap(), "--", branch],
+                None,
+            )
         }
     };
     let mut command = git_command(workspace, &args);

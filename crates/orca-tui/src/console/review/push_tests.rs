@@ -293,7 +293,152 @@ fn a_push_confirmation_expires_when_the_branch_advances() {
                 .unwrap()
                 .as_ref()
                 .unwrap_err()
-                .contains("Review and confirm the push again")
+                .contains("The push target changed. Press p again.")
         );
     });
+}
+
+#[test]
+fn a_push_confirmation_expires_when_checkout_upstream_or_urls_change() {
+    for change in ["checkout", "upstream", "urls"] {
+        let Some((mut fixture, remote)) = repositories() else {
+            return;
+        };
+        let other = tempfile::tempdir().unwrap();
+        assert!(
+            git(other.path(), &["init", "--bare", "-q"])
+                .unwrap()
+                .success
+        );
+        fixture.git(&["remote", "add", "other", other.path().to_str().unwrap()]);
+        fixture.git(&["branch", "other-branch"]);
+        fixture.git(&["push", "origin", "HEAD:other-upstream"]);
+        with_worker(|| {
+            fixture.load();
+            fixture.press(KeyCode::Char('p'));
+            match change {
+                "checkout" => {
+                    fixture.git(&["checkout", "-q", "other-branch"]);
+                }
+                "upstream" => {
+                    fixture.git(&["branch", "--set-upstream-to=origin/other-upstream"]);
+                }
+                _ => {
+                    fixture.git(&[
+                        "remote",
+                        "set-url",
+                        "--push",
+                        "origin",
+                        other.path().to_str().unwrap(),
+                    ]);
+                }
+            }
+            confirm(&mut fixture, true);
+            fixture.receive();
+            assert_eq!(
+                notice(&fixture),
+                "The push target changed. Press p again.",
+                "{change}"
+            );
+            assert!(tip(remote.path(), "review-test").is_none());
+            assert!(tip(other.path(), "review-test").is_none());
+        });
+    }
+}
+
+fn notice(fixture: &ReviewFixture) -> &str {
+    fixture
+        .state
+        .console
+        .as_ref()
+        .unwrap()
+        .review
+        .notice
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap_err()
+}
+
+#[test]
+fn push_confirmation_lists_all_effective_urls_and_pruned_upstream_is_unknown() {
+    let Some((mut fixture, remote)) = repositories() else {
+        return;
+    };
+    fixture.git(&["push", "-u", "origin", "review-test"]);
+    fixture.git(&["update-ref", "-d", "refs/remotes/origin/review-test"]);
+    fixture.seed("notes.txt", "next\n");
+    let other = tempfile::tempdir().unwrap();
+    assert!(
+        git(other.path(), &["init", "--bare", "-q"])
+            .unwrap()
+            .success
+    );
+    for url in [remote.path(), other.path()] {
+        fixture.git(&[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            url.to_str().unwrap(),
+        ]);
+    }
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('p'));
+        let body = &fixture
+            .state
+            .confirm
+            .as_ref()
+            .expect("push confirmation")
+            .body;
+        assert_eq!(body[0], "Ahead count unknown for origin/review-test");
+        assert_eq!(
+            &body[1..],
+            [
+                remote.path().to_str().unwrap(),
+                other.path().to_str().unwrap()
+            ]
+        );
+        confirm(&mut fixture, true);
+        fixture.receive();
+    });
+    for repo in [remote.path(), other.path()] {
+        assert_eq!(
+            tip(repo, "review-test"),
+            Some(fixture.git(&["rev-parse", "HEAD"]))
+        );
+    }
+}
+
+#[test]
+fn a_first_push_with_multiple_remotes_requires_origin_or_an_upstream() {
+    let Some((mut fixture, remote)) = repositories() else {
+        return;
+    };
+    fixture.git(&["remote", "rename", "origin", "first"]);
+    fixture.git(&["remote", "add", "second", remote.path().to_str().unwrap()]);
+    with_worker(|| {
+        fixture.load();
+        fixture.press(KeyCode::Char('p'));
+        assert!(fixture.state.confirm.is_none());
+        assert_eq!(notice(&fixture), "Set an upstream to push this branch.");
+    });
+}
+
+#[test]
+fn push_is_scoped_to_the_confirmed_ref_despite_mirror_and_submodule_config() {
+    let Some((mut fixture, remote)) = repositories() else {
+        return;
+    };
+    fixture.git(&["branch", "local-only"]);
+    fixture.git(&["config", "remote.origin.mirror", "true"]);
+    fixture.git(&["config", "push.recurseSubmodules", "only"]);
+    with_worker(|| push(&mut fixture));
+    assert!(tip(remote.path(), "local-only").is_none());
+    assert_eq!(
+        tip(remote.path(), "review-test"),
+        Some(fixture.git(&["rev-parse", "HEAD"]))
+    );
 }

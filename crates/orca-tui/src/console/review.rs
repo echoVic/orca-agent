@@ -53,6 +53,8 @@ struct PushTarget {
     branch: String,
     destination: String,
     ahead: Option<usize>,
+    upstream: String,
+    urls: Vec<String>,
 }
 
 pub(crate) struct PushConfirmation {
@@ -572,10 +574,18 @@ fn request_push(state: &mut AppState) {
     let ReviewState::Ready(snapshot) = &review.state else {
         return;
     };
-    let target = match &snapshot.push {
-        Ok(target) => target.clone(),
+    #[cfg(test)]
+    let target = if !TEST_WORKER.get() {
+        snapshot.push.clone()
+    } else {
+        git::current_push_target(Path::new(&state.workspace_path))
+    };
+    #[cfg(not(test))]
+    let target = git::current_push_target(Path::new(&state.workspace_path));
+    let target = match target {
+        Ok(target) => target,
         Err(error) => {
-            review.notice = Some(Err(error.clone()));
+            review.notice = Some(Err(error));
             return;
         }
     };
@@ -583,11 +593,16 @@ fn request_push(state: &mut AppState) {
     let body = match target.ahead {
         Some(1) => format!("1 commit to {destination}"),
         Some(count) => format!("{count} commits to {destination}"),
-        None => format!("Sets the upstream to {destination}"),
+        None if target.upstream.is_empty() => format!("Sets the upstream to {destination}"),
+        None => format!("Ahead count unknown for {destination}"),
     };
+    let mut body = vec![body];
+    if target.urls.len() > 1 {
+        body.extend(target.urls.iter().map(|url| git::safe_push_text(url)));
+    }
     state.confirm = Some(ConfirmRequest {
         title: format!("Push {}", target.branch),
-        body: vec![body],
+        body,
         confirm_label: "Push".into(),
         action: ConfirmAction::GitPush(PushConfirmation {
             target,
@@ -1461,6 +1476,8 @@ pub(crate) fn fixture_push(state: &mut AppState) {
         branch: "review-demo".into(),
         destination: "review-demo".into(),
         ahead: Some(2),
+        upstream: "origin/review-demo".into(),
+        urls: Vec::new(),
     });
 }
 

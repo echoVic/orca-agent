@@ -711,6 +711,11 @@ fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
     diff
 }
 
+pub(super) fn current_push_target(workspace: &Path) -> Result<PushTarget, String> {
+    let branch = discover_git_identity(workspace, git);
+    push_target(workspace, branch.as_ref(), &mut git)
+}
+
 fn push_target(
     workspace: &Path,
     branch: Option<&crate::workspace_status::GitIdentity>,
@@ -740,53 +745,106 @@ fn push_target(
     }
     let (tip, upstream) = std::str::from_utf8(&output.stdout)
         .ok()
+        .and_then(|text| text.strip_suffix('\n'))
         .and_then(|text| text.split_once('\0'))
-        .filter(|(tip, _)| is_object_id(tip))
+        .filter(|(tip, _)| !output.stdout_omitted && is_object_id(tip))
         .ok_or("Git could not find the upstream branch.")?;
-    let mut fields = upstream.trim_end_matches('\n').split('\0');
-    if let (Some(remote), Some(destination), Some(tracking)) =
-        (fields.next(), fields.next(), fields.next())
-        && !remote.is_empty()
-        && !tracking.is_empty()
-        && let Some(destination) = destination.strip_prefix("refs/heads/")
-    {
+    let (remote, destination, ahead) = if upstream == "\0\0" {
+        let query = "list git remotes";
+        let output = require_success(checked(run(workspace, &["remote"]), query)?, query)?;
+        let remotes =
+            std::str::from_utf8(&output.stdout).map_err(|_| "Git could not list git remotes.")?;
+        let remotes = remotes.lines().collect::<Vec<_>>();
+        let remote = match remotes.as_slice() {
+            [only] => *only,
+            many if many.contains(&"origin") => "origin",
+            _ => return Err("Set an upstream to push this branch.".into()),
+        };
+        (remote.to_owned(), branch.clone(), None)
+    } else {
+        let mut fields = upstream.split('\0');
+        let (Some(remote), Some(destination), Some(tracking), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("Set an upstream to push this branch.".into());
+        };
+        let destination = destination
+            .strip_prefix("refs/heads/")
+            .filter(|_| !remote.is_empty() && !tracking.is_empty())
+            .ok_or("Set an upstream to push this branch.")?;
         let range = format!("{tracking}..{tip}");
-        let query = "count commits to push";
-        let output = require_success(
-            checked(run(workspace, &["rev-list", "--count", &range]), query)?,
-            query,
-        )?;
-        let count = std::str::from_utf8(output.stdout.trim_ascii())
+        let count = run(workspace, &["rev-list", "--count", &range, "--"])
             .ok()
-            .and_then(|text| text.parse().ok())
-            .ok_or("Git could not count commits to push.")?;
-        return Ok(PushTarget {
-            tip: tip.into(),
-            remote: remote.into(),
-            branch: branch.clone(),
-            destination: destination.into(),
-            ahead: Some(count),
-        });
-    }
-    if upstream != "\0\0\n" {
-        return Err("Set an upstream to push this branch.".into());
-    }
-    let query = "list git remotes";
-    let output = require_success(checked(run(workspace, &["remote"]), query)?, query)?;
-    let remotes =
-        std::str::from_utf8(&output.stdout).map_err(|_| "Git could not list git remotes.")?;
-    let remotes = remotes.lines().collect::<Vec<_>>();
-    let remote = match remotes.as_slice() {
-        [only] => *only,
-        many if many.contains(&"origin") => "origin",
-        _ => return Err("Set an upstream to push this branch.".into()),
+            .filter(|output| output.success && !output.stdout_omitted)
+            .and_then(|output| {
+                std::str::from_utf8(output.stdout.trim_ascii())
+                    .ok()?
+                    .parse()
+                    .ok()
+            });
+        (remote.to_owned(), destination.to_owned(), count)
     };
+    let query = "read the push URLs";
+    let output = require_success(
+        checked(
+            run(
+                workspace,
+                &["remote", "get-url", "--push", "--all", "--", &remote],
+            ),
+            query,
+        )?,
+        query,
+    )?;
+    let urls = std::str::from_utf8(&output.stdout)
+        .ok()
+        .filter(|text| !text.trim().is_empty() && !output.stdout_omitted)
+        .ok_or("Git could not read the push URLs.")?
+        .lines()
+        .map(str::to_owned)
+        .collect();
     Ok(PushTarget {
         tip: tip.into(),
-        remote: remote.into(),
+        remote,
         branch: branch.clone(),
-        destination: branch.clone(),
-        ahead: None,
+        destination,
+        ahead,
+        urls,
+        upstream: if upstream == "\0\0" {
+            String::new()
+        } else {
+            upstream.into()
+        },
+    })
+}
+
+pub(super) fn safe_push_text(text: &str) -> String {
+    let mut clean = String::new();
+    let mut remaining = text;
+    while let Some((prefix, after_scheme)) = remaining.split_once("://") {
+        clean.push_str(prefix);
+        clean.push_str("://");
+        let end = after_scheme
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#'))
+            .unwrap_or(after_scheme.len());
+        let (authority, rest) = after_scheme.split_at(end);
+        clean.push_str(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        );
+        remaining = rest;
+    }
+    clean.push_str(remaining);
+    orca_core::history_redaction::redact_sensitive_text(&clean)
+}
+
+fn push_target_matches(workspace: &Path, target: &PushTarget) -> bool {
+    current_push_target(workspace).is_ok_and(|current| {
+        current.branch == target.branch
+            && current.tip == target.tip
+            && current.upstream == target.upstream
+            && current.remote == target.remote
+            && current.urls == target.urls
     })
 }
 
@@ -796,18 +854,15 @@ fn push(
     target: &PushTarget,
 ) -> Result<String, String> {
     verify_write_root(workspace, root)?;
-    let reference = format!("refs/heads/{}", target.branch);
-    if read_commit_ref(workspace, &reference)?.as_deref() != Some(target.tip.as_str()) {
-        return Err("This branch changed. Review and confirm the push again.".into());
+    if !push_target_matches(workspace, target) {
+        return Err("The push target changed. Press p again.".into());
     }
     let output = run_git_write(
         workspace,
         GitWrite::Push {
             tip: &target.tip,
             remote: &target.remote,
-            branch: &target.branch,
             destination: &target.destination,
-            set_upstream: target.ahead.is_none(),
         },
         WRITE_LABEL,
         Duration::from_secs(120),
@@ -833,10 +888,28 @@ fn push(
         }
     }
     write_result(Ok(output), "push")?;
-    Ok(format!(
+    let mut notice = format!(
         "Pushed {} to {}/{}",
         target.branch, target.remote, target.destination
-    ))
+    );
+    if target.upstream.is_empty() {
+        let upstream = format!("{}/{}", target.remote, target.destination);
+        if !push_target_matches(workspace, target)
+            || !run_git_write(
+                workspace,
+                GitWrite::SetUpstream {
+                    upstream: &upstream,
+                    branch: &target.branch,
+                },
+                WRITE_LABEL,
+                GIT_TIMEOUT,
+            )
+            .is_ok_and(|output| output.success)
+        {
+            notice.push_str(". Upstream was not set.");
+        }
+    }
+    Ok(notice)
 }
 
 const WRITE_LABEL: &str = "tui:review-write";
