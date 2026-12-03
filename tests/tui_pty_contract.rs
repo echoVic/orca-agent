@@ -1353,12 +1353,13 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             },
             "the draft and returned queue were not shown in order",
         );
-        assert_eq!(frame.matches("Messages queued for").count(), 1, "{frame}");
-        assert!(
-            frame.contains(notice.split(" came back").next().unwrap())
-                && frame.contains("came back to the composer."),
+        let transcript = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            transcript.matches("Messages queued for").count(),
+            1,
             "{frame}"
         );
+        assert!(transcript.contains(&notice), "{frame}");
         assert_eq!(user_lines_showing(&frame, first), 0, "{frame}");
         assert_eq!(user_lines_showing(&frame, second), 0, "{frame}");
         process.write(&[0x15]).unwrap();
