@@ -78,6 +78,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.32":
+        "When an async subagent gets a large tool result, its parent can still receive the result through task_wait. Type / during a turn to open the command menu in main or in the subagent's conversation. Esc closes the menu first. Saved conversations show each completed tool call once. A pending stop notice still tells main who stopped the subagent after a resume. Returning from its conversation keeps the panel or command page you just opened. git_status honours cancellation before it starts.",
       "v0.5.31":
         "Ctrl+T opens a console around the conversation. Threads searches saved conversations by project and previews one while the current conversation keeps running. Details shows the working-tree diff, the latest plan and usage per turn, and Ctrl+O expands a command panel into a console page. The main agent can also set alarms from 1 minute to 7 days ahead. A due alarm wakes the conversation while it is open in the terminal UI, even during a wait for a background agent, and the reply says which alarm fired. /schedule lists and cancels pending alarms.",
       "v0.5.30":
@@ -736,6 +738,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.32":
+        "工具结果太长被截断时，异步子代理可以继续运行，主代理仍能通过 task_wait 收到结果。主对话和运行中的子代理对话都可以输入 / 打开命令菜单，按 Esc 先关闭菜单。重新打开已保存的对话时，已完成的工具调用只显示一次。恢复会话后，尚未送达的停止通知仍会告诉主代理是你停的。回到主对话时，刚打开的面板或命令页也会保留。git_status 收到取消请求时，如果还没启动，就直接返回 cancelled。",
       "v0.5.31":
         "按 Ctrl+T 打开围绕对话的控制台。Threads 按项目搜索保存的对话，选中一个就能预览，当前对话照常运行。Details 显示工作区的 diff、最近的计划和每一轮的用量，在命令面板里按 Ctrl+O 可以把它展开成控制台页面。主 Agent 还可以给自己设闹钟，时间从 1 分钟到 7 天。只要对话开在终端界面里，闹钟到点就会唤醒它，等后台 Agent 时也一样，回复会先说是哪个闹钟。/schedule 列出并取消待响的闹钟。",
       "v0.5.30":
