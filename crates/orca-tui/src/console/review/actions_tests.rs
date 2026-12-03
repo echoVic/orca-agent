@@ -875,3 +875,51 @@ fn editor_line_follows_a_later_deletion_only_hunk() {
         assert_eq!(review.editor_line(), Some(29));
     });
 }
+
+#[test]
+fn hunk_staging_refuses_index_blobs_over_eight_mib() {
+    let Some(fixture) = ReviewFixture::new() else {
+        return;
+    };
+    let tail = "unchanged data\n".repeat(600_000);
+    fixture.seed("notes.txt", &format!("base\n{tail}"));
+    fixture.set_file("notes.txt", &format!("new\n{tail}"));
+    let workspace = fixture.directory.path();
+    let file = git::read_snapshot(workspace, git)
+        .unwrap()
+        .unwrap()
+        .files
+        .remove(0);
+    let diff = git::read_diff(workspace, &file, git).unwrap();
+    let patch = diff.action(hunks::positions(&diff)[0].text(&diff)).unwrap();
+    assert_eq!(
+        git::write(workspace, ReviewWrite::StageHunk { file, patch }).unwrap_err(),
+        "This file is too large to stage by hunk. Stage the whole file instead."
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hunk_staging_skips_clean_filters_for_untracked_symlinks() {
+    let Some(fixture) = ReviewFixture::new() else {
+        return;
+    };
+    fixture.seed(".gitattributes", "*.txt filter=fixture\n");
+    fixture.git(&["config", "filter.fixture.clean", "tr a-z A-Z"]);
+    let workspace = fixture.directory.path();
+    std::os::unix::fs::symlink("target.txt", workspace.join("link.txt")).unwrap();
+    let file = git::read_snapshot(workspace, git)
+        .unwrap()
+        .unwrap()
+        .files
+        .remove(0);
+    let diff = git::read_diff(workspace, &file, git).unwrap();
+    let patch = diff.action(hunks::positions(&diff)[0].text(&diff)).unwrap();
+    git::write(workspace, ReviewWrite::StageHunk { file, patch }).unwrap();
+    assert!(
+        fixture
+            .git(&["ls-files", "-s", "link.txt"])
+            .starts_with("120000 ")
+    );
+    assert_eq!(fixture.git(&["show", ":link.txt"]), "target.txt");
+}

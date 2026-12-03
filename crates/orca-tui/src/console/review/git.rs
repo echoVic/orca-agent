@@ -19,6 +19,7 @@ use crate::workspace_status::discover_git_identity;
 
 const MAX_FILES: usize = 500;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
+const MAX_HUNK_BLOB_BYTES: usize = 8 * 1024 * 1024;
 const GIT_LIMIT: usize = 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const LOSSY: &str = "\n… diff contains non-UTF-8 text";
@@ -1166,6 +1167,44 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+fn read_hunk_blob(workspace: &Path, id: &str) -> Result<Vec<u8>, String> {
+    const TOO_LARGE: &str =
+        "This file is too large to stage by hunk. Stage the whole file instead.";
+    let operation = "read the index blob size";
+    let size = require_success(
+        checked(
+            git(workspace, &["--no-replace-objects", "cat-file", "-s", id]),
+            operation,
+        )?,
+        operation,
+    )?;
+    let size: usize = std::str::from_utf8(size.stdout.trim_ascii())
+        .ok()
+        .and_then(|size| size.parse().ok())
+        .ok_or("Git could not read the index blob size.")?;
+    if size > MAX_HUNK_BLOB_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    let operation = "read the index blob";
+    let output = require_success(
+        checked(
+            run_git(
+                workspace,
+                &["--no-replace-objects", "cat-file", "blob", id],
+                "tui:review",
+                GIT_TIMEOUT,
+                MAX_HUNK_BLOB_BYTES,
+            ),
+            operation,
+        )?,
+        operation,
+    )?;
+    if output.stdout_omitted {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(output.stdout)
+}
+
 fn write_hunk(
     workspace: &Path,
     file: &ReviewFile,
@@ -1181,22 +1220,7 @@ fn write_hunk(
             missing_mode,
         } => {
             let blob = match &entry {
-                Some(entry) => {
-                    let output = require_success(
-                        checked(
-                            run_git(
-                                workspace,
-                                &["--no-replace-objects", "cat-file", "blob", &entry.id],
-                                "tui:review",
-                                GIT_TIMEOUT,
-                                usize::MAX,
-                            ),
-                            "read the index blob",
-                        )?,
-                        "read the index blob",
-                    )?;
-                    output.stdout
-                }
+                Some(entry) => read_hunk_blob(workspace, &entry.id)?,
                 None => Vec::new(),
             };
             let contents = super::hunks::apply(&blob, &action.hunk, !stage).ok_or(FILE_CHANGED)?;
@@ -1206,7 +1230,9 @@ fn write_hunk(
                 .unwrap_or(missing_mode);
             (entry, mode, Arc::from(contents), None)
         }
-        HunkSource::Untracked { mode, bytes } => (None, mode.into(), bytes, Some(path)),
+        HunkSource::Untracked { mode, bytes } => {
+            (None, mode.into(), bytes, (mode != "120000").then_some(path))
+        }
     };
     let remove = contents.is_empty()
         && matches!(
