@@ -8,7 +8,7 @@ use std::time::Duration;
 use orca_platform::fs::{FileIdentity, VerifiedDirectory};
 use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
 
-use super::{ReviewFile, ReviewSnapshot, ReviewStatus, ReviewWrite};
+use super::{PushTarget, ReviewFile, ReviewSnapshot, ReviewStatus, ReviewWrite};
 use crate::git_command::{GitCommandResult, GitWrite, run_git, run_git_write};
 use crate::workspace_status::discover_git_identity;
 
@@ -208,17 +208,19 @@ pub(super) fn read_snapshot(
         require_success(staged, "check what is staged")?;
         false
     };
+    let branch = discover_git_identity(workspace, |path, args| {
+        let output = run(path, args)?;
+        if output.timed_out {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Git timed out while reading the branch.",
+            ));
+        }
+        Ok(output)
+    });
     let mut snapshot = ReviewSnapshot {
-        branch: discover_git_identity(workspace, |path, args| {
-            let output = run(path, args)?;
-            if output.timed_out {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Git timed out while reading the branch.",
-                ));
-            }
-            Ok(output)
-        }),
+        push: push_target(workspace, branch.as_ref(), &mut run),
+        branch,
         files: Vec::new(),
         has_staged,
         workspace_root: root.clone(),
@@ -705,6 +707,122 @@ fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
     diff
 }
 
+fn push_target(
+    workspace: &Path,
+    branch: Option<&crate::workspace_status::GitIdentity>,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<PushTarget, String> {
+    let Some(crate::workspace_status::GitIdentity::Branch(branch)) = branch else {
+        return Err("Check out a branch to push.".into());
+    };
+    let reference = format!("refs/heads/{branch}");
+    let query = "find the upstream branch";
+    let output = require_success(
+        checked(
+            run(
+                workspace,
+                &[
+                    "for-each-ref",
+                    "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
+                    &reference,
+                ],
+            ),
+            query,
+        )?,
+        query,
+    )?;
+    if output.stdout.is_empty() {
+        return Err("Commit before pushing this branch.".into());
+    }
+    let upstream = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "Git could not find the upstream branch.")?;
+    let mut fields = upstream.trim_end_matches('\n').split('\0');
+    if let (Some(remote), Some(destination), Some(tracking)) =
+        (fields.next(), fields.next(), fields.next())
+        && !remote.is_empty()
+        && !tracking.is_empty()
+        && let Some(destination) = destination.strip_prefix("refs/heads/")
+    {
+        let range = format!("{tracking}..{reference}");
+        let query = "count commits to push";
+        let output = require_success(
+            checked(run(workspace, &["rev-list", "--count", &range]), query)?,
+            query,
+        )?;
+        let count = std::str::from_utf8(output.stdout.trim_ascii())
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .ok_or("Git could not count commits to push.")?;
+        return Ok(PushTarget {
+            remote: remote.into(),
+            branch: branch.clone(),
+            destination: destination.into(),
+            ahead: Some(count),
+        });
+    }
+    if upstream != "\0\0\n" {
+        return Err("Set an upstream to push this branch.".into());
+    }
+    let query = "list git remotes";
+    let output = require_success(checked(run(workspace, &["remote"]), query)?, query)?;
+    let remotes =
+        std::str::from_utf8(&output.stdout).map_err(|_| "Git could not list git remotes.")?;
+    let remotes = remotes.lines().collect::<Vec<_>>();
+    let remote = match remotes.as_slice() {
+        [only] => *only,
+        many if many.contains(&"origin") => "origin",
+        _ => return Err("Set an upstream to push this branch.".into()),
+    };
+    Ok(PushTarget {
+        remote: remote.into(),
+        branch: branch.clone(),
+        destination: branch.clone(),
+        ahead: None,
+    })
+}
+
+fn push(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    target: &PushTarget,
+) -> Result<String, String> {
+    verify_write_root(workspace, root)?;
+    let output = run_git_write(
+        workspace,
+        GitWrite::Push {
+            remote: &target.remote,
+            branch: &target.branch,
+            destination: &target.destination,
+            set_upstream: target.ahead.is_none(),
+        },
+        WRITE_LABEL,
+        Duration::from_secs(120),
+    )
+    .map_err(|error| format!("Could not push: {error}"))?;
+    if !output.success {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if [
+            "terminal prompts disabled",
+            "could not read username",
+            "could not read password",
+            "authentication failed",
+            "permission denied (publickey",
+        ]
+        .iter()
+        .any(|text| stderr.contains(text))
+        {
+            return Err(
+                "Push needs credentials. Run git push in a terminal once, then try again.".into(),
+            );
+        }
+    }
+    write_result(Ok(output), "push")?;
+    Ok(format!(
+        "Pushed {} to {}/{}",
+        target.branch, target.remote, target.destination
+    ))
+}
+
 const WRITE_LABEL: &str = "tui:review-write";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -714,6 +832,7 @@ pub(super) fn write(workspace: &Path, action: ReviewWrite) -> Result<String, Str
         ReviewWrite::Unstage { file } => (file, false, None),
         ReviewWrite::StageHunk { file, patch } => (file, true, Some(patch)),
         ReviewWrite::UnstageHunk { file, patch } => (file, false, Some(patch)),
+        ReviewWrite::Push { root, target } => return push(workspace, root.as_deref(), &target),
         ReviewWrite::Commit { root, message } => {
             return commit(workspace, root.as_deref(), &message);
         }

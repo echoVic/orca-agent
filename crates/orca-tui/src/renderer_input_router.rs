@@ -3822,6 +3822,23 @@ mod tests {
     }
 
     #[test]
+    fn golden_console_review_push_confirm() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_push(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('p'), KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Push review-demo") && frame.contains("2 commits to origin/review-demo")
+        );
+        crate::test_support::assert_golden("console-review-push-confirm-160x40", &frame);
+    }
+
+    #[test]
     fn ctrl_j_adds_a_body_line() {
         let mut fixture = console_conversation_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);

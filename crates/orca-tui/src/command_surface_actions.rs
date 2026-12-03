@@ -466,6 +466,9 @@ pub(crate) fn handle_confirm_key(
                 state.confirm_body_scroll = 0;
                 match confirm.action {
                     ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, *action),
+                    ConfirmAction::GitPush(target) => {
+                        crate::console::review::push_confirmed(state, target)
+                    }
                     ConfirmAction::RemoveMcp { dir, name } => {
                         surfaces::mcp::remove_confirmed(state, &dir, &name)
                     }

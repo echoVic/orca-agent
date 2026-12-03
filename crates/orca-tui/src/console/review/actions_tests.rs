@@ -1,13 +1,13 @@
 use super::*;
 
-struct ReviewFixture {
-    directory: tempfile::TempDir,
-    state: AppState,
+pub(super) struct ReviewFixture {
+    pub(super) directory: tempfile::TempDir,
+    pub(super) state: AppState,
     events: crossbeam_channel::Receiver<TuiEvent>,
 }
 
 impl ReviewFixture {
-    fn new() -> Option<Self> {
+    pub(super) fn new() -> Option<Self> {
         let directory = tempfile::tempdir().unwrap();
         if !init_test_repository(directory.path()) {
             return None;
@@ -37,7 +37,7 @@ impl ReviewFixture {
         std::fs::write(self.directory.path().join(name), contents).unwrap();
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(super) fn git(&self, args: &[&str]) -> String {
         let output = git(self.directory.path(), args).unwrap();
         assert!(
             output.success,
@@ -47,7 +47,7 @@ impl ReviewFixture {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    fn seed(&self, name: &str, contents: &str) {
+    pub(super) fn seed(&self, name: &str, contents: &str) {
         self.set_file(name, contents);
         self.git(&["--literal-pathspecs", "add", "--", name]);
         self.git(&[
@@ -65,19 +65,19 @@ impl ReviewFixture {
         ]);
     }
 
-    fn load(&mut self) {
+    pub(super) fn load(&mut self) {
         refresh(&mut self.state);
         self.receive();
     }
 
-    fn press(&mut self, key: KeyCode) {
+    pub(super) fn press(&mut self, key: KeyCode) {
         handle_key(
             &mut self.state,
             KeyEvent::new(key, crossterm::event::KeyModifiers::NONE),
         );
     }
 
-    fn receive(&mut self) {
+    pub(super) fn receive(&mut self) {
         let event = self
             .events
             .recv_timeout(std::time::Duration::from_secs(12))
@@ -91,7 +91,7 @@ impl ReviewFixture {
         self.receive();
     }
 
-    fn screen(&mut self) -> String {
+    pub(super) fn screen(&mut self) -> String {
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(45, 20)).unwrap();

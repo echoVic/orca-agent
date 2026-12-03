@@ -3,6 +3,8 @@ mod hunks;
 
 #[cfg(test)]
 mod actions_tests;
+#[cfg(test)]
+mod push_tests;
 
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -17,7 +19,9 @@ use ratatui::{
 
 use super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 use crate::chrome;
-use crate::command_surface::{FormField, FormFieldKind, SurfaceForm};
+use crate::command_surface::{
+    ConfirmAction, ConfirmRequest, FormField, FormFieldKind, SurfaceForm,
+};
 use crate::protocol::TuiEvent;
 use crate::surfaces::SurfaceCommand;
 use crate::theme::Theme;
@@ -31,12 +35,29 @@ pub struct ReviewSnapshot {
     pub(crate) branch: Option<GitIdentity>,
     pub(crate) files: Vec<ReviewFile>,
     has_staged: bool,
+    push: Result<PushTarget, String>,
     workspace_root: Option<Arc<git::WorkspaceRoot>>,
     pub(crate) more_files: usize,
     pub(crate) partial_status: bool,
     pub(crate) partial_stats: bool,
     pub(crate) insertions: usize,
     pub(crate) deletions: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PushTarget {
+    remote: String,
+    branch: String,
+    destination: String,
+    ahead: Option<usize>,
+}
+
+pub(crate) struct PushConfirmation {
+    target: PushTarget,
+    root: Option<Arc<git::WorkspaceRoot>>,
+    instance: u64,
+    conversation: u64,
+    workspace: String,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +286,10 @@ enum ReviewWrite {
         file: ReviewFile,
         patch: git::HunkAction,
     },
+    Push {
+        root: Option<Arc<git::WorkspaceRoot>>,
+        target: PushTarget,
+    },
     Commit {
         root: Option<Arc<git::WorkspaceRoot>>,
         message: String,
@@ -278,7 +303,7 @@ impl ReviewWrite {
             | Self::Unstage { file }
             | Self::StageHunk { file, .. }
             | Self::UnstageHunk { file, .. } => file.workspace_root.as_deref(),
-            Self::Commit { root, .. } => root.as_deref(),
+            Self::Commit { root, .. } | Self::Push { root, .. } => root.as_deref(),
         }
     }
 }
@@ -533,6 +558,67 @@ pub(crate) fn apply_diff(
     start_work(state);
 }
 
+fn request_push(state: &mut AppState) {
+    let review = &mut state.console.as_mut().unwrap().review;
+    let ReviewState::Ready(snapshot) = &review.state else {
+        return;
+    };
+    let target = match &snapshot.push {
+        Ok(target) => target.clone(),
+        Err(error) => {
+            review.notice = Some(Err(error.clone()));
+            return;
+        }
+    };
+    let destination = format!("{}/{}", target.remote, target.destination);
+    let body = match target.ahead {
+        Some(1) => format!("1 commit to {destination}"),
+        Some(count) => format!("{count} commits to {destination}"),
+        None => format!("Sets the upstream to {destination}"),
+    };
+    state.confirm = Some(ConfirmRequest {
+        title: format!("Push {}", target.branch),
+        body: vec![body],
+        confirm_label: "Push".into(),
+        action: ConfirmAction::GitPush(PushConfirmation {
+            target,
+            root: snapshot.workspace_root.clone(),
+            instance: review.instance.0,
+            conversation: review.conversation,
+            workspace: state.workspace_path.clone(),
+        }),
+    });
+    state.confirm_visible = false;
+    state.confirm_body_scroll = 0;
+}
+
+pub(crate) fn push_confirmed(state: &mut AppState, confirmation: PushConfirmation) {
+    let Some(console) = &mut state.console else {
+        return;
+    };
+    let review = &mut console.review;
+    if review.instance.0 != confirmation.instance
+        || review.conversation != confirmation.conversation
+        || state.workspace_path != confirmation.workspace
+    {
+        return;
+    }
+    if let Some(notice) = review
+        .write_readiness(state.review_write.is_some())
+        .notice()
+    {
+        review.notice = Some(Err(notice.into()));
+        return;
+    }
+    start_write(
+        state,
+        ReviewWrite::Push {
+            root: confirmation.root,
+            target: confirmation.target,
+        },
+    );
+}
+
 fn start_write(state: &mut AppState, action: ReviewWrite) {
     let Some(events) = state.console_event_tx.clone() else {
         return;
@@ -753,11 +839,12 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
     }
     match key.code {
         KeyCode::Char('r') => return refresh_diff(state),
-        KeyCode::Char('s' | 'c') if let Some(notice) = readiness.notice() => {
+        KeyCode::Char('s' | 'c' | 'p') if let Some(notice) = readiness.notice() => {
             review.notice = Some(Err(notice.into()));
             return;
         }
         KeyCode::Char('c') => return review.open_commit(),
+        KeyCode::Char('p') => return request_push(state),
         KeyCode::Char('s') => {
             if let Some(action) = review.stage_action() {
                 start_write(state, action);
@@ -890,6 +977,9 @@ pub(crate) fn render_review(
     }
     if can_write && review.has_staged() {
         hints.push("c to commit");
+    }
+    if can_write && matches!(&review.state, ReviewState::Ready(snapshot) if snapshot.push.is_ok()) {
+        hints.push("p to push");
     }
     hints.push("r to refresh");
     let lines = chrome::hint_sentences(theme, area.width, &hints);
@@ -1235,6 +1325,7 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
                 previous_path: None,
             }],
             has_staged: false,
+            push: Err("Set an upstream to push this branch.".into()),
             workspace_root: None,
             more_files: 0,
             partial_status: false,
@@ -1246,6 +1337,20 @@ pub(crate) fn fixture_snapshot(state: &mut AppState) {
     state.console.as_mut().unwrap().review.fixture_diff = Some(format!(
         "diff --git a/src/parser.rs b/src/parser.rs\n--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1 +1 @@\n{hunk}"
     ));
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_push(state: &mut AppState) {
+    fixture_snapshot(state);
+    let ReviewState::Ready(snapshot) = &mut state.console.as_mut().unwrap().review.state else {
+        unreachable!()
+    };
+    snapshot.push = Ok(PushTarget {
+        remote: "origin".into(),
+        branch: "review-demo".into(),
+        destination: "review-demo".into(),
+        ahead: Some(2),
+    });
 }
 
 #[cfg(test)]

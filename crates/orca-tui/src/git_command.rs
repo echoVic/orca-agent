@@ -65,6 +65,12 @@ pub(crate) enum GitWrite<'a> {
         add: bool,
     },
     Commit(&'a str),
+    Push {
+        remote: &'a str,
+        branch: &'a str,
+        destination: &'a str,
+        set_upstream: bool,
+    },
 }
 
 pub(crate) fn run_git_write(
@@ -73,6 +79,7 @@ pub(crate) fn run_git_write(
     label: &'static str,
     timeout: Duration,
 ) -> io::Result<GitCommandResult> {
+    let pushing = matches!(operation, GitWrite::Push { .. });
     let argument;
     let (args, input) = match operation {
         GitWrite::Stage(paths) => (
@@ -119,6 +126,20 @@ pub(crate) fn run_git_write(
             (args, None)
         }
         GitWrite::Commit(message) => (vec!["commit", "-F", "-"], Some(message.as_bytes())),
+        GitWrite::Push {
+            remote,
+            branch,
+            destination,
+            set_upstream,
+        } => {
+            let mut args = vec!["push", "--no-follow-tags", "--no-mirror"];
+            if set_upstream {
+                args.push("--set-upstream");
+            }
+            argument = Some(format!("refs/heads/{branch}:refs/heads/{destination}"));
+            args.extend(["--", remote, argument.as_deref().unwrap()]);
+            (args, None)
+        }
     };
     let mut command = git_command(workspace, &args);
     command
@@ -129,6 +150,12 @@ pub(crate) fn run_git_write(
         } else {
             Stdio::null()
         });
+    if pushing {
+        // Configured credential helpers can supply credentials without a prompt.
+        command
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never");
+    }
     let started = Instant::now();
     let mut launched =
         orca_tools::process::spawn_user_trusted_without_terminal(command, label, workspace)?;
