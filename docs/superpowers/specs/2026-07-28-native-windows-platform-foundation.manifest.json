@@ -30,6 +30,12 @@
   ],
   "foundation_exceptions": [
     [
+      "review-unix-editor-group-continue",
+      "crates/orca-tui/src/input_runtime.rs",
+      "unix_libc_process",
+      1
+    ],
+    [
       "review-unix-editor-wait-status",
       "crates/orca-tui/src/console/review/editor.rs",
       "unix_std_api",

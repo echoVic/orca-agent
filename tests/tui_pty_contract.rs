@@ -4087,10 +4087,25 @@ fn ctrl_c_in_the_review_editor_returns_to_orca() {
 
 #[test]
 fn ctrl_z_leaves_the_review_editor_usable_and_restores_orca_job_control() {
-    let script = "#!/bin/sh\nprintf '%s' \"$$\" > .git/editor.pid\necho 'EDITOR READY'\nIFS= read -r message\nprintf '%s' \"$message\" > .git/editor-marker\n";
-    let Some((_command, cwd)) = review_editor_command(Some("edit"), Some(script)) else {
+    assert_review_editor_ctrl_z(false);
+}
+
+#[test]
+fn ctrl_z_leaves_a_wrapped_review_editor_usable() {
+    assert_review_editor_ctrl_z(true);
+}
+
+fn assert_review_editor_ctrl_z(wrapped: bool) {
+    let editor = "#!/bin/sh\nprintf '%s' \"$$\" > .git/editor.pid\necho 'EDITOR READY'\nIFS= read -r message\nprintf '%s' \"$message\" > .git/editor-marker\n";
+    let wrapper = "#!/bin/sh\ntrap ':' TSTP\n/bin/sh .git/editor-child\nexit $?\n";
+    let Some((_command, cwd)) =
+        review_editor_command(Some("edit"), Some(if wrapped { wrapper } else { editor }))
+    else {
         return;
     };
+    if wrapped {
+        std::fs::write(cwd.path().join(".git/editor-child"), editor).unwrap();
+    }
     let home = tempfile::tempdir().unwrap();
     let (mut process, mut output) = job_control_shell(home.path());
     let pid_file = cwd.path().join(".git/orca.pid");

@@ -593,7 +593,7 @@ impl TerminalDriver for QwerttyDriver {
                 #[cfg(unix)]
                 let _stop = SignalDisposition::take(
                     libc::SIGTSTP,
-                    editor_signal_noop as *const () as libc::sighandler_t,
+                    editor_continue_job as *const () as libc::sighandler_t,
                 )
                 .map_err(|error| format!("Could not start {editor_name}: {error}"))?;
                 editor.run()
@@ -680,6 +680,14 @@ fn terminal_hung_up(_error: &io::Error) -> bool {
 
 #[cfg(unix)]
 extern "C" fn editor_signal_noop(_: libc::c_int) {}
+
+#[cfg(unix)]
+extern "C" fn editor_continue_job(_: libc::c_int) {
+    // A wrapper can catch the stop while its editor stops. Continue the
+    // foreground group even when waiting on the wrapper cannot see the stop.
+    // SAFETY: kill is signal-safe, and group 0 is Orca's foreground job.
+    unsafe { libc::kill(0, libc::SIGCONT) };
+}
 
 /// Installs a signal disposition until dropped, then restores the previous one.
 #[cfg(unix)]
