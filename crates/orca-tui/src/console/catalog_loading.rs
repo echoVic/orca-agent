@@ -1,6 +1,7 @@
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::threads::{ThreadRow, ThreadsState, thread_rows};
 #[cfg(test)]
 use orca_runtime::history::SessionSummaryPage;
 
@@ -19,10 +20,17 @@ pub(crate) struct CatalogLoading {
     pending: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogMode {
+    Browse,
+    Search,
+}
+
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct CatalogCompletion {
     token: u64,
+    mode: CatalogMode,
     query: String,
     final_read: bool,
     result: Result<SessionCatalog, String>,
@@ -33,15 +41,21 @@ fn failure_notice() -> String {
     format!("{LOAD_FAILED} Ctrl+{} to {verb}.", key.to_ascii_uppercase())
 }
 
-pub(crate) fn search_pending(state: &AppState, threads: &super::threads::ThreadsState) -> bool {
+pub(crate) fn search_pending(state: &AppState, threads: &ThreadsState) -> bool {
+    let loading = threads
+        .search
+        .as_ref()
+        .map_or(&threads.loading, |search| &search.loading);
     state.catalog_read.is_some()
-        && (threads.loading.loaded_query.as_ref() != Some(&threads.query)
-            || threads.loading.pending.is_some())
+        && (loading.loaded_query.as_ref() != Some(&threads.query) || loading.pending.is_some())
 }
 
 pub(crate) fn refresh(state: &mut AppState) {
     if let Some(console) = state.console.as_mut() {
         console.threads.loading.requested_query = None;
+        if let Some(search) = &mut console.threads.search {
+            search.loading.requested_query = None;
+        }
         request(state, false);
     }
 }
@@ -57,16 +71,17 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     if state.catalog_read.is_some() {
         return;
     }
-    let same_query = threads.loading.requested_query.as_ref() == Some(&threads.query);
+    let (mode, loading, catalog) = match &mut threads.search {
+        Some(search) => (CatalogMode::Search, &mut search.loading, &search.catalog),
+        None => (CatalogMode::Browse, &mut threads.loading, &threads.catalog),
+    };
+    let same_query = loading.requested_query.as_ref() == Some(&threads.query);
     if !more && same_query {
         return;
     }
-    let loaded_query_matches = threads.loading.loaded_query.as_ref() == Some(&threads.query);
+    let loaded_query_matches = loading.loaded_query.as_ref() == Some(&threads.query);
     let page = if more && same_query && loaded_query_matches {
-        let Some(catalog) = threads
-            .visible_catalog()
-            .filter(|catalog| catalog.has_more())
-        else {
+        let Some(catalog) = catalog.as_ref().filter(|catalog| catalog.has_more()) else {
             return;
         };
         Some(catalog.clone())
@@ -74,9 +89,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
         None
     };
     let pages_to_refresh = if loaded_query_matches {
-        threads
-            .visible_catalog()
-            .map_or(1, SessionCatalog::loaded_pages)
+        catalog.as_ref().map_or(1, SessionCatalog::loaded_pages)
     } else {
         1
     };
@@ -95,7 +108,6 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
     let workspace = state.workspace_path.clone();
     let query = threads.query.clone();
     let token = NEXT_CATALOG_ID.fetch_add(1, Ordering::Relaxed);
-    threads.loading.requested_query = Some(query.clone());
     match std::thread::Builder::new()
         .name("orca-tui-threads-catalog".into())
         .spawn(move || {
@@ -105,6 +117,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
                     .send(TuiEvent::ThreadsCatalogLoaded(Box::new(
                         CatalogCompletion {
                             token,
+                            mode,
                             query: query.clone(),
                             final_read,
                             result: result.map_err(|error| error.to_string()),
@@ -147,7 +160,8 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
             }
         }) {
         Ok(_) => {
-            threads.loading.pending = Some(token);
+            loading.requested_query = Some(threads.query.clone());
+            loading.pending = Some(token);
             state.catalog_read = Some(token);
         }
         Err(_) => threads.notice = Some(failure_notice()),
@@ -165,55 +179,65 @@ pub(crate) fn apply(state: &mut AppState, completion: CatalogCompletion) {
         return;
     };
     let threads = &mut console.threads;
-    if threads.loading.pending == Some(completion.token) {
-        if completion.final_read {
-            threads.loading.pending = None;
+    apply_to_threads(state, threads, completion);
+    state.console = Some(console);
+    if state.catalog_read.is_none() {
+        request(state, false);
+    }
+}
+
+fn apply_to_threads(state: &AppState, threads: &mut ThreadsState, completion: CatalogCompletion) {
+    let active = match &threads.search {
+        Some(_) => CatalogMode::Search,
+        None => CatalogMode::Browse,
+    };
+    let (loading, catalog) = match completion.mode {
+        CatalogMode::Browse => (&mut threads.loading, &mut threads.catalog),
+        CatalogMode::Search => {
+            let Some(search) = &mut threads.search else {
+                return;
+            };
+            (&mut search.loading, &mut search.catalog)
         }
-        if threads.query == completion.query
-            && threads.loading.requested_query.as_ref() == Some(&completion.query)
-        {
-            match completion.result {
-                Ok(catalog) => {
-                    if let Some(search) = &mut threads.search {
-                        search.catalog = Some(catalog.clone());
-                    } else {
-                        threads.catalog = Some(catalog);
-                    }
-                    threads.loading.loaded_query = Some(completion.query);
-                    if completion.final_read
-                        && threads.search.is_some()
-                        && !threads.query.is_empty()
-                        && !threads.selection_moved
-                    {
-                        use super::threads::thread_rows;
-                        let rows = thread_rows(state, threads);
-                        if let Some((index, id)) = rows
-                            .iter()
-                            .enumerate()
-                            .find(|(_, row)| {
-                                matches!(
-                                    row,
-                                    super::threads::ThreadRow::Session { .. }
-                                        | super::threads::ThreadRow::Current { .. }
-                                )
-                            })
-                            .map(|(index, row)| (index, row.identity()))
-                        {
-                            threads.selected = index;
-                            threads.selected_id = Some(id);
-                            threads.scroll = 0;
-                            threads.reveal_selection = true;
-                        }
-                    }
-                    threads.notice = None;
-                }
-                Err(_) => threads.notice = Some(failure_notice()),
-            }
+    };
+    if loading.pending != Some(completion.token) {
+        return;
+    }
+    if completion.final_read {
+        loading.pending = None;
+        if active != completion.mode {
+            loading.requested_query = None;
         }
     }
-    state.console = Some(console);
-    if completion.final_read {
-        request(state, false);
+    if active != completion.mode
+        || threads.query != completion.query
+        || loading.requested_query.as_ref() != Some(&completion.query)
+    {
+        return;
+    }
+    let Ok(loaded) = completion.result else {
+        threads.notice = Some(failure_notice());
+        return;
+    };
+    *catalog = Some(loaded);
+    loading.loaded_query = Some(completion.query);
+    threads.notice = None;
+    if completion.final_read
+        && active == CatalogMode::Search
+        && !threads.query.is_empty()
+        && !threads.selection_moved
+    {
+        let rows = thread_rows(state, threads);
+        if let Some((index, row)) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| matches!(row, ThreadRow::Session { .. } | ThreadRow::Current { .. }))
+        {
+            threads.selected = index;
+            threads.selected_id = Some(row.identity());
+            threads.scroll = 0;
+            threads.reveal_selection = true;
+        }
     }
 }
 

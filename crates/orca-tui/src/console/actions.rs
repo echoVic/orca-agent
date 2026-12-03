@@ -91,6 +91,7 @@ pub(crate) fn begin_threads_search(state: &mut AppState) {
             return_index: threads.selected,
             return_scroll: threads.scroll,
             catalog: None,
+            loading: Default::default(),
             clicked: None,
             opening: None,
             preview_requested: false,

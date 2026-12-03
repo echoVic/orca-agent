@@ -58,6 +58,7 @@ pub(crate) struct ThreadSearch {
     pub return_index: usize,
     pub return_scroll: usize,
     pub catalog: Option<SessionCatalog>,
+    pub loading: super::catalog_loading::CatalogLoading,
     pub clicked: Option<RowIdentity>,
     pub opening: Option<Arc<SessionSummary>>,
     pub preview_requested: bool,

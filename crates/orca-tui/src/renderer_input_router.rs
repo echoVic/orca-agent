@@ -1722,6 +1722,71 @@ mod tests {
     }
 
     #[test]
+    fn threads_discards_a_browse_page_received_during_empty_search() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console = Some(Default::default());
+        fixture.state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(2);
+        let titles = std::sync::Mutex::new(
+            ["First browse page", "Search page", "Restored browse page"].into_iter(),
+        );
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, _, query| {
+                assert_eq!(query, None);
+                let title = titles.lock().unwrap().next().unwrap();
+                Ok(paged_sessions(&[(title, workspace)], None, true))
+            },
+            || {
+                crate::console::catalog_loading::request(&mut fixture.state, false);
+                crate::console::actions::begin_threads_search(&mut fixture.state);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let threads = &fixture.state.console.as_ref().unwrap().threads;
+                assert!(threads.catalog.is_none());
+                assert!(threads.search.as_ref().unwrap().catalog.is_none());
+
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Search page"));
+                crate::console::actions::leave_search_mode(&mut fixture.state);
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                assert!(
+                    draw_surface_fixture(&mut fixture, 160, 40).contains("Restored browse page")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn threads_discards_a_page_from_a_closed_search_with_the_same_query() {
+        let mut fixture = Fixture::new();
+        let (events, results) = mpsc::unbounded();
+        fixture.state.console = Some(Default::default());
+        fixture.state.console_event_tx = Some(events);
+        let timeout = Duration::from_secs(2);
+        let titles =
+            std::sync::Mutex::new(["login before closing", "login after reopening"].into_iter());
+        crate::console::catalog_loading::with_catalog_loader(
+            move |workspace, _, query| {
+                assert_eq!(query, Some("login"));
+                let title = titles.lock().unwrap().next().unwrap();
+                Ok(paged_sessions(&[(title, workspace)], None, true))
+            },
+            || {
+                crate::console::actions::set_threads_query(&mut fixture.state, "login".into());
+                crate::console::actions::leave_search_mode(&mut fixture.state);
+                crate::console::actions::set_threads_query(&mut fixture.state, "login".into());
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let threads = &fixture.state.console.as_ref().unwrap().threads;
+                assert!(threads.search.as_ref().unwrap().catalog.is_none());
+
+                fixture.state.update(results.recv_timeout(timeout).unwrap());
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                assert!(frame.contains("login after reopening"), "{frame}");
+            },
+        );
+    }
+
+    #[test]
     fn threads_refreshes_an_empty_query_result_after_backfill() {
         let mut fixture = Fixture::new();
         let (events, results) = mpsc::unbounded();
