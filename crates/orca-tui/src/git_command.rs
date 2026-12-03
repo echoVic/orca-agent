@@ -275,24 +275,19 @@ fn run_git_write_inner(
     let mut launched =
         orca_tools::process::spawn_user_trusted_without_terminal(command, label, workspace)?;
     let mut stdin_written = None;
-    let (collector_done, wait_for_collector) = std::sync::mpsc::channel::<()>();
+    let (allow_eof, wait_to_close) = std::sync::mpsc::channel::<()>();
+    let allow_eof = std::cell::Cell::new(Some(allow_eof));
     if let Some((input, mut stdin)) = input.zip(launched.0.stdin.take()) {
         let input = input.to_vec();
         let (report, written) = std::sync::mpsc::channel();
         stdin_written = Some(written);
-        // The collector stops the child tree on a timeout or cancellation,
-        // which releases a blocked write.
+        // Keep the pipe open until the collector confirms the completed write
+        // is still within its deadline and has not been cancelled.
         if let Err(error) = std::thread::Builder::new()
             .name("orca-tui-git-stdin".into())
             .spawn(move || {
-                let result = stdin.write_all(&input);
-                if started.elapsed() >= timeout {
-                    // Keep EOF from reaching Git while the collector is
-                    // enforcing the deadline.
-                    let _ = wait_for_collector.recv();
-                } else {
-                    let _ = report.send(result);
-                }
+                let _ = report.send(stdin.write_all(&input));
+                let _ = wait_to_close.recv();
                 drop(stdin);
             })
         {
@@ -301,31 +296,36 @@ fn run_git_write_inner(
             return Err(error);
         }
     }
-    let mut output = collect_output(
+    let stdin_result = std::cell::Cell::new(None);
+    let output = collect_output(
         launched,
         timeout.saturating_sub(started.elapsed()),
         64 * 1024,
-        should_cancel,
+        || {
+            if should_cancel() {
+                return true;
+            }
+            if started.elapsed() < timeout
+                && let Some(written) = &stdin_written
+                && let Ok(result) = written.try_recv()
+            {
+                let allow = result.is_ok();
+                stdin_result.set(Some(result));
+                if allow && let Some(permit) = allow_eof.take() {
+                    let _ = permit.send(());
+                }
+            }
+            false
+        },
     )?;
-    drop(collector_done);
-    if output.success
-        && !output.timed_out
-        && !output.cancelled
-        && let Some(written) = stdin_written
-    {
-        match written.try_recv() {
-            Ok(result) => result?,
-            Err(_) if started.elapsed() >= timeout => {
-                output.success = false;
-                output.timed_out = true;
-            }
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Git closed before reading its input.",
-                ));
-            }
-        }
+    drop(allow_eof.take());
+    if output.success && !output.timed_out && !output.cancelled && stdin_written.is_some() {
+        stdin_result.into_inner().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Git closed before reading its input.",
+            )
+        })??;
     }
     Ok(output)
 }
@@ -556,11 +556,20 @@ mod tests {
                 },
                 "test:git-write",
                 timeout,
-                || mode == "cancel" && workspace.join("reading-input").is_file(),
+                || {
+                    if mode == "cancel-before-eof" && workspace.join("draining-input").is_file() {
+                        let until = Instant::now() + Duration::from_millis(500);
+                        while Instant::now() < until && !workspace.join("changed-index").is_file() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        return true;
+                    }
+                    mode == "cancel" && workspace.join("reading-input").is_file()
+                },
             );
             match mode.as_str() {
                 "deadline" => assert!(result.unwrap().timed_out),
-                "cancel" => assert!(result.unwrap().cancelled),
+                "cancel" | "cancel-before-eof" => assert!(result.unwrap().cancelled),
                 _ => assert!(result.is_err() || !result.unwrap().success),
             }
             assert_eq!(
@@ -583,6 +592,10 @@ mod tests {
             (
                 "cancel",
                 "#!/bin/sh\n/bin/dd bs=1 count=1 >/dev/null 2>&1\n: > reading-input\nexec /bin/sleep 20\n",
+            ),
+            (
+                "cancel-before-eof",
+                "#!/bin/sh\n/bin/dd bs=1 count=1 >/dev/null 2>&1\n: > draining-input\n/bin/cat >/dev/null\nprintf changed > index\n: > changed-index\n",
             ),
         ] {
             make_test_program(&repo.path().join("git"), script);
