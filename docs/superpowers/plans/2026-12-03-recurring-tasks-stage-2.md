@@ -449,11 +449,108 @@ Task 4 is `3dc929c6` and `7de5cc4b`; its report is `task-24-report.md`. The cont
 
 ---
 
-## Tasks 5 to 8
+## Amendments before Task 5 (2026-12-04)
+
+Task 4 is accepted at `8e9f02c4` (the correction). The controller read the three commits and ran, outside the sandbox at that commit, `cargo test -p orca-runtime --lib` (2,719 passed, 9 ignored, none failed) and `--test runtime_host` (108 passed). An ended run's thread id is its session id, so `RunRecord::run_session` opens the run's conversation from the store.
+
+**S26. A refusal ends a run by cancelling it, not by a new turn disposition.** S5 named `RuntimeToolTurnDisposition::StopTurn` as the seam. A run's two handlers are the scheduler's own values, so they can do it with less: the handler that refuses records what was asked (the first refusal only) and cancels the run's token. The turn ends as any cancelled turn does, the scheduler finds the refusal and records `failed` with the operation named. Nothing in `tool_turn.rs` or `tool_execution.rs` changes, and a kept child that is not a run behaves as today. What must hold, and is tested: after a refusal the run sends no further request to the provider.
+
+**S27. `auto-edit` means the same for every run.** `run_config` clones the main conversation's configuration. Whatever that configuration says about the active permission profile and the sandbox's network, an `auto-edit` run has the default workspace-write sandbox with the network off (A15: the card says so), and a `full-auto` run has full access. Configured rules, `deny` rules among them, and the person's other standing settings are kept. A session allowance of the main conversation's never reaches a run (S4).
+
+**S28. A run starts no other agent, by any name.** The spec lists `alarm`, `schedule`, the `subagent` tool and computer use. The workflow tools start agents too, and the question, permission and goal tools need somebody or something a run does not have. A run is offered none of: `alarm`, `schedule`, `subagent`, `computer`, `workflow`, `workflow_draft` and its action, `ask_user_question`, `request_user_input`, `request_permissions`, `create_goal`, `update_goal`, `get_goal`. A test pins the list by name, so a tool added later (Task 7's `schedule`) fails it until it is ruled on.
+
+**S29. Silence is asked for once and cannot be taken back.** `schedule_nothing_to_report` marks the run. A run that then ends successfully is `nothing`, and whatever it wrote last stays in its own conversation. A run that fails, passes its limit, is refused or is stopped keeps that outcome: the mark only turns a `report` into `nothing`.
+
+---
+
+### Task 5: A run's permissions and tools
+
+One commit. Report: `task-25-report.md`.
+
+**Files:**
+- Modify: `crates/orca-core/src/config/mod.rs` (`AlarmsConfig` gains `scheduled_run: bool`, `#[serde(skip)]`, set only by `run_config`), `crates/orca-core/src/tool_types.rs` (two tool names, and a capability if the alarm's does not fit)
+- Modify: `crates/orca-tools/src/registry.rs` (`tool_registry_for_session` registers the two tools for a run, as it registers `alarm` for the main conversation, `:578`)
+- Modify: `crates/orca-runtime/src/tool_invocation.rs` (`provider_config_for_agent_loop`, `:196`: what a run is offered), `tool_router.rs` (dispatch of the two tools, beside `RuntimeSpecialToolDispatch::Alarm`, `:224`), and the places stage 1's `471bb316` touched for `alarm` that a new built-in resolved by session needs
+- Modify: `crates/orca-runtime/src/schedules/run.rs` (the run's context, its handlers, `run_end`, `run_prompt`, `run_config`), `runtime_actor/thread_actor_schedules.rs` (wiring), `agent_controller.rs` (the launch carries the run's context to the child's thread; the pinned context of a run), `child_refusal.rs` only if a text is shared
+- Test: `schedules/run.rs`, `tool_invocation.rs`, `tool_router.rs`, and `mod scheduled_runs` in `crates/orca-runtime/tests/runtime_host.rs`
+
+No delivery, no `schedule` tool, no TUI in this task.
+
+**Interfaces — consumes:** Task 4's, as corrected (S23–S25). `ScheduleStore::write_notes(id, text)` and `notes(id)` (Task 3). `RefusingApprovalHandler` and `RefusingPermissionHandler` (`child_refusal.rs`) as the model for a run's handlers. `ApprovalRequest { tool, target, description, .. }` (`orca-core/src/approval_types.rs:124`) and `RuntimePermissionRequest { reason, permissions, context, .. }`.
+
+**Interfaces — produces:**
+
+```rust
+// schedules/run.rs
+pub(crate) struct Refusal { pub tool: String, pub target: Option<String> }
+pub(crate) struct ScheduledRunContext {          // one per run, shared by the actor, the handlers and the child's thread
+    pub store: Arc<ScheduleStore>,
+    pub task_id: String,
+    pub run_id: String,
+    cancel: CancelToken,
+    nothing_to_report: AtomicBool,
+    refusal: Mutex<Option<Refusal>>,
+}
+impl ScheduledRunContext {
+    pub(crate) fn refuse(&self, refusal: Refusal);          // keeps the first, cancels the run
+    pub(crate) fn refusal(&self) -> Option<Refusal>;
+    pub(crate) fn mark_nothing_to_report(&self);
+    pub(crate) fn nothing_to_report(&self) -> bool;
+}
+pub enum StopCause { TimeLimit, Person, Leaving, Refused { tool: String, target: Option<String> } }  // no longer Copy
+pub(crate) fn run_end(launch: Result<LaunchEnd, String>, cause: Option<&StopCause>, nothing: bool,
+                      run_limit_secs: u64, ended_at_ms: i64) -> (RunEnd, Option<String>);
+// tool names, as the model sees them
+"schedule_notes_write"         // { "notes": string }
+"schedule_nothing_to_report"   // {}
+```
+
+`run_end`, two rows added to Task 4's table. After `Leaving` and before the launch error: cause `Refused` → `Failed`, reason and text `The run stopped at a call that needs approval, and a run has nobody to ask: <tool> (<target>).`, or `…: <tool>.` with no target; the target is one line, cut to 200 characters with `…`. And the `Success` row: with `nothing` set → `Nothing`, no reason, no text; without → `Report` as before.
+
+`run_prompt`, the block's lines after `Last run:` and before `</scheduled-run>`, exactly:
+
+```
+Mode: auto-edit. You can edit files in this project. There is no network access. A call that needs approval ends this run as failed.
+```
+or
+```
+Mode: full-auto. You have full access. A call that a rule sends to the person for approval ends this run as failed.
+```
+then, for both:
+```
+When the task is done:
+- Keep the notes current with schedule_notes_write: what you found, what you already reported, what the next run should know. The notes are all the next run remembers. The text you write replaces them, at most 8 KiB.
+- If there is something the person would want to read, end with it as your final message. It is shown in their conversation as this task's report.
+- If there is nothing worth their attention, call schedule_nothing_to_report and end. Silence has to be asked for: a run that ends without that call is shown as a report.
+```
+
+A run's pinned context, in place of `UNATTENDED_CHILD_CONTEXT`'s sentence for a kept child: ` You are running a recurring task with nobody watching. Your permissions were fixed when the person confirmed the task. A call that needs an approval ends the run, so do not attempt what the task's mode does not allow; say in your final message what you left undone.`
+
+Tool results, exactly. `schedule_notes_write`: `Saved the notes (<n> bytes).`; over the limit `The notes are limited to 8192 bytes and this text is <n> bytes. Nothing was saved.`; a task that was deleted meanwhile `This task was deleted. Nothing was saved.` `schedule_nothing_to_report`: `Recorded: this run has nothing to report. End now. What you write after this stays in the run's conversation and is not shown to the person.` Either tool on a thread that is not a run fails with `This tool is only available inside a run of a recurring task.`
+
+- [ ] **Step 1: Read first, and write the answers into the report.** Stop with `NEEDS_CONTEXT` only where a line says so.
+  1. Every route by which a call of a run can need somebody: where the approval handler is consulted (`tool_execution.rs:1704` and its neighbours), where the permission handler is (`request_permissions`, a blocked network host, a sandbox extension), an MCP tool with no saved allowance, and every decision taken before a handler is reached: the role's tool ceiling, a configured `deny` rule, `RuntimePermissionPolicy::decide_request_permissions_prompt` under `full-auto` (`runtime_permission.rs:172`). For each: the file and line, and what a run gets today (a result and the turn goes on; the turn fails with what text; the turn parks).
+  2. A handler that cancels the run's token from inside the call: is the cancellation seen before the next provider request, on the kept-child path and on the raw fallback (S3)? What does `launch` return (status, error)? If a provider request can still be sent after the cancellation, stop.
+  3. How a value reaches a child's thread extensions at launch (the stores are put there for the main conversation at `runtime_host.rs:17927`; `provider_config_for_agent_loop` receives `session_tools: &ExtensionData`, and the alarm's dispatch reads the store from the thread's, `tool_router.rs:224`).
+  4. Every field of `RunConfig` that `run_config` inherits by cloning: for each group say inherited, reset or set, and why. In particular what can change the sandbox of an `auto-edit` thread (the active permission profile, network settings, writable roots), what marks a thread as headless or in goal mode, and whether the actor's `self.config` follows a `/model` change of the main conversation.
+  5. The names of the tools a run is offered today, under `auto-edit` and under `full-auto`, read from `provider_config_for_agent_loop` at a run's depth and role.
+  6. What stage 1's `471bb316` and `db61b152` had to enter for `alarm` (tables by name, inventories, validators), and which of those a built-in resolved by session needs again.
+- [ ] **Step 2: `run_config` (S27).** `alarms.scheduled_run = true`; the sandbox of the mode whatever the main conversation's profile and network settings; everything Step 1's fourth answer marks as reset. Unit tests: from a main configuration in `plan`, in `suggest`, with a full-access profile and with the network allowed, an `auto-edit` task's configuration resolves to workspace-write with the network off and a `full-auto` task's to full access; configured rules are still there; the model is the pin, or the main conversation's current one. Hosted: with the main conversation in `plan`, an `auto-edit` run writes a file in the project; after the main conversation's model was changed, the next run's request names the new model.
+- [ ] **Step 3: What a run is offered (S28).** In `provider_config_for_agent_loop`, for a configuration with `alarms.scheduled_run`. Test: the exact sorted list of names under each mode contains `schedule_notes_write` and `schedule_nothing_to_report` and none of S28's names; the main conversation's list and an ordinary agent's list contain neither new tool and are otherwise as before.
+- [ ] **Step 4: The run's context reaches its thread.** `AgentLaunchRequest`'s optional field for a run carries the marker and the `Arc<ScheduledRunContext>`; the launch puts the context where Step 1's third answer says, before the first request. An ordinary launch passes `None`.
+- [ ] **Step 5: `schedule_notes_write`.** Needs no approval in either mode and is not a file write to the edit policy. Hosted tests with the provider scripted to call it: the notes file holds the text and the next run's prompt carries it inside `<task-notes>`; 8,193 bytes are refused with the size named and the old notes stand; the task deleted during the run; a call from the main conversation and from an ordinary agent fails with the not-a-run text (through the router, since neither is offered the tool).
+- [ ] **Step 6: `schedule_nothing_to_report` (S29).** Hosted: a run that calls it and ends is `nothing` in the history with no reason, and no `SettledRun` text; a run that calls it and then fails at the provider is `failed`; one that calls it and passes its limit is `failed` with the limit's reason; a run that ends with a blank final message and no call is a `report` with `The run ended without a final message.` `run_end`'s unit table gains the rows.
+- [ ] **Step 7: A refusal ends the run (S26).** `RunApprovalHandler` and `RunPermissionHandler` answer exactly as the refusing handlers do and call `refuse` first: the tool and target from the approval request; for a permission request the tool is `request_permissions` or the origin's label, and the target is the reason or the host. The actor turns a recorded refusal into the cause when there is none yet, at each pass and when the end arrives, and the registry record of a refused run fails with the same reason (S25). Hosted, with the mock provider counting its requests: under `auto-edit` a `bash` call that a `prompt` rule sends to the person ends the run `failed` with the command in the reason, exactly one provider request was made, `failures_in_a_row` is 1; the same under `full-auto`; an MCP tool with no saved allowance; a blocked network host under `auto-edit`; three refused runs in a row pause the task `by: Failures`. A person's stop that arrives before the refusal keeps `Stopped by you`.
+- [ ] **Step 8: What is decided before a handler.** For each route of Step 1's first answer that never reaches a handler, a hosted test that the run ends `failed`, promptly and not at the time limit, with the tool or the rule's target in the reason: a call outside the ceiling by name (`request_permissions`, `ask_user_question`, `subagent`), a configured `deny` rule, and `request_permissions` under `full-auto`, which must not be allowed without asking in a run. Where a route parks the turn or lets it go on, make it end the run through `refuse`, in the run's own code if that is possible; if it needs a change to what a main conversation or an ordinary agent does, stop.
+- [ ] **Step 9: The prompt and the pinned context.** `run_prompt`'s exact text under each mode as a unit test (extend Task 4's); the pinned context of a run in a hosted test of the first request; an ordinary kept child's context is unchanged.
+- [ ] **Step 10: Proof and commit.** `cargo test -p orca-runtime --lib -j 4 -- --test-threads 2`; `cargo test -p orca-runtime --test runtime_host -j 4 -- --test-threads 2`; `cargo test -p orca-tools --lib -j 4 -- --test-threads 2`; `cargo test -p orca-core --lib -j 4 -- --test-threads 2`; `cargo check -p orca-tui --tests -j 4` and `cargo check --tests -j 4` at the root (a config field was added); `cargo fmt --all --check`; clippy still 530; the four validators. For the controller to run natively: the network test of Step 7, which needs Seatbelt. Commit: `feat(runtime): a run's own permissions, notes and silence`.
+
+---
+
+## Tasks 6 to 8
 
 Each is written in full when the task before it has been accepted, because it names what that task built. Their order:
 
-5. A run's permissions and tools: the task's mode, every refusal path, `schedule_notes_write`, `schedule_nothing_to_report`, and no `alarm`, `schedule`, `subagent` or computer use by any name.
 6. Deliveries: the report line, the alarm note line, the mid-turn alarm line, live, after a reopen and in a preview. A report must survive a crash between a run's end and its delivery: Task 4 records the end first and holds the text in memory.
-7. The `schedule` tool and the confirmation card.
-8. `/schedule`, the dock row, the labels in Agents and Overview; the release note; the controller's run in a real terminal with the real provider.
+7. The `schedule` tool and the confirmation card. A run is not offered the tool (S28's test names it).
+8. `/schedule`, the dock row, the labels in Agents and Overview; the release note; the controller's run in a real terminal with the real provider. To prove there, from Task 4's review: what `/new`, opening another conversation and `/fork` do while a run is under way (the TUI refuses `/new` with background work active, which would keep A19's stop-on-leaving from ever applying to them); what a view shows when the thread under it is closed (S23); and whether a run that takes longer than two seconds to stop when the conversation is left keeps its thread alive in the host afterwards.
