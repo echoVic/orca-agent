@@ -270,6 +270,9 @@ impl AppState {
             } => {
                 crate::console::review::apply_diff(self, token, &path, result);
             }
+            TuiEvent::ReviewPrepared { token, result } => {
+                crate::console::review::apply_preparation(self, token, result);
+            }
             TuiEvent::ReviewWriteFinished { token, result } => {
                 crate::console::review::apply_write(self, token, result);
             }

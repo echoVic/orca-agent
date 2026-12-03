@@ -52,6 +52,18 @@ pub(crate) fn run_git_with_index(
     limit: usize,
     index: Option<&Path>,
 ) -> io::Result<GitCommandResult> {
+    run_git_read(workspace, args, label, timeout, limit, index, || false)
+}
+
+pub(crate) fn run_git_read(
+    workspace: &Path,
+    args: &[&str],
+    label: &'static str,
+    timeout: Duration,
+    limit: usize,
+    index: Option<&Path>,
+    should_cancel: impl Fn() -> bool,
+) -> io::Result<GitCommandResult> {
     let mut command = git_command(workspace, args);
     command.env("GIT_OPTIONAL_LOCKS", "0");
     if let Some(index) = index {
@@ -62,7 +74,7 @@ pub(crate) fn run_git_with_index(
         orca_tools::process::spawn_user_trusted(command, label, workspace)?,
         timeout,
         limit,
-        || false,
+        should_cancel,
     )
 }
 

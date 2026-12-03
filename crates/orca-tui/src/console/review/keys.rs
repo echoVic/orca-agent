@@ -6,19 +6,14 @@ use super::super::{ConsoleFocus, ConsoleLayout, DetailsTab};
 #[cfg(test)]
 use super::ReviewDiff;
 use super::{
-    CommitForm, DiffView, PendingComment, ReviewState, ReviewWrite, WAIT_NOTICE, WriteReadiness,
-    git, refresh_diff, request_push, start_work, start_write,
+    CommitForm, DiffView, PendingComment, PrepareAction, ReviewState, WAIT_NOTICE, WriteReadiness,
+    refresh_diff, request_push, start_preparation, start_work, start_write,
 };
 use crate::surfaces::SurfaceCommand;
 use crate::types::AppState;
 
 impl CommitForm {
-    fn key(
-        &mut self,
-        key: KeyEvent,
-        readiness: WriteReadiness,
-        workspace: &Path,
-    ) -> Option<ReviewWrite> {
+    fn key(&mut self, key: KeyEvent, readiness: WriteReadiness) -> Option<String> {
         if let Some(notice) = readiness.notice() {
             if key.code == KeyCode::Enter && key.modifiers.is_empty() {
                 self.set_error(notice.into());
@@ -52,26 +47,14 @@ impl CommitForm {
                 self.set_error("Enter a commit summary.".into());
                 return None;
             }
-            let target =
-                match git::commit_target(workspace, self.root.as_deref(), self.branch.as_ref()) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        self.set_error(error);
-                        return None;
-                    }
-                };
-            let action = ReviewWrite::Commit {
-                root: self.root.clone(),
-                target,
-                message: match message.split_once('\n') {
-                    Some((summary, body)) if !body.is_empty() && !body.starts_with('\n') => {
-                        format!("{summary}\n\n{body}")
-                    }
-                    _ => message.clone(),
-                },
+            let message = match message.split_once('\n') {
+                Some((summary, body)) if !body.is_empty() && !body.starts_with('\n') => {
+                    format!("{summary}\n\n{body}")
+                }
+                _ => message.clone(),
             };
             self.error = None;
-            return Some(action);
+            return Some(message);
         }
         None
     }
@@ -94,6 +77,9 @@ pub(crate) fn escape(state: &mut AppState) -> bool {
     }
     let review = &mut console.review;
     review.clear_notice();
+    if review.preparation.take().is_some() {
+        return true;
+    }
     if let Some(form) = &mut review.commit {
         if state.review_write.is_some() {
             form.set_error(WAIT_NOTICE.into());
@@ -208,12 +194,13 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
     review.clear_notice();
     let readiness = review.write_readiness(working);
     if let Some(form) = &mut review.commit {
-        if let Some(action) = form.key(
+        if let Some(message) = form.key(
             crate::composer_input_actions::normalize_windows_altgr_key(key),
             readiness,
-            Path::new(&state.workspace_path),
         ) {
-            start_write(state, action);
+            let root = form.root.clone();
+            let branch = form.branch.clone();
+            start_preparation(state, root, PrepareAction::Commit { branch, message });
         }
         return;
     }

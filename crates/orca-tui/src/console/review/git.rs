@@ -12,7 +12,7 @@ use orca_tools::{open_relative_file, open_workspace_root, read_relative_link};
 
 use super::{PushTarget, ReviewFile, ReviewSnapshot, ReviewStatus, ReviewWrite};
 use crate::git_command::{
-    GitCommandResult, GitWrite, run_git, run_git_with_index, run_git_write,
+    GitCommandResult, GitWrite, run_git, run_git_read, run_git_with_index, run_git_write,
     run_git_write_controlled, run_git_write_with_index,
 };
 use crate::workspace_status::discover_git_identity;
@@ -84,6 +84,26 @@ impl fmt::Debug for WorkspaceRoot {
 
 pub(super) fn git(workspace: &Path, args: &[&str]) -> io::Result<GitCommandResult> {
     run_git(workspace, args, "tui:review", GIT_TIMEOUT, GIT_LIMIT)
+}
+
+pub(super) fn preparation_query(
+    workspace: &Path,
+    args: &[&str],
+    cancelled: &AtomicBool,
+) -> io::Result<GitCommandResult> {
+    let should_cancel = || cancelled.load(Ordering::Relaxed);
+    if should_cancel() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    run_git_read(
+        workspace,
+        args,
+        "tui:review",
+        GIT_TIMEOUT,
+        GIT_LIMIT,
+        None,
+        should_cancel,
+    )
 }
 
 fn checked(
@@ -714,8 +734,15 @@ fn bounded_diff(bytes: &[u8], omitted: bool) -> String {
 }
 
 pub(super) fn current_push_target(workspace: &Path) -> Result<PushTarget, String> {
-    let branch = discover_git_identity(workspace, git);
-    push_target(workspace, branch.as_ref(), &mut git)
+    read_push_target(workspace, git)
+}
+
+pub(super) fn read_push_target(
+    workspace: &Path,
+    mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<PushTarget, String> {
+    let branch = discover_git_identity(workspace, &mut run);
+    push_target(workspace, branch.as_ref(), &mut run)
 }
 
 fn push_target(
@@ -1320,11 +1347,18 @@ fn write_hunk(
 }
 
 fn verify_write_root(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(), String> {
+    verify_root(workspace, root, &mut git)
+}
+
+fn verify_root(
+    workspace: &Path,
+    root: Option<&WorkspaceRoot>,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<(), String> {
     let root = root
         .filter(|root| root.verify(workspace).is_ok())
         .ok_or("The workspace directory changed or is unavailable. Refresh Review to continue.")?;
-    let current =
-        resolve_git_dir(workspace, &mut git).and_then(|path| GitDirectory::open(path).ok());
+    let current = resolve_git_dir(workspace, run).and_then(|path| GitDirectory::open(path).ok());
     if root
         .git_dir
         .as_ref()
@@ -1345,7 +1379,7 @@ fn verify_write_root(workspace: &Path, root: Option<&WorkspaceRoot>) -> Result<(
 const COMMIT_CHANGED: &str =
     "The branch or staged changes changed. Review the changes and commit again.";
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CommitTarget {
     reference: String,
     tip: Option<String>,
@@ -1353,9 +1387,12 @@ pub(super) struct CommitTarget {
 }
 
 impl CommitTarget {
-    fn read(workspace: &Path) -> Result<Self, String> {
+    fn read(
+        workspace: &Path,
+        run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+    ) -> Result<Self, String> {
         let branch = checked(
-            git(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
+            run(workspace, &["symbolic-ref", "--quiet", "HEAD"]),
             "find the branch",
         )?;
         let reference = match branch.exit_code {
@@ -1367,10 +1404,10 @@ impl CommitTarget {
             Some(1) => "HEAD",
             _ => return Err("Git could not find the branch.".into()),
         };
-        let tip = read_commit_ref(workspace, reference)?;
+        let tip = read_commit_ref(workspace, reference, run)?;
         let operation = "read the staged tree";
         let tree = require_success(
-            checked(git(workspace, &["write-tree"]), operation)?,
+            checked(run(workspace, &["write-tree"]), operation)?,
             operation,
         )?;
         let tree = std::str::from_utf8(tree.stdout.trim_ascii())
@@ -1389,11 +1426,12 @@ pub(super) fn commit_target(
     workspace: &Path,
     root: Option<&WorkspaceRoot>,
     displayed_branch: Option<&crate::workspace_status::GitIdentity>,
+    mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Result<CommitTarget, String> {
     use crate::workspace_status::GitIdentity;
 
-    verify_write_root(workspace, root)?;
-    let target = CommitTarget::read(workspace)?;
+    verify_root(workspace, root, &mut run)?;
+    let target = CommitTarget::read(workspace, &mut run)?;
     let matches_checkout = match displayed_branch {
         Some(GitIdentity::Branch(branch)) => {
             target.reference.strip_prefix("refs/heads/") == Some(branch)
@@ -1419,7 +1457,7 @@ fn commit(
 ) -> Result<String, String> {
     verify_write_root(workspace, root)?;
     let reflog_action = format!("orca-review {}", uuid::Uuid::new_v4());
-    if !CommitTarget::read(workspace).is_ok_and(|current| current == *target) {
+    if !CommitTarget::read(workspace, &mut git).is_ok_and(|current| current == *target) {
         return Err(COMMIT_CHANGED.into());
     }
     if cancelled.load(Ordering::Relaxed) {
@@ -1450,17 +1488,21 @@ fn commit(
         return Ok(format!("Committed {sha} {summary}{suffix}"));
     }
     if output.cancelled
-        && read_commit_ref(workspace, &target.reference).ok() == Some(target.tip.clone())
+        && read_commit_ref(workspace, &target.reference, &mut git).ok() == Some(target.tip.clone())
     {
         return Err("Commit cancelled.".into());
     }
     Ok("The commit may have succeeded. Check git log.".into())
 }
 
-fn read_commit_ref(workspace: &Path, reference: &str) -> Result<Option<String>, String> {
+fn read_commit_ref(
+    workspace: &Path,
+    reference: &str,
+    run: &mut impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
+) -> Result<Option<String>, String> {
     let operation = "read the commit ref";
     let output = checked(
-        git(workspace, &["rev-parse", "--verify", "--quiet", reference]),
+        run(workspace, &["rev-parse", "--verify", "--quiet", reference]),
         operation,
     )?;
     if output.exit_code == Some(1) {

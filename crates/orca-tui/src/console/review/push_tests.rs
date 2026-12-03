@@ -36,9 +36,14 @@ fn tip(remote: &Path, branch: &str) -> Option<String> {
         .then(|| String::from_utf8(output.stdout).unwrap())
 }
 
+fn prepare_push(fixture: &mut ReviewFixture) {
+    fixture.press(KeyCode::Char('p'));
+    fixture.receive();
+}
+
 fn push(fixture: &mut ReviewFixture) {
     fixture.load();
-    fixture.press(KeyCode::Char('p'));
+    prepare_push(fixture);
     assert!(
         fixture.state.confirm.is_some(),
         "expected push confirmation"
@@ -46,6 +51,54 @@ fn push(fixture: &mut ReviewFixture) {
     confirm(fixture, true);
     fixture.receive();
     fixture.receive();
+}
+
+#[test]
+fn push_preparation_keeps_review_responsive() {
+    use std::time::Duration;
+
+    let Some((mut fixture, _)) = repositories() else {
+        return;
+    };
+    std::fs::write(fixture.directory.path().join("first.txt"), "first\n").unwrap();
+    std::fs::write(fixture.directory.path().join("second.txt"), "second\n").unwrap();
+    with_worker(|| {
+        fixture.load();
+        let (release, blocked) = crossbeam_channel::bounded(1);
+        let (started, running) = crossbeam_channel::bounded(1);
+        fixture.state.console.as_mut().unwrap().review.prepare_git =
+            Some(Box::new(move |path, args| {
+                if args == ["symbolic-ref", "--quiet", "HEAD"] {
+                    started.send(()).unwrap();
+                    blocked
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("p waited for Git");
+                }
+                git(path, args)
+            }));
+
+        fixture.press(KeyCode::Char('p'));
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(fixture.state.confirm.is_none());
+        assert_eq!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .review
+                .title_status(false),
+            Some("Preparing…")
+        );
+        fixture.press(KeyCode::Down);
+        assert_eq!(fixture.state.console.as_ref().unwrap().review.selected, 1);
+        release.send(()).unwrap();
+        fixture.receive();
+        assert_eq!(
+            fixture.state.confirm.as_ref().unwrap().title,
+            "Push review-test"
+        );
+    });
 }
 
 #[test]
@@ -57,7 +110,7 @@ fn p_asks_before_pushing_and_names_the_target() {
     fixture.seed("notes.txt", "one more commit\n");
     with_worker(|| {
         fixture.load();
-        fixture.press(KeyCode::Char('p'));
+        prepare_push(&mut fixture);
         let request = fixture.state.confirm.as_ref().expect("push confirmation");
         assert_eq!(request.title, "Push review-test");
         assert_eq!(request.body, ["1 commit to origin/upstream-test"]);
@@ -110,7 +163,7 @@ fn a_branch_without_upstream_sets_it_on_push() {
     };
     with_worker(|| {
         fixture.load();
-        fixture.press(KeyCode::Char('p'));
+        prepare_push(&mut fixture);
         assert_eq!(
             fixture
                 .state
@@ -250,7 +303,7 @@ fn detached_head_cannot_push() {
     fixture.git(&["checkout", "--detach", "-q"]);
     with_worker(|| {
         fixture.load();
-        fixture.press(KeyCode::Char('p'));
+        prepare_push(&mut fixture);
         assert!(fixture.state.confirm.is_none());
         assert!(fixture.screen().contains("Check out a branch to push."));
     });
@@ -266,7 +319,7 @@ fn a_push_confirmation_expires_when_the_branch_advances() {
     fixture.seed("notes.txt", "approved commit\n");
     with_worker(|| {
         fixture.load();
-        fixture.press(KeyCode::Char('p'));
+        prepare_push(&mut fixture);
         assert_eq!(
             fixture.state.confirm.as_ref().unwrap().body,
             ["1 commit to origin/review-test"]
@@ -309,7 +362,7 @@ fn a_push_confirmation_expires_when_checkout_upstream_or_urls_change() {
         fixture.git(&["push", "origin", "HEAD:other-upstream"]);
         with_worker(|| {
             fixture.load();
-            fixture.press(KeyCode::Char('p'));
+            prepare_push(&mut fixture);
             match change {
                 "checkout" => {
                     fixture.git(&["checkout", "-q", "other-branch"]);
@@ -380,7 +433,7 @@ fn push_confirmation_lists_all_effective_urls_and_pruned_upstream_is_unknown() {
     }
     with_worker(|| {
         fixture.load();
-        fixture.press(KeyCode::Char('p'));
+        prepare_push(&mut fixture);
         let body = &fixture
             .state
             .confirm
@@ -415,7 +468,7 @@ fn a_first_push_with_multiple_remotes_requires_origin_or_an_upstream() {
     fixture.git(&["remote", "add", "second", remote.path().to_str().unwrap()]);
     with_worker(|| {
         fixture.load();
-        fixture.press(KeyCode::Char('p'));
+        prepare_push(&mut fixture);
         assert!(fixture.state.confirm.is_none());
         assert_eq!(notice(&fixture), "Set an upstream to push this branch.");
     });
@@ -502,7 +555,7 @@ fn escape_cancels_a_push_waiting_for_a_credential_helper() {
     });
     with_worker(|| {
         fixture.load();
-        fixture.press(KeyCode::Char('p'));
+        prepare_push(&mut fixture);
         confirm(&mut fixture, true);
         server.join().unwrap();
         let pid_file = fixture.directory.path().join("helper.pid");

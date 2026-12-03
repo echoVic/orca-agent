@@ -11,7 +11,10 @@ mod push_tests;
 
 use ratatui::text::Line;
 use std::path::{Component, Path};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(test)]
 use crate::theme::Theme;
@@ -152,6 +155,7 @@ pub(crate) struct Review {
     snapshot_requested: bool,
     refreshing_after_write: bool,
     pending: Option<u64>,
+    preparation: Option<PendingPreparation>,
     page_height: usize,
     notice: Option<Result<String, String>>,
     commit: Option<CommitForm>,
@@ -159,7 +163,13 @@ pub(crate) struct Review {
     deadlines: git::Deadlines,
     #[cfg(test)]
     fixture_diff: Option<String>,
+    #[cfg(test)]
+    prepare_git: Option<TestGitRunner>,
 }
+
+#[cfg(test)]
+type TestGitRunner =
+    Box<dyn FnMut(&Path, &[&str]) -> std::io::Result<crate::git_command::GitCommandResult> + Send>;
 
 const REFRESH_NOTICE: &str = "Refreshing Review…";
 
@@ -188,6 +198,39 @@ struct CommitForm {
     root: Option<Arc<git::WorkspaceRoot>>,
     error: Option<String>,
     error_scroll: usize,
+}
+
+enum PrepareAction {
+    Push,
+    Commit {
+        branch: Option<GitIdentity>,
+        message: String,
+    },
+}
+
+struct PendingPreparation {
+    token: u64,
+    workspace: String,
+    root: Option<Arc<git::WorkspaceRoot>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for PendingPreparation {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedReviewAction(PreparedAction);
+
+#[derive(Clone, Debug)]
+enum PreparedAction {
+    Push(PushTarget),
+    Commit {
+        target: git::CommitTarget,
+        message: String,
+    },
 }
 
 impl CommitForm {
@@ -362,6 +405,7 @@ pub(crate) fn conversation_changed(state: &mut AppState) {
     if let Some(console) = &mut state.console {
         let review = &mut console.review;
         review.conversation = review.conversation.wrapping_add(1);
+        review.preparation = None;
         review.commit = None;
         review.clear_notice();
     }
@@ -537,21 +581,109 @@ fn request_push(state: &mut AppState) {
     let ReviewState::Ready(snapshot) = &review.state else {
         return;
     };
+    let root = snapshot.workspace_root.clone();
     #[cfg(test)]
-    let target = if !TEST_WORKER.get() {
-        snapshot.push.clone()
-    } else {
-        git::current_push_target(Path::new(&state.workspace_path))
-    };
-    #[cfg(not(test))]
-    let target = git::current_push_target(Path::new(&state.workspace_path));
-    let target = match target {
-        Ok(target) => target,
-        Err(error) => {
-            review.notice = Some(Err(error));
-            return;
+    if !TEST_WORKER.get() {
+        match snapshot.push.clone() {
+            Ok(target) => show_push_confirmation(state, root, target),
+            Err(error) => review.notice = Some(Err(error)),
         }
+        return;
+    }
+    start_preparation(state, root, PrepareAction::Push);
+}
+
+fn start_preparation(
+    state: &mut AppState,
+    root: Option<Arc<git::WorkspaceRoot>>,
+    action: PrepareAction,
+) {
+    let Some(events) = state.console_event_tx.clone() else {
+        return;
     };
+    let review = &mut state.console.as_mut().unwrap().review;
+    let token = NEXT_REVIEW_ID.fetch_add(1, Ordering::Relaxed);
+    let workspace = state.workspace_path.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pending = PendingPreparation {
+        token,
+        workspace: workspace.clone(),
+        root: root.clone(),
+        cancelled: Arc::clone(&cancelled),
+    };
+    #[cfg(test)]
+    let mut test_runner = review.prepare_git.take();
+    match std::thread::Builder::new()
+        .name("orca-tui-review-prepare".into())
+        .spawn(move || {
+            let workspace = Path::new(&workspace);
+            let run = |path: &Path, args: &[&str]| {
+                #[cfg(test)]
+                if let Some(run) = &mut test_runner {
+                    return run(path, args);
+                }
+                git::preparation_query(path, args, &cancelled)
+            };
+            let result = match action {
+                PrepareAction::Push => {
+                    git::read_push_target(workspace, run).map(PreparedAction::Push)
+                }
+                PrepareAction::Commit { branch, message } => {
+                    git::commit_target(workspace, root.as_deref(), branch.as_ref(), run)
+                        .map(|target| PreparedAction::Commit { target, message })
+                }
+            };
+            let _ = events.send(TuiEvent::ReviewPrepared {
+                token,
+                result: result.map(PreparedReviewAction),
+            });
+        }) {
+        Ok(_) => review.preparation = Some(pending),
+        Err(error) => review.finish_write(Err(format!("Could not start Git: {error}"))),
+    }
+}
+
+pub(crate) fn apply_preparation(
+    state: &mut AppState,
+    token: u64,
+    result: Result<PreparedReviewAction, String>,
+) {
+    let Some(review) = state.console.as_mut().map(|console| &mut console.review) else {
+        return;
+    };
+    let Some(pending) = review.preparation.take_if(|pending| pending.token == token) else {
+        return;
+    };
+    if pending.workspace != state.workspace_path {
+        return;
+    }
+    match result {
+        Ok(PreparedReviewAction(PreparedAction::Push(target))) => {
+            show_push_confirmation(state, pending.root.clone(), target);
+        }
+        Ok(PreparedReviewAction(PreparedAction::Commit { target, message })) => {
+            start_write(
+                state,
+                ReviewWrite::Commit {
+                    root: pending.root.clone(),
+                    target,
+                    message,
+                },
+            );
+        }
+        Err(error) => review.finish_write(Err(error)),
+    }
+}
+
+fn show_push_confirmation(
+    state: &mut AppState,
+    root: Option<Arc<git::WorkspaceRoot>>,
+    target: PushTarget,
+) {
+    if state.confirm.is_some() {
+        return;
+    }
+    let review = &state.console.as_ref().unwrap().review;
     let destination = format!("{}/{}", target.remote, target.destination);
     let body = match target.ahead {
         Some(1) => format!("1 commit to {destination}"),
@@ -569,7 +701,7 @@ fn request_push(state: &mut AppState) {
         confirm_label: "Push".into(),
         action: ConfirmAction::GitPush(PushConfirmation {
             target,
-            root: snapshot.workspace_root.clone(),
+            root,
             instance: review.instance.0,
             conversation: review.conversation,
             workspace: state.workspace_path.clone(),
@@ -684,7 +816,7 @@ pub(crate) fn apply_write(state: &mut AppState, token: u64, result: Result<Strin
 
 impl Review {
     fn write_readiness(&self, working: bool) -> WriteReadiness {
-        if working {
+        if working || self.preparation.is_some() {
             WriteReadiness::Working
         } else if self.refreshing_after_write {
             WriteReadiness::Refreshing
@@ -702,7 +834,9 @@ impl Review {
     }
 
     pub(super) fn paste_commit_message(&mut self, text: &str) {
-        if let Some(form) = &mut self.commit {
+        if self.preparation.is_none()
+            && let Some(form) = &mut self.commit
+        {
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
             form.message_mut().extend(
                 text.chars()
@@ -739,7 +873,9 @@ impl Review {
     }
 
     pub(super) fn title_status(&self, working: bool) -> Option<&str> {
-        if working {
+        if self.preparation.is_some() {
+            Some("Preparing…")
+        } else if working {
             Some("Working…")
         } else {
             match &self.notice {

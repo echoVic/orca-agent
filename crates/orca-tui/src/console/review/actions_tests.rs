@@ -299,6 +299,7 @@ fn c_commits_the_staged_changes_with_the_message() {
         fixture.press(KeyCode::Enter);
         fixture.receive();
         fixture.receive();
+        fixture.receive();
         assert_eq!(
             fixture.git(&["log", "-1", "--format=%B"]),
             "Update notes\n\nExplain the change\n\n"
@@ -322,6 +323,50 @@ fn c_commits_the_staged_changes_with_the_message() {
                 .title_status(false),
             None
         );
+    });
+}
+
+#[test]
+fn escape_cancels_commit_preparation_and_keeps_the_message() {
+    use crate::console::{ConsoleFocus, DetailsTab};
+    use std::time::Duration;
+
+    let Some(mut fixture) = ReviewFixture::new() else {
+        return;
+    };
+    configure_commit(&fixture);
+    fixture.set_file("notes.txt", "staged\n");
+    fixture.git(&["add", "notes.txt"]);
+    with_worker(|| {
+        fixture.load();
+        let (release, blocked) = crossbeam_channel::bounded(1);
+        let (started, running) = crossbeam_channel::bounded(1);
+        let console = fixture.state.console.as_mut().unwrap();
+        console.details_tab = DetailsTab::Review;
+        console.focus = ConsoleFocus::Details;
+        console.review.prepare_git = Some(Box::new(move |path, args| {
+            if args == ["write-tree"] {
+                started.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(4)).unwrap();
+            }
+            git(path, args)
+        }));
+        fixture.press(KeyCode::Char('c'));
+        type_message(&mut fixture, "Keep these notes");
+        fixture.press(KeyCode::Enter);
+        running.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(escape(&mut fixture.state));
+        release.send(()).unwrap();
+        fixture.receive();
+
+        let review = &fixture.state.console.as_ref().unwrap().review;
+        assert!(fixture.state.review_write.is_none());
+        assert_eq!(review.title_status(false), None);
+        assert_eq!(
+            review.commit.as_ref().unwrap().message(),
+            "Keep these notes"
+        );
+        assert_eq!(fixture.git(&["status", "--porcelain"]), "A  notes.txt\n");
     });
 }
 
@@ -353,6 +398,7 @@ fn a_rejected_commit_keeps_the_form_and_shows_the_hook_output() {
         fixture.press(KeyCode::Char('c'));
         type_message(&mut fixture, "Keep this message");
         fixture.press(KeyCode::Enter);
+        fixture.receive();
         fixture.receive();
         fixture.receive();
         let screen = fixture.screen();
@@ -502,6 +548,7 @@ fn a_timed_out_post_commit_hook_reports_the_commit_and_closes_the_form() {
         let started = std::time::Instant::now();
         fixture.press(KeyCode::Enter);
         fixture.receive();
+        fixture.receive();
         assert!(
             fixture
                 .directory
@@ -612,6 +659,7 @@ fn switching_conversations_drops_the_old_commit_form_and_its_result() {
         fixture.press(KeyCode::Char('c'));
         type_message(&mut fixture, "First conversation");
         fixture.press(KeyCode::Enter);
+        fixture.receive();
         fixture.state.reset_view_projection();
         assert!(
             !fixture
@@ -764,9 +812,7 @@ fn commit_refuses_a_checkout_changed_since_the_form_opened() {
         type_message(&mut fixture, "Commit from Review");
         fixture.git(&["checkout", "-q", "changed-checkout"]);
         fixture.press(KeyCode::Enter);
-        if fixture.state.review_write.is_some() {
-            fixture.receive();
-        }
+        fixture.receive();
         let review = &fixture.state.console.as_ref().unwrap().review;
         assert_eq!(
             review
@@ -803,6 +849,7 @@ fn a_commit_without_an_attributable_reflog_entry_is_uncertain() {
         fixture.press(KeyCode::Char('c'));
         type_message(&mut fixture, "Commit from Review");
         fixture.press(KeyCode::Enter);
+        fixture.receive();
         fixture.receive();
         assert_eq!(
             fixture.git(&["log", "-1", "--format=%s"]),

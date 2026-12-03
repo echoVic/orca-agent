@@ -402,6 +402,11 @@ pub enum TuiEvent {
         result: Result<crate::console::review::ReviewDiff, String>,
     },
     #[doc(hidden)]
+    ReviewPrepared {
+        token: u64,
+        result: Result<crate::console::review::PreparedReviewAction, String>,
+    },
+    #[doc(hidden)]
     ReviewWriteFinished {
         token: u64,
         result: Result<String, String>,
