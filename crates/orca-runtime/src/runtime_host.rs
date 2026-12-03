@@ -2161,6 +2161,15 @@ fn held_agent_ends_before_ingress() -> &'static std::sync::Mutex<HashMap<String,
 }
 
 #[cfg(test)]
+fn held_provider_completion_notifications()
+-> &'static Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>> {
+    static GATES: std::sync::OnceLock<
+        Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>>,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
 fn held_queue_close_for_test() -> &'static Mutex<HashMap<String, HeldAgentEnd>> {
     static GATES: std::sync::OnceLock<Mutex<HashMap<String, HeldAgentEnd>>> =
         std::sync::OnceLock::new();
@@ -32657,16 +32666,20 @@ mod tests {
             .expect("start durable provider outcome seed thread");
         let surface = thread.surface();
         let attachment = fresh_surface_attachment(&surface);
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let prompt = match mode {
             "completed" | "cancelled-ready" => {
-                "mock_stream_delay_ms 100 test_provider_completion_notify_delay_ms=30000"
+                format!("mock_stream_release_marker {}", release.0.display())
             }
-            "approval" | "approval-reused-id" | "approval-mcp" => {
-                "mock_stream_tool_delay_ms 100 task_list test_provider_completion_notify_delay_ms=30000"
+            "approval"
+            | "approval-finalizing"
+            | "approval-resolved"
+            | "approval-denied"
+            | "approval-reused-id"
+            | "approval-mcp" => {
+                let fixture = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
+                format!("mock_stream_tool_release_marker {fixture}")
             }
-            "approval-finalizing" => "mock_stream_tool_delay_ms 500 task_list",
-            "approval-resolved" => "mock_stream_tool_delay_ms 100 task_list",
-            "approval-denied" => "mock_stream_tool_delay_ms 100 task_list",
             _ => panic!("unknown durable provider outcome mode: {mode}"),
         };
         let mut intent_snapshot = attachment.baseline.snapshot.clone();
@@ -32686,10 +32699,16 @@ mod tests {
                 .client
                 .reserve_operation(
                     surface_request_id(),
-                    surface_user_turn_intent(&intent_snapshot, prompt),
+                    surface_user_turn_intent(&intent_snapshot, &prompt),
                 )
                 .expect("reserve durable provider outcome"),
         );
+        // These scenarios restart from a durable outcome before the actor sees it.
+        let _hold_notification = matches!(
+            mode,
+            "completed" | "cancelled-ready" | "approval" | "approval-reused-id" | "approval-mcp"
+        )
+        .then(|| hold_provider_completion_notification(&reserved.operation_id));
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -32750,19 +32769,18 @@ mod tests {
         } else {
             TaskStatus::ApprovalRequired
         };
-        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
-        while thread
-            .task_registry()
-            .typed_provider_outcome(task_id.as_str())
-            .is_none_or(|outcome| outcome.status != expected_status)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "provider outcome did not become durable before crash"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        release.release();
+        let outcome = wait_for_durable_provider_task_outcome(&thread, &task_id, expected_status);
         if mode == "cancelled-ready" {
+            assert_eq!(
+                outcome
+                    .response
+                    .unwrap()
+                    .response
+                    .assistant_content
+                    .as_deref(),
+                Some(RELEASE_MARKER_REPLY_COMPLETE),
+            );
             let cancelled = committed_surface_value(
                 attachment
                     .client
@@ -33030,7 +33048,7 @@ mod tests {
                     matches!(
                         item,
                         surface::SurfaceItem::AssistantMessage { text, .. }
-                            if text.as_str().contains("Mock slow stream completed.")
+                            if text.as_str() == RELEASE_MARKER_REPLY_COMPLETE
                     )
                 }));
             }
@@ -34953,6 +34971,22 @@ mod tests {
         host.shutdown().expect("shutdown transfer ordering host");
     }
 
+    const RELEASE_MARKER_REPLY_PREFIX: &str = "Mock release-marker stream started.";
+    const RELEASE_MARKER_REPLY_COMPLETE: &str =
+        "Mock release-marker stream started.Mock release-marker stream completed.";
+
+    // Dropping the sender lets the worker report the already durable outcome.
+    fn hold_provider_completion_notification(
+        operation_id: &surface::SurfaceOperationId,
+    ) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        held_provider_completion_notifications()
+            .lock()
+            .unwrap()
+            .insert(operation_id.clone(), gate);
+        release
+    }
+
     #[test]
     fn accepted_provider_background_cancel_wins_a_ready_completion() {
         let cwd = tempfile::tempdir().unwrap();
@@ -34963,6 +34997,7 @@ mod tests {
                 "cancel ready provider completion",
             )
             .expect("start provider cancel race thread");
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let surface = thread.surface();
         let attachment = fresh_surface_attachment(&surface);
         let reserved = committed_surface_value(
@@ -34972,11 +35007,12 @@ mod tests {
                     surface_request_id(),
                     surface_user_turn_intent(
                         &attachment.baseline.snapshot,
-                        "mock_stream_delay_ms 100 test_provider_completion_notify_delay_ms=500",
+                        &format!("mock_stream_release_marker {}", release.0.display()),
                     ),
                 )
                 .expect("reserve provider cancel race operation"),
         );
+        let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -35012,18 +35048,18 @@ mod tests {
             .task_id
             .clone()
             .expect("transferred task");
-        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
-        while thread
-            .task_registry()
-            .typed_provider_outcome(task_id.as_str())
-            .is_none_or(|outcome| outcome.status != TaskStatus::Completed)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "provider outcome did not become durable"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        release.release();
+        let outcome =
+            wait_for_durable_provider_task_outcome(&thread, &task_id, TaskStatus::Completed);
+        assert_eq!(
+            outcome
+                .response
+                .unwrap()
+                .response
+                .assistant_content
+                .as_deref(),
+            Some(RELEASE_MARKER_REPLY_COMPLETE),
+        );
         let cancelled = committed_surface_value(
             attachment
                 .client
@@ -35034,6 +35070,7 @@ mod tests {
             cancelled,
             surface::CancelOperationOutput::Accepted { .. }
         ));
+        drop(hold_notification);
         let terminal = attachment
             .client
             .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
@@ -35068,6 +35105,28 @@ mod tests {
         host.shutdown().expect("shutdown provider cancel race host");
     }
 
+    fn wait_for_durable_provider_task_outcome(
+        thread: &RuntimeThreadHandle,
+        task_id: &surface::SurfaceTaskId,
+        status: TaskStatus,
+    ) -> DurableTypedProviderOutcome {
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            if let Some(outcome) = thread
+                .task_registry()
+                .typed_provider_outcome(task_id.as_str())
+                && outcome.status == status
+            {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "provider outcome did not become durable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_for_background_cancel_race_prefix(
         surface: &surface::RuntimeSurfaceHandle,
         fence: &surface::SurfaceOperationFence,
@@ -35081,7 +35140,7 @@ mod tests {
             .baseline
             .snapshot;
             if snapshot.assistant_streams.iter().any(|stream| {
-                &stream.fence == fence && stream.text.as_str() == "Mock slow stream started."
+                &stream.fence == fence && stream.text.as_str() == RELEASE_MARKER_REPLY_PREFIX
             }) {
                 break;
             }
@@ -35105,7 +35164,7 @@ mod tests {
             })
             .collect();
         let expected = [(
-            "Mock slow stream started.",
+            RELEASE_MARKER_REPLY_PREFIX,
             Some(orca_core::conversation::CutShort::Interrupted),
         )];
         assert_eq!(replies, expected);
@@ -37911,6 +37970,12 @@ mod tests {
                     serde_json::to_vec(&(thread.thread_id(), agent.task_id.as_str())).unwrap(),
                 )
                 .unwrap();
+                // Crash with a saved running agent between task-record writes.
+                // A Windows replacement can briefly leave tasks.json unavailable.
+                let task_session = home.join("task-sessions").join(thread.thread_id());
+                let _record_lock =
+                    orca_platform::fs::ExclusiveFileLock::acquire(&task_session.join("tasks.lock"))
+                        .expect("wait for the saved task records before crashing");
                 std::process::exit(0);
             }
             let (parent, task_id): (String, String) =
