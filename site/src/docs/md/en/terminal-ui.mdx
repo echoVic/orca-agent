@@ -26,11 +26,27 @@ Threads groups conversations by project. Click a project header to expand or col
 
 Click `+ New thread` or select it and press `Enter`. While a turn is running, Threads shows a notice beneath the row. Click a shortcut such as Skills or MCP to open it.
 
-Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** lists changed files. Press `r` to refresh or `Enter` on a file to read its diff. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
+Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** shows working-tree changes and Git actions. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
 
 Expand **Subagents** to see the agents for the conversation in the center. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** shows up to five tasks with their status. Open a task to inspect it, or choose **See all** to open the `/tasks` dock.
 
-`←` or `Esc` backs out of a Review diff or returns from a detail view to Overview. `Esc` from Overview moves focus to the conversation. In Threads, `Esc` clears search before moving focus. In command pages, it closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
+`←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads, `Esc` clears search before moving focus. In command pages, it closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
+
+### Review changes
+
+**Staged** shows what will go into the next commit. **Changes** shows unstaged and untracked changes. A partially staged file can appear in both groups.
+
+| Key | Action |
+| --- | --- |
+| `s` | Stage the selected file in **Changes** or unstage it in **Staged**. In a diff, use `↑` and `↓` to select a hunk and `s` to stage or unstage that hunk. |
+| `c` | Open the commit form for staged changes. Type a summary, use `Ctrl+J` to add an optional body, and press `Enter` to commit. |
+| `p` | Review the push destination and confirm the push. Orca never force-pushes. If Git would prompt for credentials, the push fails promptly. Run `git push` once in a terminal, then try again in Review. |
+| `o` | Open the selected file using `$VISUAL` or `$EDITOR`. |
+| `r` | Refresh the file list or the open diff. |
+| `Enter` | Open the selected file's diff. In a diff, insert the selected hunk and its line range into the main conversation's draft for you to edit and send. |
+| `Esc` | Request cancellation of a running push or commit, dismiss the commit form or push confirmation, or go back from a diff to the file list. From the file list, return to Overview. |
+
+You can also use `←` to go back from the diff or file list.
 
 ## First run in a folder
 
