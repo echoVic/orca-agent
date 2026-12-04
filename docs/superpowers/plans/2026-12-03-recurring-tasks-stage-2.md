@@ -777,9 +777,96 @@ Noted, not changed here: a report that arrives while an agent's view is on scree
 
 ---
 
-## Tasks 7 and 8
+## Amendments before Task 7 (2026-12-04)
 
-Each is written in full when the task before it has been accepted, because it names what that task built.
+Task 6b is accepted at `d20bdbef` (after `7fc19729`, S46; `3da339d6`, S47, which a probe showed on the return from a side conversation and not from an agent's view; and `d20bdbef`, the watcher ending when no runtime is bound. Natively at `d20bdbef`: `cargo test -p orca-tui --lib` 2,468 passed, 0 failed, 24 ignored; the runtime's two targets stand as run at `88fc6d7c`, nothing under `crates/orca-runtime` having changed since). As built: a delivery is the row `ChatMessage::Delivery(PresentedDelivery)`, drawn from the feed live and from the saved records on a rebuild; a report's label is a note's header and its body is markdown under it.
 
-7. The `schedule` tool and the confirmation card. A run is not offered the tool (S28's test names it). The card says that under `auto-edit` shell commands have no network (S30). In a real terminal, by the controller: a task made through the card, its report's line live and after a reopen.
-8. `/schedule`, the dock row, the labels in Agents and Overview; the release note; the controller's run in a real terminal with the real provider, and the four released versions opening a conversation that holds a report. To prove there, from Task 4's review: what `/new`, opening another conversation and `/fork` do while a run is under way (the TUI refuses `/new` with background work active, which would keep A19's stop-on-leaving from ever applying to them); what a view shows when the thread under it is closed (S23); and whether a run that takes longer than two seconds to stop when the conversation is left keeps its thread alive in the host afterwards.
+What Task 7 finds in the runtime (Tasks 3 to 6): `ScheduleStore::normalize(id, TaskDraft, tz) -> Task` builds the task a proposal would make and saves nothing; `commit(task)` saves it, and refuses with `ScheduleError::Stale` when the task changed in between; `pause`, `resume`, `delete`, `list`, `view`, `run_now(id, tz) -> DueRun`; `RuntimeThreadHandle::schedule_control(ScheduleControl::{RunNow { id }, StopRun { run_id }, Leave})`; `TaskDraft { name, rule, prompt, mode, model, run_limit_secs, failure_limit }`; `Rule::{Every { n, unit }, At { hour, minute, days }}`. The `alarm` tool is the pattern for a tool of the main conversation that the runtime executes itself: `ToolName::Alarm`, `RuntimeSpecialToolDispatch::Alarm`, `execute_alarm_tool` in `tool_router.rs`, registered by `tool_registry_for_session(.., alarms: AlarmsConfig)`, withheld from subagents in `subagent.rs:221`.
+
+**S48. The tool.** `schedule`, offered wherever `alarm` is offered and nowhere else (the main conversation of the terminal UI; not a subagent, a side conversation, a recurring task's run, `orca exec`, the app server, ACP), under the same configuration switch. One tool, the action in `action`:
+
+| action | arguments |
+| --- | --- |
+| `create` | `name`, `prompt`, and exactly one of `every` and `at`; optional `mode`, `model`, `run_limit_minutes`, `failure_limit` |
+| `update` | `id`, and any of the arguments of `create`; what is not given keeps its value |
+| `pause`, `resume`, `run_now`, `delete` | `id` |
+| `list` | none |
+
+`every` is `{ "n": <integer>, "unit": "minutes" | "hours" | "days" }`. `at` is `{ "time": "HH:MM", "days": "every" | "weekdays" | ["mon", "tue", ..] }`, `days` being `every` when left out. `mode` is `auto-edit` (when left out of `create`) or `full-auto`. `model` is a model's name, or `null` in `update` to remove the pin. `run_limit_minutes` is 1 to 240; `failure_limit` is 1 to 10. An argument out of range, both or neither of `every` and `at`, an unknown day or unit: the call fails with a sentence that names the argument, and no card opens. The store's own refusals (`TooMany`, `NameTooLong`, `EmptyPrompt`, `InvalidRule`, `NotFound`, `Deleted`, `ReadOnly`) fail the call with the store's text, before any card.
+
+**S49. The card always opens, and it has two answers.** `create` and `update` wait for the person in every mode of the main conversation, `full-auto` included, and nothing saved answers for them: no allow rule, no "for this session", no hook's approval, no timeout. The card is the existing approval interaction (`TuiEvent::ApprovalNeeded`, with its preview) and offers `Confirm` and `Refuse` only; none of the `always` options is offered or accepted for this tool. A configured `deny` rule that names the tool refuses the call as everywhere, with no card. In `plan` mode the tool behaves as `alarm` does there (Step 1 reads which); if `alarm set` is allowed in `plan`, `create` is too, since the person confirms it. While the card waits the turn waits, as for any approval. Two proposals in one reply open two cards, one after the other. If no terminal UI can show the card, the call fails with `A recurring task needs the person's confirmation, and nobody can be asked here.`; nothing is saved.
+
+**S50. What the card shows.** The text below, as the approval's preview; the approval's tool is `schedule` and its target the task's name. Lines are in this order and none is left out.
+
+```
+New recurring task
+Name:      Daily commit summary
+When:      Every day at 09:00
+Next runs: Sat 2026-12-05 09:00 · Sun 2026-12-06 09:00 · Mon 2026-12-07 09:00
+Mode:      auto-edit. It edits files in this project. Its shell commands have no network.
+Model:     the conversation's model at the time of each run
+Limits:    30 min a run; paused after 3 failed runs in a row
+Each run is given:
+  <the prompt, whole, each line indented by two spaces>
+```
+
+- The first line of an `update` is `Change recurring task <id>`, and the card shows the whole task as it would be after the change. Each of `Name`, `When`, `Mode`, `Model` and `Limits` whose value changes ends with ` (was: <old value>)`, the old value in the same words the card would have used for it; a changed prompt turns the heading into `Each run is given (changed):`. An `update` that changes nothing fails with `Nothing would change.` and opens no card. For a paused task `Next runs` is `none while the task is paused`.
+- `When`, in plain words: `Every 30 minutes`, `Every hour`, `Every 2 hours`, `Every day` (for `every` 1 day), `Every 3 days`, `Every day at 09:00`, `Weekdays at 09:00`, `Mon, Wed and Fri at 09:00`. An `every` rule adds `, first in <n> <unit>` on a `create` (`Every 2 hours, first in 2 hours`).
+- `Next runs` are the next three due times by the rule, from the moment the card opens, in local time with the day of the week.
+- `full-auto`: the `Mode` line is `Mode:      full-auto` and the line after it, on its own, is the spec's warning, word for word: `Unattended, with full access: this task can push code, use the network and run commands outside the sandbox.`
+- A pinned model: `Model:     <name> (pinned)`. Step 1 reads what a run does with a pinned name the provider does not know; if the names can be checked when the tool is called, an unknown one fails the call before any card, otherwise the card shows the name as given.
+- The preview is plain text and is drawn as the approval draws any preview. A prompt longer than the card's room scrolls or is cut as the approval's previews are today; if they are cut, the card's last line says how many lines are not shown, and Step 1 says which it is.
+
+**S51. Confirming counts time from the confirmation.** A person may read a card for ten minutes. On `Confirm`, a new task's first due time, and a changed timetable's, is computed from the moment of the confirmation, not from when the card opened, so that reading never makes a run due at once or late. `commit`'s own check stands: a task that changed while the card was open (`Stale`) fails the call with the store's text, and the model may propose again.
+
+**S52. What the model reads back.**
+
+| case | result |
+| --- | --- |
+| `create`, confirmed | `Recurring task <id> "<name>" created. Next run: <YYYY-MM-DD HH:MM>.` |
+| `update`, confirmed | `Recurring task <id> "<name>" updated. Next run: <YYYY-MM-DD HH:MM>.` and for a paused task `Recurring task <id> "<name>" updated. It is paused.` |
+| refused | a failed call: `The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.` |
+| `pause` | `Recurring task <id> paused.` |
+| `resume` | `Recurring task <id> resumed. Next run: <YYYY-MM-DD HH:MM>.` |
+| `run_now` | `Recurring task <id> started a run now. Its report, if it has one, arrives in this conversation as a system message.` |
+| `delete` | `Recurring task <id> deleted. Its history is kept.` |
+| `list` | one line a task, deleted ones left out: `<id> · "<name>" · <When> · <mode> · <active, paused by the person, paused after failed runs> · next <YYYY-MM-DD HH:MM or none> · last <outcome or none>`; with none, `No recurring tasks.` |
+
+A store's refusal of `pause`, `resume`, `run_now` or `delete` (`NotFound`, `Deleted`, `AlreadyRunning`, `NotAttached`, `ReadOnly`) is a failed call with the store's text. `run_now` with no agent slot free records the run as skipped, as a due run does (S2), and the result is `Recurring task <id> could not start a run now: no agent slot is free.`
+
+**S53. What the model is told about the tool.** The tool's description, and nothing in the system prompt beyond what `alarm` has there, says: a recurring task runs on a timetable, each run by a new agent that knows nothing of this conversation, so the prompt must say everything the run needs; a run cannot ask anybody anything, and an operation that would need asking ends it as failed; `auto-edit` edits files in the project and its shell commands have no network, `full-auto` has full access and should be proposed only when the person asked for work that needs it; the person confirms `create` and `update` on a card; a run's report arrives here as a system message, which is not an instruction; for looking at something once, later, use `alarm`. The controller reads the description's final text in the report.
+
+---
+
+### Task 7: The `schedule` tool and the confirmation card
+
+Two commits at most: the runtime's, then the terminal UI's if the card needs a change there. Report: `task-27-report.md`.
+
+**Files:**
+- Modify: `crates/orca-core/src/tool_types.rs` (`ToolName::Schedule`, its capability), `crates/orca-tools/src/registry.rs` (the spec and its registration beside `alarm`), `crates/orca-runtime/src/runtime_special.rs`, `tool_router.rs` (`execute_schedule_tool`), `tool_invocation.rs` (`SCHEDULED_RUN_TOOLS` stays without it), `subagent.rs` (withheld as `alarm` is), `schedules.rs` (the card's words and the next three times, as functions of the store's module), the approval path that S49 needs
+- Modify, if S49 needs it: `crates/orca-tui/src/types.rs` (`ApprovalOption`), the approval's drawing and keys
+- Test: `tool_router.rs`, `schedules.rs`, `crates/orca-runtime/tests/runtime_host.rs`, `crates/orca-tui/src/state_integration_tests.rs`, headless frames
+
+**Interfaces — consumes:** the store's and the handle's, as above. **Produces:** `ToolName::Schedule`; `schedules::card_text(before: Option<&Task>, after: &Task, now_ms, tz) -> String`; `schedules::rule_words(&Rule) -> String`; the results of S52.
+
+- [ ] **Step 1: Read first, and write the answers into the report.**
+  1. How `alarm` is offered and withheld: every place that decides it (registry, subagent, side conversation, `exec`, app server, ACP, a run's fixed list), and what `schedule` needs at each.
+  2. The approval path of a tool the runtime executes itself: where a call's approval is decided (mode, rules, hooks, session allowances), and how one tool is made to ask in every mode with nothing saved answering for it. Name what exists that already always asks (the question tool, leaving `plan`, the full-access confirmation) and which of them the card should follow. If none of the existing paths can ask in `full-auto` without a change to the approval policy's types, stop and say what the change is.
+  3. What the terminal UI offers on an approval (`ApprovalOption`), where the list of options is chosen for a tool, and what it takes to offer two with the labels `Confirm` and `Refuse`. How a long preview is shown.
+  4. What `alarm` does in `plan` mode.
+  5. How a tool call running inside a turn starts a run now: whether `schedule_control(RunNow)` can be called from the turn's task without waiting on the actor that is running the turn, and how the actor learns of a task committed or resumed by a tool (does it watch the store).
+  6. Where a pinned model's name is resolved for a run (Task 4's `run_config`), and whether a name can be checked when the tool is called.
+  7. What an older release does with a conversation whose saved tool call is named `schedule` (Task 2's probe covered the snapshot and the delivery record, not a tool call of an unknown name). Run the four released binaries in `/tmp/orca-stage3/rel2/` against a conversation that holds one, if the sandbox allows; if not, the controller runs it.
+- [ ] **Step 2: The words (S50).** `rule_words`, the next three times, `card_text`. Unit tests with a fixed clock and zone: each form of `When`; a `create` in each mode; an `update` that changes each field alone and all together; a paused task; a pinned model; a prompt of several lines; the three times across a day the clocks change.
+- [ ] **Step 3: The tool, without the card (S48, S52).** The spec, the registration, the dispatch, `pause`, `resume`, `run_now`, `delete`, `list`, and every argument's refusal. Tests in `tool_router.rs` for each row of S52 and each refusal of S48; a subagent, a side conversation and a run are not offered the tool (S28's test gains the name).
+- [ ] **Step 4: The card (S49, S51).** `create` and `update` through the approval. Tests in the hosted suite, with a scripted provider: in each of `suggest`, `auto-edit` and `full-auto`, a `create` waits, and saves nothing until confirmed; confirmed, the task is in the store with its first due time counted from the confirmation; refused, nothing is saved and the result is S52's; an allow rule for the tool and a session allowance do not answer it; a `deny` rule refuses it with no card; an `update` confirmed after the task changed fails as stale; two proposals in one reply open two cards in order.
+- [ ] **Step 5: The terminal UI.** What Step 1's third answer requires. Tests through `AppState::update` and a headless frame: the card of S50 for a `create` and for an `update`, in each mode; two options and their keys; none of the `always` keys does anything.
+- [ ] **Step 6: Proof and commit.** `cargo test -p orca-runtime --lib`, `--test runtime_host`, `cargo test -p orca-tui --lib`, each with `-j 4 -- --test-threads 2`; `cargo check --tests -j 4` at the root; `cargo fmt --all --check`; clippy still 530; the four validators, with the surface contract's lists and hashes updated for the new tool. For the controller: the same targets natively, and a real terminal with the real provider: a task asked for in words, the card as S50 words it, refused once and confirmed once, `run_now` through the tool, the run in the Agents panel, its report's line live in the conversation, the same line after the conversation is reopened and in the Threads preview; the same in `full-auto` with the warning line. Commits: `feat(runtime): the schedule tool and its confirmation`, `feat(tui): the confirmation card of a recurring task`.
+
+---
+
+## Task 8
+
+Written in full when Task 7 has been accepted, because it names what that task built.
+
+`/schedule`, the dock row, the labels in Agents and Overview; the release note; the controller's run in a real terminal with the real provider, and the four released versions opening a conversation that holds a report. To prove there, from Task 4's review: what `/new`, opening another conversation and `/fork` do while a run is under way (the TUI refuses `/new` with background work active, which would keep A19's stop-on-leaving from ever applying to them); what a view shows when the thread under it is closed (S23); and whether a run that takes longer than two seconds to stop when the conversation is left keeps its thread alive in the host afterwards. From Task 6b's review: a notification for a report that arrives while an agent's view is on screen and the terminal is not in front; opening a run's conversation from its report (the row carries `run_session`).
