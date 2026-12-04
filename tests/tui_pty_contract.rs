@@ -3822,8 +3822,7 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
         &process,
         &mut output,
         |screen| {
-            screen.contains("thinking,")
-                && screen.contains("Subagents · 1")
+            screen.contains("Subagents · 1")
                 && screen.lines().any(|line| {
                     line.chars()
                         .skip(113)
@@ -3833,6 +3832,7 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
         },
         "Overview did not show the running agent",
     );
+    assert!(!frame.contains("Agents 1 active"), "{frame}");
     let row = frame
         .lines()
         .position(|line| {

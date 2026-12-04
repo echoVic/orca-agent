@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn console_center_hit_targets_follow_the_composer_surface_and_dock() {
+    fn console_center_hit_targets_follow_the_composer_and_surface() {
         let mut fixture = console_conversation_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);
         console_key(&mut fixture, 't');
@@ -1523,13 +1523,6 @@ mod tests {
         assert_eq!((composer.x, composer.width), (35, 77));
         route_surface_event(&mut fixture, mouse_down(composer.x + 5, composer.y + 1));
         assert!(fixture.state.viewport.composer_mouse_selecting);
-        let dock = fixture.state.agent_hit_areas.iter().find(|hit| matches!(&hit.target, crate::agent_workspace::AgentHitTarget::DockAgent(id) if id == "reviewer")).unwrap().rect;
-        assert_eq!((dock.x, dock.width), (35, 77));
-        route_surface_event(&mut fixture, mouse_down(dock.x + 5, dock.y));
-        assert!(matches!(
-            fixture.action_rx.try_recv(),
-            Ok(UserAction::FocusChildThread { .. })
-        ));
         submit_slash(&mut fixture, "/mcp");
         draw_surface_fixture(&mut fixture, 160, 40);
         let geometry = fixture.state.surface_geometry.as_ref().unwrap();
@@ -1542,8 +1535,101 @@ mod tests {
     }
 
     #[test]
+    fn console_center_clicks_do_not_open_hidden_activity_rows() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 77, 39);
+        let activity_rows: Vec<_> = fixture
+            .state
+            .agent_hit_areas
+            .iter()
+            .map(|hit| 1 + hit.rect.y)
+            .collect();
+        assert!(activity_rows.len() >= 2);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        draw_surface_fixture(&mut fixture, 160, 40);
+        for row in activity_rows {
+            route_surface_event(&mut fixture, mouse_down(40, row));
+        }
+        assert!(fixture.state.command_surface.is_none());
+        assert!(fixture.state.conversation_target().task_id().is_none());
+        assert!(fixture.action_rx.try_recv().is_err());
+        assert!(fixture.state.agent_hit_areas.is_empty());
+    }
+
+    fn assert_console_overview_lists_agents(width: u16, height: u16, overview_over_center: bool) {
+        let mut fixture = console_conversation_fixture();
+        let ordinary = draw_surface_fixture(&mut fixture, width, height);
+        assert!(ordinary.contains("Agents 1 active"), "{ordinary}");
+        assert!(
+            ordinary.contains("Review the test case · running"),
+            "{ordinary}"
+        );
+
+        console_key(&mut fixture, 't');
+        let buffer = draw_fixture_buffer(&mut fixture, width, height);
+        let area = fixture.state.viewport.stack_area.unwrap();
+        let center = (area.y..area.bottom())
+            .map(|row| {
+                (area.x..area.right())
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if overview_over_center {
+            surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        }
+        let overview = draw_surface_fixture(&mut fixture, width, height);
+        assert!(overview.contains("Subagents · 1"), "{overview}");
+        assert!(
+            overview.contains("Review the test case · running"),
+            "{overview}"
+        );
+        assert!(!center.contains("Agents 1 active"), "{center}");
+        assert!(!center.contains("Review the test case"), "{center}");
+        assert!(center.contains("→ Add a regression case"), "{center}");
+
+        console_key(&mut fixture, 't');
+        let ordinary = draw_surface_fixture(&mut fixture, width, height);
+        assert!(ordinary.contains("Agents 1 active"), "{ordinary}");
+    }
+
+    #[test]
+    fn three_column_console_lists_agents_in_overview() {
+        assert_console_overview_lists_agents(160, 40, false);
+    }
+
+    #[test]
+    fn two_column_console_lists_agents_in_overview() {
+        assert_console_overview_lists_agents(120, 34, true);
+    }
+
+    #[test]
+    fn console_center_keeps_the_running_plan_step_and_queued_preview() {
+        let mut fixture = console_conversation_fixture();
+        let queued = crate::queued_input::QueuedUserMessage::from_composer(
+            "Check the results next".into(),
+            Vec::new(),
+            orca_runtime::mentions::MentionBindings::default(),
+        )
+        .unwrap();
+        fixture.state.enqueue_user_message(queued).unwrap();
+        for (width, height) in [(160, 40), (120, 34)] {
+            draw_surface_fixture(&mut fixture, width, height);
+            console_key(&mut fixture, 't');
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            assert!(frame.contains("→ Add a regression case"), "{frame}");
+            assert!(frame.contains("Queued 1"), "{frame}");
+            assert!(frame.contains("Check the results next"), "{frame}");
+            console_key(&mut fixture, 't');
+        }
+    }
+
+    #[test]
     fn conversation_stack_in_a_rect_matches_the_full_frame_view() {
         let mut fixture = console_conversation_fixture();
+        fixture.state.replace_workflow_tasks_for_test(vec![]);
         let full = draw_fixture_buffer(&mut fixture, 77, 39);
         draw_fixture_buffer(&mut fixture, 160, 40);
         console_key(&mut fixture, 't');
