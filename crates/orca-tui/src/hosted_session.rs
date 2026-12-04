@@ -519,7 +519,7 @@ fn start_deliveries_watcher(
     mut updates: tokio::sync::watch::Receiver<Arc<[PresentedDelivery]>>,
     control: TuiSurfaceTaskControl,
     stop: Arc<AtomicBool>,
-) -> io::Result<()> {
+) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("orca-tui-deliveries".into())
         .spawn(move || {
@@ -539,7 +539,6 @@ fn start_deliveries_watcher(
                 }
             }
         })
-        .map(|_| ())
 }
 
 pub(crate) fn announce_runtime_ready(
@@ -2265,13 +2264,22 @@ mod delivery_history_tests {
         let return_stop = control
             .bind_prompt_queue_runtime(thread.clone(), &new)
             .unwrap();
-        let (_publish_return, return_updates) = tokio::sync::watch::channel(Arc::from([
+        let (publish_return, return_updates) = tokio::sync::watch::channel(Arc::from([
             delivery("four", "Four", None),
             delivery("five", "Five", None),
         ]));
-        start_deliveries_watcher(return_updates, control.clone(), return_stop).unwrap();
+        let watcher =
+            start_deliveries_watcher(return_updates, control.clone(), return_stop.clone()).unwrap();
         assert_eq!(recv(&new_events), "four");
         assert_eq!(recv(&new_events), "five");
+
+        control.release_runtime_thread();
+        assert!(!return_stop.load(Ordering::Acquire));
+        publish_return
+            .send(Arc::from([delivery("six", "Six", None)]))
+            .unwrap();
+        watcher.join().expect("watcher exits without panicking");
+        assert!(new_events.is_empty());
         control.shutdown();
         host.shutdown().unwrap();
     }

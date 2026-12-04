@@ -1006,7 +1006,10 @@ impl TuiSurfaceTaskControl {
             last_delivery_ids,
             ..
         } = &mut *hosted;
-        let thread_id = queue_runtime.as_ref().expect("bound runtime").thread_id();
+        let Some(runtime) = queue_runtime.as_ref() else {
+            return false;
+        };
+        let thread_id = runtime.thread_id();
         let start = last_delivery_ids
             .get(thread_id)
             .and_then(|id| deliveries.iter().position(|delivery| &delivery.id == id))
