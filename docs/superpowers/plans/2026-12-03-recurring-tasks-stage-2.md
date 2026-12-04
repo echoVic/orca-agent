@@ -875,6 +875,24 @@ Two commits at most: the runtime's, then the terminal UI's if the card needs a c
 
 ---
 
+## Task 7 correction (2026-12-04)
+
+`f363863e` and `a90b066c` were read by the controller and run. Natively at `a90b066c`: `orca-tui --lib` 2,471 passed, 24 ignored; `runtime_host` 129 passed; `orca-runtime --lib` 2,745 passed, 9 ignored, and two failures in files the task did not touch, each passing alone (`terminal_service::tests::pty_session_applies_ctrl_u_line_kill`, `workflow::host::tests::workflow_bootstrap_retries_stdin_and_delivers_agent_results`). In a real terminal with the real provider: a task asked for in words opened the card of S50 while the conversation was in `full-auto`; refused, nothing was saved and the model said so; proposed again and confirmed, `s1` was created; `run_now` through the tool started a run whose report came as one line and started no turn; an `update` to `full-auto` showed the warning line and the changed prompt; the reopened conversation and the Threads preview showed the tool rows and both reports in the same places.
+
+**S55. Rulings after the review.** One commit for the runtime, one for the terminal UI.
+
+1. *`Next runs` on an update that keeps the timetable* starts at the task's saved next due time and follows the rule from it. As built it counts from the moment the card opens, so an `every 2 hours` task due in twenty minutes is shown as due in two hours, and the person confirms a time the task will not keep. On `create`, and on an `update` that changes the timetable, the line counts from now (S51), as built.
+2. *A `null` argument is an absent one*, in every action, except `model` in `update`, where it removes the pin (S48). The schema allows `null` for `model`, and a model that fills every property writes `"model": null` on `create`; as built that call fails with `Invalid model`. `every: null` beside an `at` is one timetable, not two.
+3. *`(was: …)` of the mode is the mode's name alone*: `Mode:      full-auto (was: auto-edit)`, and `Mode:      auto-edit. It edits files in this project. Its shell commands have no network. (was: full-auto)`.
+4. *A task that is paused when the change is committed has no next due time*, whatever the proposal held. A task paused after failed runs while its card was open, with a changed timetable, kept the due time computed for an active one.
+5. *`list` answers on a read-only store*, as the display does. Every other action refuses there as built.
+6. *The tool's row says what the call was*, as `alarm`'s does (`orca_core::alarm_display::alarm_row_target`, live and rebuilt). As built the row reads `schedule  schedule`. For the documented shapes: `create · <name>`; `update <id>`; `pause <id>`; `resume <id>`; `run now <id>`; `delete <id>`; `list`. A name is shown with its whitespace runs made single spaces. Any other shape keeps the target it has today, and a tool of the same name that is not this one is not touched (the rule `alarm`'s row follows).
+7. *The card's lines are wrapped at spaces.* As built a row is cut at the width whatever is there, so the real card read `/Users/b` / `ytedance` and `commit su` / `bject`. A row ends at the last space that fits and the space is dropped; a word longer than the row is cut at the width; a wrapped prompt line keeps its two-space indent on each row, as built. Columns are counted as built.
+
+Noted for Task 8, not for this correction: while a run was under way `/agents` (the Tasks Workspace) said `No tasks yet`; the console's Overview listed each run, live or ended, as `Commit digest · scheduled`, and after `/new` listed none.
+
+---
+
 ## Task 8
 
 Written in full when Task 7 has been accepted, because it names what that task built.
