@@ -490,6 +490,188 @@ mod tests {
     use orca_core::config::HistoryMode;
 
     #[test]
+    fn a_rewound_report_stays_gone_after_closing_side() {
+        use crate::attachment_routing::accept_attached_tui_event;
+        use crate::hosted_runtime::TuiHostedOperationOutcome;
+        use crate::hosted_session::load_saved_history_fallback;
+        use crate::transcript_state::ChatMessage;
+        use orca_core::rewind::RewindMode;
+        use orca_runtime::runtime_host::HostedTurnRequest;
+        use orca_runtime::schedules::{Outcome, Rule, RunEnd, TaskDraft, TaskMode, Unit};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_owned());
+        config.history_mode = HistoryMode::Record;
+        config.alarms.interactive = true;
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let parent = runtime.start_thread(config.clone(), "main").unwrap();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (root, events) = mpsc::unbounded();
+        let main = SessionAttachmentId::new(1);
+        let routing = Arc::new(Mutex::new(AttachmentRouting::new(main)));
+        let mut sender =
+            spawn_attached_event_sender_with_routing(root.clone(), main, Some(routing.clone()));
+        announce_runtime_ready(&parent, &sender, &control);
+        let main_stop = control.queue_watcher_stop_for_test().unwrap();
+        let actions = TuiSurfaceActions::new(parent.typed_surface());
+        let prompt = "A turn to rewind";
+        let turn = actions
+            .run_turn(
+                HostedTurnRequest::new(prompt),
+                config.clone(),
+                &control,
+                &sender,
+            )
+            .unwrap();
+        assert!(matches!(turn, TuiHostedOperationOutcome::Turn { status } if status == "success"));
+
+        let store = parent.schedules().unwrap();
+        let draft = TaskDraft {
+            name: "Daily report".into(),
+            rule: Rule::Every {
+                n: 5,
+                unit: Unit::Minutes,
+            },
+            prompt: "Report on the workspace".into(),
+            mode: TaskMode::AutoEdit,
+            model: None,
+            run_limit_secs: None,
+            failure_limit: None,
+        };
+        let task = store
+            .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+            .unwrap();
+        let settle = |body: &str| {
+            let run = store.run_now(&task.id, &chrono::Local).unwrap();
+            store
+                .settle(
+                    &run.run_id,
+                    RunEnd {
+                        outcome: Outcome::Report,
+                        reason: None,
+                        text: Some(body.into()),
+                        ended_at_ms: store.now_ms(),
+                        tokens: 0,
+                        cost: 0.0,
+                        run_session: None,
+                    },
+                    &chrono::Local,
+                )
+                .unwrap();
+        };
+        let mut state = crate::types::AppState::new(
+            mpsc::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            home.path().display().to_string(),
+        );
+        state.active_session_attachment = Some(main);
+        state.push_message(ChatMessage::User(prompt.into()));
+        let receive_report = |state: &mut crate::types::AppState, body: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let event = events.recv_deadline(deadline).expect(body);
+                if let Ok(Some(event)) = accept_attached_tui_event(state, event) {
+                    let id = match &event {
+                        TuiEvent::Delivery(delivery) if delivery.body.as_deref() == Some(body) => {
+                            Some(delivery.id.clone())
+                        }
+                        _ => None,
+                    };
+                    state.update(event);
+                    if let Some(id) = id {
+                        return id;
+                    }
+                }
+            }
+        };
+        settle("Report before rewind");
+        let removed = receive_report(&mut state, "Report before rewind");
+        assert!(state.delivery_already_visible(&removed));
+        let session_id = parent.session_id().unwrap();
+        assert!(
+            load_saved_history_fallback(session_id)
+                .unwrap()
+                .deliveries
+                .iter()
+                .any(|entry| entry.delivery.id == removed)
+        );
+
+        let target = actions.list_rewind_checkpoints().unwrap().pop().unwrap();
+        assert_eq!(target.prompt_preview, prompt);
+        let rewind = actions
+            .rewind_checkpoint(&target.message_id, RewindMode::Conversation, false)
+            .unwrap();
+        assert!(!rewind.report.dry_run);
+        state.update(TuiEvent::RewindCompleted(rewind));
+        assert!(!state.delivery_already_visible(&removed));
+        assert!(
+            load_saved_history_fallback(session_id)
+                .unwrap()
+                .deliveries
+                .is_empty()
+        );
+        let (_, rebuilt) =
+            read_hosted_projection_batch(&parent, HistoryTarget::Conversation).unwrap();
+        assert!(
+            !rebuilt.messages.iter().any(
+                |row| matches!(row, ChatMessage::Delivery(delivery) if delivery.id == removed)
+            )
+        );
+        let feed = parent.subscribe_deliveries().unwrap();
+        assert!(feed.borrow().iter().any(|delivery| delivery.id == removed));
+
+        let mut thread = Some(parent.clone());
+        let mut side = None;
+        let mut attachment = main;
+        let config = Arc::new(Mutex::new(config));
+        let mut act = |action| {
+            handle_hosted_side_action(
+                action,
+                &mut thread,
+                &mut side,
+                &runtime.handle(),
+                &config,
+                &Default::default(),
+                &root,
+                &mut sender,
+                &mut attachment,
+                &routing,
+                &control,
+                &Default::default(),
+            );
+        };
+        act(HostedSideAction::Start { prompt: None });
+        assert_ne!(
+            control.runtime_thread().unwrap().thread_id(),
+            parent.thread_id()
+        );
+        assert!(main_stop.load(std::sync::atomic::Ordering::Acquire));
+        act(HostedSideAction::Close);
+        assert!(side.is_none());
+        assert_eq!(attachment, main);
+        assert_eq!(
+            control.runtime_thread().unwrap().thread_id(),
+            parent.thread_id()
+        );
+        let return_stop = control.queue_watcher_stop_for_test().unwrap();
+        let stop_changed = !Arc::ptr_eq(&main_stop, &return_stop);
+        eprintln!("main watcher stop token changed after side close: {stop_changed}");
+        assert!(stop_changed);
+        // The watcher feeds rows in order, so this report follows any replay.
+        settle("Report after side close");
+        let new_report = receive_report(&mut state, "Report after side close");
+        assert!(state.delivery_already_visible(&new_report));
+        control.shutdown();
+        runtime.shutdown().unwrap();
+        assert!(
+            !state.delivery_already_visible(&removed),
+            "rewound report returned after closing side"
+        );
+    }
+
+    #[test]
     fn side_conversation_reads_saved_mcp_settings_without_editing_main() {
         let home = crate::test_support::isolate_orca_home();
         let mut config = crate::test_support::test_run_config();

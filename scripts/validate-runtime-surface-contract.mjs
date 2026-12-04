@@ -1388,6 +1388,10 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     1,
   ],
   [
+    "crates/orca-tui/src/operation_controller.rs:hand_off_deliveries:last_delivery_ids.insert",
+    1,
+  ],
+  [
     "crates/orca-tui/src/operation_controller.rs:await_queue_interaction:hosted.queue_interactions.insert",
     1,
   ],

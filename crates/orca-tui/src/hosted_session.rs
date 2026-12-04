@@ -517,30 +517,16 @@ fn start_alarms_watcher(
 
 fn start_deliveries_watcher(
     mut updates: tokio::sync::watch::Receiver<Arc<[PresentedDelivery]>>,
-    event_sink: Arc<Mutex<Option<mpsc::Sender<TuiEvent>>>>,
+    control: TuiSurfaceTaskControl,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("orca-tui-deliveries".into())
         .spawn(move || {
-            let mut last_id = None;
             while !stop.load(Ordering::Acquire) {
                 let deliveries = updates.borrow_and_update().clone();
-                let start = last_id
-                    .as_ref()
-                    .and_then(|id| deliveries.iter().position(|delivery| &delivery.id == id))
-                    .map_or(0, |index| index + 1);
-                for delivery in &deliveries[start..] {
-                    let sender = event_sink.lock().unwrap_or_else(|error| error.into_inner());
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Some(sender) = sender.as_ref()
-                        && sender.send(TuiEvent::Delivery(delivery.clone())).is_err()
-                    {
-                        return;
-                    }
-                    last_id = Some(delivery.id.clone());
+                if !control.hand_off_deliveries(&stop, &deliveries) {
+                    return;
                 }
                 loop {
                     match updates.has_changed() {
@@ -583,8 +569,7 @@ pub(crate) fn announce_runtime_ready(
         let _ = event_tx.send(TuiEvent::PromptQueueUpdated(snapshot));
     }
     if let (Some(stop), Some(updates)) = (&watcher_stop, thread.subscribe_deliveries())
-        && let Err(error) =
-            start_deliveries_watcher(updates, control.prompt_queue_event_sender(), stop.clone())
+        && let Err(error) = start_deliveries_watcher(updates, control.clone(), stop.clone())
     {
         let _ = event_tx.send(TuiEvent::Error(format!(
             "failed to start deliveries watcher: {error}"
@@ -2227,15 +2212,23 @@ mod delivery_history_tests {
 
     #[test]
     fn delivery_watcher_reads_the_initial_feed_and_uses_the_rebound_sender() {
+        let home = isolate_orca_home();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_owned());
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "main").unwrap();
+        let other = host.start_thread(config, "other").unwrap();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
         let first = delivery("one", "One", None);
         let second = delivery("two", "Two", None);
         let third = delivery("three", "Three", None);
         let (publish, updates) =
             tokio::sync::watch::channel(Arc::from([first.clone(), second.clone()]));
         let (old, old_events) = mpsc::unbounded();
-        let sink = Arc::new(Mutex::new(Some(old)));
-        let stop = Arc::new(AtomicBool::new(false));
-        start_deliveries_watcher(updates, sink.clone(), stop.clone()).unwrap();
+        let stop = control
+            .bind_prompt_queue_runtime(thread.clone(), &old)
+            .unwrap();
+        start_deliveries_watcher(updates, control.clone(), stop).unwrap();
         let recv = |events: &mpsc::Receiver<TuiEvent>| {
             let TuiEvent::Delivery(delivery) = events.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
@@ -2246,11 +2239,41 @@ mod delivery_history_tests {
         assert_eq!(recv(&old_events), "one");
         assert_eq!(recv(&old_events), "two");
         let (new, new_events) = mpsc::unbounded();
-        *sink.lock().unwrap() = Some(new);
-        publish.send(Arc::from([first, second, third])).unwrap();
+        assert!(
+            control
+                .bind_prompt_queue_runtime(thread.clone(), &new)
+                .is_none()
+        );
+        publish
+            .send(Arc::from([first, second, third.clone()]))
+            .unwrap();
         assert_eq!(recv(&new_events), "three");
         assert!(old_events.is_empty());
-        stop.store(true, Ordering::Release);
+
+        let (other_tx, other_events) = mpsc::unbounded();
+        let other_stop = control
+            .bind_prompt_queue_runtime(other.clone(), &other_tx)
+            .unwrap();
+        let (_publish_other, other_updates) = tokio::sync::watch::channel(Arc::from([
+            delivery("other", "Other thread", None),
+            third.clone(),
+        ]));
+        start_deliveries_watcher(other_updates, control.clone(), other_stop).unwrap();
+        assert_eq!(recv(&other_events), "other");
+        assert_eq!(recv(&other_events), "three");
+
+        let return_stop = control
+            .bind_prompt_queue_runtime(thread.clone(), &new)
+            .unwrap();
+        let (_publish_return, return_updates) = tokio::sync::watch::channel(Arc::from([
+            delivery("four", "Four", None),
+            delivery("five", "Five", None),
+        ]));
+        start_deliveries_watcher(return_updates, control.clone(), return_stop).unwrap();
+        assert_eq!(recv(&new_events), "four");
+        assert_eq!(recv(&new_events), "five");
+        control.shutdown();
+        host.shutdown().unwrap();
     }
 
     #[test]
