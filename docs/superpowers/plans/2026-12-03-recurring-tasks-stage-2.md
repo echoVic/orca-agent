@@ -983,8 +983,64 @@ One commit. Report: `task-28-report.md`.
 
 ---
 
-## Task 9
+## Task 8 accepted (2026-12-04)
 
-Written in full when Task 8 has been accepted.
+Task 8 came back as `ef5a45b2` after three stops (S60, S61, S62). The controller read the whole commit. Natively at `ef5a45b2`: `orca-tui --lib` 2,483 passed, 24 ignored; `runtime_host` 129 passed; `orca-runtime --lib` 2,752 passed, 9 ignored, and two failures in files the task did not touch, each passing alone (`workflow::host::tests::workflow_bootstrap_retries_stdin_and_delivers_agent_results`, `workspace_observation::tests::directory_symlink_swap_never_observes_outside_files`). In a real terminal with the real provider, an alarm and two tasks set by the agent: the dock read `◷ 13:59 · Check the CI run · 2 more`; `/schedule` listed `a1`, `s1`, `s2` by time with the hints of the selected row; `Ctrl+S` gave `s1 paused.`, the row `s1 · paused · Commit digest · Every 30 minutes` at the foot of the list with the selection on it, and the dock `· 1 more`; `Ctrl+S` again gave `s1 resumed. Next run: 2026-12-04 14:10.` and the row back in its place; `Ctrl+R` gave `s1 started a run.`, the row ` · running` without the `Ctrl+R` hint, then ` · last report` and the report's line in the conversation; the detail ended `Last run: 2026-12-04 13:40 · report`; `Ctrl+D` opened `Delete recurring task s1?` with the name and `Its history is kept.`, and confirming gave `s1 deleted. Its history is kept.`; a query with no match read `Nothing matches.`; after the conversation was reopened the dock and the page showed the alarm and `s2` as before. Validator pins moved as S62 allows and no further (`schedule.mutate`, the two call sites, the action count 59 to 60 and the manifest's digest).
 
-A run as an agent, by S6: rows for the runs under way in `/agents` and in the console's Overview, from the schedule store's view, named `<task name> · scheduled`; the view of a run opened from its row, a message typed there going to the run (A20), stop from the row and from inside the view through `ScheduleControl::StopRun` (ending `interrupted`, `Stopped by you`); the Overview's saved rows without the conversations of runs; `--resume latest` and the pickers never choosing a run's conversation. Leaving, by A19: `/new`, `/fork` and opening another conversation with a run under way stop the run as quitting does and say so, and the quit line counts runs. Then the release note in `docs/releases/unreleased.md`, the four released versions opening a conversation that holds tasks, a `schedule` call and a report, and the controller's last run in a real terminal. To prove there, from Task 4's review: what a view shows when the thread under it is closed (S23); whether a run that takes longer than two seconds to stop when the conversation is left keeps its thread alive in the host afterwards. Left for stage 3 with the rest of its kind (R1): a notification for a report that arrives while an agent's view is on screen, and opening a run's conversation from its report or from history.
+One correction, carried into Task 9's first step: the detail is drawn by the page's wrapper, which makes every run of spaces one, so the card's columns are gone (`Name: Commit digest`) and the prompt stands under `Each run is given:` without its indent, where a prompt line such as `Mode: …` would read as a field.
+
+---
+
+## Amendments before Task 9 (2026-12-04)
+
+The outline's Task 9 is two tasks. Task 9 is a run as an agent: its row, its view, a message to it, stopping it. Task 10 is leaving the conversation, the pickers, the release note and the proofs that end the stage.
+
+**S63. A run under way is a row among the agents.**
+
+- For each entry of `SchedulesView.live`, `/agents` (the Tasks Workspace) and the console's Overview show one row built as an agent's row is, named `<task name> · scheduled`, at work, with the live entry's start time. It stands among the agents by the rule the list orders them with; if that rule needs a value a run does not have, after the agents, by start time.
+- The row is there while the entry is in `live` and goes when the entry goes. An ended run has no row: its report is the line in the conversation, and its history is `/schedule`'s (opening it is stage 3).
+- `No tasks yet` is said only when there is neither an agent nor a run.
+- The Overview's list of saved conversations leaves out the conversations of runs, live or ended, so a run is never listed twice and ended runs do not pile up there.
+- Wherever else the main conversation's view shows its agents at work (the dock's rows, a count), a run under way is shown as one of them. Where being shown would also change what a turn, Esc or the prompt queue does, it is not added there, and the report says where.
+- A child's and a side conversation's view list what they list today.
+
+**S64. A run's view.** Enter on the row opens the run's conversation as an agent's view, by S6's lookup (the conversation, the task's id, the run's id and revision and the bound live thread id, from the schedule store's view; a stale revision is refused; a row bound again refuses input). The view is named as the row is. What is typed there is queued to the run as it is to an agent (A20) and does not reach the main conversation. When the run has ended the view stays, and input is refused with the sentence a finished agent's view gives. When the thread under the view is closed (S23: the task's next run starts, the task is deleted) the view shows what Step 1 proves it shows; the ruling wanted is that what was on screen stays readable, nothing can be sent, and the return to the main conversation works. The return is an agent's view's return.
+
+**S65. Stopping a run.** The row's stop and the view's stop are an agent's (the same keys, the same confirmation where an agent's has one) and go to `thread.schedule_control(ScheduleControl::StopRun { run_id })`, not to the main conversation's task ledger. The run ends `interrupted` with the reason `Stopped by you` (A20): not a failure, not counted towards the pause. The person sees the row go, the notice an agent's stop gives, and ` · last interrupted` in `/schedule`; what an interrupted run brings into the conversation is as Task 6 built it. Esc in the main conversation does not stop a run (A19). The action is `ScheduleCommand::StopRun { run_id: String }` (S58), unless Step 1 shows that `UserAction::StopTask` carrying a run's agent task id can be turned to the schedule's route in the two places it is handled without changing what it means for an agent; then that, and say why. The handle's call site is entered in the validator as S62 enters the store's, for this site only.
+
+**S66. The detail keeps the card's shape** (Task 8's correction). In `/schedule` a task's detail shows the columns `card_text` gives (`Name:      Commit digest`) and the prompt's lines under `Each run is given:` with their two-space indent, wrapped rows of the prompt included, as the confirmation card draws them. The change touches the schedule page only; no other page's detail is drawn differently. If that cannot be had without changing the shared wrapper for other pages, stop on this item alone, say what it would take, and go on with the rest.
+
+---
+
+### Task 9: A run as an agent
+
+Two commits: `fix(tui): keep the card's shape in a recurring task's detail`, then `feat(tui): a recurring task's run among the agents`. Report: `task-29-report.md`.
+
+**Files (expected; Step 1 corrects the list):**
+- Modify: `crates/orca-tui/src/surfaces/schedule.rs` (S66); the Tasks Workspace's and the Overview's row sources (`surface_projection.rs`, `console/overview.rs`, `session_catalog.rs`); `hosted_child.rs` (`focus_child` and S6's second lookup); `agent_workspace_actions.rs`; `action_dispatcher.rs`, `hosted_controller.rs`, `protocol.rs` (stop); `ui.rs` (the dock's agent rows); `surface_boundary_tests.rs`; the validator and manifest for what S65 names
+- Test: beside each, and the hosted TUI tests beside the agents' (`app_integration_tests.rs`)
+
+**Interfaces — consumes:** `AppState.schedules` (`SchedulesView.live`, `LiveRun { task_id, run_id, agent_task_id, thread_id, started_at_ms }`); `RuntimeThreadHandle::schedule_control(ScheduleControl::StopRun { run_id })`; `UserAction::FocusChildThread`; the prototype of Task 1 for S6's lookup. **Produces:** rows for runs in the two lists; a run's view; `ScheduleCommand::StopRun` (or the route Step 1 chooses).
+
+- [ ] **Step 1: Read first, and write the answers into the report.**
+  1. Where the Tasks Workspace and the Overview take their rows from, how they are ordered, what an agent's row holds that a `LiveRun` and its task do not, and where `No tasks yet` is decided.
+  2. How the Overview finds the saved conversations of the main one, and what marks a run's conversation among them (the marker `scheduled_runs::ordinary_child_has_no_scheduled_run_marker` tests).
+  3. Every other place the main conversation's view shows its agents at work, and for each whether showing a run there changes anything but the display.
+  4. `focus_child` and the bridge, step by step, against S6's list: what the second lookup reads from the schedule store's view, what a stale revision and a rebound row do, where a typed message goes. What the prototype of Task 1 did and what of it is kept.
+  5. What an agent's row and an agent's view do to stop it (keys, confirmation, notice, `StopOrigin`), and what `ScheduleControl::StopRun` answers with. Which of S65's two routes is the smaller.
+  6. What a view shows when the thread under it is closed: write the test (a run's view open, the task's next run started; and the task deleted) and report what it shows. If it is not what S64 wants, stop on that and say what it would take.
+  7. How the detail's lines are drawn and what keeps columns and indent for this page alone (S66).
+  Stop after Step 1 only if an answer contradicts a ruling or asks for a boundary, a saved format or a new field of the runtime's surface; otherwise go on.
+- [ ] **Step 2: The detail (S66).** Tests: the columns and the indent in the headless frame of the page, at a width that wraps the prompt; the alarms' detail unchanged. First commit.
+- [ ] **Step 3: The rows (S63).** Tests: a run under way is a row in both lists with its name and start; it goes when the live entry goes; an ended run has none; the Overview's saved list holds no run's conversation, live or ended; `No tasks yet` with neither; a child's and a side conversation's view unchanged; each other place of Step 1's third answer.
+- [ ] **Step 4: The view (S64).** Tests, hosted, with a real run held open by a scripted provider: Enter opens the run's conversation; a typed message reaches the run and not the main conversation; a stale revision is refused; after the run ends the view stays and refuses input with the agent's sentence; Step 1's sixth answer as tests; the return to the main conversation.
+- [ ] **Step 5: Stop (S65).** Tests: stop from the row and from inside the view end the run `interrupted` with `Stopped by you`, the failures' count unchanged, the row gone, the notice shown, ` · last interrupted` on the page; Esc in the main conversation leaves the run at work; the main conversation's task ledger is not asked to stop it; the boundary test and the validator know the new action and call site.
+- [ ] **Step 6: Proof and commit.** As Task 8's Step 6, on both paths where there are two (live, and after the conversation is reopened while a run is under way: the run was stopped by leaving, so no row). For the controller: the same targets natively, and a real terminal with the real provider: a task whose run takes a minute; its row in `/agents` and in the Overview; its view, a message to it, the return; stop from the row; the page afterwards.
+
+---
+
+## Task 10
+
+Written in full when Task 9 has been accepted.
+
+Leaving, by A19: `/new`, `/fork` and opening another conversation with a run under way stop the run as quitting does (`ScheduleControl::Leave`) and say so, and the quit line counts runs. `--resume latest` and the pickers never choose a run's conversation. Then the release note in `docs/releases/unreleased.md`, the four released versions opening a conversation that holds tasks, a `schedule` call and a report, and the controller's last run in a real terminal. To prove there, from Task 4's review: whether a run that takes longer than two seconds to stop when the conversation is left keeps its thread alive in the host afterwards. Left for stage 3 with the rest of its kind (R1): a notification for a report that arrives while an agent's view is on screen, and opening a run's conversation from its report or from history.
