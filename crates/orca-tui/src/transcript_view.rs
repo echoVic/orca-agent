@@ -462,7 +462,6 @@ impl From<&Theme> for ThemeIdentity {
 #[derive(Clone, Debug)]
 struct CachedMessage {
     search_generation: u64,
-    searchable: bool,
     revision: u64,
     width: usize,
     theme: ThemeIdentity,
@@ -749,10 +748,7 @@ impl TranscriptRenderCache {
 
         let mut matches = Vec::new();
         for message_index in first_retained_message.min(self.entries.len())..self.entries.len() {
-            let Some(cached) = self.entries[message_index]
-                .as_ref()
-                .filter(|entry| entry.searchable)
-            else {
+            let Some(cached) = self.entries[message_index].as_ref() else {
                 search_index.entries[message_index] = None;
                 continue;
             };
@@ -1191,7 +1187,6 @@ impl TranscriptRenderCache {
         self.next_search_generation = next_generation(self.next_search_generation);
         self.entries[index] = Some(CachedMessage {
             search_generation: self.next_search_generation,
-            searchable: !matches!(message, ChatMessage::Delivery(_)),
             revision,
             width,
             theme: theme_identity,

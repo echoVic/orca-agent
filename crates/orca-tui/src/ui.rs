@@ -16364,7 +16364,13 @@ mod tests {
                 .draw(|frame| render(frame, &mut state, &TextArea::default(), &theme))
                 .unwrap();
             state.refresh_transcript_search();
-            assert_eq!(state.transcript.search.match_count(), 1, "{label}");
+            assert_eq!(state.transcript.search.match_count(), 2, "{label}");
+            if let Some(body) = body {
+                let body_query = body.split_whitespace().next().unwrap();
+                state.replace_transcript_search_query(body_query);
+                state.refresh_transcript_search();
+                assert_eq!(state.transcript.search.match_count(), 1, "{body}");
+            }
         }
     }
 
