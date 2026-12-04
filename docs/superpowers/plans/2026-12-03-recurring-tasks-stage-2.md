@@ -1124,6 +1124,11 @@ Step 1 checks each sentence against the code and the earlier reports (the limits
 - `**New runs start only while their conversation is open in the terminal UI.** When you reopen the conversation, each active task makes up at most one missed run. Leaving the conversation, by `/new`, `/fork`, opening another one or quitting, stops its runs under way.`
 - `**`orca storage` keeps the conversations of runs**, even when their task's conversation has been deleted.`
 
+**S74. A compressed conversation opened in the terminal by its id** (Task 10's second stop; `cf817b96` is committed, the rest is in the working tree). `--resume <run id>` of a run's conversation that is archived and compressed fails with `prepared surface owner identity changed during materialization`: the owner is prepared on the `.jsonl.zst` path, the writer restores the file to `.jsonl`, and the two no longer agree. S14 and S71's "stays possible" rested on reading a conversation by id, which works in all three states, not on starting an interactive thread from it. Nothing in that path is of this stage.
+
+1. Run the same explicit resume on an ordinary main conversation and on an ordinary agent's conversation, each archived and compressed by the same means. If either fails the same way, the defect is the resume path's own and older than this stage: it is not fixed here; the test of S71 asserts, for the compressed state, that the run's conversation is read by its id (`load_session`), and for the active and the archived states that `--resume <id>` opens it; the reproduction goes under Concerns for the owner, with what an ordinary conversation does.
+2. If both ordinary conversations open and only a run's fails, stop and say what differs.
+
 ---
 
 ### Task 10: Leaving, the lists, the release note, the last proofs
