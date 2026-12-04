@@ -5710,6 +5710,102 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn a_scheduled_child_that_finishes_after_owner_shutdown_is_reaped() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let gate = ManualGate::new();
+            let executor = Arc::new(ScriptedExecutor::new([
+                TestBehavior::WaitForReleaseWithoutDrainingSteer {
+                    gate: gate.clone(),
+                    status: RunStatus::Cancelled,
+                },
+            ]));
+            let host = RuntimeHost::start_with_executor(executor).unwrap();
+            let handle = host.handle();
+            handle.keep_subagents_in_process();
+            let owner = host
+                .start_thread(config(&cwd), "slow scheduled run")
+                .unwrap();
+            let owner_id = owner.session_id().unwrap().to_owned();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&owner);
+            let agent_id = run_now(&owner, &task);
+            gate.wait_until_entered();
+
+            let registry = owner.task_registry();
+            let child_id = registry
+                .get(&agent_id)
+                .unwrap()
+                .subagent_child_thread_id
+                .unwrap();
+            let child = handle.resolve_live_thread(&child_id).unwrap();
+            let child_path = transcript(&child).path;
+            let leave = owner.schedule_control(ScheduleControl::Leave);
+            let shutdown = owner.shutdown();
+            let child_outlasted_owner = handle.resolve_live_thread(&child_id).is_ok();
+            gate.release();
+
+            assert_eq!(leave.unwrap().live.len(), 1);
+            shutdown.unwrap();
+            assert!(child_outlasted_owner, "release must follow owner shutdown");
+            let sibling = host
+                .start_thread(config(&cwd), "next conversation")
+                .unwrap();
+            wait_for_with_timeout(
+                || !registry.get(&agent_id).unwrap().status.is_active(),
+                "the late worker did not settle its registry record",
+                DURABLE_RUN_WAIT,
+            );
+            let child_state = child.state();
+            let owner_transcript = history::load_session(&owner_id).unwrap();
+            let task_dir = orca_runtime::tasks::scheduled_task_dir(&owner_id, &task.id).unwrap();
+            let saved_store = ScheduleStore::restore(
+                Some(&owner_transcript.path),
+                task_dir.parent().map(|path| path.to_path_buf()),
+            );
+            assert!(history::load_session(&child_id).is_ok());
+            assert!(child_path.is_file());
+            eprintln!(
+                "owner registered = {}, child state = {child_state:?}, saved in-flight = {}",
+                handle.resolve_live_thread(owner.thread_id()).is_ok(),
+                saved_store.view().tasks[0].in_flight.is_some(),
+            );
+            // Observe the host and its next conversation after the late result.
+            sibling.prompt_queue(PromptQueueAction::List).unwrap();
+            wait_for_with_timeout(
+                || {
+                    matches!(
+                        handle.resolve_live_thread(&child_id),
+                        Err(RuntimeHostError::ThreadUnavailable)
+                    )
+                },
+                "the late worker settled but its scheduled child is still registered",
+                AGENT_LIVENESS,
+            );
+            assert!(saved_store.list()[0].in_flight.is_some());
+            assert!(saved_store.runs(&task.id, 10).unwrap().is_empty());
+
+            let mut resume = config(&cwd);
+            resume.history_mode = HistoryMode::Resume(owner_id);
+            let reopened = host.start_thread(resume, "reopened conversation").unwrap();
+            let restored = reopened.schedules().unwrap();
+            assert!(restored.view().live.is_empty());
+            assert!(restored.list()[0].in_flight.is_none());
+            let runs = restored.runs(&task.id, 10).unwrap();
+            assert_eq!(runs.len(), 1);
+            let run = &runs[0];
+            assert_eq!(run.outcome, Outcome::Interrupted);
+            assert_eq!(run.reason.as_deref(), Some("Orca quit during the run"));
+            assert_eq!(
+                (run.tokens, run.cost, run.run_session.as_deref()),
+                (0, 0.0, None)
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn token_cancel_leave_and_shutdown_record_one_interruption() {
         with_orca_home(|_| {
             for reason in ["token", "leave", "shutdown"] {

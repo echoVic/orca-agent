@@ -393,10 +393,15 @@ impl ThreadActor {
                     });
                     if let Err(error) = ended.send((run_id, result)) {
                         // Owner shutdown allows a bounded wait for the history.
-                        // The worker still closes the registry record if it ends later.
+                        // A late worker owns registry settlement and child cleanup.
                         let (_, result) = error.0;
                         settle_registry(&registry, &task_id, &result, None, None);
                         control.mark_end_reported();
+                        if let Ok(end) = result
+                            && let Some(thread_id) = end.run_session
+                        {
+                            close_ended_thread(&controller, thread_id);
+                        }
                     }
                 })
                 .map_err(|error| error.to_string())?;
