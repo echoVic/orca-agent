@@ -1445,6 +1445,14 @@ impl TuiSurfaceTaskControl {
                 preview,
                 ..
             } => {
+                let target = if crate::types::ApprovalDialog::is_schedule_preview(
+                    tool.name.as_str(),
+                    preview.as_ref().map(|value| value.as_str()),
+                ) {
+                    Some(description.as_str().to_owned())
+                } else {
+                    tool.target.as_ref().map(|value| value.as_str().to_owned())
+                };
                 let key = TuiInteractionKey::new(
                     active.ui_operation_id,
                     request_id.clone(),
@@ -1455,7 +1463,7 @@ impl TuiSurfaceTaskControl {
                     TuiEvent::ApprovalNeeded {
                         key,
                         tool: tool.name.as_str().to_string(),
-                        target: tool.target.as_ref().map(|value| value.as_str().to_string()),
+                        target,
                         preview: preview
                             .as_ref()
                             .or(Some(description))

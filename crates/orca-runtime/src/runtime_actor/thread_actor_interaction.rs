@@ -1296,12 +1296,9 @@ impl ThreadActor {
             let authority = Self::surface_authority_for_tool(&snapshot, &fence, &tool)?;
             let intent = surface::ToolInvocationIntent::before_invocation(tool, authority.clone())
                 .with_computer_approval(approval.clone());
-            let mut approval_tool = intent
+            let approval_tool = intent
                 .approval_tool()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if schedule {
-                approval_tool.target = approval.target.clone().map(surface::DisplayText::new);
-            }
             let interaction_request = surface::SurfaceInteractionRequest::ToolApproval {
                 tool: approval_tool,
                 description: surface::DisplayText::new(approval.description.clone()),

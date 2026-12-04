@@ -3644,6 +3644,111 @@ mod scheduled_runs {
         ));
     }
 
+    fn schedule_card_saves_committed_call(
+        decision: Option<orca_runtime::surface::SurfaceAllowDeny>,
+    ) {
+        use orca_runtime::surface::SurfaceAllowDeny;
+
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut run_config = config(&cwd);
+            let provider = Provider::new(&mut run_config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(run_config.clone(), "save a schedule card")
+                .unwrap();
+            let id = thread.session_id().unwrap().to_owned();
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().call(
+                "proposal",
+                "schedule",
+                json!({
+                    "action":"create", "name":"Daily digest", "prompt":"Count commits.",
+                    "every":{"n":1,"unit":"days"}
+                }),
+            );
+            let approval = next_schedule_card(&mut follow);
+            if let Some(decision) = decision {
+                answer_schedule_card(&follow, approval, decision);
+                provider.next().finish();
+            }
+            host.shutdown().unwrap();
+
+            let transcript = history::load_session(&id).unwrap();
+            let contents = fs::read_to_string(transcript.path).unwrap();
+            let events: Vec<_> = contents
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .flat_map(|record| {
+                    record["batch"]["events"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            let call = events
+                .iter()
+                .find(|entry| {
+                    entry["event"]["Tool"]["Requested"]["request"]["tool_call_id"] == "proposal"
+                })
+                .expect("committed schedule call");
+            let saved = events
+                .iter()
+                .find_map(|entry| {
+                    entry["event"]["Interaction"]["Requested"]["interaction"].as_object()
+                })
+                .expect("saved approval");
+            let committed = &call["event"]["Tool"]["Requested"]["request"];
+            let saved_approval = &saved["request"]["ToolApproval"];
+            assert_eq!(saved_approval["tool"], *committed);
+            assert_eq!(saved["fence"], call["scope"]["Generation"]["fence"]);
+            assert_eq!(
+                saved_approval["authority"]["operation_id"],
+                saved["fence"]["operation_id"]
+            );
+            assert_eq!(
+                saved_approval["authority"]["artifact_generation"],
+                committed["arguments_digest"]
+            );
+            assert!(
+                saved_approval["preview"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Name:      Daily digest")
+            );
+
+            run_config.history_mode = HistoryMode::Resume(id.clone());
+            let host = RuntimeHost::start().unwrap();
+            let reopened = host
+                .start_thread(run_config, "reopen the schedule card")
+                .unwrap();
+            assert_eq!(reopened.session_id(), Some(id.as_str()));
+            let tasks = reopened.schedules().unwrap().list();
+            if decision == Some(SurfaceAllowDeny::Allow) {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].name, "Daily digest");
+            } else {
+                assert!(tasks.is_empty());
+            }
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_saves_committed_call_when_confirmed() {
+        schedule_card_saves_committed_call(Some(orca_runtime::surface::SurfaceAllowDeny::Allow));
+    }
+
+    #[test]
+    fn schedule_card_saves_committed_call_when_refused() {
+        schedule_card_saves_committed_call(Some(orca_runtime::surface::SurfaceAllowDeny::Deny));
+    }
+
+    #[test]
+    fn schedule_card_saves_committed_call_when_closed_unanswered() {
+        schedule_card_saves_committed_call(None);
+    }
+
     #[test]
     fn schedule_card_serializes_proposals_handles_refusal_and_rechecks_revision() {
         use orca_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
@@ -3662,18 +3767,29 @@ mod scheduled_runs {
                 {"index": 1,"id":"schedule-second","type":"function","function":{"name":"schedule","arguments":json!({"action":"update","id":existing.id,"prompt":"Read commit messages."}).to_string()}}
             ]},"finish_reason":"tool_calls"}]}));
             let approval = next_schedule_card(&mut follow);
-            let SurfaceInteractionRequest::ToolApproval { tool, .. } = &approval.request else {
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request else {
                 panic!("expected first approval")
             };
-            assert_eq!(tool.target.as_ref().unwrap().as_str(), "Draft report");
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains("Name:      Draft report")
+            );
             assert_eq!(store.list().len(), 1);
             answer_schedule_card(&follow, approval, SurfaceAllowDeny::Deny);
             let approval = next_schedule_card(&mut follow);
-            let SurfaceInteractionRequest::ToolApproval { tool, preview, .. } = &approval.request
-            else {
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request else {
                 panic!("expected second approval")
             };
-            assert_eq!(tool.target.as_ref().unwrap().as_str(), existing.name);
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains(&format!("Name:      {}", existing.name))
+            );
             assert!(
                 preview
                     .as_ref()
@@ -3763,11 +3879,16 @@ mod scheduled_runs {
                 json!({"action":"update","id":"s1","name":"Revised report","model":null}),
             );
             let approval = next_schedule_card(&mut follow);
-            let SurfaceInteractionRequest::ToolApproval { tool, preview, .. } = &approval.request
-            else {
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request else {
                 panic!("expected update card");
             };
-            assert_eq!(tool.target.as_ref().unwrap().as_str(), "Revised report");
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains("Name:      Revised report (was: Report)")
+            );
             let preview = preview.as_ref().unwrap().as_str();
             assert!(preview.contains("Next runs: none while the task is paused"));
             assert!(preview.contains("Model:     the conversation's model at the time of each run (was: custom-model (pinned))"));
@@ -3885,14 +4006,16 @@ mod scheduled_runs {
                 let mut follow = schedule_card_follow(&thread);
                 provider.next().call("proposal", "schedule", json!({"action":"create","name":"Daily commit summary","prompt":"Summarize commits.","every":{"n":5,"unit":"minutes"}}));
                 let approval = next_schedule_card(&mut follow);
-                let SurfaceInteractionRequest::ToolApproval { tool, preview, .. } =
-                    &approval.request
+                let SurfaceInteractionRequest::ToolApproval { preview, .. } = &approval.request
                 else {
                     panic!("expected approval")
                 };
-                assert_eq!(
-                    tool.target.as_ref().unwrap().as_str(),
-                    "Daily commit summary"
+                assert!(
+                    preview
+                        .as_ref()
+                        .unwrap()
+                        .as_str()
+                        .contains("Name:      Daily commit summary")
                 );
                 assert!(
                     preview
