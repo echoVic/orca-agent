@@ -1112,6 +1112,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/action_dispatcher.rs:apply_schedule_command:schedule.mutate", 2],
   ["crates/orca-tui/src/action_dispatcher.rs:stop_scheduled_run:schedule.mutate", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:schedule.mutate", 1],
+  ["crates/orca-tui/src/hosted_session_lifecycle.rs:install_hosted_session:schedule.mutate", 1],
   ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
   ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],

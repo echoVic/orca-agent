@@ -8461,6 +8461,12 @@ pub(crate) mod tests {
     }
 
     fn held_schedule_parent() -> (ChildThread, crossbeam_channel::Sender<()>) {
+        held_schedule_parent_with(|_| {})
+    }
+
+    fn held_schedule_parent_with(
+        configure: impl FnOnce(&mut orca_core::config::RunConfig),
+    ) -> (ChildThread, crossbeam_channel::Sender<()>) {
         use orca_runtime::runtime_host::RuntimeHost;
         let (release, wait) = crossbeam_channel::bounded(1);
         let parent = ChildThread::with_host(
@@ -8468,7 +8474,10 @@ pub(crate) mod tests {
                 RuntimeHost::start_with_executor(super::Arc::new(HoldRun { release: wait }))
                     .unwrap()
             },
-            |config| config.alarms.interactive = true,
+            |config| {
+                config.alarms.interactive = true;
+                configure(config);
+            },
         );
         attach_schedule_controls(&parent);
         (parent, release)
@@ -8780,6 +8789,543 @@ pub(crate) mod tests {
             .threads
             .catalog = Some(catalog);
         saved_runs
+    }
+
+    fn hosted_switch_events(
+        parent: &ChildThread,
+        state: &mut AppState,
+        current: &mut Option<super::RuntimeThreadHandle>,
+        action: crate::hosted_session_lifecycle::HostedSessionAction,
+    ) -> Vec<super::TuiEvent> {
+        use crate::protocol::TuiEvent;
+        let (root, events) = crossbeam_channel::unbounded();
+        let mut sender = root.clone();
+        let mut attachment = state
+            .active_session_attachment
+            .unwrap_or(SessionAttachmentId::new(1));
+        let routing = super::Arc::new(super::Mutex::new(super::AttachmentRouting::new(attachment)));
+        let control = super::TuiSurfaceTaskControl::isolated_for_test();
+        crate::hosted_session_lifecycle::handle_hosted_session_action(
+            action,
+            current,
+            &parent.host.handle(),
+            &super::Arc::new(super::Mutex::new(parent.config.clone())),
+            &Default::default(),
+            &crate::bridge::PendingWorkflowNotifications::new(),
+            &root,
+            &mut sender,
+            &mut attachment,
+            &routing,
+            &control,
+        );
+        sender
+            .send(TuiEvent::Notice("end of switch events".into()))
+            .unwrap();
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+        let mut received = Vec::new();
+        loop {
+            let event = events.recv_deadline(deadline).unwrap();
+            if let Ok(Some(event)) = accept_attached_tui_event(state, event) {
+                if matches!(&event, TuiEvent::Notice(text) if text == "end of switch events") {
+                    return received;
+                }
+                state.update(event.clone());
+                received.push(event);
+            }
+        }
+    }
+
+    fn assert_switch_notice(events: &[super::TuiEvent], expected: Option<&str>) {
+        use crate::protocol::TuiEvent;
+        let mut new_view = false;
+        let mut notices = Vec::new();
+        for event in events {
+            match event {
+                TuiEvent::NewSessionStarted | TuiEvent::HistoryLoaded { .. } => new_view = true,
+                TuiEvent::Notice(text) if text.starts_with("Stopped ") => {
+                    assert!(
+                        new_view,
+                        "notice was sent before the new conversation was shown"
+                    );
+                    notices.push(text.as_str());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(notices, expected.into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn leaving_runs_stops_them_on_new_fork_and_resume_and_keeps_the_timetable() {
+        use crate::hosted_session_lifecycle::HostedSessionAction;
+        use orca_runtime::schedules::{Days, Outcome, Rule, TaskDraft, TaskMode};
+        for switch in ["new", "fork", "resume"] {
+            let (parent, release) = held_schedule_parent();
+            let saved = parent
+                .host
+                .start_thread(parent.config.clone(), "another conversation")
+                .unwrap();
+            let saved_id = saved.session_id().unwrap().to_owned();
+            saved.shutdown().unwrap();
+            let store = parent.thread.schedules().unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            store.set_clock(super::Arc::new(move || now));
+            let task = store
+                .commit(
+                    store
+                        .normalize(
+                            None,
+                            TaskDraft {
+                                name: "Commit digest".into(),
+                                prompt: "Report changes".into(),
+                                mode: TaskMode::AutoEdit,
+                                model: None,
+                                rule: Rule::At {
+                                    hour: 9,
+                                    minute: 0,
+                                    days: Days::Every,
+                                },
+                                run_limit_secs: None,
+                                failure_limit: None,
+                            },
+                            &chrono::Local,
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+            let original_id = parent.thread.session_id().unwrap().to_owned();
+            let mut visit = AgentVisit::new(&parent);
+            let run = start_held_run(&parent, &task);
+            publish_main_schedule(&mut visit, &parent);
+            assert_eq!(visit.state.schedules.as_ref().unwrap().live, [run]);
+            let mut current = Some(parent.thread.clone());
+            let action = match switch {
+                "new" => HostedSessionAction::New,
+                "fork" => HostedSessionAction::ForkCurrent { title: None },
+                _ => HostedSessionAction::ResumeSaved {
+                    session_id: saved_id,
+                },
+            };
+            let events = hosted_switch_events(&parent, &mut visit.state, &mut current, action);
+            release.send(()).unwrap();
+            let notice = "Stopped 1 run of a recurring task.";
+            assert_switch_notice(&events, Some(notice));
+            let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+            assert_eq!(frame.matches(notice).count(), 1, "{frame}");
+            assert!(
+                current
+                    .as_ref()
+                    .unwrap()
+                    .schedules()
+                    .unwrap()
+                    .list()
+                    .is_empty()
+            );
+            wait_for_schedule(|| store.view().live.is_empty());
+            let run = store.runs(&task.id, 1).unwrap().pop().unwrap();
+            assert_eq!(run.outcome, Outcome::Interrupted);
+            assert_eq!(
+                run.reason.as_deref(),
+                Some("The conversation was closed during the run")
+            );
+            wait_for_schedule(|| {
+                parent
+                    .host
+                    .handle()
+                    .resolve_live_thread(&original_id)
+                    .is_err()
+            });
+            let events = hosted_switch_events(
+                &parent,
+                &mut visit.state,
+                &mut current,
+                HostedSessionAction::ResumeSaved {
+                    session_id: original_id,
+                },
+            );
+            assert_switch_notice(&events, None);
+            let reopened = current.unwrap();
+            let view = reopened.schedules().unwrap().view();
+            assert!(view.live.is_empty());
+            assert_eq!(view.tasks[0].next_due_at_ms, task.next_due_at_ms);
+            assert_eq!(view.tasks[0].failures_in_a_row, 0);
+            assert_eq!(visit.state.schedules.as_ref(), Some(&view));
+            visit.state.show_agents();
+            let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+            assert!(frame.contains("No tasks yet"), "{frame}");
+            visit.state.show_conversation();
+            crate::surfaces::schedule::open(&mut visit.state);
+            let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+            let next = crate::surfaces::schedule::format_due_time(
+                task.next_due_at_ms.unwrap(),
+                None,
+                &chrono::Local,
+            );
+            assert!(frame.contains(" · last interrupted"), "{frame}");
+            assert!(frame.contains(&next), "{next}: {frame}");
+            reopened.shutdown().unwrap();
+            drop(visit);
+            parent.host.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn leaving_runs_counts_an_end_waiting_for_its_journal() {
+        use crate::hosted_session_lifecycle::HostedSessionAction;
+        let (parent, release) = held_schedule_parent();
+        let store = parent.thread.schedules().unwrap();
+        let ending = crate::surfaces::schedule::tests::create_task(&store, "Finished digest", 10);
+        let running = crate::surfaces::schedule::tests::create_task(&store, "Held digest", 10);
+        let journal = orca_runtime::tasks::scheduled_task_dir(
+            parent.thread.session_id().unwrap(),
+            &ending.id,
+        )
+        .unwrap()
+        .join("runs.jsonl");
+        std::fs::create_dir_all(&journal).unwrap();
+        let ended = start_held_run(&parent, &ending);
+        release.send(()).unwrap();
+        let registry = parent.thread.task_registry();
+        wait_for_schedule(|| {
+            !registry
+                .get(&ended.agent_task_id)
+                .unwrap()
+                .status
+                .is_active()
+        });
+        // The actor settled the agent before trying to save the end. The
+        // directory at the journal path keeps the live entry in the view.
+        parent
+            .thread
+            .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+            .unwrap();
+        parent.thread.schedule_run_now(&running.id).unwrap();
+        assert_eq!(store.view().live.len(), 2);
+        let mut current = Some(parent.thread.clone());
+        let mut visit = AgentVisit::new(&parent);
+        publish_main_schedule(&mut visit, &parent);
+        assert_eq!(visit.state.schedules.as_ref().unwrap().live.len(), 2);
+        let events = hosted_switch_events(
+            &parent,
+            &mut visit.state,
+            &mut current,
+            HostedSessionAction::New,
+        );
+        std::fs::remove_dir(journal).unwrap();
+        release.send(()).unwrap();
+        assert_switch_notice(&events, Some("Stopped 2 runs of recurring tasks."));
+        current.unwrap().shutdown().unwrap();
+        drop(visit);
+        parent.host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn leaving_runs_does_nothing_when_the_switch_is_refused() {
+        use crate::hosted_session_lifecycle::HostedSessionAction;
+        let (parent, release) = held_schedule_parent();
+        let store = parent.thread.schedules().unwrap();
+        let task = crate::surfaces::schedule::tests::create_task(&store, "Commit digest", 10);
+        let run = start_held_run(&parent, &task);
+        let mut current = Some(parent.thread.clone());
+        let mut visit = AgentVisit::new(&parent);
+        publish_main_schedule(&mut visit, &parent);
+        let events = hosted_switch_events(
+            &parent,
+            &mut visit.state,
+            &mut current,
+            HostedSessionAction::ResumeSaved {
+                session_id: "missing session".into(),
+            },
+        );
+        assert!(events.iter().any(
+            |event| matches!(event, super::TuiEvent::OperationRejected(message)
+            if message.starts_with("failed to load saved conversation: "))
+        ));
+        assert_switch_notice(&events, None);
+        assert_eq!(store.view().live, [run.clone()]);
+        assert_eq!(current.unwrap().thread_id(), parent.thread.thread_id());
+        assert!(
+            !parent
+                .thread
+                .task_registry()
+                .get(&run.agent_task_id)
+                .unwrap()
+                .control
+                .cancel
+                .is_cancelled()
+        );
+        release.send(()).unwrap();
+        wait_for_schedule(|| store.view().live.is_empty());
+        assert_eq!(
+            store.runs(&task.id, 1).unwrap()[0].outcome,
+            orca_runtime::schedules::Outcome::Report
+        );
+        drop(visit);
+        parent.shutdown();
+    }
+
+    #[test]
+    fn leaving_runs_reopen_recovers_a_run_that_outlived_the_owner() {
+        use crate::hosted_session_lifecycle::HostedSessionAction;
+        let (parent, release) = held_schedule_parent();
+        let store = parent.thread.schedules().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        store.set_clock(super::Arc::new(move || now));
+        let task = crate::surfaces::schedule::tests::create_task(&store, "Slow digest", 10);
+        let owner = parent.thread.session_id().unwrap().to_owned();
+        let run = start_held_run(&parent, &task);
+        let child_id = run.thread_id.unwrap();
+        let host = parent.host.handle();
+        let mut visit = AgentVisit::new(&parent);
+        let mut current = Some(parent.thread.clone());
+        publish_main_schedule(&mut visit, &parent);
+        let events = hosted_switch_events(
+            &parent,
+            &mut visit.state,
+            &mut current,
+            HostedSessionAction::New,
+        );
+        assert_switch_notice(&events, Some("Stopped 1 run of a recurring task."));
+        wait_for_schedule(|| host.resolve_live_thread(&owner).is_err());
+        assert!(host.resolve_live_thread(&child_id).is_ok());
+        release.send(()).unwrap();
+        wait_for_schedule(|| host.resolve_live_thread(&child_id).is_err());
+
+        let events = hosted_switch_events(
+            &parent,
+            &mut visit.state,
+            &mut current,
+            HostedSessionAction::ResumeSaved { session_id: owner },
+        );
+        assert_switch_notice(&events, None);
+        let reopened = current.unwrap();
+        let restored = reopened.schedules().unwrap();
+        let runs = restored.runs(&task.id, 5).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].reason.as_deref(), Some("Orca quit during the run"));
+        assert!(visit.state.schedules.as_ref().unwrap().live.is_empty());
+        visit.state.show_agents();
+        let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+        assert!(frame.contains("No tasks yet"), "{frame}");
+        visit.state.show_conversation();
+        crate::surfaces::schedule::open(&mut visit.state);
+        let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+        assert!(frame.contains(" · last interrupted"), "{frame}");
+        assert_eq!(restored.view().tasks[0].next_due_at_ms, task.next_due_at_ms);
+        reopened.shutdown().unwrap();
+        drop(visit);
+        parent.host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
+        use crate::console::threads::{ThreadRow, thread_rows};
+        use crate::surfaces::{SurfaceCommand, sessions, view};
+        use orca_core::config::HistoryMode;
+        use orca_runtime::surface::RuntimeSurfaceHostHandle;
+        use orca_runtime::thread_store::{
+            archive_session, compress_session, list_session_page, load_session,
+        };
+
+        let (parent, release) = held_schedule_parent_with(|config| {
+            config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        });
+        let (sender, _) = crossbeam_channel::unbounded();
+        run_child_turn(
+            &parent.thread,
+            parent.config.clone(),
+            "subagent sync mock_usage",
+            &sender,
+        );
+        let owner = parent.thread.session_id().unwrap().to_owned();
+        let other = parent
+            .host
+            .start_thread(parent.config.clone(), "Ordinary saved conversation")
+            .unwrap();
+        let other_id = other.session_id().unwrap().to_owned();
+        other.shutdown().unwrap();
+        let archived_main = parent
+            .host
+            .start_thread(parent.config.clone(), "Ordinary archived conversation")
+            .unwrap();
+        let archived_main_id = archived_main.session_id().unwrap().to_owned();
+        archived_main.shutdown().unwrap();
+        archive_session(&archived_main_id).unwrap();
+        let task = crate::surfaces::schedule::tests::create_task(
+            &parent.thread.schedules().unwrap(),
+            "Recurring catalog digest",
+            10,
+        );
+        let run = start_held_run(&parent, &task);
+        let run_id = run.thread_id.unwrap();
+        let run_transcript = load_session(&run_id).unwrap();
+        let mut state = crate::test_support::test_state();
+        state.workspace_path = parent.config.cwd.as_ref().unwrap().display().to_string();
+        let (actions, _) = crossbeam_channel::unbounded();
+        let mut config = parent.config.clone();
+        let shared = super::Arc::new(super::Mutex::new(config.clone()));
+        let picker_shortcut = |state: &mut AppState, key| {
+            let mut surface = state.command_surface.take().unwrap();
+            assert!(matches!(
+                crate::surfaces::on_command(state, &mut surface, SurfaceCommand::Shortcut(key)),
+                crate::command_surface::SurfaceOutcome::Stay
+            ));
+            state.command_surface = Some(surface);
+        };
+        let assert_picker_ids = |state: &AppState, expected: &[&str]| {
+            let surface = state.command_surface.as_ref().unwrap();
+            let surface = view(state, surface, 140);
+            let ids = surface
+                .items
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), expected.len(), "{ids:?}");
+            assert!(expected.iter().all(|id| ids.contains(id)), "{ids:?}");
+        };
+
+        for phase in ["live", "ended", "archived", "compressed"] {
+            let archived = matches!(phase, "archived" | "compressed");
+            RuntimeSurfaceHostHandle::wait_for_saved_session_index().unwrap();
+            let all = list_session_page(0, 100, true, None).unwrap();
+            let saved_run = all
+                .sessions
+                .iter()
+                .find(|row| row.session_id == run_id)
+                .unwrap();
+            assert_eq!(saved_run.archived, archived);
+            assert!(saved_run.is_scheduled_run().unwrap());
+            assert_eq!(
+                saved_run.path.extension().unwrap() == "zst",
+                phase == "compressed"
+            );
+            let picker_id = |id: &str| {
+                let summary = all
+                    .sessions
+                    .iter()
+                    .find(|row| row.session_id == id)
+                    .unwrap();
+                crate::session_picker_actions::session_catalog_identity(summary)
+            };
+            let ordinary_child = all
+                .sessions
+                .iter()
+                .find(|row| row.parent_id.as_deref() == Some(&owner) && row.session_id != run_id)
+                .unwrap();
+            assert!(!ordinary_child.is_scheduled_run().unwrap());
+
+            state.console = None;
+            sessions::open_at_launch(&mut state);
+            picker_shortcut(&mut state, 't');
+            assert_picker_ids(&state, &[picker_id(&owner), picker_id(&other_id)]);
+            state.command_surface = None;
+            crate::slash_command_actions::handle_slash_command(
+                "/resume",
+                &mut config,
+                &shared,
+                &mut state,
+                &actions,
+            )
+            .unwrap();
+            picker_shortcut(&mut state, 't');
+            assert_picker_ids(&state, &[picker_id(&owner), picker_id(&other_id)]);
+            picker_shortcut(&mut state, 'g');
+            assert_picker_ids(&state, &[picker_id(&archived_main_id)]);
+            state.command_surface = None;
+
+            let active =
+                RuntimeSurfaceHostHandle::list_saved_session_page_with_parent_context(0, 100, None)
+                    .unwrap();
+            let catalog =
+                crate::session_catalog::SessionCatalog::from_page(&state.workspace_path, active);
+            assert_eq!(
+                catalog
+                    .children_of(&owner)
+                    .map(|child| child.session_id.as_str())
+                    .collect::<Vec<_>>(),
+                [ordinary_child.session_id.as_str()]
+            );
+            state.console = Some(Default::default());
+            let threads = &mut state.console.as_mut().unwrap().threads;
+            threads.catalog = Some(catalog);
+            let rows = thread_rows(&state, &state.console.as_ref().unwrap().threads);
+            assert!(
+                rows.iter()
+                    .any(|row| matches!(row, ThreadRow::Project { count: 3, .. }))
+            );
+            let ids = rows
+                .iter()
+                .filter_map(|row| match row {
+                    ThreadRow::Session { summary, .. } => Some(summary.session_id.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), 2, "{phase}: {ids:?}");
+            assert!(ids.contains(&owner.as_str()) && ids.contains(&other_id.as_str()));
+
+            let query = &saved_run.title;
+            let search = RuntimeSurfaceHostHandle::list_saved_session_page_with_parent_context(
+                0,
+                1,
+                Some(query),
+            )
+            .unwrap();
+            if !archived {
+                assert_eq!(search.sessions[0].session_id, run_id);
+                assert!(search.sessions.iter().any(|row| row.session_id == owner));
+            }
+            crate::console::actions::set_threads_query(&mut state, query.clone());
+            state.console.as_mut().unwrap().threads.catalog = Some(
+                crate::session_catalog::SessionCatalog::from_page(&state.workspace_path, search),
+            );
+            let rows = thread_rows(&state, &state.console.as_ref().unwrap().threads);
+            assert!(!rows.iter().any(|row| matches!(row, ThreadRow::Session { summary, .. } if summary.session_id == run_id)));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| matches!(row, ThreadRow::Project { .. }))
+            );
+            assert_eq!(load_session(&run_id).unwrap().meta.session_id, run_id);
+            assert_ne!(load_session("latest").unwrap().meta.session_id, run_id);
+
+            match phase {
+                "live" => {
+                    let first = list_session_page(0, 1, false, None).unwrap();
+                    assert_eq!(first.sessions[0].session_id, run_id);
+                    assert_eq!(first.next_offset, Some(1));
+                    let latest = load_session("latest").unwrap().meta.session_id;
+                    assert!(latest == owner || latest == other_id, "{latest}");
+                    release.send(()).unwrap();
+                    wait_for_schedule(|| parent.thread.schedules().unwrap().view().live.is_empty());
+                }
+                "ended" | "archived" => {
+                    if phase == "ended" {
+                        parent.thread.shutdown().unwrap();
+                        wait_for_schedule(|| {
+                            parent.host.handle().resolve_live_thread(&run_id).is_err()
+                        });
+                        assert!(run_transcript.path.is_file());
+                    }
+                    let mut reopen = parent.config.clone();
+                    reopen.history_mode = HistoryMode::Resume(run_id.clone());
+                    let explicit = parent
+                        .host
+                        .start_thread(reopen, "open the run by id")
+                        .unwrap();
+                    assert_eq!(explicit.session_id(), Some(run_id.as_str()));
+                    explicit.shutdown().unwrap();
+                    if phase == "ended" {
+                        archive_session(&run_id).unwrap();
+                    } else {
+                        compress_session(&run_id).unwrap();
+                    }
+                }
+                // The exact-ID read above covers the compressed transcript.
+                "compressed" => {}
+                _ => unreachable!("unknown catalog phase"),
+            }
+        }
+        parent.host.shutdown().unwrap();
     }
 
     #[test]
