@@ -1129,6 +1129,15 @@ Step 1 checks each sentence against the code and the earlier reports (the limits
 1. Run the same explicit resume on an ordinary main conversation and on an ordinary agent's conversation, each archived and compressed by the same means. If either fails the same way, the defect is the resume path's own and older than this stage: it is not fixed here; the test of S71 asserts, for the compressed state, that the run's conversation is read by its id (`load_session`), and for the active and the archived states that `--resume <id>` opens it; the reproduction goes under Concerns for the owner, with what an ordinary conversation does.
 2. If both ordinary conversations open and only a run's fails, stop and say what differs.
 
+**S75. The card's saved approval is one the released versions read** (Task 10's third stop, at Step 6; S50 is corrected). Orca 0.5.25, 0.5.30, 0.5.31 and 0.5.32 read the fixture as `healthy` and refuse to open it in the terminal: `interaction request is not canonical or unique`. The committed call's descriptor has the target `schedule`; the approval saved for the card has the task's name as its target, as S50 asked, and the released reducers require the approval's descriptor to be the committed call's. S50's "its target the task's name" was the controller's and is withdrawn. The promise of S72 stands: a conversation in which cards were confirmed opens in those versions.
+
+1. The approval saved for a `schedule` call carries the committed call's descriptor unchanged: the same target, the same fence and authority, nothing put in the target's place. No field is added to a saved record for the name.
+2. What a person sees does not change: the card of S50 with every line, the row `schedule  create · <name>` live, after a reopen and in the Threads preview, as accepted at Task 7. The name reaches the card and the row from what is already saved (the call's arguments, the card's text). If the card or the row cannot show the name without a changed target or a new saved field, stop and say what it would take.
+3. The exception Task 7 added to `interaction_request_matches_snapshot` is removed. No released version wrote the changed target, so nothing is owed to conversations saved with it by builds of this branch; the release note says nothing of them.
+4. Tests, failing first: the approval saved for a confirmed card, for a refused one and for one still open when the conversation is closed has the committed call's descriptor; the conversation reopens in this build in each of the three, with the exception gone. The tests of Task 7 that pin the name as the target are changed to pin what the person sees.
+5. Step 6's fixture gains a refused card and a card open at closing. If a released version then refuses the fixture on another record of this stage, stop on it with the record and the check that refuses it.
+6. A commit of its own, before the terminal UI's: `fix(runtime): save a schedule card's approval as released versions read it` (the terminal UI's part of it, if any, in the same commit).
+
 ---
 
 ### Task 10: Leaving, the lists, the release note, the last proofs
