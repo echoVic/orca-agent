@@ -52,9 +52,18 @@ fn back_to_overview(state: &mut AppState) -> bool {
 }
 
 pub(crate) fn focus_usage(state: &mut AppState) {
+    focus_details(state, DetailsTab::Usage);
+}
+
+pub(crate) fn focus_tasks(state: &mut AppState) {
+    focus_details(state, DetailsTab::Overview);
+    overview::select_task_section(state);
+}
+
+fn focus_details(state: &mut AppState, tab: DetailsTab) {
     let console = state.console.as_mut().expect("console is open");
     console.focus = ConsoleFocus::Details;
-    console.details_tab = DetailsTab::Usage;
+    console.details_tab = tab;
     preview::sync_preview(state);
 }
 

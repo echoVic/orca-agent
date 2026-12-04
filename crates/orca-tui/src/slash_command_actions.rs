@@ -440,6 +440,8 @@ fn dispatch_slash_command(
         SlashCommand::TaskWorkspace => {
             if state.conversation_includes_dock() {
                 state.toggle_tasks_dock();
+            } else {
+                crate::console::actions::focus_tasks(state);
             }
         }
         SlashCommand::TaskFollowUp { task_id, prompt } => {
@@ -746,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn tasks_opens_the_dock_and_agents_still_opens_the_panel() {
+    fn tasks_toggles_the_dock_and_agents_still_opens_the_panel() {
         let mut config = test_run_config();
         let shared = Arc::new(Mutex::new(config.clone()));
         let (action_tx, _) = mpsc::unbounded();
@@ -756,6 +758,10 @@ mod tests {
 
         assert!(dock_state.tasks_dock_expanded);
         assert_eq!(dock_state.panel_mode, PanelMode::Conversation);
+
+        handle_slash_command("/tasks", &mut config, &shared, &mut dock_state, &action_tx);
+
+        assert!(!dock_state.tasks_dock_expanded);
 
         let mut panel_state = state();
         handle_slash_command(

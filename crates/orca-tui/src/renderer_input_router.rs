@@ -1677,6 +1677,82 @@ mod tests {
         assert_console_overview_lists_agents(120, 34, true);
     }
 
+    fn assert_tasks_slash_selects_overview_rows(width: u16, height: u16) {
+        use crate::console::{ConsoleFocus, DetailsTab};
+
+        for (section, selected) in [
+            (Some("Background tasks"), "› ▾ Background tasks · 1"),
+            (Some("Subagents"), "› ▾ Subagents · 1"),
+            (None, "› Review ·"),
+        ] {
+            let mut fixture = console_conversation_fixture();
+            if section == Some("Background tasks") {
+                let mut tasks = fixture.state.workflow_tasks().to_vec();
+                tasks.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "workflow", "type": "workflow", "status": "running",
+                        "description": "Background workflow", "createdAtMs": 1,
+                    }))
+                    .unwrap(),
+                );
+                fixture.state.replace_workflow_tasks_for_test(tasks);
+            } else if section.is_none() {
+                fixture.state.replace_workflow_tasks_for_test(Vec::new());
+            }
+
+            draw_surface_fixture(&mut fixture, width, height);
+            console_key(&mut fixture, 't');
+            focus_overview(&mut fixture);
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            let step = if let Some(section) = section {
+                let row = frame
+                    .lines()
+                    .position(|line| line.contains(&format!("▾ {section} · 1")))
+                    .expect("section is initially expanded");
+                let area = fixture
+                    .state
+                    .console
+                    .as_ref()
+                    .unwrap()
+                    .details_area
+                    .unwrap();
+                route_surface_event(&mut fixture, mouse_down(area.x + 1, row as u16));
+                assert!(
+                    draw_surface_fixture(&mut fixture, width, height)
+                        .contains(&format!("▸ {section} · 1"))
+                );
+                -1
+            } else {
+                1
+            };
+            crate::console::overview::move_selection(&mut fixture.state, step);
+            // Start in the composer with a different details page open.
+            let console = fixture.state.console.as_mut().unwrap();
+            console.focus = ConsoleFocus::Center;
+            console.details_tab = DetailsTab::Usage;
+
+            fixture.textarea = TextArea::new(vec!["/tasks".into()]);
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+
+            let console = fixture.state.console.as_ref().unwrap();
+            assert_eq!(console.focus, ConsoleFocus::Details, "{section:?}");
+            assert_eq!(console.details_tab, DetailsTab::Overview);
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            assert!(frame.contains(selected), "{frame}");
+            assert!(!fixture.state.tasks_dock_expanded);
+        }
+    }
+
+    #[test]
+    fn tasks_slash_selects_overview_rows_in_three_columns() {
+        assert_tasks_slash_selects_overview_rows(160, 40);
+    }
+
+    #[test]
+    fn tasks_slash_selects_overview_rows_in_two_columns() {
+        assert_tasks_slash_selects_overview_rows(120, 34);
+    }
+
     #[test]
     fn conversation_preview_hides_activity_rows_even_with_console_layout_off() {
         let mut fixture = console_threads_fixture();

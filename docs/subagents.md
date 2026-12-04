@@ -115,8 +115,11 @@ Main normally waits for the subagents it starts before ending its turn.
 In the TUI:
 
 - Open a subagent while it runs or after it ends. In the console, select it
-  in Overview and press Enter. With the console closed and the composer empty,
-  mark its row in the dock with Shift+↑↓ and press Enter. You can also open
+  in Overview and press Enter. `/tasks` focuses Overview and selects Background
+  tasks, Subagents, or the first row, in that order. It expands the selected
+  section. With the console closed, `/tasks` toggles the dock. With the dock
+  visible and the composer empty, mark the agent's row with Shift+↑↓ and press
+  Enter. You can also open
   `/agents`, select its row and press Enter. The hint reads `Enter open conversation`.
   The first message is the task it was given. Its text, tool calls and results follow.
   Esc returns to main and interrupts nothing. If the slash menu, Agents

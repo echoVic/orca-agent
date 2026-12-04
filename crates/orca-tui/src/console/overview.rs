@@ -288,6 +288,24 @@ pub(crate) fn move_selection(state: &mut AppState, step: isize) {
     state.console.as_mut().unwrap().overview.selected = Some(id);
 }
 
+pub(crate) fn select_task_section(state: &mut AppState) {
+    let rows = rows(state);
+    let id = [RowId::Background, RowId::Subagents]
+        .into_iter()
+        .find(|id| {
+            rows.iter()
+                .any(|row| matches!(row, Row::Section(section, ..) if section == id))
+        })
+        .unwrap_or_else(|| rows[0].id());
+    let overview = &mut state.console.as_mut().unwrap().overview;
+    match id {
+        RowId::Background => overview.background_collapsed = false,
+        RowId::Subagents => overview.subagents_collapsed = false,
+        _ => {}
+    }
+    overview.selected = Some(id);
+}
+
 pub(crate) fn open_selected(state: &mut AppState, action_tx: &Sender<UserAction>) {
     let rows = rows(state);
     let index = state.console.as_ref().unwrap().overview.index(&rows);
