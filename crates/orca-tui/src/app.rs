@@ -278,8 +278,12 @@ fn run_tui_inner(
         TuiSurfaceTaskControl::new().with_user_config_dir(orca_core::config::file::config_dir());
     let alarm_runtime = agent_controller.clone();
     let exit_runtime = agent_controller.clone();
+    let schedule_runtime = agent_controller.clone();
     state.alarm_now_ms = Some(Box::new(move || {
         Some(alarm_runtime.runtime_thread()?.alarms()?.now_ms())
+    }));
+    state.schedule_now_ms = Some(Box::new(move || {
+        Some(schedule_runtime.runtime_thread()?.schedules()?.now_ms())
     }));
     // Nothing the workspace's config runs starts before the user has
     // accepted the workspace: on a first run, its MCP servers start once

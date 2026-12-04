@@ -82,7 +82,10 @@ pub(crate) fn view_with_theme(
         && !fixture
         && !matches!(
             surface.kind,
-            SurfaceKind::Mcp | SurfaceKind::Sessions | SurfaceKind::GoalsWorkflows
+            SurfaceKind::Mcp
+                | SurfaceKind::Sessions
+                | SurfaceKind::GoalsWorkflows
+                | SurfaceKind::Schedule
         )
     {
         view.hints.extend(

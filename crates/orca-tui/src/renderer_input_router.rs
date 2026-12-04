@@ -5975,10 +5975,52 @@ mod tests {
             .state
             .update(TuiEvent::AlarmsUpdated(Some(Default::default())));
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
-        assert!(
-            frame.contains("No alarms are pending. The agent sets one with its alarm tool."),
-            "{frame}"
-        );
+        assert!(frame.contains("Nothing is scheduled."), "{frame}");
+    }
+
+    fn assert_recurring_schedule_shortcut(key: char) {
+        let store = orca_runtime::schedules::ScheduleStore::restore(None, None);
+        store.set_clock(std::sync::Arc::new(|| 0));
+        crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+        for console in [false, true] {
+            let mut fixture = schedule_fixture();
+            draw_surface_fixture(&mut fixture, 160, 40);
+            if fixture.state.console.is_some() != console {
+                fixture.state.toggle_console().unwrap();
+            }
+            assert_eq!(fixture.state.console.is_some(), console);
+            fixture.state.alarms = None;
+            fixture.state.schedules = Some(store.view());
+            fixture.state.schedule_now_ms = Some(Box::new(|| Some(0)));
+            draw_surface_fixture(&mut fixture, 160, 40);
+            assert_eq!(
+                fixture.state.console_layout() != crate::console::ConsoleLayout::Off,
+                console
+            );
+            console_key(&mut fixture, key);
+            let action = fixture.action_rx.try_recv().unwrap();
+            match (key, action) {
+                (
+                    's',
+                    UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::Pause { id }),
+                )
+                | (
+                    'r',
+                    UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::RunNow { id }),
+                ) => assert_eq!(id, "s1"),
+                (_, action) => panic!("unexpected action {action:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recurring_schedule_ctrl_s_reaches_both_layouts() {
+        assert_recurring_schedule_shortcut('s');
+    }
+
+    #[test]
+    fn recurring_schedule_ctrl_r_reaches_both_layouts() {
+        assert_recurring_schedule_shortcut('r');
     }
 
     #[test]
@@ -6029,7 +6071,7 @@ mod tests {
                 Some(AlarmHold::Interrupted),
                 "Waiting for your next message",
             ),
-            (None, "No alarms match."),
+            (None, "Nothing matches."),
         ] {
             view.hold = hold;
             fixture
@@ -6062,7 +6104,7 @@ mod tests {
         route_surface_event(&mut fixture, Event::Paste("/schedule".into()));
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(frame.contains("Search alarms"), "{frame}");
+        assert!(frame.contains("Search alarms and tasks"), "{frame}");
         assert!(fixture.action_rx.try_recv().is_err());
 
         console_key(&mut fixture, 'o');

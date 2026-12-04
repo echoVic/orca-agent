@@ -681,6 +681,8 @@ pub struct AppState {
     pub(crate) composer_images: ComposerImageState,
     pub(crate) queued_submission: QueuedSubmissionState,
     pub(crate) alarms: Option<orca_runtime::AlarmsView>,
+    pub(crate) schedules: Option<orca_runtime::schedules::SchedulesView>,
+    pub(crate) schedule_now_ms: Option<Box<dyn Fn() -> Option<i64> + Send>>,
     pub(crate) alarm_now_ms: Option<Box<dyn Fn() -> Option<i64> + Send>>,
     #[cfg(test)]
     pub(crate) alarm_time_zone: Option<chrono::FixedOffset>,
@@ -862,6 +864,7 @@ impl AppState {
         self.conversation_target = target;
         if !self.tracks_main_turn_usage() {
             self.alarms = None;
+            self.schedules = None;
         }
     }
 
@@ -1232,6 +1235,8 @@ impl AppState {
             composer_images: ComposerImageState::default(),
             queued_submission: QueuedSubmissionState::default(),
             alarms: None,
+            schedules: None,
+            schedule_now_ms: None,
             alarm_now_ms: None,
             #[cfg(test)]
             alarm_time_zone: None,
@@ -1640,6 +1645,7 @@ impl AppState {
         // being projected, and start afresh when its session is replaced.
         self.queued_submission = QueuedSubmissionState::default();
         self.alarms = None;
+        self.schedules = None;
         self.runtime_turn_id = None;
         self.surface_session.reset();
         self.lifecycle_cursor = None;

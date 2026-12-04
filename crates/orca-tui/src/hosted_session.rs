@@ -515,6 +515,82 @@ fn start_alarms_watcher(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn recurring_schedule_watcher_projects_initial_and_changed_views() {
+    let store = orca_runtime::schedules::ScheduleStore::restore(None, None);
+    let (sender, events) = mpsc::unbounded();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut worker = None;
+    start_schedules_watcher(
+        store.subscribe(),
+        Arc::new(Mutex::new(Some(sender))),
+        stop.clone(),
+        |watcher| {
+            worker = Some(std::thread::spawn(watcher));
+            Ok(())
+        },
+    );
+    let expect = |view| {
+        assert!(
+            matches!(events.recv_timeout(Duration::from_secs(2)).unwrap(), TuiEvent::SchedulesUpdated(Some(actual)) if actual == view)
+        )
+    };
+    expect(store.view());
+    crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+    expect(store.view());
+    stop.store(true, Ordering::Release);
+    worker.unwrap().join().unwrap();
+}
+
+fn start_schedules_watcher(
+    mut updates: tokio::sync::watch::Receiver<orca_runtime::schedules::SchedulesView>,
+    event_sink: Arc<Mutex<Option<mpsc::Sender<TuiEvent>>>>,
+    stop: Arc<AtomicBool>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    let send = |sink: &Mutex<Option<mpsc::Sender<TuiEvent>>>, stop: &AtomicBool, event| {
+        let sender = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !stop.load(Ordering::Acquire)
+            && let Some(sender) = sender.as_ref()
+            && sender.send(event).is_err()
+        {
+            stop.store(true, Ordering::Release);
+        }
+    };
+    let initial = updates.borrow_and_update().clone();
+    send(
+        &event_sink,
+        &stop,
+        TuiEvent::SchedulesUpdated(Some(initial)),
+    );
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let watcher_sink = event_sink.clone();
+    let watcher_stop = stop.clone();
+    if let Err(error) = spawn(Box::new(move || {
+        while !watcher_stop.load(Ordering::Acquire) {
+            match updates.has_changed() {
+                Ok(true) => send(
+                    &watcher_sink,
+                    &watcher_stop,
+                    TuiEvent::SchedulesUpdated(Some(updates.borrow_and_update().clone())),
+                ),
+                Ok(false) => {}
+                Err(_) => break,
+            }
+            std::thread::sleep(WATCH_POLL_INTERVAL);
+        }
+    })) {
+        send(
+            &event_sink,
+            &stop,
+            TuiEvent::Error(format!("failed to start schedules watcher: {error}")),
+        );
+    }
+}
+
 fn start_deliveries_watcher(
     mut updates: tokio::sync::watch::Receiver<Arc<[PresentedDelivery]>>,
     control: TuiSurfaceTaskControl,
@@ -595,6 +671,23 @@ pub(crate) fn announce_runtime_ready(
     } else {
         let _ = event_tx.send(TuiEvent::AlarmsUpdated(
             thread.alarms().map(|store| store.view()),
+        ));
+    }
+    if let (Some(stop), Some(updates)) = (&watcher_stop, thread.subscribe_schedules()) {
+        start_schedules_watcher(
+            updates,
+            control.prompt_queue_event_sender(),
+            stop.clone(),
+            |watcher| {
+                std::thread::Builder::new()
+                    .name("orca-tui-schedules".into())
+                    .spawn(watcher)
+                    .map(|_| ())
+            },
+        );
+    } else {
+        let _ = event_tx.send(TuiEvent::SchedulesUpdated(
+            thread.schedules().map(|store| store.view()),
         ));
     }
     if let Some(watcher_stop) = watcher_stop {

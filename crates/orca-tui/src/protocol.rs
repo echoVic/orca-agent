@@ -462,6 +462,7 @@ pub enum TuiEvent {
     },
     PromptQueueUpdated(orca_runtime::prompt_queue::PromptQueueSnapshot),
     AlarmsUpdated(Option<orca_runtime::AlarmsView>),
+    SchedulesUpdated(Option<orca_runtime::schedules::SchedulesView>),
     Delivery(orca_runtime::schedules::delivery::PresentedDelivery),
     AlarmLimitReached,
     /// The running turn accepted a `SubmitNow` follow-up; the model sees it
@@ -687,6 +688,8 @@ pub enum TuiEvent {
     },
     OperationRejected(String),
     AlarmControlRejected(String),
+    ScheduleCommandDone(String),
+    ScheduleCommandRejected(String),
     CommandAccepted(OptimisticCommand),
     CommandRefused {
         text: String,
@@ -969,6 +972,14 @@ impl SubmissionTarget {
 }
 
 #[derive(Debug, Clone)]
+pub enum ScheduleCommand {
+    Pause { id: String },
+    Resume { id: String },
+    Delete { id: String },
+    RunNow { id: String },
+}
+
+#[derive(Debug, Clone)]
 pub enum UserAction {
     OpenToolImages {
         call_id: String,
@@ -1044,6 +1055,7 @@ pub enum UserAction {
         SubmissionTarget,
     ),
     AlarmControl(orca_runtime::runtime_host::AlarmControl),
+    ScheduleCommand(ScheduleCommand),
     SubmitQueued {
         target: SubmissionTarget,
         id: u64,

@@ -942,6 +942,7 @@ const TUI_RUNTIME_MUTATION_APIS = new Map([
       /\bupdate_goal_status_for_session\s*\(/g,
     ],
   ],
+  ["schedule.mutate", []],
   ["workflow.continue", [/\bsubmit_pending_workflow_notification\s*\(/g]],
   [
     "task.mutate",
@@ -995,11 +996,11 @@ const TUI_RUNTIME_RECEIVER_METHODS = new Map([
   ],
   [
     "pause",
-    [["goal", "goal.mutate"]],
+    [["goal", "goal.mutate"], ["schedule_store", "schedule.mutate"]],
   ],
   [
     "resume",
-    [["goal", "goal.mutate"]],
+    [["goal", "goal.mutate"], ["schedule_store", "schedule.mutate"]],
   ],
   [
     "resume_into",
@@ -1107,6 +1108,7 @@ function tuiRuntimeAssociatedMethods() {
 const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
+  ["crates/orca-tui/src/action_dispatcher.rs:apply_schedule_command:schedule.mutate", 2],
   ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
   ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
@@ -1963,11 +1965,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 59 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 60 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 59,
-          "current_tui_user_actions must contain 59 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 60,
+          "current_tui_user_actions must contain 60 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,
@@ -3875,6 +3877,7 @@ function receiverFamiliesForType(typeName) {
   if (/\bRuntimeThreadHandle\b/.test(typeName)) families.add("thread");
   if (/\bRuntimeHost(?:Handle)?\b/.test(typeName)) families.add("host");
   if (/\bGoalRuntimeHandle\b/.test(typeName)) families.add("goal");
+  if (/\bScheduleStore\b/.test(typeName)) families.add("schedule_store");
   if (/\bOperationHandle\b/.test(typeName)) families.add("operation");
   if (/\b(?:Tui)?InteractionBroker\b/.test(typeName)) families.add("interaction_broker");
   if (/\bTuiOperationController\b/.test(typeName)) families.add("operation_controller");

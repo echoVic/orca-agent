@@ -287,6 +287,7 @@ fn route_action(
         UserAction::SetModel(_)
             | UserAction::GoalPause
             | UserAction::AlarmControl(_)
+            | UserAction::ScheduleCommand(_)
             | UserAction::StopTask {
                 origin: orca_runtime::surface::StopOrigin::AgentsPanel,
                 ..
@@ -547,6 +548,32 @@ fn route_action(
                 }
             }
         }
+        UserAction::ScheduleCommand(command) => {
+            if let Some(thread) = controller.runtime_thread() {
+                return deliver_dispatcher_outcome(
+                    event_tx,
+                    pending,
+                    apply_schedule_command(Some(&thread), command),
+                );
+            }
+            match enqueue_action(
+                UserAction::ScheduleCommand(command),
+                command_tx,
+                &mut pending.commands,
+                backlog_capacity,
+            ) {
+                EnqueueResult::Queued => {}
+                EnqueueResult::Disconnected => {
+                    let _ = event_tx.try_send(TuiEvent::ScheduleCommandRejected(
+                        orca_runtime::schedules::ScheduleError::NotAttached.to_string(),
+                    ));
+                    return false;
+                }
+                EnqueueResult::Overflow(action) => {
+                    return reject_overflowed_action(event_tx, pending, action);
+                }
+            }
+        }
         UserAction::GoalPause => match controller.pause_current_goal() {
             Ok(true) => {
                 if !deliver_dispatcher_outcome(
@@ -797,6 +824,52 @@ fn route_action(
     true
 }
 
+pub(crate) fn apply_schedule_command(
+    thread: Option<&orca_runtime::runtime_host::RuntimeThreadHandle>,
+    command: crate::protocol::ScheduleCommand,
+) -> TuiEvent {
+    use crate::protocol::ScheduleCommand;
+    use orca_runtime::schedules::{
+        PausedBy, RunNowOutcome, ScheduleError, ScheduleStore, display_schedule_time,
+    };
+
+    let apply = || -> Result<String, ScheduleError> {
+        let thread = thread.ok_or(ScheduleError::NotAttached)?;
+        let store = || thread.schedules().ok_or(ScheduleError::NotAttached);
+        match command {
+            ScheduleCommand::Pause { id } => {
+                let store: std::sync::Arc<ScheduleStore> = store()?;
+                store.pause(&id, PausedBy::Person)?;
+                Ok(format!("{id} paused."))
+            }
+            ScheduleCommand::Resume { id } => {
+                let store: std::sync::Arc<ScheduleStore> = store()?;
+                let task = store.resume(&id, &chrono::Local)?;
+                let due = task.next_due_at_ms.expect("resume returns a next due time");
+                let next = display_schedule_time(due, &chrono::Local);
+                Ok(format!("{id} resumed. Next run: {next}."))
+            }
+            ScheduleCommand::Delete { id } => {
+                store()?.delete(&id)?;
+                Ok(format!("{id} deleted. Its history is kept."))
+            }
+            ScheduleCommand::RunNow { id } => Ok(match thread.schedule_run_now(&id)? {
+                RunNowOutcome::Started { .. } => format!("{id} started a run."),
+                RunNowOutcome::Skipped { .. } => {
+                    format!("{id} could not start a run: no agent slot is free.")
+                }
+                RunNowOutcome::Failed { reason, .. } => {
+                    format!("{id} could not start a run: {reason}. The run is recorded as failed.")
+                }
+            }),
+        }
+    };
+    match apply() {
+        Ok(message) => TuiEvent::ScheduleCommandDone(message),
+        Err(error) => TuiEvent::ScheduleCommandRejected(error.to_string()),
+    }
+}
+
 fn deliver_dispatcher_outcome(
     event_tx: &Sender<TuiEvent>,
     pending: &mut DispatcherPending,
@@ -1004,6 +1077,7 @@ fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> 
             message,
         },
         UserAction::AlarmControl(_) => TuiEvent::AlarmControlRejected(message),
+        UserAction::ScheduleCommand(_) => TuiEvent::ScheduleCommandRejected(message),
         UserAction::PromptQueueControl(..)
         | UserAction::PasteImages { .. }
         | UserAction::ImplementApprovedPlan { .. }
@@ -2177,6 +2251,133 @@ pub(crate) mod tests {
         ));
         assert!(store.view().alarms.is_empty());
         assert!(command_rx.is_empty());
+        dispatcher.shutdown().unwrap();
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn recurring_dispatcher_applies_store_controls_and_displays_notices() {
+        use crate::protocol::ScheduleCommand;
+        use orca_runtime::schedules::{
+            Outcome, PausedBy, ScheduleError, TaskState, display_schedule_time,
+        };
+
+        let _home = crate::test_support::isolate_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.alarms.interactive = true;
+        config.history_mode = HistoryMode::Record;
+        config.subagents.limits.max_running = 1;
+        let limits = config.subagents.limits;
+        host.handle().keep_subagents_in_process();
+        let thread = host.start_thread(config, "schedule dispatch test").unwrap();
+        let store = thread.schedules().unwrap();
+        let now = 1_000_000;
+        store.set_clock(std::sync::Arc::new(move || now));
+        let id = crate::surfaces::schedule::tests::create_task(&store, "Review CI", 10).id;
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, events) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let _stop = control.bind_prompt_queue_runtime(thread.clone(), &event_tx);
+        let (mut dispatcher, commands) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 1, 1).unwrap();
+        let mut state = crate::test_support::test_state();
+        crate::surfaces::schedule::open(&mut state);
+        let mut apply = |command, expected: &str, rejects: bool| {
+            raw_tx.send(UserAction::ScheduleCommand(command)).unwrap();
+            let event = events.recv_timeout(Duration::from_secs(1)).unwrap();
+            match &event {
+                TuiEvent::ScheduleCommandDone(text) => {
+                    assert!(!rejects && text == expected, "{text}")
+                }
+                TuiEvent::ScheduleCommandRejected(text) => {
+                    assert!(rejects && text == expected, "{text}")
+                }
+                _ => panic!("unexpected event: {event:?}"),
+            }
+            state.update(event);
+            assert_eq!(
+                state.command_surface.as_ref().unwrap().notice.as_deref(),
+                Some(expected)
+            );
+        };
+        apply(
+            ScheduleCommand::Pause { id: id.clone() },
+            "s1 paused.",
+            false,
+        );
+        assert_eq!(
+            store.view().tasks[0].state,
+            TaskState::Paused {
+                by: PausedBy::Person
+            }
+        );
+        let next = display_schedule_time(now + 600_000, &chrono::Local);
+        apply(
+            ScheduleCommand::Resume { id: id.clone() },
+            &format!("s1 resumed. Next run: {next}."),
+            false,
+        );
+        assert_eq!(store.view().tasks[0].next_due_at_ms, Some(now + 600_000));
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            &ScheduleError::NotAttached.to_string(),
+            true,
+        );
+        thread
+            .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+            .unwrap();
+        thread.set_prompt_queue_event_observer(std::sync::Arc::new(
+            |_: &orca_core::event_schema::EventEnvelope| Ok(()),
+        ));
+        let registry = thread.task_registry();
+        let slot = registry.create_subagent("Occupied slot".into(), None);
+        registry.mark_running(&slot.id).unwrap();
+        assert_eq!(registry.execution_scope(&limits).running(), 1);
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            "s1 could not start a run: no agent slot is free.",
+            false,
+        );
+        assert_eq!(store.runs(&id, 1).unwrap()[0].outcome, Outcome::Skipped);
+        registry.complete(&slot.id, "Done".into()).unwrap();
+
+        let task_dir =
+            orca_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &id).unwrap();
+        let notes = task_dir.join("notes.md");
+        std::fs::create_dir(&notes).unwrap();
+        let reason = store.notes(&id).unwrap_err();
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            &format!("s1 could not start a run: {reason}. The run is recorded as failed."),
+            false,
+        );
+        assert_eq!(store.runs(&id, 1).unwrap()[0].outcome, Outcome::Failed);
+        std::fs::remove_dir(notes).unwrap();
+        apply(
+            ScheduleCommand::RunNow { id: id.clone() },
+            "s1 started a run.",
+            false,
+        );
+        apply(
+            ScheduleCommand::Delete { id: id.clone() },
+            "s1 deleted. Its history is kept.",
+            false,
+        );
+        assert!(store.view().tasks.is_empty());
+        let deleted = ScheduleError::Deleted(id.clone()).to_string();
+        apply(ScheduleCommand::Pause { id }, &deleted, true);
+        assert!(matches!(
+            state.transcript.messages.last(),
+            Some(crate::transcript_state::ChatMessage::Diagnostic(diagnostic))
+                if diagnostic.detail() == deleted
+        ));
+        assert!(
+            crate::test_support::frame_string(&mut state, 120, 30).contains("has been deleted")
+        );
+        assert!(commands.is_empty());
         dispatcher.shutdown().unwrap();
         host.shutdown().unwrap();
     }

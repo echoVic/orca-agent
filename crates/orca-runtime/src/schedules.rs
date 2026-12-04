@@ -1385,6 +1385,69 @@ pub fn card_text<Tz: TimeZone>(
     lines.join("\n")
 }
 
+pub fn outcome_word(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Report => "report",
+        Outcome::Nothing => "nothing",
+        Outcome::Failed => "failed",
+        Outcome::Skipped => "skipped",
+        Outcome::Interrupted => "interrupted",
+    }
+}
+
+pub fn display_schedule_time(at: i64, tz: &impl TimeZone) -> String {
+    tz.timestamp_millis_opt(at).single().map_or_else(
+        || at.to_string(),
+        |time| time.naive_local().format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+pub fn task_details<Tz: TimeZone>(task: &Task, live: bool, now_ms: i64, tz: &Tz) -> String {
+    use fmt::Write;
+
+    let flight = task.in_flight.as_ref();
+    let status = match task.state {
+        TaskState::Active if live => "running".into(),
+        TaskState::Active => "active".into(),
+        TaskState::Paused {
+            by: PausedBy::Person,
+        } => "paused by you".into(),
+        TaskState::Paused {
+            by: PausedBy::Failures,
+        } => {
+            format!("paused after {} failed runs", task.failures_in_a_row)
+        }
+        TaskState::Deleted => "deleted".into(),
+    };
+    let card = card_text(Some(task), task, now_ms, tz);
+    let (_, fields) = card.split_once('\n').expect("card has fields");
+    let mut detail = format!("Recurring task {} · {status}\n{fields}", task.id);
+    if live && let Some(flight) = flight {
+        write!(
+            detail,
+            "\nStarted:   {}",
+            display_schedule_time(flight.started_at_ms, tz)
+        )
+        .expect("write to string");
+    }
+    if let Some(outcome) = task.last_outcome {
+        let last_start = match flight {
+            Some(flight) => flight.previous_started_at_ms,
+            None => task.last_started_at_ms,
+        };
+        let word = outcome_word(outcome);
+        let last_run = match (outcome, last_start) {
+            (Outcome::Skipped, Some(at)) => {
+                format!("{word} · last started {}", display_schedule_time(at, tz))
+            }
+            (_, Some(at)) => format!("{} · {word}", display_schedule_time(at, tz)),
+            (_, None) => word.to_owned(),
+        };
+        write!(detail, "\nLast run:  {last_run}").expect("write to string");
+    }
+    detail
+}
+
 pub fn describe_rule(rule: &Rule) -> String {
     match rule {
         Rule::Every { n, unit } => {
@@ -1466,6 +1529,113 @@ mod tests {
             tokens: 12,
             cost: 0.25,
             run_session: Some("child".into()),
+        }
+    }
+
+    #[test]
+    fn recurring_detail_separates_current_start_from_the_last_outcome() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        let now = clock(&store, 10 * MINUTE);
+        let created = create(&store, interval());
+        let detail = |task: &Task, live| task_details(task, live, store.now_ms(), &Utc);
+        let fresh = detail(&created, false);
+        assert!(fresh.starts_with("Recurring task s1 · active\nName:      "));
+        assert!(fresh.contains("Next runs: Thu 1970-01-01 00:20 · Thu 1970-01-01 00:30"));
+        assert!(!fresh.contains("Last run:"));
+
+        let first = store.run_now("s1", &Utc).unwrap();
+        store
+            .settle(&first.run_id, end(Outcome::Report, 10 * MINUTE), &Utc)
+            .unwrap();
+        now.store(17 * MINUTE, Ordering::SeqCst);
+        let second = store.run_now("s1", &Utc).unwrap();
+        let running = detail(&second.task, true);
+        assert!(running.starts_with("Recurring task s1 · running\n"));
+        assert!(
+            running.ends_with("Started:   1970-01-01 00:17\nLast run:  1970-01-01 00:10 · report")
+        );
+
+        store.skip(&second, "capacity", &Utc).unwrap();
+        let paused = store.pause("s1", PausedBy::Person).unwrap();
+        let text = detail(&paused, false);
+        assert!(text.starts_with("Recurring task s1 · paused by you\n"));
+        assert!(text.contains("Next runs: none while the task is paused"));
+        assert!(text.ends_with("Last run:  skipped · last started 1970-01-01 00:10"));
+        let reopened = ScheduleStore::restore(Some(session.path()), None);
+        assert_eq!(detail(&reopened.view().tasks[0], false), text);
+
+        let created = create(&store, interval());
+        let first = store.run_now(&created.id, &Utc).unwrap();
+        store.skip(&first, "capacity", &Utc).unwrap();
+        let skipped = store
+            .view()
+            .tasks
+            .into_iter()
+            .find(|task| task.id == created.id)
+            .unwrap();
+        assert!(detail(&skipped, false).ends_with("Last run:  skipped"));
+    }
+
+    #[test]
+    fn recurring_detail_watch_can_retain_live_after_the_task_settles() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 10 * MINUTE);
+        let task = create(&store, interval());
+        let run = store.run_now(&task.id, &Utc).unwrap();
+        store.set_live(LiveRun {
+            task_id: task.id.clone(),
+            run_id: run.run_id.clone(),
+            agent_task_id: "task-scheduled-test".into(),
+            thread_id: None,
+            started_at_ms: 10 * MINUTE,
+        });
+        let mut updates = store.subscribe();
+        assert!(updates.borrow_and_update().tasks[0].in_flight.is_some());
+
+        store
+            .settle_run(&run.run_id, end(Outcome::Report, 11 * MINUTE), &Utc)
+            .unwrap();
+        assert!(updates.has_changed().unwrap());
+        let settled = updates.borrow_and_update().clone();
+        assert_eq!(settled.live[0].run_id, run.run_id);
+        assert_eq!(settled.live[0].started_at_ms, 10 * MINUTE);
+        assert!(settled.tasks[0].in_flight.is_none());
+        assert_eq!(settled.tasks[0].last_outcome, Some(Outcome::Report));
+
+        store.clear_live(&run.run_id);
+        assert!(updates.borrow_and_update().live.is_empty());
+    }
+
+    #[test]
+    fn recurring_detail_active_task_can_lose_its_next_due_time() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        let final_due = chrono::NaiveDate::MAX
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let now = clock(&store, final_due - MINUTE);
+        let task = create(
+            &store,
+            Rule::At {
+                hour: 0,
+                minute: 0,
+                days: Days::Every,
+            },
+        );
+        assert_eq!(task.next_due_at_ms, Some(final_due));
+
+        now.store(final_due, Ordering::SeqCst);
+        let run = store.take_due(&Utc).pop().unwrap();
+        store
+            .settle_run(&run.run_id, end(Outcome::Nothing, final_due), &Utc)
+            .unwrap();
+        let reopened = ScheduleStore::restore(Some(session.path()), None);
+        for view in [store.view(), reopened.view()] {
+            assert_eq!(view.tasks[0].state, TaskState::Active);
+            assert_eq!(view.tasks[0].next_due_at_ms, None);
         }
     }
 

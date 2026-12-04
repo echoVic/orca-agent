@@ -1263,7 +1263,7 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
         let events = event_rx.try_iter().collect::<Vec<_>>();
         assert_eq!(
             events.len(),
-            5 + startup_warnings.len(),
+            6 + startup_warnings.len(),
             "runtime-ready events: {events:?}"
         );
         assert!(
@@ -1277,17 +1277,18 @@ fn runtime_ready_emits_attachment_queue_settings_and_snapshot_projection() {
             events[1]
         );
         assert!(matches!(events[2], TuiEvent::AlarmsUpdated(None)));
+        assert!(matches!(events[3], TuiEvent::SchedulesUpdated(None)));
         assert!(
-            matches!(events[3], TuiEvent::SettingsUpdated { .. }),
-            "fourth runtime-ready event: {:?}",
-            events[3]
-        );
-        assert!(
-            matches!(events[4], TuiEvent::SurfaceProjectionSynced(_)),
+            matches!(events[4], TuiEvent::SettingsUpdated { .. }),
             "fifth runtime-ready event: {:?}",
             events[4]
         );
-        for (event, warning) in events[5..].iter().zip(&startup_warnings) {
+        assert!(
+            matches!(events[5], TuiEvent::SurfaceProjectionSynced(_)),
+            "sixth runtime-ready event: {:?}",
+            events[5]
+        );
+        for (event, warning) in events[6..].iter().zip(&startup_warnings) {
             assert!(
                 matches!(event, TuiEvent::StartupWarning(actual) if actual == warning),
                 "startup warning event: {event:?}"
@@ -1327,6 +1328,89 @@ fn the_first_alarm_view_arrives_on_attach() {
 }
 
 #[test]
+fn recurring_page_and_dock_render_live_and_after_resume() {
+    use orca_runtime::runtime_host::RuntimeHost;
+
+    with_orca_home(|home| {
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        config.alarms.interactive = true;
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "Scheduled CI").unwrap();
+        let session = thread.session_id().unwrap().to_owned();
+        let render = |thread: &orca_runtime::runtime_host::RuntimeThreadHandle, live| {
+            let (sender, events) = mpsc::unbounded();
+            let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+            let mut state = crate::test_support::test_state();
+            let alarms = thread.alarms().unwrap();
+            let store = thread.schedules().unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            alarms.set_clock(Arc::new(move || now));
+            store.set_clock(Arc::new(move || now));
+            state.alarm_now_ms = Some(Box::new(move || Some(now)));
+            state.schedule_now_ms = Some(Box::new(move || Some(now)));
+            announce_runtime_ready(thread, &sender, &control);
+            let apply_until =
+                |state: &mut crate::types::AppState,
+                 ready: &dyn Fn(&crate::types::AppState) -> bool| {
+                    while !ready(state) {
+                        state.update(events.recv_timeout(Duration::from_secs(2)).unwrap());
+                    }
+                };
+            apply_until(&mut state, &|state| {
+                state.alarms.is_some() && state.schedules.is_some()
+            });
+            crate::surfaces::schedule::open(&mut state);
+            if live {
+                let empty_page = crate::test_support::frame_string(&mut state, 140, 35);
+                assert!(empty_page.contains("Nothing is scheduled."), "{empty_page}");
+                alarms.set(now + 120_000, "Check CI alarm").unwrap();
+                crate::surfaces::schedule::tests::create_task(
+                    &store,
+                    "Weekly dependency review",
+                    10,
+                );
+                crate::surfaces::schedule::tests::create_task(&store, "Daily status", 15);
+                apply_until(&mut state, &|state| {
+                    state
+                        .alarms
+                        .as_ref()
+                        .is_some_and(|view| view.alarms.len() == 1)
+                        && state
+                            .schedules
+                            .as_ref()
+                            .is_some_and(|view| view.tasks.len() == 2)
+                });
+            }
+            let page = crate::test_support::frame_string(&mut state, 140, 35);
+            let alarm = page.find("Check CI alarm").expect("alarm row");
+            let first = page
+                .find("Weekly dependency review")
+                .expect("first task row");
+            let second = page.find("Daily status").expect("second task row");
+            assert!(alarm < first && first < second, "{page}");
+            state.command_surface = None;
+            let dock = crate::test_support::frame_string(&mut state, 140, 35);
+            assert!(
+                dock.lines()
+                    .any(|line| line.contains("Check CI alarm · 2 more")),
+                "{dock}"
+            );
+
+            control.shutdown();
+        };
+        render(&thread, true);
+        thread.shutdown().unwrap();
+        config.history_mode = HistoryMode::Resume(session.clone());
+        let reopened = host.start_thread(config, "Scheduled CI").unwrap();
+        assert_eq!(reopened.session_id(), Some(session.as_str()));
+        render(&reopened, false);
+        reopened.shutdown().unwrap();
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn a_conversation_without_a_store_clears_the_alarm_state() {
     with_orca_home(|home| {
         let mut config = test_config(HistoryMode::Record);
@@ -1334,19 +1418,25 @@ fn a_conversation_without_a_store_clears_the_alarm_state() {
         let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
         let thread = host.start_thread(config, "without alarms").unwrap();
         assert!(thread.alarms().is_none());
+        assert!(thread.schedules().is_none());
         let (event_tx, events) = mpsc::unbounded();
         let control = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
         let mut state = crate::test_support::test_state();
         state.update(TuiEvent::AlarmsUpdated(Some(
             orca_runtime::AlarmsView::default(),
         )));
+        state.update(TuiEvent::SchedulesUpdated(Some(Default::default())));
         announce_runtime_ready(&thread, &event_tx, &control);
         for event in events.try_iter() {
-            if matches!(event, TuiEvent::AlarmsUpdated(_)) {
+            if matches!(
+                event,
+                TuiEvent::AlarmsUpdated(_) | TuiEvent::SchedulesUpdated(_)
+            ) {
                 state.update(event);
             }
         }
         assert_eq!(state.alarms, None);
+        assert_eq!(state.schedules, None);
         control.shutdown();
         thread.shutdown().unwrap();
         host.shutdown().unwrap();

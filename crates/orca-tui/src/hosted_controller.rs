@@ -792,6 +792,12 @@ pub(crate) fn hosted_tui_controller_loop(
                     let _ = event_tx.send(TuiEvent::AlarmControlRejected(error.to_string()));
                 }
             }
+            Ok(UserAction::ScheduleCommand(command)) => {
+                let _ = event_tx.send(crate::action_dispatcher::apply_schedule_command(
+                    thread.as_ref(),
+                    command,
+                ));
+            }
             Ok(UserAction::SubmitQueued {
                 id,
                 prompt,
@@ -1336,6 +1342,7 @@ pub(crate) fn restricted_command(
                 | UserAction::RewindToCheckpoint { .. }
                 | UserAction::Backtrack
                 | UserAction::AlarmControl(_)
+                | UserAction::ScheduleCommand(_)
         );
     restricted.then_some(if side {
         "this command is unavailable in a side conversation; return to main first"
@@ -1377,6 +1384,29 @@ mod tests {
                     "this command is unavailable in an agent's conversation; return to main first"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn recurring_controls_are_restricted_to_main() {
+        use crate::protocol::ScheduleCommand;
+
+        for command in [
+            ScheduleCommand::Pause { id: "s1".into() },
+            ScheduleCommand::Resume { id: "s1".into() },
+            ScheduleCommand::Delete { id: "s1".into() },
+            ScheduleCommand::RunNow { id: "s1".into() },
+        ] {
+            let action = UserAction::ScheduleCommand(command);
+            assert_eq!(super::restricted_command(&action, false, false), None);
+            for (side, child) in [(true, false), (false, true)] {
+                let alarm = UserAction::AlarmControl(AlarmControl::Continue);
+                let expected = super::restricted_command(&alarm, side, child).unwrap();
+                assert_eq!(
+                    super::restricted_command(&action, side, child),
+                    Some(expected)
+                );
+            }
         }
     }
 

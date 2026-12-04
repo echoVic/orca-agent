@@ -4896,12 +4896,18 @@ fn activity_rows(
     if let Some(line) = main_behind_child_line(state, theme) {
         rows.push((line, Some(AgentHitTarget::Main)));
     }
-    if state.main_alarm_view_visible()
-        && let Some(view) = state.alarms.as_ref().filter(|view| !view.alarms.is_empty())
-        && let Some(now_ms) = state.alarm_now_ms.as_ref().and_then(|now| now())
-        && let Some(line) = alarm_activity_row(view, now_ms, &chrono::Local, width, theme)
-    {
-        rows.push((line, None));
+    if state.main_alarm_view_visible() {
+        let alarms = state
+            .alarms
+            .as_ref()
+            .zip(state.alarm_now_ms.as_ref().and_then(|now| now()));
+        let schedules = state
+            .schedules
+            .as_ref()
+            .zip(state.schedule_now_ms.as_ref().and_then(|now| now()));
+        if let Some(line) = schedule_activity_row(alarms, schedules, &chrono::Local, width, theme) {
+            rows.push((line, None));
+        }
     }
 
     if matches!(
@@ -5108,6 +5114,7 @@ fn dock_rows<'a>(
     picked.into_iter().map(|index| visible[index]).collect()
 }
 
+#[cfg(test)]
 fn alarm_activity_row<Tz: chrono::TimeZone>(
     view: &AlarmsView,
     now_ms: i64,
@@ -5118,37 +5125,104 @@ fn alarm_activity_row<Tz: chrono::TimeZone>(
 where
     Tz::Offset: std::fmt::Display,
 {
-    use crate::chrome::truncate_renderer_width;
+    schedule_activity_row(Some((view, now_ms)), None, tz, width, theme)
+}
 
-    let nearest = view.alarms.first()?;
-    let count = view.alarms.len();
-    let width = usize::from(width);
-    let noun = if count == 1 { "alarm" } else { "alarms" };
-    let text = match view.hold {
-        Some(AlarmHold::Limit) => format!(
-            " ◷ {count} {noun} held after {MAX_UNATTENDED_ALARM_WAKES} wakes without you · /schedule to continue"
-        ),
-        Some(AlarmHold::Interrupted) => format!(" ◷ {count} {noun} waiting for your next message"),
-        None => {
-            let time =
-                crate::surfaces::schedule::format_due_time(nearest.due_at_ms, Some(now_ms), tz);
-            let prefix = format!(" ◷ {time} · ");
-            let suffix = if count > 1 {
-                format!(" · {} more", count - 1)
-            } else {
-                String::new()
-            };
-            let note_width = width.saturating_sub(prefix.width() + suffix.width());
-            if note_width == 0 {
-                format!("{prefix}…{suffix}")
-            } else {
-                let note = truncate_renderer_width(&one_line_label(&nearest.note), note_width);
-                format!("{prefix}{note}{suffix}")
+fn schedule_activity_row<Tz: chrono::TimeZone>(
+    alarms: Option<(&AlarmsView, i64)>,
+    schedules: Option<(&orca_runtime::schedules::SchedulesView, i64)>,
+    tz: &Tz,
+    width: u16,
+    theme: &Theme,
+) -> Option<Line<'static>>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use crate::chrome::truncate_renderer_width;
+    use crate::surfaces::schedule::format_due_time;
+    use orca_runtime::schedules::{PausedBy, TaskState};
+
+    let alarm_count = alarms.map_or(0, |(view, _)| view.alarms.len());
+    let nearest_alarm = alarms.and_then(|(view, now)| {
+        view.alarms
+            .first()
+            .map(|alarm| (alarm.due_at_ms, now, alarm.note.as_str()))
+    });
+    let hold = alarms
+        .filter(|_| alarm_count > 0)
+        .and_then(|(view, _)| view.hold);
+    let mut task_count = 0;
+    let mut failure_count = 0;
+    let mut nearest_task = None;
+    if let Some((view, now)) = schedules {
+        for task in &view.tasks {
+            match task.state {
+                TaskState::Active => {
+                    if let Some(due) = task.next_due_at_ms {
+                        task_count += 1;
+                        if nearest_task.is_none_or(|(nearest, _, _)| due < nearest) {
+                            nearest_task = Some((due, now, task.name.as_str()));
+                        }
+                    }
+                }
+                TaskState::Paused {
+                    by: PausedBy::Failures,
+                } => failure_count += 1,
+                _ => {}
             }
         }
+    }
+    let mut prefix = " ◷ ".to_owned();
+    let mut suffix = String::new();
+    let label = if let Some(hold) = hold {
+        let noun = if alarm_count == 1 { "alarm" } else { "alarms" };
+        prefix.push_str(&match hold {
+            AlarmHold::Limit => format!("{alarm_count} {noun} held after {MAX_UNATTENDED_ALARM_WAKES} wakes without you · /schedule to continue"),
+            AlarmHold::Interrupted => format!("{alarm_count} {noun} waiting for your next message"),
+        });
+        nearest_task.map(|(due, now, name)| {
+            let time = format_due_time(due, Some(now), tz);
+            prefix.push_str(&format!(" · next task {time} · "));
+            name
+        })
+    } else {
+        let nearest = [nearest_alarm, nearest_task]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(due, _, _)| due);
+        nearest.map(|(due, now, name)| {
+            let time = format_due_time(due, Some(now), tz);
+            prefix.push_str(&format!("{time} · "));
+            let others = alarm_count + task_count - 1;
+            if others > 0 {
+                suffix = format!(" · {others} more");
+            }
+            name
+        })
     };
+    if failure_count > 0 {
+        let noun = if failure_count == 1 { "task" } else { "tasks" };
+        let failed = format!("{failure_count} {noun} paused after failed runs");
+        if hold.is_none() && label.is_none() {
+            prefix.push_str(&format!("{failed} · /schedule"));
+        } else {
+            suffix.push_str(&format!(" · {failed}"));
+        }
+    } else if hold.is_none() && label.is_none() {
+        return None;
+    }
+    let width = usize::from(width);
+    if let Some(label) = label {
+        let available = width.saturating_sub(prefix.width() + suffix.width());
+        if available == 0 {
+            prefix.push('…');
+        } else {
+            prefix.push_str(&truncate_renderer_width(&one_line_label(label), available));
+        }
+    }
+    prefix.push_str(&suffix);
     Some(Line::styled(
-        truncate_renderer_width(&text, width),
+        truncate_renderer_width(&prefix, width),
         Style::default().fg(theme.muted),
     ))
 }
@@ -7106,6 +7180,89 @@ mod tests {
             },
             now,
         )
+    }
+
+    #[test]
+    fn recurring_dock_combines_pending_held_and_failure_paused_tasks() {
+        use orca_runtime::schedules::{PausedBy, ScheduleStore};
+        let (mut alarms, now) = alarm_dock_fixture();
+        alarms.alarms[0].due_at_ms = now + 360_000;
+        let store = ScheduleStore::restore(None, None);
+        store.set_clock(Arc::new(move || now));
+        let task =
+            crate::surfaces::schedule::tests::create_task(&store, "Weekly dependency digest", 5);
+        let failed = crate::surfaces::schedule::tests::create_task(&store, "Tests", 10);
+        store.pause(&failed.id, PausedBy::Person).unwrap();
+        let theme = Theme::named(ThemeName::Dark);
+        let row = |alarms: Option<&AlarmsView>, width| {
+            schedule_activity_row(
+                alarms.map(|view| (view, now)),
+                Some((&store.view(), now)),
+                &chrono::Utc,
+                width,
+                &theme,
+            )
+            .map(|line| line.to_string())
+        };
+        assert_eq!(
+            row(None, 120).unwrap(),
+            " ◷ 14:35 · Weekly dependency digest"
+        );
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 14:35 · Weekly dependency digest · 1 more"
+        );
+        let narrow = row(Some(&alarms), 25).unwrap();
+        assert!(
+            narrow.starts_with(" ◷ 14:35 · Week") && narrow.ends_with("… · 1 more"),
+            "{narrow}"
+        );
+        alarms.alarms[0].due_at_ms = now + 300_000;
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 14:35 · look at CI run 123 · 1 more"
+        );
+        alarms.hold = Some(AlarmHold::Interrupted);
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 1 alarm waiting for your next message · next task 14:35 · Weekly dependency digest"
+        );
+        store.pause(&failed.id, PausedBy::Failures).unwrap();
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 1 alarm waiting for your next message · next task 14:35 · Weekly dependency digest · 1 task paused after failed runs"
+        );
+        store.pause(&task.id, PausedBy::Person).unwrap();
+        assert_eq!(
+            row(None, 120).unwrap(),
+            " ◷ 1 task paused after failed runs · /schedule"
+        );
+        store.pause(&failed.id, PausedBy::Person).unwrap();
+        assert!(row(None, 120).is_none());
+    }
+
+    #[test]
+    fn recurring_dock_ignores_active_tasks_without_a_due_time() {
+        let (alarms, now) = alarm_dock_fixture();
+        let store = orca_runtime::schedules::ScheduleStore::restore(None, None);
+        crate::surfaces::schedule::tests::create_task(&store, "No dates", 10);
+        let mut schedules = store.view();
+        schedules.tasks[0].next_due_at_ms = None;
+        let theme = Theme::named(ThemeName::Dark);
+        let render = |alarm_view| {
+            schedule_activity_row(
+                alarm_view,
+                Some((&schedules, now)),
+                &chrono::Utc,
+                80,
+                &theme,
+            )
+        };
+        assert!(render(None).is_none());
+        assert_eq!(
+            render(Some((&alarms, now))).unwrap().to_string(),
+            " ◷ 14:32 · look at CI run 123"
+        );
     }
 
     #[test]

@@ -3074,6 +3074,38 @@ fn an_alarm_wake_is_labelled_by_its_reason_live() {
 }
 
 #[test]
+fn recurring_schedules_follow_the_main_projection() {
+    let mut state = state();
+    let view = orca_runtime::schedules::SchedulesView::default();
+    let update = || TuiEvent::SchedulesUpdated(Some(view.clone()));
+    state.update(update());
+    assert_eq!(state.schedules, Some(view.clone()));
+    state.set_conversation_target(ConversationTarget::subagent("agent"));
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    assert_eq!(state.schedules, None);
+    state.set_conversation_target(ConversationTarget::Main);
+    state.update(update());
+    state.update(TuiEvent::SideConversationChanged {
+        active: true,
+        available: true,
+        parent_thread_id: "main".into(),
+        parent_title: "Main".into(),
+        parent_status: crate::types::SideParentStatus::Idle,
+    });
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    assert_eq!(state.schedules, None);
+    state.side_conversation_visible = false;
+    state.update(update());
+    state.update(TuiEvent::SchedulesUpdated(None));
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    state.reset_view_projection();
+    assert_eq!(state.schedules, None);
+}
+
+#[test]
 fn alarms_updated_replaces_the_alarm_state() {
     let mut state = state();
     let empty = orca_runtime::AlarmsView::default();

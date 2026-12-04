@@ -329,6 +329,7 @@ impl AppState {
                 if active {
                     self.surface_metrics.discard_turn();
                     self.alarms = None;
+                    self.schedules = None;
                 }
                 self.side_conversation_visible = active;
             }
@@ -601,7 +602,16 @@ impl AppState {
                 } else {
                     None
                 };
-                crate::surfaces::schedule::update_selection(self, previous.as_ref());
+                crate::surfaces::schedule::update_selection(self, Some(previous.as_ref()), None);
+            }
+            TuiEvent::SchedulesUpdated(view) => {
+                let previous = self.schedules.take();
+                self.schedules = if self.tracks_main_turn_usage() {
+                    view
+                } else {
+                    None
+                };
+                crate::surfaces::schedule::update_selection(self, None, Some(previous.as_ref()));
             }
             TuiEvent::AlarmLimitReached => {}
             TuiEvent::ChildQueueUpdated {
@@ -1226,7 +1236,17 @@ impl AppState {
                     expanded: false,
                 });
             }
-            TuiEvent::AlarmControlRejected(message) => {
+            TuiEvent::ScheduleCommandDone(message) => {
+                if let Some(surface) = self
+                    .command_surface
+                    .as_mut()
+                    .filter(|surface| surface.kind == crate::command_surface::SurfaceKind::Schedule)
+                {
+                    surface.notice = Some(message);
+                }
+            }
+            TuiEvent::AlarmControlRejected(message)
+            | TuiEvent::ScheduleCommandRejected(message) => {
                 if let Some(surface) = self
                     .command_surface
                     .as_mut()

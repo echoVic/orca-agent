@@ -1,6 +1,6 @@
 tmp                                                                                                           Idle · deepseek-flash · $0 · Off-peak · half price
 Threads                           │Schedule                                      Held after 20 wakes without you│Check CI
-  + New thread                    │⌕ Search alarms                                                              │Read the full report
+  + New thread                    │⌕ Search alarms and tasks                                                    │Read the full report
 ⌕ Search threads                  │  a1 · 14:19 (3 min late) · Review the build                                 │
   ▾ /tmp                          │› a2 · 14:32 (in 10 min) · Check CI Read the full report                     │
   ● Current conversation          │  a3 · Dec 3 09:00 (in 42 h 38 min) · Review the release                     │

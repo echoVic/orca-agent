@@ -1530,6 +1530,12 @@ pub(crate) fn project_returned_main_with_label(
         TuiEvent::AlarmsUpdated(thread.alarms().map(|store| store.view())),
     )
     .map_err(|error| error.to_string())?;
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::SchedulesUpdated(thread.schedules().map(|store| store.view())),
+    )
+    .map_err(|error| error.to_string())?;
     if let Some((owner, message)) = recovery {
         send_attached_event(
             sender,
@@ -8353,6 +8359,43 @@ pub(crate) mod tests {
         for ends in [&live[1..3], &rebuilt[1..3]] {
             assert_eq!(ends.len(), 2);
             assert!(ends.contains(&"success") && ends.contains(&"failure"));
+        }
+    }
+
+    #[test]
+    fn recurring_schedule_view_is_resent_on_return_to_main() {
+        use std::sync::{Arc, Mutex};
+
+        for enabled in [true, false] {
+            let parent = ChildThread::configured(|config| config.alarms.interactive = enabled);
+            let expected = parent.thread.schedules().map(|store| {
+                crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+                store.view()
+            });
+            assert_eq!(expected.is_some(), enabled);
+            let snapshot = super::read_parent_snapshot(&parent.thread).unwrap();
+            let mut visit = AgentVisit::new(&parent);
+            let attachment = visit.state.active_session_attachment.unwrap();
+            let (sender, events) = crossbeam_channel::unbounded();
+            super::project_returned_main(
+                &parent.thread,
+                &snapshot,
+                attachment,
+                &sender,
+                &visit.control,
+                &Arc::new(Mutex::new(super::AttachmentRouting::new(attachment))),
+            )
+            .unwrap();
+            let mut received = false;
+            for event in events.try_iter() {
+                if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                    received |= matches!(&payload, crate::protocol::TuiEvent::SchedulesUpdated(view) if *view == expected);
+                    visit.state.update(payload);
+                }
+            }
+            assert!(received);
+            assert_eq!(visit.state.schedules, expected);
+            parent.shutdown();
         }
     }
 
