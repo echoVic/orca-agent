@@ -99,7 +99,7 @@ Orca 还提供可选的[共享 ACP 会话](docs/acp-daemon.md)（Unix 上的 `or
 - **MCP 服务器。** TUI 一打开，配置里的服务器就在后台开始连接。`/mcp` 显示每个服务器的状态、工具和 prompts，可以重新连接、登录或退出登录；每个 MCP prompt 都是一条斜杠命令：`/mcp__<server>__<prompt>`。
 - **macOS 上的 computer use。** 在 macOS 14 及以上，TUI 主会话可以观察和操作其他应用，用来检查界面、在没有命令行接口的应用里做事，或在你指定的应用里完成工作。应用可授权一次、本会话或保存为规则；在 `full-auto` 之外，你原先开着的窗口另行询问，应用授权不覆盖它们。按 `4` 保留窗口并让 Orca 继续（Esc 可能直接停止整轮）。密码输入单独询问，适用的整个工具规则预先批准时除外。只显示本会话用过的应用的窗口标题。系统权限和前台切换见 [Computer Use](https://orcaagent.dev/docs/#computer-use)。
 - **计划、目标与回顾。** `/plan` 只读调查，最后给出待你批准的计划；`/goal` 设置持久目标；`/recap` 总结当前会话，你离开一段时间再回来时 Orca 也会自动写一份；`/side` 打开侧边对话，适合临时问个问题。
-- **会话。** `/new` 开始新会话。按 `Ctrl+S` 搜索会话，控制台可见时在 Threads 中搜索，隐藏时在 Sessions 中搜索。在控制台中，`/resume` 也会打开 Threads 搜索。控制台隐藏时，`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Orca 会输出 `orca --resume <SESSION_ID>` 恢复命令。
+- **会话。** `/new` 开始新会话。按 `Ctrl+S` 搜索会话，控制台可见时在 Threads 中搜索，隐藏时在 Sessions 中搜索；如果打开的命令页自己使用 `Ctrl+S`（例如 Goals & workflows 用它停止运行），则由该页处理。在控制台中，`/resume` 也会打开 Threads 搜索。控制台隐藏时，`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Orca 会输出 `orca --resume <SESSION_ID>` 恢复命令。
 
 [终端界面指南](https://orcaagent.dev/docs/#terminal-ui)介绍了屏幕上的各个部分和全部按键。
 
