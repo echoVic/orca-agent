@@ -7723,6 +7723,7 @@ while IFS= read -r line; do
         let mut runtime = RuntimeToolActorContext::new(events.run_id().to_string());
         let result = RuntimeToolRouter::new(&mut runtime)
             .dispatch(RuntimeToolInvocationContext {
+                schedule_approval: None,
                 parent_conversation: None,
                 config: &config,
                 cwd: cwd.path(),
@@ -7802,6 +7803,7 @@ while IFS= read -r line; do
             let mut event_error = None;
             let result = RuntimeToolRouter::with_tool_call_runtime(&mut runtime, tool_calls)
                 .dispatch(RuntimeToolInvocationContext {
+                    schedule_approval: None,
                     parent_conversation: None,
                     config: &config,
                     cwd: cwd.path(),

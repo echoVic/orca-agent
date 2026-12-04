@@ -6,7 +6,9 @@ use crate::schedules::run::{
     LaunchEnd, Refusal, RunApprovalHandler, RunPermissionHandler, ScheduledRunContext, StopCause,
     run_config, run_end, run_prompt,
 };
-use crate::schedules::{DueRun, LiveRun, RunEnd, ScheduleError, ScheduleStore, SchedulesView};
+use crate::schedules::{
+    DueRun, LiveRun, RunEnd, RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView,
+};
 use crate::tasks::TaskRegistry;
 use chrono::{Local, Offset, TimeZone};
 use orca_core::event_schema::RunStatus;
@@ -124,21 +126,26 @@ impl ScheduleRuns {
             .collect::<Vec<_>>();
         ended.sort_unstable();
         for (_, id) in ended {
-            let run = self.live.get_mut(&id).expect("run still live");
-            let end = run.pending_end.as_ref().expect("run ended");
-            match store.settle_run(&id, end.clone(), &Local) {
-                Ok(_) | Err(ScheduleError::NotFound(_)) => {}
-                Err(error) => {
-                    if !run.logged_settle_error {
-                        eprintln!("orca: could not record the end of recurring run {id}: {error}");
-                        run.logged_settle_error = true;
-                    }
-                    continue;
-                }
-            }
-            store.clear_live(&id);
-            self.live.remove(&id);
+            let _ = self.settle_end(store, &id);
         }
+    }
+
+    fn settle_end(&mut self, store: &ScheduleStore, id: &str) -> Result<(), ScheduleError> {
+        let run = self.live.get_mut(id).expect("run still live");
+        let end = run.pending_end.as_ref().expect("run ended");
+        let outcome = store.settle_run(id, end.clone(), &Local);
+        if let Err(error) = &outcome
+            && !matches!(error, ScheduleError::NotFound(_))
+        {
+            if !run.logged_settle_error {
+                eprintln!("orca: could not record the end of recurring run {id}: {error}");
+                run.logged_settle_error = true;
+            }
+            return outcome.map(|_| ());
+        }
+        store.clear_live(id);
+        self.live.remove(id);
+        outcome.map(|_| ())
     }
 
     fn close_ended_threads(&mut self, store: &ScheduleStore, controller: &AgentController) {
@@ -247,12 +254,16 @@ impl ThreadActor {
         }
         if self.schedule_surface_ready() {
             for run in store.take_due(&Local) {
-                self.start_scheduled_run(&store, run);
+                let _ = self.start_scheduled_run(&store, run);
             }
         }
     }
 
-    fn start_scheduled_run(&mut self, store: &ScheduleStore, run: DueRun) {
+    fn start_scheduled_run(
+        &mut self,
+        store: &ScheduleStore,
+        run: DueRun,
+    ) -> Result<RunNowOutcome, ScheduleError> {
         let prepare = || {
             let owner_session = self
                 .handle
@@ -276,7 +287,7 @@ impl ThreadActor {
                 if let Err(error) = store.skip(&run, "no agent slot was free", &Local) {
                     eprintln!("orca: could not skip recurring run {}: {error}", run.run_id);
                 }
-                return;
+                return Ok(RunNowOutcome::Skipped { run_id: run.run_id });
             }
             Ok(Some(agent)) => {
                 let prepared = prepare();
@@ -390,14 +401,36 @@ impl ThreadActor {
                 .map_err(|error| error.to_string())?;
             Ok(())
         });
-        if let Err(error) = started {
-            let failed = Err(error);
+        let run_id = run.run_id;
+        if let Err(reason) = started {
             self.schedule_runs
-                .receive_end(store, registry, (run.run_id, failed));
-            self.schedule_runs.settle_ends(store, registry);
+                .receive_end(store, registry, (run_id.clone(), Err(reason.clone())));
+            self.schedule_runs.settle_end(store, &run_id)?;
+            Ok(RunNowOutcome::Failed { run_id, reason })
         } else {
             self.schedule_runs.ended_threads.remove(&run.task.id);
+            Ok(RunNowOutcome::Started { run_id })
         }
+    }
+
+    pub(super) fn apply_schedule_run_now(
+        &mut self,
+        id: &str,
+    ) -> Result<RunNowOutcome, ScheduleError> {
+        let store = self.handle.schedules().ok_or(ScheduleError::NotAttached)?;
+        let run = self.take_manual_schedule_run(&store, id)?;
+        self.start_scheduled_run(&store, run)
+    }
+
+    fn take_manual_schedule_run(
+        &self,
+        store: &ScheduleStore,
+        id: &str,
+    ) -> Result<DueRun, ScheduleError> {
+        if !self.schedule_surface_ready() {
+            return Err(ScheduleError::NotAttached);
+        }
+        store.run_now(id, &Local)
     }
 
     pub(super) fn apply_schedule_control(
@@ -407,11 +440,8 @@ impl ThreadActor {
         let store = self.handle.schedules().ok_or(ScheduleError::NotAttached)?;
         match action {
             ScheduleControl::RunNow { id } => {
-                if !self.schedule_surface_ready() {
-                    return Err(ScheduleError::NotAttached);
-                }
-                let run = store.run_now(&id, &Local)?;
-                self.start_scheduled_run(&store, run);
+                let run = self.take_manual_schedule_run(&store, &id)?;
+                let _ = self.start_scheduled_run(&store, run);
             }
             ScheduleControl::StopRun { run_id } => {
                 if let Some(run) = self.schedule_runs.live.get_mut(&run_id)

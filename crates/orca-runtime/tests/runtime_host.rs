@@ -3481,14 +3481,15 @@ mod scheduled_runs {
         wait_for_with_timeout,
     };
     use super::*;
-    use orca_runtime::prompt_queue::PromptQueueAction;
+    use orca_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput};
     use orca_runtime::runtime_host::{RuntimeThreadHandle, ScheduleControl};
     use orca_runtime::schedules::{
-        Outcome, PausedBy, Rule, RunRecord, ScheduleError, ScheduleStore, Task, TaskDraft,
-        TaskMode, TaskState, Unit,
+        Outcome, PausedBy, Rule, RunNowOutcome, RunRecord, ScheduleError, ScheduleStore, Task,
+        TaskDraft, TaskMode, TaskState, Unit,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::mpsc;
 
     const INTERVAL: i64 = 5 * MINUTE;
     // Hosted recorded turns sync tool results and terminal events before proceeding.
@@ -3579,6 +3580,341 @@ mod scheduled_runs {
                     .unwrap(),
             )
             .unwrap()
+    }
+
+    fn schedule_card_follow(
+        thread: &RuntimeThreadHandle,
+    ) -> orca_runtime::runtime_host::QueueSurfaceFollow {
+        let (sender, follows) = mpsc::channel();
+        thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), sender);
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: PromptQueueInput::text("schedule my work"),
+            })
+            .unwrap();
+        follows.recv_timeout(LIVENESS).unwrap()
+    }
+
+    fn next_schedule_card(
+        follow: &mut orca_runtime::runtime_host::QueueSurfaceFollow,
+    ) -> orca_runtime::surface::SurfaceInteractionView {
+        use orca_runtime::surface::InteractionPatch;
+        let deadline = Instant::now() + LIVENESS;
+        loop {
+            if let SurfaceSubscriptionItem::Batch { batch } = follow
+                .subscription
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("pending schedule approval")
+                && let Some(approval) =
+                    batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .find_map(|entry| match &entry.event {
+                            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                                interaction,
+                            }) if interaction.kind == SurfaceInteractionKind::ToolApproval => {
+                                Some(interaction.clone())
+                            }
+                            _ => None,
+                        })
+            {
+                return approval;
+            }
+        }
+    }
+
+    fn answer_schedule_card(
+        follow: &orca_runtime::runtime_host::QueueSurfaceFollow,
+        approval: orca_runtime::surface::SurfaceInteractionView,
+        decision: orca_runtime::surface::SurfaceAllowDeny,
+    ) {
+        assert!(matches!(
+            follow
+                .client
+                .respond_interaction_by_id(
+                    SurfaceRequestId::new(),
+                    approval.interaction_id,
+                    orca_runtime::surface::SurfaceClientInteractionAnswer::ToolApproval {
+                        decision
+                    }
+                )
+                .unwrap(),
+            MutationReply::Committed { .. }
+        ));
+    }
+
+    #[test]
+    fn schedule_card_serializes_proposals_handles_refusal_and_rechecks_revision() {
+        use orca_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config, "two schedule proposals").unwrap();
+            let store = thread.schedules().unwrap();
+            let (existing, _) = task(&store);
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().reply(json!({"choices":[{"delta":{"reasoning_content":"Propose both.","tool_calls":[
+                {"index": 0,"id":"schedule-first","type":"function","function":{"name":"schedule","arguments":json!({"action":"create","name":"Draft report","prompt":"Report progress","every":{"n":1,"unit":"days"}}).to_string()}},
+                {"index": 1,"id":"schedule-second","type":"function","function":{"name":"schedule","arguments":json!({"action":"update","id":existing.id,"prompt":"Read commit messages."}).to_string()}}
+            ]},"finish_reason":"tool_calls"}]}));
+            let approval = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { tool, .. } = &approval.request else {
+                panic!("expected first approval")
+            };
+            assert_eq!(tool.target.as_ref().unwrap().as_str(), "Draft report");
+            assert_eq!(store.list().len(), 1);
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Deny);
+            let approval = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { tool, preview, .. } = &approval.request
+            else {
+                panic!("expected second approval")
+            };
+            assert_eq!(tool.target.as_ref().unwrap().as_str(), existing.name);
+            assert!(
+                preview
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains("Each run is given (changed):")
+            );
+            let changed = store.pause(&existing.id, PausedBy::Person).unwrap();
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+            let response = provider.next();
+            assert!(response.body()["messages"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "tool" && message["content"].as_str().is_some_and(|content| {
+                    content.contains("The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.")
+                })
+            }));
+            let stale = ScheduleError::Stale {
+                id: existing.id,
+                revision: existing.revision + 1,
+            }
+            .to_string();
+            assert!(
+                response.last_tool().contains(&stale),
+                "{}",
+                response.last_tool()
+            );
+            assert_eq!(store.list(), [changed]);
+            response.finish();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_cancellation_leaves_the_store_empty() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config, "cancel a schedule proposal")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().call("create", "schedule", json!({"action":"create","name":"Report","prompt":"Count recent commits.","at":{"time":"09:00"}}));
+            let approval = next_schedule_card(&mut follow);
+            let completion = thread
+                .interrupt_followed_operation(follow.operation)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                completion.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Cancelled)
+            );
+            let response = follow.client.respond_interaction_by_id(
+                SurfaceRequestId::new(),
+                approval.interaction_id,
+                orca_runtime::surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: orca_runtime::surface::SurfaceAllowDeny::Allow,
+                },
+            );
+            assert!(!matches!(response, Ok(MutationReply::Committed { .. })));
+            assert!(store.list().is_empty());
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_updates_a_paused_task_and_unpins_its_model() {
+        use orca_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config, "unpin a task model").unwrap();
+            let store = thread.schedules().unwrap();
+            let mut follow = schedule_card_follow(&thread);
+            provider.next().call("create", "schedule", json!({"action":"create","name":"Report","prompt":"Count recent commits.","at":{"time":"09:00"},"model":"custom-model"}));
+            let approval = next_schedule_card(&mut follow);
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+            let response = provider.next();
+            assert_eq!(store.list()[0].model.as_deref(), Some("custom-model"));
+            store.pause("s1", PausedBy::Person).unwrap();
+            response.call(
+                "update",
+                "schedule",
+                json!({"action":"update","id":"s1","name":"Revised report","model":null}),
+            );
+            let approval = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { tool, preview, .. } = &approval.request
+            else {
+                panic!("expected update card");
+            };
+            assert_eq!(tool.target.as_ref().unwrap().as_str(), "Revised report");
+            let preview = preview.as_ref().unwrap().as_str();
+            assert!(preview.contains("Next runs: none while the task is paused"));
+            assert!(preview.contains("Model:     the conversation's model at the time of each run (was: custom-model (pinned))"));
+            answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+            let response = provider.next();
+            assert!(
+                response
+                    .last_tool()
+                    .contains("Recurring task s1 \"Revised report\" updated. It is paused.")
+            );
+            assert!(store.list()[0].model.is_none());
+            response.finish();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_without_a_recipient_is_a_tool_failure_and_deny_rules_need_no_card() {
+        for deny in [false, true] {
+            with_orca_home(|_| {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                if deny {
+                    config.permission_rules.rules.push(
+                        orca_core::approval_rules::PermissionRule::whole_tool(
+                            "schedule",
+                            orca_core::approval_types::Decision::Deny,
+                        ),
+                    );
+                }
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let thread = host.start_thread(config, "no schedule recipient").unwrap();
+                let store = thread.schedules().unwrap();
+                let turn = thread
+                    .start_turn(HostedTurnRequest::new("create a schedule"), io::sink())
+                    .unwrap();
+                provider.next().call("create", "schedule", json!({"action":"create","name":"Report","prompt":"Count recent commits.","at":{"time":"09:00"}}));
+                let response = provider.next();
+                if deny {
+                    assert!(
+                        response.last_tool().to_lowercase().contains("den"),
+                        "{}",
+                        response.last_tool()
+                    );
+                } else {
+                    assert!(response.last_tool().contains("A recurring task needs the person's confirmation, and nobody can be asked here."), "{}", response.last_tool());
+                }
+                assert!(store.list().is_empty());
+                response.finish();
+                assert_eq!(
+                    turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                    &OperationOutcome::Completed(RunStatus::Success)
+                );
+                host.shutdown().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn schedule_is_omitted_from_a_hosted_side_conversation() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let main = host.start_thread(config.clone(), "main").unwrap();
+            let side = host
+                .handle()
+                .start_side_thread(&main, config, "side")
+                .unwrap();
+            let turn = side
+                .start_turn(HostedTurnRequest::new("side request"), io::sink())
+                .unwrap();
+            let request = provider.next();
+            assert!(
+                request.body()["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["function"]["name"] != "schedule")
+            );
+            request.finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_card_confirms_from_the_current_clock_in_each_mode() {
+        use orca_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+            ApprovalMode::Plan,
+        ] {
+            with_orca_home(|_| {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                config.approval_mode = mode;
+                config.permission_rules.rules.push(
+                    orca_core::approval_rules::PermissionRule::whole_tool(
+                        "schedule",
+                        orca_core::approval_types::Decision::Allow,
+                    ),
+                );
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let thread = host.start_thread(config, "confirm schedule").unwrap();
+                let store = thread.schedules().unwrap();
+                let now = Arc::new(AtomicI64::new(START));
+                let clock = now.clone();
+                store.set_clock(Arc::new(move || clock.load(Ordering::Acquire)));
+                let mut follow = schedule_card_follow(&thread);
+                provider.next().call("proposal", "schedule", json!({"action":"create","name":"Daily commit summary","prompt":"Summarize commits.","every":{"n":5,"unit":"minutes"}}));
+                let approval = next_schedule_card(&mut follow);
+                let SurfaceInteractionRequest::ToolApproval { tool, preview, .. } =
+                    &approval.request
+                else {
+                    panic!("expected approval")
+                };
+                assert_eq!(
+                    tool.target.as_ref().unwrap().as_str(),
+                    "Daily commit summary"
+                );
+                assert!(
+                    preview
+                        .as_ref()
+                        .unwrap()
+                        .as_str()
+                        .starts_with("New recurring task\n")
+                );
+                assert!(store.list().is_empty());
+                now.store(START + 10 * MINUTE, Ordering::Release);
+                answer_schedule_card(&follow, approval, SurfaceAllowDeny::Allow);
+                let response = provider.next();
+                assert!(
+                    response
+                        .last_tool()
+                        .contains("Recurring task s1 \"Daily commit summary\" created. Next run:")
+                );
+                assert_eq!(store.list()[0].next_due_at_ms, Some(START + 15 * MINUTE));
+                response.finish();
+                host.shutdown().unwrap();
+            });
+        }
     }
 
     #[test]
@@ -4726,6 +5062,172 @@ mod scheduled_runs {
                 }
                 host.shutdown().unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn schedule_run_now_returns_each_attempt_to_the_model() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.subagents.limits.max_running = 1;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config, "run recurring tasks now")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let (first, _) = task(&store);
+            let (second, _) = task(&store);
+            let _follow = schedule_card_follow(&thread);
+            provider.next().call(
+                "start",
+                "schedule",
+                json!({"action":"run_now","id":first.id}),
+            );
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            let (run, main) = if request.last_user().contains("<scheduled-run") {
+                (request, provider.next_with_timeout(AGENT_LIVENESS))
+            } else {
+                (provider.next_with_timeout(AGENT_LIVENESS), request)
+            };
+            assert_eq!(
+                main.last_tool(),
+                format!(
+                    "Recurring task {} started a run now. Its report, if it has one, arrives in this conversation as a system message.",
+                    first.id
+                )
+            );
+            main.call(
+                "skip",
+                "schedule",
+                json!({"action":"run_now","id":second.id}),
+            );
+            let main = provider.next();
+            assert_eq!(
+                main.last_tool(),
+                format!(
+                    "Recurring task {} could not start a run now: no agent slot is free.",
+                    second.id
+                )
+            );
+            run.finish();
+            assert_eq!(end(&store, &first, 1).outcome, Outcome::Report);
+            let task_dir =
+                orca_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &second.id)
+                    .unwrap();
+            fs::create_dir(task_dir.join("notes.md")).unwrap();
+            main.call(
+                "fail",
+                "schedule",
+                json!({"action":"run_now","id":second.id}),
+            );
+            let main = provider.next();
+            let failed = end(&store, &second, 2);
+            assert_eq!(failed.outcome, Outcome::Failed);
+            let reason = failed
+                .reason
+                .as_deref()
+                .unwrap()
+                .strip_prefix("The run could not start: ")
+                .unwrap();
+            assert!(main.last_tool().contains(&format!("Recurring task {} could not start a run now: {reason}. The run is recorded as failed.", second.id)));
+            main.finish();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_run_now_returns_the_attempt_the_actor_admitted() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.subagents.limits.max_running = 1;
+            let limits = config.subagents.limits;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "manual recurring runs").unwrap();
+            let store = thread.schedules().unwrap();
+            let (first, _) = task(&store);
+            let (second, _) = task(&store);
+            assert_eq!(
+                thread.schedule_run_now(&first.id),
+                Err(ScheduleError::NotAttached)
+            );
+            attach_interactive_surface(&thread);
+            let RunNowOutcome::Started { run_id } = thread.schedule_run_now(&first.id).unwrap()
+            else {
+                panic!("the free slot did not start a run");
+            };
+            let call = provider.next_with_timeout(AGENT_LIVENESS);
+            assert_eq!(store.view().live[0].run_id, run_id);
+            assert_eq!(
+                thread.schedule_run_now(&first.id),
+                Err(ScheduleError::AlreadyRunning(first.id.clone()))
+            );
+            let RunNowOutcome::Skipped { run_id } = thread.schedule_run_now(&second.id).unwrap()
+            else {
+                panic!("the occupied slot did not skip the next attempt");
+            };
+            assert_eq!(thread.task_registry().execution_scope(&limits).running(), 1);
+            let skipped = store.runs(&second.id, 1).unwrap().pop().unwrap();
+            assert_eq!(
+                (skipped.run_id, skipped.outcome),
+                (run_id, Outcome::Skipped)
+            );
+            call.finish();
+            assert_eq!(end(&store, &first, 1).outcome, Outcome::Report);
+            let task_dir =
+                orca_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &second.id)
+                    .unwrap();
+            std::fs::create_dir(task_dir.join("notes.md")).unwrap();
+            let RunNowOutcome::Failed { run_id, reason } =
+                thread.schedule_run_now(&second.id).unwrap()
+            else {
+                panic!("unreadable notes did not fail preparation");
+            };
+            let failed = end(&store, &second, 2);
+            assert_eq!((failed.run_id, failed.outcome), (run_id, Outcome::Failed));
+            assert_eq!(
+                failed.reason.as_deref(),
+                Some(format!("The run could not start: {reason}").as_str())
+            );
+            assert_eq!(thread.task_registry().execution_scope(&limits).running(), 0);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn schedule_run_now_does_not_claim_a_failed_attempt_was_recorded_before_settlement() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config(&cwd), "manual run journal failure")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&thread);
+
+            let task_dir =
+                orca_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &task.id)
+                    .unwrap();
+            std::fs::create_dir_all(task_dir.join("notes.md")).unwrap();
+            let journal = task_dir.join("runs.jsonl");
+            std::fs::create_dir(&journal).unwrap();
+            let result = thread.schedule_run_now(&task.id);
+            let in_flight = store.list()[0].in_flight.is_some();
+            let pending_deliveries = store.deliverable();
+            std::fs::remove_dir(journal).unwrap();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Failed);
+            host.shutdown().unwrap();
+
+            assert!(in_flight);
+            assert!(pending_deliveries.is_empty());
+            assert!(matches!(result, Err(ScheduleError::Io(_))), "{result:?}");
         });
     }
 

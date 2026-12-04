@@ -44,6 +44,10 @@ pub(crate) struct RuntimeToolInvocationContext<'a, W: io::Write> {
     pub(crate) cwd: &'a Path,
     pub(crate) events: &'a mut EventFactory,
     pub(crate) sink: &'a mut EventSink<W>,
+    pub(crate) schedule_approval: Option<(
+        &'a tool_types::ToolRequest,
+        &'a (dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    )>,
     pub(crate) execution_request: &'a tool_types::ToolRequest,
     pub(crate) parent_conversation: Option<&'a orca_core::conversation::Conversation>,
     pub(crate) prepared_patch: Option<Arc<orca_tools::apply_patch::PreparedPatch>>,
@@ -168,6 +172,7 @@ impl<'a> RuntimeToolRouter<'a> {
             events,
             sink,
             execution_request,
+            schedule_approval,
             parent_conversation,
             prepared_patch,
             goal_mode,
@@ -226,6 +231,45 @@ impl<'a> RuntimeToolRouter<'a> {
                     .map(|stores| stores.thread_store())
                     .unwrap_or(&self.runtime.thread_extensions);
                 Ok(execute_scheduled_tool(execution_request, thread_store))
+            }
+            RuntimeSpecialToolDispatch::Schedule => {
+                let thread_store = extension_stores
+                    .map(|stores| stores.thread_store())
+                    .unwrap_or(&self.runtime.thread_extensions);
+                let main_conversation = config.alarms.interactive
+                    && subagent_depth == 0
+                    && task_id.is_none()
+                    && config.subagents.inherited_tools.is_none()
+                    && config.subagents.effective_definition.is_none();
+                let store = main_conversation
+                    .then(|| thread_store.get::<Arc<crate::schedules::ScheduleStore>>())
+                    .flatten();
+                let Some(store) = store else {
+                    return Ok(RuntimeToolDispatchOutput::continue_model(
+                        tool_types::ToolResult::failed(
+                            execution_request,
+                            "Recurring tasks are available only in the main conversation of the terminal UI.",
+                            None,
+                        ),
+                    ));
+                };
+                let thread = thread_store.get::<crate::runtime_host::ScheduleRunNow>();
+                let (original, handler) =
+                    schedule_approval.map_or((execution_request, None), |(request, handler)| {
+                        (
+                            request,
+                            Some(handler as &dyn crate::runtime_approval::RuntimeApprovalHandler),
+                        )
+                    });
+                Ok(execute_schedule_tool(
+                    execution_request,
+                    original,
+                    config,
+                    &store,
+                    &chrono::Local,
+                    thread.as_deref(),
+                    handler,
+                ))
             }
             RuntimeSpecialToolDispatch::Alarm => {
                 let thread_store = extension_stores
@@ -721,6 +765,397 @@ where
     }
 }
 
+const SCHEDULE_NO_RECIPIENT: &str =
+    "A recurring task needs the person's confirmation, and nobody can be asked here.";
+const SCHEDULE_REFUSED: &str = "The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.";
+
+fn schedule_argument<T: serde::de::DeserializeOwned>(
+    args: &serde_json::Value,
+    field: &str,
+) -> Result<Option<T>, String> {
+    args.get(field)
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|error| format!("Invalid {field}: {error}."))
+        })
+        .transpose()
+}
+
+fn schedule_rule(args: &serde_json::Value) -> Result<Option<crate::schedules::Rule>, String> {
+    use crate::schedules::{Days, Rule, Unit};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Every {
+        n: serde_json::Value,
+        unit: serde_json::Value,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct At {
+        time: String,
+        #[serde(default = "every_day")]
+        days: serde_json::Value,
+    }
+
+    fn every_day() -> serde_json::Value {
+        serde_json::json!("every")
+    }
+
+    if args.get("every").is_some() && args.get("at").is_some() {
+        return Err("Specify exactly one of every and at.".into());
+    }
+    if let Some(Every { n, unit }) = schedule_argument(args, "every")? {
+        let n = n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or("every.n must be a positive integer.")?;
+        let unit = serde_json::from_value::<Unit>(unit)
+            .map_err(|_| "every.unit must be minutes, hours or days.")?;
+        return Ok(Some(Rule::Every { n, unit }));
+    }
+    let Some(At { time, days }) = schedule_argument(args, "at")? else {
+        return Ok(None);
+    };
+    use chrono::Timelike;
+    let time = chrono::NaiveTime::parse_from_str(&time, "%H:%M")
+        .ok()
+        .filter(|parsed| parsed.format("%H:%M").to_string() == time)
+        .ok_or("at.time must be a local time in HH:MM.")?;
+    let days = match days.as_str() {
+        Some("every") => Days::Every,
+        Some("weekdays") => Days::Weekdays,
+        _ => {
+            use chrono::Weekday;
+            let invalid = "at.days must be every, weekdays, or a nonempty list of mon, tue, wed, thu, fri, sat and sun.";
+            let days = days
+                .as_array()
+                .filter(|days| !days.is_empty())
+                .ok_or(invalid)?;
+            let days = days
+                .iter()
+                .map(|day| match day.as_str() {
+                    Some("mon") => Ok(Weekday::Mon),
+                    Some("tue") => Ok(Weekday::Tue),
+                    Some("wed") => Ok(Weekday::Wed),
+                    Some("thu") => Ok(Weekday::Thu),
+                    Some("fri") => Ok(Weekday::Fri),
+                    Some("sat") => Ok(Weekday::Sat),
+                    Some("sun") => Ok(Weekday::Sun),
+                    _ => Err(invalid),
+                })
+                .collect::<Result<_, _>>()?;
+            Days::Named(days)
+        }
+    };
+    Ok(Some(Rule::At {
+        hour: time.hour() as u8,
+        minute: time.minute() as u8,
+        days,
+    }))
+}
+
+fn schedule_draft(
+    args: &serde_json::Value,
+    before: Option<&crate::schedules::Task>,
+) -> Result<crate::schedules::TaskDraft, String> {
+    use crate::schedules::{TaskDraft, TaskMode};
+    let bounded = |field, max| -> Result<Option<u32>, String> {
+        let value = schedule_argument::<u32>(args, field)?;
+        if value.is_some_and(|n| n == 0 || n > max) {
+            return Err(format!("{field} must be between 1 and {max}."));
+        }
+        Ok(value)
+    };
+    let model = if before.is_some() && args.get("model").is_some_and(serde_json::Value::is_null) {
+        None
+    } else {
+        schedule_argument(args, "model")?.or_else(|| before.and_then(|task| task.model.clone()))
+    };
+    Ok(TaskDraft {
+        name: schedule_argument(args, "name")?
+            .or_else(|| before.map(|task| task.name.clone()))
+            .ok_or("create requires name.")?,
+        prompt: schedule_argument(args, "prompt")?
+            .or_else(|| before.map(|task| task.prompt.clone()))
+            .ok_or("create requires prompt.")?,
+        rule: schedule_rule(args)?
+            .or_else(|| before.map(|task| task.rule.clone()))
+            .ok_or("Specify exactly one of every and at.")?,
+        mode: schedule_argument(args, "mode")?
+            .unwrap_or_else(|| before.map_or(TaskMode::AutoEdit, |task| task.mode)),
+        model,
+        run_limit_secs: bounded("run_limit_minutes", 240)?
+            .map(|minutes| u64::from(minutes) * 60)
+            .or_else(|| before.map(|task| task.run_limit_secs)),
+        failure_limit: bounded("failure_limit", 10)?
+            .or_else(|| before.map(|task| task.failure_limit)),
+    })
+}
+
+fn schedule_time(at: i64, zone: &impl chrono::TimeZone) -> String {
+    zone.timestamp_millis_opt(at).single().map_or_else(
+        || at.to_string(),
+        |time| time.naive_local().format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+fn schedule_list(tasks: &[crate::schedules::Task], zone: &impl chrono::TimeZone) -> String {
+    use crate::schedules::{Outcome, PausedBy, TaskState, mode_name, rule_words};
+    if tasks.is_empty() {
+        return "No recurring tasks.".into();
+    }
+    tasks
+        .iter()
+        .map(|task| {
+            let state = match task.state {
+                TaskState::Active => "active",
+                TaskState::Paused {
+                    by: PausedBy::Person,
+                } => "paused by the person",
+                TaskState::Paused {
+                    by: PausedBy::Failures,
+                } => "paused after failed runs",
+                TaskState::Deleted => unreachable!("the schedule view omits deleted tasks"),
+            };
+            let last = match task.last_outcome {
+                Some(Outcome::Report) => "report",
+                Some(Outcome::Nothing) => "nothing",
+                Some(Outcome::Failed) => "failed",
+                Some(Outcome::Skipped) => "skipped",
+                Some(Outcome::Interrupted) => "interrupted",
+                None => "none",
+            };
+            let next = task
+                .next_due_at_ms
+                .map_or_else(|| "none".to_owned(), |at| schedule_time(at, zone));
+            format!(
+                "{} · \"{}\" · {} · {} · {state} · next {next} · last {last}",
+                task.id,
+                task.name,
+                rule_words(&task.rule),
+                mode_name(task.mode)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn execute_schedule_tool(
+    request: &tool_types::ToolRequest,
+    original: &tool_types::ToolRequest,
+    config: &RunConfig,
+    store: &crate::schedules::ScheduleStore,
+    zone: &impl chrono::TimeZone,
+    run_now: Option<&crate::runtime_host::ScheduleRunNow>,
+    approval_handler: Option<&dyn crate::runtime_approval::RuntimeApprovalHandler>,
+) -> tool_types::ToolResult {
+    use crate::schedules::{
+        PausedBy, RunNowOutcome, ScheduleError, TaskState, card_text, required_next,
+    };
+    use orca_core::approval_types::{ActionKind, ApprovalDecision, ApprovalRequest};
+    let run = || -> Result<String, String> {
+        let args: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
+                .map_err(|error| error.to_string())?;
+        let view = store.view();
+        if view.read_only {
+            return Err(ScheduleError::ReadOnly.to_string());
+        }
+        let action = args["action"]
+            .as_str()
+            .ok_or("A recurring task needs an action.")?;
+        let fields = match action {
+            "create" => &[
+                "name",
+                "prompt",
+                "every",
+                "at",
+                "mode",
+                "model",
+                "run_limit_minutes",
+                "failure_limit",
+            ][..],
+            "update" => &[
+                "id",
+                "name",
+                "prompt",
+                "every",
+                "at",
+                "mode",
+                "model",
+                "run_limit_minutes",
+                "failure_limit",
+            ],
+            "pause" | "resume" | "delete" | "run_now" => &["id"],
+            "list" => &[],
+            _ => {
+                return Err(
+                    "action must be create, update, pause, resume, run_now, delete or list.".into(),
+                );
+            }
+        };
+        if let Some(unknown) = args.as_object().and_then(|object| {
+            object
+                .keys()
+                .find(|key| *key != "action" && !fields.contains(&key.as_str()))
+        }) {
+            return Err(format!("Unexpected argument {unknown} for {action}."));
+        }
+        let id = if fields.contains(&"id") {
+            args["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("id must be a recurring task id.")?
+        } else {
+            ""
+        };
+        let approval = |target: Option<String>, preview| ApprovalRequest {
+            id: format!("approval-{}", request.id),
+            action: ActionKind::Read,
+            description: target.clone().unwrap_or_default(),
+            tool: Some("schedule".into()),
+            target,
+            preview,
+        };
+        let policy = crate::tool_execution::policy_for_tool_execution(config);
+        let check_deny = |approval: &ApprovalRequest| {
+            let resolution =
+                policy.resolve_for_tool(approval, "schedule", approval.target.as_deref());
+            if resolution.decision == ApprovalDecision::Deny {
+                Err(resolution.reason)
+            } else {
+                Ok(())
+            }
+        };
+        if !matches!(action, "create" | "update") {
+            check_deny(&approval((!id.is_empty()).then(|| id.to_owned()), None))?;
+        }
+        let store_error = |error: ScheduleError| error.to_string();
+        let next = |task: &crate::schedules::Task| {
+            task.next_due_at_ms
+                .map(|at| schedule_time(at, zone))
+                .ok_or_else(|| {
+                    ScheduleError::InvalidRule(
+                        "The timetable has no representable next occurrence.".into(),
+                    )
+                    .to_string()
+                })
+        };
+        match action {
+            "create" | "update" => {
+                let before = if action == "update" {
+                    Some(store.task_for_update(id).map_err(store_error)?)
+                } else {
+                    None
+                };
+                let draft = schedule_draft(&args, before.as_ref())?;
+                let mut proposed = store
+                    .normalize(before.as_ref().map(|task| task.id.as_str()), draft, zone)
+                    .map_err(store_error)?;
+                let timetable_changed = before
+                    .as_ref()
+                    .is_none_or(|task| task.rule != proposed.rule);
+                if let Some(before) = &before {
+                    if before.revision.checked_add(1) != Some(proposed.revision) {
+                        return Err(ScheduleError::Stale {
+                            id: proposed.id,
+                            revision: before.revision.saturating_add(1),
+                        }
+                        .to_string());
+                    }
+                    if !timetable_changed
+                        && before.name == proposed.name
+                        && before.prompt == proposed.prompt
+                        && before.mode == proposed.mode
+                        && before.model == proposed.model
+                        && before.run_limit_secs == proposed.run_limit_secs
+                        && before.failure_limit == proposed.failure_limit
+                    {
+                        return Err("Nothing would change.".into());
+                    }
+                }
+                let approval = approval(
+                    Some(proposed.name.clone()),
+                    Some(card_text(before.as_ref(), &proposed, store.now_ms(), zone)),
+                );
+                check_deny(&approval)?;
+                let answer = approval_handler
+                    .ok_or(SCHEDULE_NO_RECIPIENT)?
+                    .resolve_interactive(&approval, original)
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::NotConnected {
+                            SCHEDULE_NO_RECIPIENT.to_owned()
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
+                if answer.decision != ApprovalDecision::Allow || answer.id != approval.id {
+                    return Err(SCHEDULE_REFUSED.into());
+                }
+                if proposed.state == TaskState::Active && timetable_changed {
+                    proposed.next_due_at_ms = Some(
+                        required_next(&proposed.rule, store.now_ms(), zone).map_err(store_error)?,
+                    );
+                }
+                let task = store.commit(proposed).map_err(store_error)?;
+                let verb = if before.is_some() {
+                    "updated"
+                } else {
+                    "created"
+                };
+                let when = if matches!(task.state, TaskState::Paused { .. }) {
+                    "It is paused.".into()
+                } else {
+                    format!("Next run: {}.", next(&task)?)
+                };
+                Ok(format!(
+                    "Recurring task {} \"{}\" {verb}. {when}",
+                    task.id, task.name
+                ))
+            }
+            "pause" => {
+                store.pause(id, PausedBy::Person).map_err(store_error)?;
+                Ok(format!("Recurring task {id} paused."))
+            }
+            "resume" => {
+                let task = store.resume(id, zone).map_err(store_error)?;
+                Ok(format!(
+                    "Recurring task {id} resumed. Next run: {}.",
+                    next(&task)?
+                ))
+            }
+            "delete" => {
+                store.delete(id).map_err(store_error)?;
+                Ok(format!("Recurring task {id} deleted. Its history is kept."))
+            }
+            "list" => Ok(schedule_list(&view.tasks, zone)),
+            "run_now" => match run_now
+                .ok_or(ScheduleError::NotAttached)
+                .and_then(|thread| thread.run(id))
+                .map_err(store_error)?
+            {
+                RunNowOutcome::Started { .. } => Ok(format!(
+                    "Recurring task {id} started a run now. Its report, if it has one, arrives in this conversation as a system message."
+                )),
+                RunNowOutcome::Skipped { .. } => Ok(format!(
+                    "Recurring task {id} could not start a run now: no agent slot is free."
+                )),
+                RunNowOutcome::Failed { reason, .. } => Err(format!(
+                    "Recurring task {id} could not start a run now: {reason}. The run is recorded as failed."
+                )),
+            },
+            _ => unreachable!("action was validated"),
+        }
+    };
+    match run() {
+        Ok(output) => tool_types::ToolResult::completed(request, output, false),
+        Err(error) => tool_types::ToolResult::failed(request, error, None),
+    }
+}
+
 /// How often what a running tool wrote is recorded. Each record is a durable
 /// write of the session, so output is gathered between them.
 const RECORDED_OUTPUT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
@@ -923,6 +1358,7 @@ mod tests {
             let mut event_error = None;
             let result = RuntimeToolRouter::new(&mut runtime)
                 .dispatch(RuntimeToolInvocationContext {
+                    schedule_approval: None,
                     parent_conversation: None,
                     config: &config,
                     cwd: cwd.path(),
@@ -999,6 +1435,7 @@ mod tests {
         RuntimeToolRouter::new(&mut runtime)
             .with_alarm_zone(chrono::FixedOffset::east_opt(0).unwrap())
             .dispatch(RuntimeToolInvocationContext {
+                schedule_approval: None,
                 parent_conversation: None,
                 config,
                 cwd,
@@ -1190,6 +1627,200 @@ mod tests {
         );
     }
 
+    #[test]
+    fn schedule_router_validates_arguments_before_opening_a_card() {
+        use serde_json::json;
+
+        let store = crate::schedules::ScheduleStore::restore(None, None);
+        let mut complete = json!({"action":"create", "name":"Daily summary", "prompt":"Read the commits", "every":{"n":1,"unit":"days"}});
+        for (field, value, expected) in [
+            ("action", json!("edit"), "action"),
+            ("name", json!(null), "name"),
+            ("prompt", json!(2), "prompt"),
+            ("every", json!(null), "every"),
+            ("every", json!({"n":1,"unit":"weeks"}), "unit"),
+            (
+                "every",
+                json!({"n":4,"unit":"minutes"}),
+                "An interval must be between 5 minutes and 365 days.",
+            ),
+            ("every", json!({"n":1.5,"unit":"hours"}), "n"),
+            ("every", json!({"n":0,"unit":"days"}), "every"),
+            ("at", json!({"time":"12:30"}), "at"),
+            ("mode", json!("suggest"), "mode"),
+            ("model", json!(null), "model"),
+            ("run_limit_minutes", json!(241), "run_limit_minutes"),
+            ("failure_limit", json!(0), "failure_limit"),
+        ] {
+            let mut args = complete.clone();
+            args[field] = value;
+            let result = schedule_test_call(&store, args);
+            assert_eq!(result.status, ToolStatus::Failed, "{field}");
+            assert!(
+                result.error.as_deref().unwrap().contains(expected),
+                "{field}: {result:?}"
+            );
+        }
+        complete.as_object_mut().unwrap().remove("every");
+        for (at, expected) in [
+            (json!({"time":"24:00"}), "time"),
+            (json!({"time":"9:00"}), "time"),
+            (json!({"time":"09:00","days":["fri","junk"]}), "days"),
+            (json!({"time":"09:00","days":[]}), "days"),
+        ] {
+            complete["at"] = at;
+            assert!(
+                schedule_test_call(&store, complete.clone())
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains(expected)
+            );
+        }
+        assert_eq!(
+            schedule_test_call(&store, json!({"action":"update","id":"s77"}))
+                .error
+                .as_deref()
+                .unwrap(),
+            "No recurring task or active run has the id s77."
+        );
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn schedule_router_lists_and_controls_tasks() {
+        use crate::schedules::{Rule, ScheduleStore, TaskDraft, TaskMode, Unit};
+        use serde_json::json;
+
+        let store = ScheduleStore::restore(None, None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T09:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        store.set_clock(Arc::new(move || now));
+        let output = |args| schedule_test_call(&store, args).output.clone().unwrap();
+        assert_eq!(output(json!({"action":"list"})), "No recurring tasks.");
+        let task = store
+            .normalize(
+                None,
+                TaskDraft {
+                    name: "Daily summary".into(),
+                    rule: Rule::Every {
+                        n: 1,
+                        unit: Unit::Days,
+                    },
+                    prompt: "Read the commits".into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: None,
+                    failure_limit: None,
+                },
+                &chrono::Utc,
+            )
+            .unwrap();
+        store.commit(task).unwrap();
+        assert_eq!(
+            output(json!({"action":"list"})),
+            "s1 · \"Daily summary\" · Every day · auto-edit · active · next 2026-12-06 09:00 · last none"
+        );
+        assert_eq!(
+            output(json!({"action":"pause","id":"s1"})),
+            "Recurring task s1 paused."
+        );
+        assert_eq!(
+            output(json!({"action":"list"})),
+            "s1 · \"Daily summary\" · Every day · auto-edit · paused by the person · next none · last none"
+        );
+        assert_eq!(
+            output(json!({"action":"resume","id":"s1"})),
+            "Recurring task s1 resumed. Next run: 2026-12-06 09:00."
+        );
+        assert_eq!(
+            output(json!({"action":"delete","id":"s1"})),
+            "Recurring task s1 deleted. Its history is kept."
+        );
+        assert_eq!(output(json!({"action":"list"})), "No recurring tasks.");
+        assert_eq!(
+            schedule_test_call(&store, json!({"action":"pause","id":"s1"}))
+                .error
+                .as_deref()
+                .unwrap(),
+            "Recurring task s1 has been deleted."
+        );
+    }
+
+    #[test]
+    fn schedule_router_returns_store_refusals_before_confirmation() {
+        use crate::schedules::{MAX_TASK_NAME_CHARS, MAX_TASKS, ScheduleError, ScheduleStore};
+        use serde_json::json;
+
+        let error =
+            |store: &ScheduleStore, args| schedule_test_call(store, args).error.clone().unwrap();
+        let mut args =
+            json!({"action":"create", "name":"Daily summary", "prompt":"Read the commits"});
+        let store = ScheduleStore::restore(None, None);
+        assert_eq!(
+            error(&store, args.clone()),
+            "Specify exactly one of every and at."
+        );
+        args["every"] = json!({"n":1,"unit":"days"});
+        let draft = super::schedule_draft(&args, None).unwrap();
+        args["name"] = json!("x".repeat(MAX_TASK_NAME_CHARS + 1));
+        assert_eq!(
+            error(&store, args.clone()),
+            ScheduleError::NameTooLong.to_string()
+        );
+        args["name"] = json!("Daily summary");
+        args["prompt"] = json!(" ");
+        assert_eq!(
+            error(&store, args.clone()),
+            ScheduleError::EmptyPrompt.to_string()
+        );
+        args["prompt"] = json!("Read the commits");
+        for _ in 0..MAX_TASKS {
+            store
+                .commit(store.normalize(None, draft.clone(), &chrono::Utc).unwrap())
+                .unwrap();
+        }
+        assert_eq!(error(&store, args), ScheduleError::TooMany.to_string());
+        assert_eq!(
+            error(&store, json!({"action":"update","id":"s1"})),
+            "Nothing would change."
+        );
+        assert_eq!(
+            error(&store, json!({"action":"run_now","id":"s1"})),
+            ScheduleError::NotAttached.to_string()
+        );
+
+        let bad_session = tempfile::tempdir().unwrap();
+        let read_only = ScheduleStore::restore(Some(bad_session.path()), None);
+        assert_eq!(
+            error(&read_only, json!({"action":"pause","id":"s1"})),
+            ScheduleError::ReadOnly.to_string()
+        );
+    }
+
+    fn schedule_test_call(
+        store: &crate::schedules::ScheduleStore,
+        args: serde_json::Value,
+    ) -> tool_types::ToolResult {
+        let request = tool_types::ToolRequest {
+            id: "schedule-test".into(),
+            name: ToolName::Schedule,
+            action: ActionKind::Read,
+            raw_arguments: Some(args.to_string()),
+            target: None,
+        };
+        execute_schedule_tool(
+            &request,
+            &request,
+            &RunConfig::default(),
+            store,
+            &chrono::Utc,
+            None,
+            None,
+        )
+    }
+
     fn catalog_child_executor<W: io::Write>(
         config: &RunConfig,
         _request: &crate::agent_child::ChildAgentRequest,
@@ -1273,6 +1904,7 @@ mod tests {
             let mut event_error = None;
             let result = RuntimeToolRouter::new(&mut runtime)
                 .dispatch(RuntimeToolInvocationContext {
+                    schedule_approval: None,
                     parent_conversation: None,
                     config: &config,
                     cwd: cwd.path(),
@@ -1406,6 +2038,7 @@ mod tests {
         let mut event_error = None;
         RuntimeToolRouter::new(&mut runtime)
             .dispatch(RuntimeToolInvocationContext {
+                schedule_approval: None,
                 parent_conversation: None,
                 config: &config,
                 cwd: cwd.path(),

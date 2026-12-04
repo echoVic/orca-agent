@@ -2842,7 +2842,7 @@ export function validateManifestStructure(manifest, { reviewedManifest } = {}) {
     manifest.closed_inventory.private_thread_command_additions,
     "private_thread_command_additions",
   );
-  assertCondition(privateCommands.length === 2, "private_thread_command_additions must contain 2 variants");
+  assertCondition(privateCommands.length === 3, "private_thread_command_additions must contain 3 variants");
   assertUnique(privateCommands, "private_thread_command_additions");
   validateRuntimeSurfacePublicExportManifest(manifest);
   validateCommands(manifest, "thread_commands", "surface_commands", "thread_command_dispositions");

@@ -5401,6 +5401,27 @@ fn interaction_request_matches_snapshot(
             {
                 return true;
             }
+            // The live schedule proposal supplies the normalized task name.
+            // The committed provider request still binds the call and authority.
+            if tool.name.as_str() == "schedule"
+                && interaction.recovery_disposition
+                    == InteractionUnavailableDisposition::FailOperation
+                && tool
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| !target.as_str().is_empty())
+                && snapshot.tools.iter().any(|entry| {
+                    let original = &entry.request;
+                    let mut presented = original.clone();
+                    presented.target.clone_from(&tool.target);
+                    presented == *tool
+                        && generation_fence_for_turn(snapshot, &original.turn_id).as_ref()
+                            == Some(&interaction.fence)
+                        && interaction_tool_authority_matches(original, authority)
+                })
+            {
+                return true;
+            }
             // A resolved computer target is presentation, not a replacement
             // provider identity. Only the private, validated checkpoint can
             // bind that descriptor to the committed call and its authority.

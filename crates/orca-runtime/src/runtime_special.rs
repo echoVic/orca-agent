@@ -48,6 +48,7 @@ pub enum RuntimeInteractionToolDispatch {
 pub enum RuntimeSpecialToolDispatch {
     Computer,
     Alarm,
+    Schedule,
     ScheduleRunState,
     ReportBlocker,
     GetGoal,
@@ -109,6 +110,7 @@ impl RuntimeToolActorContext {
         match request.name {
             ToolName::Computer => RuntimeSpecialToolDispatch::Computer,
             ToolName::Alarm => RuntimeSpecialToolDispatch::Alarm,
+            ToolName::Schedule => RuntimeSpecialToolDispatch::Schedule,
             ToolName::ScheduleNotesWrite | ToolName::ScheduleNothingToReport => {
                 RuntimeSpecialToolDispatch::ScheduleRunState
             }

@@ -96,7 +96,7 @@ use crate::runtime_actor::operation_recovery::{
 use crate::runtime_execution_policy::RuntimeExecutionPolicyHandle;
 use crate::runtime_surface as surface;
 use crate::schedules::delivery::{DeliveryFeed, PresentedDelivery};
-use crate::schedules::{ScheduleError, ScheduleStore, SchedulesView};
+use crate::schedules::{RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView};
 use crate::tasks::{
     DetachedPermissionRequest, DurableTypedProviderOutcome, MainSessionTerminalUpdate,
     TaskRegistry, detached_permission_interaction_id,
@@ -3464,6 +3464,21 @@ pub struct RuntimeThreadHandle {
     prompt_queue_surface_attached: Arc<AtomicBool>,
 }
 
+pub(crate) struct ScheduleRunNow(tokio_mpsc::Sender<ThreadCommand>);
+
+impl ScheduleRunNow {
+    pub(crate) fn run(&self, id: &str) -> Result<RunNowOutcome, ScheduleError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.0
+            .try_send(ThreadCommand::ScheduleRunNow {
+                id: id.to_owned(),
+                reply,
+            })
+            .map_err(|_| ScheduleError::NotAttached)?;
+        result.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+}
+
 pub struct QueueSurfaceFollow {
     pub wake: Option<RuntimeWake>,
     pub operation: surface::SurfaceOperationId,
@@ -4439,6 +4454,10 @@ impl RuntimeThreadHandle {
         self.try_send(ThreadCommand::ScheduleControl { action, reply })
             .map_err(|_| ScheduleError::NotAttached)?;
         result.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+
+    pub fn schedule_run_now(&self, id: &str) -> Result<RunNowOutcome, ScheduleError> {
+        ScheduleRunNow(self.command_tx.clone()).run(id)
     }
 
     /// Subscribe to authoritative queue revisions. Receivers can always read
@@ -5445,6 +5464,10 @@ enum ThreadCommand {
                 crate::prompt_queue::PromptQueueMutationError,
             >,
         >,
+    },
+    ScheduleRunNow {
+        id: String,
+        reply: SyncSender<Result<RunNowOutcome, ScheduleError>>,
     },
     ScheduleControl {
         action: ScheduleControl,
@@ -17967,6 +17990,9 @@ impl ThreadActor {
             }
             thread.thread_extensions().insert(Arc::clone(&store));
             handle.schedules = Some(store);
+            thread
+                .thread_extensions()
+                .insert(ScheduleRunNow(handle.command_tx.clone()));
             if let Some(surface) = &resident_surface {
                 thread.thread_extensions().insert(surface.hub.clone());
             }
@@ -20063,6 +20089,9 @@ impl ThreadActor {
                 ThreadCommand::RegisterTaskPromptQueue { reply, .. } => {
                     let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
                 }
+                ThreadCommand::ScheduleRunNow { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
+                }
                 ThreadCommand::ScheduleControl { reply, .. } => {
                     let _ = reply.send(Err(ScheduleError::NotAttached));
                 }
@@ -20573,6 +20602,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.register_task_prompt_queue(close, cancel, *turn));
+            }
+            ThreadCommand::ScheduleRunNow { id, reply } => {
+                let _ = reply.send(self.apply_schedule_run_now(&id));
             }
             ThreadCommand::ScheduleControl { action, reply } => {
                 let _ = reply.send(self.apply_schedule_control(action));
@@ -21742,6 +21774,9 @@ impl ThreadActor {
                 let _ = reply.send(Err(RuntimeHostError::OperationActive {
                     operation_id: active.operation_id,
                 }));
+            }
+            ThreadCommand::ScheduleRunNow { id, reply } => {
+                let _ = reply.send(self.apply_schedule_run_now(&id));
             }
             ThreadCommand::ScheduleControl { action, reply } => {
                 let _ = reply.send(self.apply_schedule_control(action));

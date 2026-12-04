@@ -1268,12 +1268,40 @@ impl ThreadActor {
                 });
             let tool =
                 self.surface_tool_for_runtime_request(snapshot, &fence, &request, &active.config)?;
+            let schedule = active.config.alarms.interactive
+                && tool.name.as_str() == "schedule"
+                && approval.tool.as_deref() == Some("schedule")
+                && approval.preview.is_some();
+            if schedule {
+                let preferred = self
+                    .resident_surface
+                    .interactions
+                    .operation_origin_attachments
+                    .get(&fence.operation_id);
+                if self
+                    .resident_surface
+                    .hub
+                    .select_interaction_attachment_for(
+                        surface::SurfaceInteractionKind::ToolApproval,
+                        preferred,
+                    )
+                    .is_none()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "no runtime surface can answer tool approval",
+                    ));
+                }
+            }
             let authority = Self::surface_authority_for_tool(&snapshot, &fence, &tool)?;
             let intent = surface::ToolInvocationIntent::before_invocation(tool, authority.clone())
                 .with_computer_approval(approval.clone());
-            let approval_tool = intent
+            let mut approval_tool = intent
                 .approval_tool()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if schedule {
+                approval_tool.target = approval.target.clone().map(surface::DisplayText::new);
+            }
             let interaction_request = surface::SurfaceInteractionRequest::ToolApproval {
                 tool: approval_tool,
                 description: surface::DisplayText::new(approval.description.clone()),
@@ -1307,7 +1335,7 @@ impl ThreadActor {
                                 .find(|tool| tool.name == name)
                                 == Some(turn_tool)
                         }));
-            let recovery_disposition = if can_restore_tool_definition {
+            let recovery_disposition = if can_restore_tool_definition && !schedule {
                 let execution_context_fingerprint =
                     cold_recovery_tool_approval_config_fingerprint(&self.config, &snapshot);
                 let capsule = surface::DurableInteractionContinuationCapsule::try_new_restartable(

@@ -102,6 +102,7 @@ pub enum ToolName {
     Bash,
     Computer,
     Alarm,
+    Schedule,
     ScheduleNotesWrite,
     ScheduleNothingToReport,
     TaskReadOutput,
@@ -230,6 +231,7 @@ impl ToolName {
             Self::Bash => "bash",
             Self::Computer => "computer",
             Self::Alarm => "alarm",
+            Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
             Self::ScheduleNothingToReport => "schedule_nothing_to_report",
             Self::TaskReadOutput => "task_read_output",
@@ -288,6 +290,7 @@ impl ToolName {
             Self::Bash => "bash",
             Self::Computer => "computer",
             Self::Alarm => "alarm",
+            Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
             Self::ScheduleNothingToReport => "schedule_nothing_to_report",
             Self::TaskReadOutput => "task_read_output",
@@ -417,6 +420,7 @@ impl ToolName {
                 | Self::ListSkills
                 | Self::ReadSkill
                 | Self::Alarm
+                | Self::Schedule
                 | Self::ScheduleNotesWrite
                 | Self::ScheduleNothingToReport
         )

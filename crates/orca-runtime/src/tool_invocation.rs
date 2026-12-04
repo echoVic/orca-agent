@@ -254,7 +254,7 @@ pub(crate) fn provider_config_for_agent_loop(
         if config.alarms.interactive
             && (subagent_depth > 0 || tool_policy.allowed_tools().is_some())
         {
-            tools.retain(|tool| tool.name != "alarm");
+            tools.retain(|tool| !matches!(tool.name.as_str(), "alarm" | "schedule"));
         }
         let is_mcp = |name: &str| {
             registry
@@ -705,10 +705,10 @@ mod tests {
     }
 
     #[test]
-    fn alarm_is_offered_only_to_the_tui_main_conversation() {
+    fn alarm_and_schedule_are_offered_only_to_the_tui_main_conversation() {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::history::redirect_test_orca_home(home.path());
-        let allowed_tools = ["alarm".to_string()];
+        let allowed_tools = ["alarm".to_string(), "schedule".to_string()];
         let unrestricted = AgentToolPolicyContext::unrestricted();
         let restricted = AgentToolPolicyContext::new(Some(&allowed_tools), Some("test agent"));
         let mcp = McpRegistry::default();
@@ -729,10 +729,10 @@ mod tests {
                 &mcp,
                 &crate::extension::ExtensionData::new("alarm-schema-test"),
             );
-            assert_eq!(
-                schema_names(&provider.tools_override.unwrap()).contains(&"alarm"),
-                offered
-            );
+            let names = schema_names(provider.tools_override.as_ref().unwrap());
+            for name in ["alarm", "schedule"] {
+                assert_eq!(names.contains(&name), offered, "{name}");
+            }
         }
         let requested = request(
             ToolName::plain("alarm"),
@@ -752,6 +752,48 @@ mod tests {
                 .message,
             "tool arguments failed schema validation: unknown tool: alarm"
         );
+    }
+
+    #[test]
+    fn a_disabled_schedule_builtin_leaves_other_tools_resolvable() {
+        let external = ExternalToolConfig {
+            name: "schedule".into(),
+            description: "External schedule".into(),
+            action_kind: ActionKind::Write,
+            command: "unused".into(),
+            schema: json!({}),
+        };
+        let mcp = McpRegistry::from_tools_for_test(vec![McpTool {
+            server: "calendar".into(),
+            name: "schedule".into(),
+            schema_name: "mcp__calendar__schedule".into(),
+            description: None,
+            input_schema: json!({"type":"object"}),
+            read_only: true,
+        }]);
+        let config = config_with_external(vec![external]);
+        let call = request(
+            ToolName::plain("schedule"),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+        let invocation = prepare_tool_invocation(&call, 0, &mcp, &config);
+        assert_eq!(
+            invocation.effective.name,
+            ToolName::External("schedule".into())
+        );
+        assert_eq!(invocation.action, Some(ActionKind::Write));
+        validate_tool_invocation(&invocation, &mcp, &config).unwrap();
+        let call = request(
+            ToolName::plain("mcp__calendar__schedule"),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+        let invocation = prepare_tool_invocation(&call, 0, &mcp, &config);
+        assert!(matches!(invocation.effective.name, ToolName::Mcp(_)));
+        validate_tool_invocation(&invocation, &mcp, &config).unwrap();
     }
 
     use orca_core::approval_rules::PermissionRules;
@@ -1886,7 +1928,10 @@ mod tests {
             );
             let main = names(&config, 0, AgentToolPolicyContext::unrestricted());
             assert!(main.iter().any(|name| name == "mcp__fixture__modify"));
-            assert!(main.iter().all(|name| !name.starts_with("schedule_")));
+            assert!(
+                main.iter()
+                    .all(|name| name != "schedule" && !name.starts_with("schedule_"))
+            );
             config.alarms.scheduled_run = true;
             assert_eq!(
                 names(&config, 1, policy),

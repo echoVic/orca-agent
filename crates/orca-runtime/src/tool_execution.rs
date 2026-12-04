@@ -1435,6 +1435,7 @@ impl ToolExecutionActor {
         let mut dispatch_event_error = None;
         let dispatch = match RuntimeToolRouter::new(&mut self.runtime).dispatch(
             RuntimeToolInvocationContext {
+                schedule_approval: approval_handler.map(|handler| (tool_request, handler)),
                 config,
                 cwd,
                 events,
@@ -1573,7 +1574,9 @@ impl ToolExecutionActor {
             ..tool_request.clone()
         };
 
-        if tool_request.name == tool_types::ToolName::RequestPermissions {
+        if tool_request.name == tool_types::ToolName::RequestPermissions
+            || invocation.effective.name == tool_types::ToolName::Schedule
+        {
             return ApprovalGateExecution::default();
         }
 

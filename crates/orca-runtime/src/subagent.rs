@@ -219,6 +219,7 @@ pub(crate) fn discover_agents(config: &RunConfig, cwd: &Path, mcp: &McpRegistry)
                 || tool.spec().exposure == orca_core::tool_types::ToolExposure::Deferred)
                 && tool.name() != "computer"
                 && tool.spec().name != ToolName::Alarm
+                && tool.spec().name != ToolName::Schedule
         })
         .flat_map(|tool| {
             std::iter::once(tool.name().to_string()).chain(
