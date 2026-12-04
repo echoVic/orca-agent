@@ -1329,7 +1329,16 @@ pub fn card_text<Tz: TimeZone>(
     let next = if matches!(after.state, TaskState::Paused { .. }) {
         "none while the task is paused".to_owned()
     } else {
-        next_times(&after.rule, now_ms, 3, tz)
+        let times = if before.is_some_and(|task| task.rule == after.rule) {
+            after.next_due_at_ms.map_or_else(Vec::new, |due| {
+                let mut times = vec![due];
+                times.extend(next_times(&after.rule, due, 2, tz));
+                times
+            })
+        } else {
+            next_times(&after.rule, now_ms, 3, tz)
+        };
+        times
             .into_iter()
             .filter_map(|ms| tz.timestamp_millis_opt(ms).single())
             .map(|time| time.naive_local().format("%a %Y-%m-%d %H:%M").to_string())
@@ -1352,7 +1361,13 @@ pub fn card_text<Tz: TimeZone>(
             before.map(|task| rule_words(&task.rule)),
         ),
         format!("Next runs: {next}"),
-        field("Mode:      ", mode(after), before.map(mode)),
+        field(
+            "Mode:      ",
+            mode(after),
+            before
+                .filter(|task| task.mode != after.mode)
+                .map(|task| mode_name(task.mode).to_owned()),
+        ),
     ];
     if after.mode == TaskMode::FullAuto {
         lines.push("Unattended, with full access: this task can push code, use the network and run commands outside the sandbox.".into());
@@ -1552,7 +1567,7 @@ mod tests {
             ),
             (
                 |task| task.mode = TaskMode::FullAuto,
-                "Mode:      full-auto (was: auto-edit. It edits files in this project. Its shell commands have no network.)",
+                "Mode:      full-auto (was: auto-edit)",
             ),
             (
                 |task| task.model = Some("custom-model".into()),
@@ -1571,6 +1586,11 @@ mod tests {
                 "Each run is given (changed):\n  Do something else",
             ),
         ];
+        let mut full_auto = before.clone();
+        full_auto.mode = TaskMode::FullAuto;
+        assert!(card_text(Some(&full_auto), &before, now, &Utc).contains(
+            "Mode:      auto-edit. It edits files in this project. Its shell commands have no network. (was: full-auto)\n"
+        ));
         let mut together = before.clone();
         for (change, expected) in changes {
             let mut after = before.clone();
@@ -1590,6 +1610,73 @@ mod tests {
         assert!(card.contains("Next runs: none while the task is paused"));
         assert!(card.contains("Limits:    60 min a run; paused after 5 failed runs in a row (was: 30 min a run; paused after 3 failed runs in a row)"));
         assert!(card.contains(changes[6].1));
+    }
+
+    #[test]
+    fn recurring_card_update_keeps_the_saved_timetable() {
+        let store = ScheduleStore::restore(None, None);
+        let start = Utc
+            .with_ymd_and_hms(2026, 12, 4, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let now = clock(&store, start);
+        let rule = Rule::Every {
+            n: 2,
+            unit: Unit::Hours,
+        };
+        let before = create(&store, rule.clone());
+        let updated_at = start + 100 * MINUTE;
+        now.store(updated_at, Ordering::SeqCst);
+        let mut input = draft(rule);
+        input.name = "Check builds".into();
+        let after = store
+            .normalize(Some(&before.id), input.clone(), &Utc)
+            .unwrap();
+        assert!(card_text(Some(&before), &after, updated_at, &Utc).contains(
+            "Next runs: Fri 2026-12-04 12:00 · Fri 2026-12-04 14:00 · Fri 2026-12-04 16:00"
+        ));
+        input.rule = Rule::Every {
+            n: 1,
+            unit: Unit::Hours,
+        };
+        let after = store.normalize(Some(&before.id), input, &Utc).unwrap();
+        assert!(card_text(Some(&before), &after, updated_at, &Utc).contains(
+            "Next runs: Fri 2026-12-04 12:40 · Fri 2026-12-04 13:40 · Fri 2026-12-04 14:40"
+        ));
+    }
+
+    #[test]
+    fn recurring_card_update_cannot_commit_a_timetable_after_failure_pause() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        let mut input = draft(interval());
+        input.failure_limit = Some(1);
+        let task = store
+            .commit(store.normalize(None, input.clone(), &Utc).unwrap())
+            .unwrap();
+        let run = store.run_now(&task.id, &Utc).unwrap();
+        input.rule = Rule::Every {
+            n: 1,
+            unit: Unit::Hours,
+        };
+        let proposal = store.normalize(Some(&task.id), input, &Utc).unwrap();
+        assert!(proposal.next_due_at_ms.is_some());
+        store
+            .settle(&run.run_id, end(Outcome::Failed, 0), &Utc)
+            .unwrap();
+        assert!(matches!(
+            store.commit(proposal),
+            Err(ScheduleError::Stale { .. })
+        ));
+        let paused = store.task_for_update(&task.id).unwrap();
+        assert_eq!(
+            paused.state,
+            TaskState::Paused {
+                by: PausedBy::Failures
+            }
+        );
+        assert_eq!(paused.next_due_at_ms, None);
+        assert_eq!(paused.rule, task.rule);
     }
 
     #[test]

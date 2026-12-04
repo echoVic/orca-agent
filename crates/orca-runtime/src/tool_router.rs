@@ -769,11 +769,15 @@ const SCHEDULE_NO_RECIPIENT: &str =
     "A recurring task needs the person's confirmation, and nobody can be asked here.";
 const SCHEDULE_REFUSED: &str = "The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.";
 
+fn schedule_value<'a>(args: &'a serde_json::Value, field: &str) -> Option<&'a serde_json::Value> {
+    args.get(field).filter(|value| !value.is_null())
+}
+
 fn schedule_argument<T: serde::de::DeserializeOwned>(
     args: &serde_json::Value,
     field: &str,
 ) -> Result<Option<T>, String> {
-    args.get(field)
+    schedule_value(args, field)
         .map(|value| {
             serde_json::from_value(value.clone())
                 .map_err(|error| format!("Invalid {field}: {error}."))
@@ -795,15 +799,10 @@ fn schedule_rule(args: &serde_json::Value) -> Result<Option<crate::schedules::Ru
     #[serde(deny_unknown_fields)]
     struct At {
         time: String,
-        #[serde(default = "every_day")]
-        days: serde_json::Value,
+        days: Option<serde_json::Value>,
     }
 
-    fn every_day() -> serde_json::Value {
-        serde_json::json!("every")
-    }
-
-    if args.get("every").is_some() && args.get("at").is_some() {
+    if schedule_value(args, "every").is_some() && schedule_value(args, "at").is_some() {
         return Err("Specify exactly one of every and at.".into());
     }
     if let Some(Every { n, unit }) = schedule_argument(args, "every")? {
@@ -824,10 +823,11 @@ fn schedule_rule(args: &serde_json::Value) -> Result<Option<crate::schedules::Ru
         .ok()
         .filter(|parsed| parsed.format("%H:%M").to_string() == time)
         .ok_or("at.time must be a local time in HH:MM.")?;
-    let days = match days.as_str() {
-        Some("every") => Days::Every,
-        Some("weekdays") => Days::Weekdays,
-        _ => {
+    let days = match days {
+        None => Days::Every,
+        Some(days) if days == "every" => Days::Every,
+        Some(days) if days == "weekdays" => Days::Weekdays,
+        Some(days) => {
             use chrono::Weekday;
             let invalid = "at.days must be every, weekdays, or a nonempty list of mon, tue, wed, thu, fri, sat and sun.";
             let days = days
@@ -961,12 +961,11 @@ fn execute_schedule_tool(
             serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
                 .map_err(|error| error.to_string())?;
         let view = store.view();
-        if view.read_only {
+        let action = args["action"].as_str();
+        if view.read_only && action != Some("list") {
             return Err(ScheduleError::ReadOnly.to_string());
         }
-        let action = args["action"]
-            .as_str()
-            .ok_or("A recurring task needs an action.")?;
+        let action = action.ok_or("A recurring task needs an action.")?;
         let fields = match action {
             "create" => &[
                 "name",
@@ -999,8 +998,11 @@ fn execute_schedule_tool(
         };
         if let Some(unknown) = args.as_object().and_then(|object| {
             object
-                .keys()
-                .find(|key| *key != "action" && !fields.contains(&key.as_str()))
+                .iter()
+                .find(|(key, value)| {
+                    !value.is_null() && *key != "action" && !fields.contains(&key.as_str())
+                })
+                .map(|(key, _)| key)
         }) {
             return Err(format!("Unexpected argument {unknown} for {action}."));
         }
@@ -1648,7 +1650,6 @@ mod tests {
             ("every", json!({"n":0,"unit":"days"}), "every"),
             ("at", json!({"time":"12:30"}), "at"),
             ("mode", json!("suggest"), "mode"),
-            ("model", json!(null), "model"),
             ("run_limit_minutes", json!(241), "run_limit_minutes"),
             ("failure_limit", json!(0), "failure_limit"),
         ] {
@@ -1685,6 +1686,83 @@ mod tests {
             "No recurring task or active run has the id s77."
         );
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn schedule_router_treats_null_as_absent_except_to_unpin_a_model() {
+        use crate::schedules::{Days, Rule, ScheduleStore, TaskMode};
+        use serde_json::json;
+
+        let store = ScheduleStore::restore(None, None);
+        let mut args = json!({"action":"create", "name":"Daily summary", "prompt":"Read the commits",
+            "every":null, "at":{"time":"09:00","days":null}, "mode":null, "model":null,
+            "run_limit_minutes":null, "failure_limit":null, "id":null});
+        assert_eq!(
+            schedule_test_call(&store, args.clone()).error.as_deref(),
+            Some(SCHEDULE_NO_RECIPIENT)
+        );
+        let mut draft = super::schedule_draft(&args, None).unwrap();
+        assert_eq!(
+            draft.rule,
+            Rule::At {
+                hour: 9,
+                minute: 0,
+                days: Days::Every
+            }
+        );
+        assert_eq!(draft.mode, TaskMode::AutoEdit);
+        assert_eq!(draft.model, None);
+        draft.model = Some("pinned".into());
+        let task = store
+            .commit(store.normalize(None, draft, &chrono::Utc).unwrap())
+            .unwrap();
+
+        args = json!({"action":"update", "id":"s1", "name":null, "prompt":null,
+            "every":null, "at":null, "mode":null, "run_limit_minutes":null, "failure_limit":null});
+        assert_eq!(
+            schedule_test_call(&store, args.clone()).error.as_deref(),
+            Some("Nothing would change.")
+        );
+        args["model"] = json!(null);
+        assert_eq!(
+            super::schedule_draft(&args, Some(&task)).unwrap().model,
+            None
+        );
+        assert_eq!(
+            schedule_test_call(&store, args).error.as_deref(),
+            Some(SCHEDULE_NO_RECIPIENT)
+        );
+        assert_eq!(
+            schedule_test_call(&store, json!({"action":"list","id":null})).status,
+            ToolStatus::Completed
+        );
+        for action in ["pause", "resume", "run_now", "delete", "update"] {
+            assert_eq!(
+                schedule_test_call(&store, json!({"action":action,"id":null}))
+                    .error
+                    .as_deref(),
+                Some("id must be a recurring task id.")
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_router_lists_on_a_read_only_store() {
+        use crate::schedules::{ScheduleError, ScheduleStore};
+        use serde_json::json;
+
+        let bad_session = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::restore(Some(bad_session.path()), None);
+        assert!(store.view().read_only);
+        let list = schedule_test_call(&store, json!({"action":"list"}));
+        assert_eq!(list.output.as_deref(), Some("No recurring tasks."));
+        for action in ["create", "update", "pause", "resume", "run_now", "delete"] {
+            let result = schedule_test_call(&store, json!({"action":action}));
+            assert_eq!(
+                result.error.as_deref(),
+                Some(ScheduleError::ReadOnly.to_string().as_str())
+            );
+        }
     }
 
     #[test]
