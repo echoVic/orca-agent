@@ -4,7 +4,7 @@ Run `orca` without a prompt to open the terminal UI. Press `?`, `F1`, or `Ctrl+K
 
 ## Command surfaces
 
-Type `/` to browse commands or type a command and press `Enter`. The slash menu also opens during a turn in main or in a running subagent's conversation. Commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
+Type `/` to browse commands or type a command and press `Enter`. The slash menu also opens during a turn in main or in a running subagent's conversation. With the console hidden, commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
 
 In a panel at 100 columns or wider, details appear beside the list. In a narrower panel, press `Space` with an empty search to toggle a preview. In MCP, `Enter` opens the selected server’s details even with a search active. `Esc` closes the form, clears the search, hides a narrow preview, or closes the surface, one step at a time.
 
@@ -40,7 +40,7 @@ In Overview, expand **Subagents** to see the agents for the conversation. Openin
 | --- | --- |
 | `s` | Stage the selected file in **Changes** or unstage it in **Staged**. In a diff, use `↑` and `↓` to select a hunk and `s` to stage or unstage that hunk. |
 | `c` | Open the commit form for staged changes. Type a summary, use `Ctrl+J` to add an optional body, and press `Enter` to commit. |
-| `p` | Review the push destination and confirm the push. Orca never force-pushes. Terminal credential prompts are disabled, so a push that needs credentials fails instead of waiting for terminal input. A credential helper can still wait until you press `Esc` or the push times out. Run `git push` once in a terminal, then try again in Review. |
+| `p` | Review every push URL and confirm the push. Orca never force-pushes. Terminal credential prompts are disabled. A credential helper, or an ssh command you configured yourself, can still wait until you press `Esc` or the push times out. If Review says the push needs credentials, run `git push` once in a terminal, then try again in Review. |
 | `o` | Open the selected file using `$VISUAL` or `$EDITOR`. |
 | `r` | Refresh the file list or the open diff. |
 | `Enter` | Open the selected file's diff. In a diff, insert the selected hunk and its line range into the main conversation's draft for you to edit and send. |
@@ -402,7 +402,7 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 ## Sessions
 
-In conversation view, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. `Ctrl+S` opens Sessions with its search field active. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
+With the console hidden, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. `Ctrl+S` opens Sessions with its search field active. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
 
 ## Model, skills, usage, and goals
 

@@ -164,8 +164,11 @@ Full Access on resume. Headless `exec` and shared daemons default to `auto-edit`
   plan to approve; `/goal` sets a persistent objective; `/recap` summarizes the
   session, and Orca writes one itself when you return after a quiet spell;
   `/side` opens a side conversation for a quick question.
-- **Sessions.** `/new` starts a conversation. `/resume` opens Sessions for
-  the current project, with fork, rename, archive, delete, and copy ID.
+- **Sessions.** `/new` starts a conversation. `Ctrl+S` searches conversations
+  in Threads when the console is visible and in Sessions when it is hidden,
+  unless an open command page uses `Ctrl+S` itself, as Goals & workflows does to stop a run.
+  `/resume` also opens Threads search in the console. With the console hidden,
+  it opens Sessions for the current project, with fork, rename, archive, delete, and copy ID.
   `Ctrl+A` shows all projects. Other commands include `/fork [name]`, `/rename [name]`, `/model`,
   `/config`, and `/copy [N]`. Model and reasoning-effort choices are saved to
   the user `config.toml`, so new sessions use them too. `/status` reports the effective execution profile,
