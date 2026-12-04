@@ -1047,6 +1047,21 @@ Two commits: `fix(tui): keep the card's shape in a recurring task's detail`, the
 
 ---
 
+## Task 9 correction (2026-12-04)
+
+Task 9 came back as `01e726b9` and `bbfe2771` after two stops (S67, S68). The controller read both commits.
+
+**S69. Finding a run's conversation in the catalog reads its head, once.** As built, every rebuild of the catalog's child index (`session_catalog.rs::rebuild_child_index`, run when a page is replaced and again on every further page) calls `SessionSummary::is_scheduled_run` for every saved child conversation, and that reads the whole saved conversation and parses every record of it (`thread_store/retention.rs::has_scheduled_run_marker`, written for `orca storage`, which runs once and must not miss a marker behind a damaged line). An ordinary agent's conversation has no marker, so it is read to its end each time: a person with a few hundred agents' conversations of some megabytes each waits on every opening of the Overview or the session list. The marker is written right after a run's thread is made and before its turn starts (`agent_controller.rs`, `write_durable_record`), so it stands before the first record a turn writes.
+
+1. The catalog's check stops at the first record a turn writes (or at the marker). Prove where the marker stands with a test on a real run's saved conversation, compressed too; if a run's conversation can hold a turn's record before the marker, say so and stop on this item.
+2. A conversation is looked at once in the life of a catalog: the answer is kept by path, and a rebuild reads only the conversations it has not seen. Whether a saved conversation is a run's does not change.
+3. `orca storage`'s own reading stays as it is.
+4. Tests: an ordinary agent's long conversation is not read past its first turn's record (count the records or the bytes read through a seam, not the time); a second rebuild reads nothing again; the Overview's saved list still leaves out a run's conversation, live and ended, plain and compressed.
+
+One commit: `fix(tui): find a run's saved conversation without reading all of it`.
+
+---
+
 ## Task 10
 
 Written in full when Task 9 has been accepted.
