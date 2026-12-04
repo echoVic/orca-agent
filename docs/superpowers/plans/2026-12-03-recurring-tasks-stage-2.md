@@ -1269,3 +1269,26 @@ What S78's correction does, as read:
 - Beyond S78's words, accepted: a tail of white space with no newline at the end of a plain conversation is kept and ended with a newline where it used to be cut off, and the metadata rewrite at a hosted resume passes lines of white space through. 0.5.25 and 0.5.32 both skip such lines when they read.
 
 Left as it is, as S78 allows: an index rebuilt while both files are present lists the conversation twice until it is opened once; `thread/read` reads the file the index names.
+
+## After Task 12's first stop (2026-12-04)
+
+Step 1 came back with three shapes tried and all refused by 0.5.25, 0.5.30, 0.5.31 and 0.5.32 (`task-32-report.md`): kept items left in place (`manual compaction item rebuild is not exact`), with and without removals, and a rebuild that carries the tool's completion again (`tool request turn does not exist`). The text-only rebuild opens in all four and takes a turn.
+
+Read by the controller in the released rules, which are this branch's (`runtime_surface/reducer.rs`, `commit.rs:356`): a batch that ends a manual compaction as `Completed { reason: Manual }` must remove every item, and may add back an item equal to one removed, or a new system item of `HistoryMaterialization`; a tool result's item added back needs its completion, which the released reducers cannot take a second time. Nothing in those rules says every removed item is added back. And the automatic compactions never touch the surface's items or its compaction state (no code produces `CompactionReason::Automatic` or an item removal outside the manual rebuild), so the released versions already open conversations whose items are not the compacted conversation's.
+
+**S79. Three more shapes before the owner is asked.** The stop of S77's item 4 stands only when these are refused too. With the runner of Step 1 and the four released binaries, a throwaway patch for each:
+
+- **A. The rebuild without the kept tool results' items.** The batch is today's exact rebuild (every item removed, the kept ones added back in the compacted order, the summary's system item, `Completed { reason: Manual }`), except that a kept tool result's item is removed and not added back. The conversation saved for the model keeps the tool call and its result as today.
+- **B. Ended as the surface's automatic kind.** Kept items left in place, the others removed with the reason `Compacted`, the summary's system item added, the context ended `Completed { reason: Automatic }`.
+- **C. Ended idle.** No item changes; the context goes from `Running` to `Idle` as a compaction that was cancelled does; the compacted conversation is saved as an automatic compaction saves it.
+
+For each shape, in each released version: `thread/read`, the interactive opening, the rows shown, a turn taken, the saved lines byte for byte afterwards. And in this build, for each shape the released versions accept: what the screen shows after `/compact` (the notice, and whether the kept tool call's row is still there), what the next request holds, what a reopening shows, a second `/compact`, a `/compact` after a further turn with a tool call, and going back to a message before the compaction (compared with the same after a text-only compaction).
+
+The choice, in this order:
+
+1. **A**, if the released versions take a turn on it and, in this build, the next request holds the kept tool call and its result, a reopening and a second `/compact` succeed, and the notice is today's `Compacted conversation context manually: <n> -> <m> messages (<strategy>).` Then S77's item 2 is read so: the kept messages' rows are shown in their order; a kept tool call's row is shown if the terminal UI draws it from the tool's own record, and is absent, as the compacted rows are, if it draws it from the item. Which of the two it is goes into the report with the screen, live and reopened; the model keeps the result in both.
+2. If A fails, stop with the three shapes' results. B writes a reason that is not true of the compaction, and C leaves no notice from the surface; either is the owner's to take.
+
+In no shape is a kept tool result shown as a system row with the tool's output as its text.
+
+Unchanged: S77's items 1, 3, 4 and 5; the reducer's rules are not touched at all if A is taken (the builder changes, the reducer does not); the recovery of an interrupted manual compaction uses the same builder and is tested with a kept tool result.
