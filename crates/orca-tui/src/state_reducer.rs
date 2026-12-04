@@ -330,6 +330,7 @@ impl AppState {
                     self.surface_metrics.discard_turn();
                     self.alarms = None;
                     self.schedules = None;
+                    self.refresh_agent_display_tasks();
                 }
                 self.side_conversation_visible = active;
             }
@@ -611,6 +612,7 @@ impl AppState {
                 } else {
                     None
                 };
+                self.refresh_agent_display_tasks();
                 crate::surfaces::schedule::update_selection(self, None, Some(previous.as_ref()));
             }
             TuiEvent::AlarmLimitReached => {}

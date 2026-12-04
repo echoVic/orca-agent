@@ -332,6 +332,7 @@ impl RunRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRun {
     pub task_id: String,
+    pub task_name: String,
     pub run_id: String,
     pub agent_task_id: String,
     pub thread_id: Option<String>,
@@ -1585,6 +1586,7 @@ mod tests {
         let run = store.run_now(&task.id, &Utc).unwrap();
         store.set_live(LiveRun {
             task_id: task.id.clone(),
+            task_name: task.name.clone(),
             run_id: run.run_id.clone(),
             agent_task_id: "task-scheduled-test".into(),
             thread_id: None,
@@ -2389,6 +2391,7 @@ mod tests {
         let mut updates = store.subscribe();
         let mut run = LiveRun {
             task_id: "s1".into(),
+            task_name: "Check changes".into(),
             run_id: "s1-0".into(),
             agent_task_id: "task-scheduled-test".into(),
             thread_id: None,

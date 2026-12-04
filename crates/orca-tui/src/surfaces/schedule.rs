@@ -281,6 +281,7 @@ pub(crate) mod tests {
         let run = store.run_now(&running.id, &chrono::Utc).unwrap();
         store.set_live(LiveRun {
             task_id: running.id.clone(),
+            task_name: running.name.clone(),
             run_id: run.run_id,
             agent_task_id: "agent".into(),
             thread_id: None,
@@ -418,6 +419,7 @@ pub(crate) mod tests {
         let run = store.run_now(&untimed.id, &chrono::Utc).unwrap();
         store.set_live(LiveRun {
             task_id: untimed.id.clone(),
+            task_name: untimed.name.clone(),
             run_id: run.run_id.clone(),
             agent_task_id: "agent".into(),
             thread_id: None,

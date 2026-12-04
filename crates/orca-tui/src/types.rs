@@ -865,6 +865,7 @@ impl AppState {
         if !self.tracks_main_turn_usage() {
             self.alarms = None;
             self.schedules = None;
+            self.refresh_agent_display_tasks();
         }
     }
 
@@ -1646,6 +1647,7 @@ impl AppState {
         self.queued_submission = QueuedSubmissionState::default();
         self.alarms = None;
         self.schedules = None;
+        self.refresh_agent_display_tasks();
         self.runtime_turn_id = None;
         self.surface_session.reset();
         self.lifecycle_cursor = None;
@@ -1983,7 +1985,7 @@ impl AppState {
     pub fn advance_tick(&mut self) {
         if self.status == AppStatus::Running
             || self
-                .workflow_tasks()
+                .agent_display_tasks()
                 .iter()
                 .any(|task| task.status.is_active())
         {

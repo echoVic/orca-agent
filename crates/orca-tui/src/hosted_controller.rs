@@ -1119,6 +1119,25 @@ pub(crate) fn hosted_tui_controller_loop(
             }
             Ok(UserAction::StopTask { task_id, .. }) => {
                 let main = control.main_runtime();
+                if orca_runtime::tasks::TaskRecord::is_scheduled_run_id(&task_id) {
+                    let event = main.as_ref().map_or_else(
+                        || {
+                            TuiEvent::OperationRejected(
+                                "the conversation is unavailable".to_owned(),
+                            )
+                        },
+                        |thread| {
+                            crate::action_dispatcher::stop_scheduled_run(
+                                thread,
+                                &task_id,
+                                orca_runtime::surface::StopOrigin::AgentsPanel,
+                                None,
+                            )
+                        },
+                    );
+                    let _ = event_tx.send(event);
+                    continue;
+                }
                 handle_hosted_task_action(
                     HostedTaskAction::Stop { task_id },
                     main.as_ref(),

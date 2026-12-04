@@ -971,6 +971,7 @@ const TUI_RUNTIME_MUTATION_APIS = new Map([
 
 const TUI_RUNTIME_RECEIVER_METHODS = new Map([
   ["tool_result_images", [["thread", "thread.tool_result_images"]]],
+  ["schedule_control", [["thread", "schedule.mutate"]]],
   [
     "shutdown",
     [
@@ -1109,6 +1110,8 @@ const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/action_dispatcher.rs:apply_schedule_command:schedule.mutate", 2],
+  ["crates/orca-tui/src/action_dispatcher.rs:stop_scheduled_run:schedule.mutate", 1],
+  ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:schedule.mutate", 1],
   ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
   ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
@@ -4264,6 +4267,17 @@ function receiverFamiliesAtCall(source, callIndex, receiver, relativePath) {
 
   let index = functionInfo.bodyStart + 1;
   while (index < callIndex) {
+    if (source.startsWith("if let Some(", index)) {
+      const binding = source.slice(index).match(
+        /^if let Some\((\w+)\)\s*=\s*[^{};]+?\.or\(\s*(\w+\.as_ref\(\))\s*\)\s*(?:&&[^{};]+)?\{/,
+      );
+      if (binding) {
+        // Either operand of Option::or supplies the same type to Some.
+        scopes.push(new Map([[binding[1], resolve(binding[2])]]));
+        index += binding[0].length;
+        continue;
+      }
+    }
     if (source[index] === "{") {
       scopes.push(new Map());
       index += 1;

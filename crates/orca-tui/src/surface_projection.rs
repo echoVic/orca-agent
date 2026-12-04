@@ -2085,6 +2085,57 @@ pub(crate) fn task_name<'a>(
         .map(|run| run.name.as_str())
 }
 
+pub(crate) fn scheduled_run_label(run: &orca_runtime::schedules::LiveRun) -> String {
+    format!("{} · scheduled", run.task_name)
+}
+
+pub(crate) fn scheduled_run_summary(
+    run: &orca_runtime::schedules::LiveRun,
+) -> BackgroundTaskSummary {
+    BackgroundTaskSummary {
+        id: run.agent_task_id.clone(),
+        parent_task_id: None,
+        task_type: TaskType::Subagent,
+        status: TaskStatus::Running,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: scheduled_run_label(run),
+        created_at_ms: run.started_at_ms,
+        sequence: 0,
+        started_at_ms: Some(run.started_at_ms),
+        completed_at_ms: None,
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: None,
+        workflow_run_id: None,
+        phase_count: None,
+        workflow_progress: None,
+        workflow_phases: Vec::new(),
+        workflow_agents: Vec::new(),
+        workflow_script_path: None,
+        workflow_launch_input: None,
+        workflow_final_summary: None,
+        workflow_failure_count: 0,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: run.thread_id.clone(),
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: Some(0),
+    }
+}
+
 pub(crate) fn workflow_task_summaries(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
 ) -> Vec<BackgroundTaskSummary> {

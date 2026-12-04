@@ -607,6 +607,27 @@ fn route_action(
             origin,
             target,
         } => {
+            if orca_runtime::tasks::TaskRecord::is_scheduled_run_id(&task_id) {
+                let runtime = match origin {
+                    orca_runtime::surface::StopOrigin::AgentsPanel => Ok(controller.main_runtime()),
+                    orca_runtime::surface::StopOrigin::AgentConversation => controller
+                        .view()
+                        .zip(target.as_ref())
+                        .ok_or_else(|| "the conversation is unavailable".to_owned())
+                        .and_then(|(view, target)| view.conversation_stop_parent(target, &task_id))
+                        .map(Some),
+                };
+                let result = match runtime {
+                    Ok(Some(thread)) => {
+                        stop_scheduled_run(&thread, &task_id, origin, target.as_ref())
+                    }
+                    Ok(None) => {
+                        TuiEvent::OperationRejected("the conversation is unavailable".to_owned())
+                    }
+                    Err(text) => TuiEvent::CommandRefused { text, action: None },
+                };
+                return deliver_dispatcher_outcome(event_tx, pending, result);
+            }
             let main_sender = controller.view().map(|view| view.main_sender());
             let projection_tx = main_sender.as_ref().unwrap_or(event_tx);
             match controller.stop_background_task(&task_id, origin, target.as_ref(), projection_tx)
@@ -881,6 +902,53 @@ fn deliver_dispatcher_outcome(
         pending.flush_event(event_tx),
         Err(TrySendError::Disconnected(()))
     )
+}
+
+pub(crate) fn stop_scheduled_run(
+    thread: &orca_runtime::runtime_host::RuntimeThreadHandle,
+    task_id: &str,
+    origin: orca_runtime::surface::StopOrigin,
+    target: Option<&crate::protocol::SubmissionTarget>,
+) -> TuiEvent {
+    use crate::protocol::MessageTarget;
+    use crate::surface_client::TaskStopDisposition;
+    use orca_runtime::runtime_host::ScheduleControl;
+    use orca_runtime::surface::StopOrigin;
+
+    let ended = |label: &str| match origin {
+        StopOrigin::AgentsPanel => {
+            TuiEvent::Notice(TaskStopDisposition::AlreadyEnded.notice(label))
+        }
+        StopOrigin::AgentConversation => TuiEvent::CommandRefused {
+            text: crate::hosted_view::FINISHED_AGENT.to_owned(),
+            action: None,
+        },
+    };
+    let Some(run) = crate::hosted_child::scheduled_run(thread, task_id) else {
+        return ended("the task");
+    };
+    if origin == StopOrigin::AgentConversation
+        && !matches!(target.map(|target| &target.destination), Some(MessageTarget::Agent { thread, .. })
+            if run.thread_id.as_ref() == Some(thread))
+    {
+        return TuiEvent::CommandRefused {
+            text: "the conversation is unavailable".to_owned(),
+            action: None,
+        };
+    }
+    let label = crate::background_tasks::task_notice_label(
+        &[crate::surface_projection::scheduled_run_summary(&run)],
+        task_id,
+    );
+    match thread.schedule_control(ScheduleControl::StopRun {
+        run_id: run.run_id.clone(),
+    }) {
+        Ok(view) if view.live.iter().any(|entry| entry.run_id == run.run_id) => {
+            TuiEvent::Notice(TaskStopDisposition::Stopping.notice(&label))
+        }
+        Ok(_) => ended(&label),
+        Err(error) => TuiEvent::Error(error.to_string()),
+    }
 }
 
 fn interaction_response_ack(

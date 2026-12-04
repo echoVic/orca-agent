@@ -4915,7 +4915,7 @@ fn activity_rows(
         PanelMode::Conversation | PanelMode::Agents
     ) {
         rows.extend(background_task_activity_rows(
-            state.workflow_tasks(),
+            state.agent_display_tasks(),
             theme,
             state.tick,
             state.agent_dock_focus(),

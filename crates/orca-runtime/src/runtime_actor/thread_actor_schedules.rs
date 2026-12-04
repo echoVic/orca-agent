@@ -297,6 +297,7 @@ impl ThreadActor {
         };
         let view = LiveRun {
             task_id: run.task.id.clone(),
+            task_name: run.task.name.clone(),
             run_id: run.run_id.clone(),
             agent_task_id: agent
                 .as_ref()
@@ -654,6 +655,7 @@ mod tests {
             let run = RunningSchedule {
                 view: LiveRun {
                     task_id: task.id.clone(),
+                    task_name: task.name.clone(),
                     run_id: due.run_id.clone(),
                     agent_task_id: agent.id.clone(),
                     thread_id: None,

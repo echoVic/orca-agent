@@ -927,6 +927,7 @@ pub struct ChildInputContext {
     pub(crate) thread_id: String,
     pub(crate) surface: RuntimeSurfaceThreadHandle,
     pub(crate) roots: Vec<std::path::PathBuf>,
+    pub(crate) scheduled_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]

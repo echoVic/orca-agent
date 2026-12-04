@@ -155,6 +155,11 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
+    /// Reads the existing marker from the saved transcript, including compressed transcripts.
+    pub fn is_scheduled_run(&self) -> io::Result<bool> {
+        super::retention::has_scheduled_run_marker(&self.path)
+    }
+
     /// A thread a subagent or workflow child ran in: it records the thread
     /// that started it, and unlike a fork it is not a conversation of its
     /// own to resume.

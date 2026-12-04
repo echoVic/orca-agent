@@ -208,7 +208,7 @@ fn session_bytes(path: &Path) -> io::Result<u64> {
     Ok(bytes)
 }
 
-fn has_scheduled_run_marker(path: &Path) -> io::Result<bool> {
+pub(super) fn has_scheduled_run_marker(path: &Path) -> io::Result<bool> {
     let mut reader = writer::open_history_reader(path)?;
     let mut line = Vec::new();
     // Retention also handles quarantined sessions. A malformed line cannot hide a later marker.

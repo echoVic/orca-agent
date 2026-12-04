@@ -31,6 +31,7 @@ pub(crate) struct SessionCatalog {
     loaded_pages: usize,
     seen: HashSet<String>,
     children: HashMap<String, Vec<usize>>,
+    scheduled_children: HashSet<PathBuf>,
     revision: u64,
     project_keys: HashMap<String, ProjectKey>,
 }
@@ -49,6 +50,7 @@ impl SessionCatalog {
             },
             seen: HashSet::new(),
             children: HashMap::new(),
+            scheduled_children: HashSet::new(),
             revision: 0,
             project_keys: HashMap::new(),
         };
@@ -215,6 +217,15 @@ impl SessionCatalog {
         static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.children.clear();
+        self.scheduled_children = self
+            .page
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.is_child_thread() && session.is_scheduled_run().unwrap_or(false)
+            })
+            .map(|session| session.path.clone())
+            .collect();
         let sessions = &self.page.sessions;
         for (index, session) in sessions.iter().enumerate() {
             if session.archived == self.archived
@@ -238,6 +249,7 @@ impl SessionCatalog {
             .into_iter()
             .flatten()
             .map(|&index| &self.page.sessions[index])
+            .filter(|session| !self.scheduled_children.contains(&session.path))
     }
 }
 

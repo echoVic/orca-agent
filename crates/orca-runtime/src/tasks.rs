@@ -7001,7 +7001,7 @@ impl TaskRecord {
         Self::is_scheduled_run_id(&self.id)
     }
 
-    pub(crate) fn is_scheduled_run_id(id: &str) -> bool {
+    pub fn is_scheduled_run_id(id: &str) -> bool {
         id.starts_with(SCHEDULED_TASK_PREFIX)
     }
 

@@ -104,7 +104,7 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
     } else if child_open.is_some() {
         &state.background_workflow_tasks
     } else {
-        state.visible_conversation_tasks()
+        state.agent_display_tasks()
     };
     let workspace = agent_workspace_rows(active_tasks);
     let live: Vec<_> = workspace
@@ -364,11 +364,27 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
 
 pub(crate) fn child_header(state: &AppState, theme: &Theme, width: u16) -> Option<Line<'static>> {
     let id = state.conversation_target().task_id()?;
-    let task = state.workflow_tasks().iter().find(|task| task.id == id)?;
-    let suffix = format!("{HINT_SEPARATOR}{}", task_status(task.status));
+    let (name, status) = if let Some(label) = state
+        .child_input
+        .as_ref()
+        .and_then(|context| context.scheduled_label.as_deref())
+    {
+        (
+            label,
+            if state.status == crate::types::AppStatus::Running {
+                "running"
+            } else {
+                "idle"
+            },
+        )
+    } else {
+        let task = state.workflow_tasks().iter().find(|task| task.id == id)?;
+        (task_name(task), task_status(task.status))
+    };
+    let suffix = format!("{HINT_SEPARATOR}{status}");
     let prefix = "← Main · ";
     let budget = usize::from(width).saturating_sub(prefix.width() + suffix.width());
-    let name = crate::command_surface::single_line(task_name(task));
+    let name = crate::command_surface::single_line(name);
     let name = chrome::truncate_renderer_width(&name, budget);
     let heading = format!("{prefix}{name}{suffix}");
     let hint = "Esc to return";
@@ -478,4 +494,65 @@ pub(crate) fn render_shell_output(
         .take(usize::from(body.height))
         .collect::<Vec<_>>();
     frame.render_widget(ratatui::widgets::Paragraph::new(visible), body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Row, rows};
+    use orca_runtime::schedules::{LiveRun, SchedulesView};
+
+    #[test]
+    fn recurring_run_uses_its_start_time_in_both_agent_lists() {
+        let run = LiveRun {
+            task_id: "s1".into(),
+            task_name: "Commit digest".into(),
+            run_id: "run".into(),
+            agent_task_id: "task-scheduled-run".into(),
+            thread_id: Some("run-thread".into()),
+            started_at_ms: 20,
+        };
+        let mut ordinary = crate::surface_projection::scheduled_run_summary(&run);
+        ordinary.id = "ordinary".into();
+        ordinary.description = "Ordinary agent".into();
+        ordinary.created_at_ms = 10;
+        ordinary.started_at_ms = Some(10);
+        ordinary.subagent_child_thread_id = Some("ordinary-thread".into());
+        let mut state = crate::types::AppState::new(
+            crossbeam_channel::unbounded().0,
+            "test".into(),
+            "mock".into(),
+            "/tmp".into(),
+        );
+        state.console = Some(Default::default());
+        state.replace_workflow_tasks_for_test(vec![ordinary]);
+        state.update(crate::protocol::TuiEvent::SchedulesUpdated(Some(
+            SchedulesView {
+                live: vec![run],
+                ..Default::default()
+            },
+        )));
+        let overview: Vec<_> = rows(&state)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::LiveAgent(task) => Some((task.description.as_str(), task.started_at_ms)),
+                _ => None,
+            })
+            .collect();
+        let workspace: Vec<_> = state
+            .agent_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                crate::agent_workspace::AgentWorkspaceRow::Subagent { task, .. } => {
+                    Some((task.description.as_str(), task.started_at_ms))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            ("Ordinary agent", Some(10)),
+            ("Commit digest · scheduled", Some(20)),
+        ];
+        assert_eq!(overview, expected);
+        assert_eq!(workspace, expected);
+    }
 }
