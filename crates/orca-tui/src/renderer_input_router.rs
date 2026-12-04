@@ -4308,7 +4308,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_collapses_sections_and_limits_background_tasks_to_five() {
+    fn overview_collapses_sections_and_toggles_the_full_background_task_list() {
         let mut fixture = console_threads_fixture();
         let mut tasks = fixture.state.workflow_tasks().to_vec();
         for n in 1..=6 {
@@ -4341,7 +4341,24 @@ mod tests {
         assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Focus Background job 2"));
         surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
         click_console_row(&mut fixture, "See all", 117);
-        assert!(fixture.state.tasks_dock_expanded);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Background job 6"), "{frame}");
+        assert!(frame.contains("Show fewer"), "{frame}");
+
+        click_console_row(&mut fixture, "Show fewer", 117);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("Background job 6"), "{frame}");
+        assert!(frame.contains("See all"), "{frame}");
+
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Background job 6"), "{frame}");
+        assert!(frame.contains("Show fewer"), "{frame}");
+
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(!frame.contains("Background job 6"), "{frame}");
+        assert!(frame.contains("See all"), "{frame}");
     }
 
     #[test]

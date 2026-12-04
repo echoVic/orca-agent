@@ -28,7 +28,7 @@ enum RowId {
     LiveAgent(String),
     SavedAgent(String),
     Task(String),
-    SeeAll,
+    ToggleBackgroundLimit,
 }
 
 #[derive(Default)]
@@ -37,6 +37,7 @@ pub(crate) struct OverviewState {
     scroll: usize,
     subagents_collapsed: bool,
     background_collapsed: bool,
+    background_expanded: bool,
     hits: Vec<(Rect, RowId)>,
     pub(crate) shell_output: Option<ShellOutput>,
 }
@@ -52,7 +53,7 @@ enum Row<'a> {
     LiveAgent(&'a BackgroundTaskSummary),
     SavedAgent(&'a SessionSummary),
     Task(&'a BackgroundTaskSummary),
-    SeeAll,
+    ToggleBackgroundLimit(bool),
 }
 
 impl Row<'_> {
@@ -65,7 +66,7 @@ impl Row<'_> {
                 RowId::SavedAgent(session_catalog_identity(summary).to_owned())
             }
             Self::Task(task) => RowId::Task(task.id.clone()),
-            Self::SeeAll => RowId::SeeAll,
+            Self::ToggleBackgroundLimit(_) => RowId::ToggleBackgroundLimit,
         }
     }
 }
@@ -167,9 +168,13 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
             collapsed,
         ));
         if !collapsed {
-            rows.extend(background.into_iter().take(BACKGROUND_LIMIT).map(Row::Task));
+            let expanded = console.overview.background_expanded;
+            if !expanded {
+                background.truncate(BACKGROUND_LIMIT);
+            }
+            rows.extend(background.into_iter().map(Row::Task));
             if count > BACKGROUND_LIMIT {
-                rows.push(Row::SeeAll);
+                rows.push(Row::ToggleBackgroundLimit(expanded));
             }
         }
     }
@@ -256,7 +261,8 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             Row::SavedAgent(summary) => {
                 format!("  {}", crate::command_surface::single_line(&summary.title))
             }
-            Row::SeeAll => "  See all".to_owned(),
+            Row::ToggleBackgroundLimit(true) => "  Show fewer".to_owned(),
+            Row::ToggleBackgroundLimit(false) => "  See all".to_owned(),
         };
         let [line, _] = chrome::item_lines(
             theme,
@@ -356,12 +362,7 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
                 state.select_agent_workspace_task(&id);
             }
         }
-        RowId::SeeAll => {
-            console.focus = ConsoleFocus::Center;
-            preview::close_saved_agent(state);
-            preview::sync_preview(state);
-            state.tasks_dock_expanded = true;
-        }
+        RowId::ToggleBackgroundLimit => console.overview.background_expanded ^= true,
     }
 }
 
