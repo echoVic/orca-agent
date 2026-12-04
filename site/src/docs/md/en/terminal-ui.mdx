@@ -28,7 +28,7 @@ Click `+ New thread` or select it and press `Enter`. While a turn is running, Th
 
 Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** shows working-tree changes and Git actions. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
 
-Expand **Subagents** to see the agents for the conversation in the center. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** shows up to five tasks with their status. Open a task to inspect it, or choose **See all** to open the `/tasks` dock.
+In Overview, expand **Subagents** to see the agents for the conversation. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** in Overview shows up to five tasks with their status by default. Choose **See all** to expand the list in place and **Show fewer** to return to five. Open a task to inspect it.
 
 `←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads search, `Esc` closes search and restores the previous selection. Press it again to move focus to the conversation. In command pages, `Esc` closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
 
@@ -131,7 +131,7 @@ rewinds to before it and the message returns to the input so you can edit it.
 
 ## While Orca works
 
-A running turn shows an activity line above the input:
+A running turn shows an activity line above the input. The queue preview below it also appears in the console.
 
 ~~~text
  ⠼ Running 12s · edit src/auth/token.rs · Esc interrupt
@@ -146,9 +146,8 @@ A running turn shows an activity line above the input:
   keeps it with `(stopped at the output limit)`.
   You can ask Orca to continue, including after you reopen the session.
 - Before its first model request, a turn waits for any MCP server still
-  connecting, so the model is offered its tools; the activity line says
-  `connecting MCP servers` meanwhile, and `Esc` interrupts the wait with the
-  turn.
+  connecting, so the model is offered its tools. The activity line says
+  `connecting MCP servers` while it waits. `Esc` interrupts the wait and the turn.
 - `Enter` queues your message. Queued messages run in order once the turn
   finishes, and each appears in the conversation as your next message.
   Interrupting pauses the queue; sending a new message resumes it, and
@@ -204,7 +203,7 @@ the original request once to continue. See
 
 ## Background work and the tasks dock
 
-Background turns and agents appear in the tasks dock under the conversation:
+With the console closed, background turns and agents appear in the tasks dock under the conversation.
 
 ~~~text
  ◆ Tasks · 1 active · 1 needs approval
@@ -212,7 +211,9 @@ Background turns and agents appear in the tasks dock under the conversation:
  Enter approve · Esc close
 ~~~
 
-- `/tasks` shows or hides the dock; `Esc` closes it.
+- With the console closed, `/tasks` toggles the dock and `Esc` closes it.
+  In the console, `/tasks` focuses Overview and selects Background tasks,
+  Subagents, or the first row, in that order. It expands the selected section.
 - A turn moved to the background stops at the first tool call that needs an
   answer. Press `Enter` in the dock (with an empty input), or click the row, to
   open that approval. When your current approval mode would run the tool
@@ -240,9 +241,10 @@ Select one and press `Enter`:
 - tasks without a conversation of their own open their transcript. Resumable
   tasks may also offer `r` to resume, `R` to retry, and `/task-follow-up`.
 
-With an empty composer, you can also select a subagent in the dock with
-`Shift+↑` or `Shift+↓`, then press `Enter`. `Esc` closes an open menu or panel
-first. With those closed, it returns from the agent conversation to main
+With the console closed and the composer empty, select a subagent in the dock
+with `Shift+↑` or `Shift+↓`, then press `Enter`. In the console, use Overview
+to select and open an agent. `Esc` closes an open menu or panel first. With
+those closed, it returns from the agent conversation to main
 while the turn keeps running. Press `s` on an in-process subagent in `/agents`
 to stop just that agent. These
 subagents cannot ask for approval, and they stop when the TUI quits.
@@ -261,7 +263,7 @@ how many it paused. When you resume, an overdue alarm wakes the conversation
 after its history appears. If you open it by title at startup, it waits for your
 first message.
 
-The tasks dock shows the next alarm, for example `◷ 14:32 · note · 2 more`.
+The main conversation shows the next alarm above the input, for example `◷ 14:32 · note · 2 more`.
 Open `/schedule` to list alarms, type to search, or use `Ctrl+D` to cancel one
 with confirmation. After 20 alarm wakes in a row without a message from you,
 Orca holds alarms until you send a message or press `Enter` in `/schedule`.

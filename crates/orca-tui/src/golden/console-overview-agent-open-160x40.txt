@@ -24,15 +24,15 @@ Threads                           │← Main · Review the test case · running
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
                                   │╭ Plan ─────────────────────────────────────────────────────────────────────╮│
                                   ││  ✓ Read the todo tests                                                    ││
                                   ││  → Add a regression case                                                  ││
                                   │╰───────────────────────────────────────────────────────────────────────────╯│
-                                  │                                                                             │
-                                  │ ● Agents 1 active · /agents view                                            │
-                                  │   ○ Main [default]                                                          │
-                                  │   ⠋ Review the test case · running                                          │
-                                  │     waiting for activity, turn 1, not started                               │
                                   │─────────────────────────────────────────────────────────────────────────────│
                                   │ › Add the regression case and check that it passes when the todo is already │
                                   │   complete.                                                                 │

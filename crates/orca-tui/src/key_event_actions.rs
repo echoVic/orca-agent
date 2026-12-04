@@ -938,6 +938,92 @@ mod tests {
         .unwrap()
     }
 
+    fn conversation_with_running_agent(width: u16, console_open: bool) -> AppState {
+        use orca_core::task_types::{TaskStatus, TaskType};
+
+        let mut state = state_with_search_matches();
+        state.close_transcript_search();
+        state.viewport.frame_area = Some(ratatui::layout::Rect::new(0, 0, width, 30));
+        state.console = console_open.then(crate::console::ConsoleState::default);
+        state.replace_workflow_tasks_for_test(vec![background_task(
+            "child",
+            TaskType::Subagent,
+            TaskStatus::Running,
+        )]);
+        state
+    }
+
+    #[test]
+    fn console_dock_shift_down_falls_through_in_both_layouts() {
+        let (action_tx, _) = mpsc::unbounded();
+        let outcomes = [120, 160].map(|width| {
+            let mut state = conversation_with_running_agent(width, true);
+            let flow = press(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+                &mut state,
+                &action_tx,
+                false,
+            );
+            (
+                matches!(flow, KeyEventFlow::Unhandled),
+                state.agent_dock_selected_task_id,
+            )
+        });
+        assert_eq!(outcomes, [(true, None), (true, None)]);
+    }
+
+    #[test]
+    fn console_dock_enter_falls_through_in_both_layouts() {
+        let outcomes = [120, 160].map(|width| {
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let mut state = conversation_with_running_agent(width, true);
+            // An agent was selected before the console opened.
+            state.agent_dock_selected_task_id = Some("child".to_string());
+            let flow = press(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut state,
+                &action_tx,
+                false,
+            );
+            (
+                matches!(flow, KeyEventFlow::Unhandled),
+                action_rx.try_recv().ok(),
+            )
+        });
+        assert!(
+            outcomes
+                .iter()
+                .all(|(unhandled, action)| *unhandled && action.is_none()),
+            "empty Enter must fall through and open no task: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn dock_shortcuts_select_and_open_an_agent_with_the_console_closed() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = conversation_with_running_agent(160, false);
+        let flow = press(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+            &mut state,
+            &action_tx,
+            false,
+        );
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert_eq!(state.agent_dock_selected_task_id.as_deref(), Some("child"));
+
+        let flow = press(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &action_tx,
+            false,
+        );
+        assert!(matches!(flow, KeyEventFlow::Continue));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(UserAction::ReadTaskTranscript(request)) if request.task_id == "child"
+        ));
+    }
+
     #[test]
     fn enter_opens_a_backgrounded_sessions_pending_approval() {
         use orca_core::task_types::{TaskStatus, TaskType};
@@ -2089,7 +2175,8 @@ where
         };
     }
 
-    if !composer_has_text
+    if state.conversation_includes_dock()
+        && !composer_has_text
         && matches!(
             state.status,
             AppStatus::Idle | AppStatus::Running | AppStatus::WaitingUserInput
@@ -2110,7 +2197,8 @@ where
     // Enter on an empty composer acts on the dock: it opens the agent picked
     // with Shift+Up/Down, or else the approval a background task waits on. A
     // typed message is always sent, whatever the dock last had selected.
-    if state.panel_mode == PanelMode::Conversation
+    if state.conversation_includes_dock()
+        && state.panel_mode == PanelMode::Conversation
         && key.code == KeyCode::Enter
         && key.modifiers.is_empty()
         && !composer_has_text
