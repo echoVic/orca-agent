@@ -942,6 +942,13 @@ A task paused by the person adds nothing: they did it, and `/schedule` shows it.
 2. *A query that matches nothing* reads `Nothing matches.` whatever the page holds, alarms alone included; `No alarms match.` goes, and the test that pins it changes with it. This is a fourth text S57 replaces.
 3. *Delete with a run under way.* The confirmation's sentence is `The current run will continue.` (Step 1's fourth answer: the run goes on, its outcome is kept in the history, and nothing is scheduled after it.)
 
+**S61. Two states the rulings did not name** (Task 8's second stop, each shown by a test of the store; the draft is uncommitted in the working tree).
+
+1. *An active task with no next due time* (its timetable has no later occurrence the store can represent). Its row's `<next>` is `no next run`. It is listed after the alarms and tasks that have a time and before the paused tasks, by id. Its keys are an active task's. The dock does not count it and it is never the nearest. Its detail says in `Next runs` what `card_text` says for a rule with no times left.
+2. *A view that lists a run as live for a task whose `in_flight` is already cleared* (between the settlement and the removal of the live entry). The row and the first line of the detail follow the view's `live`, as S57 says. `Started:` is written only when the task holds `in_flight`; in that view it is absent and `Last run:` reads `last_started_at_ms` with the outcome, which are then of one run. The draft's behaviour stands; a test pins it.
+
+From here on the rule for a missing value is narrower: stop only when a ruled sentence cannot be produced in a state a person reaches in ordinary use. For a state that lasts between two publications of the store, or that no timetable reaches in practice, take the nearest ruled wording, pin it with a test, list it under Concerns, and go on.
+
 ---
 
 ### Task 8: Tasks in `/schedule`, the dock row, the person's controls
