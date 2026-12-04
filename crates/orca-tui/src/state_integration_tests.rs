@@ -2493,6 +2493,63 @@ fn approval_needed_event_populates_dialog_options_and_diff() {
 }
 
 #[test]
+fn schedule_card_ignores_session_grants_and_refuses_always_options() {
+    let mut state = state();
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_tool("schedule"));
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_target(
+            "schedule",
+            "Daily commit summary",
+        ));
+    let ordinary = TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "external-schedule"),
+        tool: "schedule".into(),
+        target: None,
+        preview: None,
+    };
+    assert!(
+        crate::runtime_event_actions::terminal_notification_for_event(&ordinary, &state).is_none()
+    );
+    state.update(ordinary);
+    assert!(
+        state
+            .approval_dialog
+            .as_ref()
+            .unwrap()
+            .options
+            .contains(&ApprovalOption::AlwaysTool)
+    );
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "schedule-card"),
+        tool: "schedule".into(),
+        target: Some("Daily commit summary".into()),
+        preview: Some("New recurring task".into()),
+    });
+    let (tx, rx) = mpsc::unbounded();
+    let saved = state.approval_allowlist.clone();
+    crate::approval_actions::resolve_approval_option(
+        &mut state,
+        &tx,
+        ApprovalOption::AlwaysTargetSaved,
+    );
+    assert!(state.approval_dialog.is_some());
+    assert_eq!(state.approval_allowlist, saved);
+    assert!(rx.try_recv().is_err());
+    crate::approval_actions::resolve_approval_option(&mut state, &tx, ApprovalOption::Deny);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            response: crate::protocol::TuiInteractionResponse::Approval(false),
+            ..
+        })
+    ));
+    assert!(!state.denied_approval_stops_turn);
+}
+
+#[test]
 fn surface_subagent_projection_updates_dock_without_parent_transcript_materialization() {
     let mut state = state();
     let mut task = workflow_task_summary("agent-1", "inspect repo");

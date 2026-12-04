@@ -407,6 +407,14 @@ pub struct ApprovalDialog {
 }
 
 impl ApprovalDialog {
+    pub(crate) fn is_schedule_preview(tool: &str, preview: Option<&str>) -> bool {
+        tool == "schedule" && preview.is_some()
+    }
+
+    pub(crate) fn is_schedule_card(&self) -> bool {
+        Self::is_schedule_preview(&self.tool, self.diff.as_deref())
+    }
+
     /// Tools whose target is inherently dynamic (e.g. search queries) —
     /// the "always allow this exact call" option would never match again,
     /// so we hide it to reduce noise.

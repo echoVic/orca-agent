@@ -4275,6 +4275,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn schedule_confirmed_and_refused_rows_read_the_same_live_and_reopened() {
+        use crate::transcript_state::ChatMessage;
+        use crate::types::AppState;
+
+        let args = r#"{"action":"create","name":"Daily commit summary"}"#;
+        for (kind, status, text) in [
+            (
+                SurfaceToolResultKind::Success,
+                "completed",
+                "Recurring task s1 \"Daily commit summary\" created. Next run: 2026-12-05 09:00.",
+            ),
+            (
+                SurfaceToolResultKind::Failed,
+                "failed",
+                "The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.",
+            ),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+            let mut result = completed_tool_view("call-1", "schedule", "", None)
+                .result
+                .unwrap();
+            result.output =
+                (kind == SurfaceToolResultKind::Success).then(|| DisplayText::new(text));
+            result.error = (kind == SurfaceToolResultKind::Failed).then(|| DisplayText::new(text));
+            result.terminal.kind = kind;
+            for event in tool_request_events("schedule", args)
+                .into_iter()
+                .chain(tool_patch_events(ToolPatch::Completed { result }))
+            {
+                state.update(event);
+            }
+            let live = state.transcript.messages.last().expect("live tool row");
+            let rebuilt = rebuilt_tool_row("schedule", None, args, kind, text);
+            let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+            for row in [live, &rebuilt] {
+                assert!(
+                    matches!(row, ChatMessage::ToolCall { name, status: shown, output, .. }
+                    if name == "schedule" && shown == status && output.as_deref() == Some(text)),
+                    "{row:?}"
+                );
+                let frame = crate::ui::build_lines_for_message(row, &theme, 150, 0, true, None)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(frame.contains("schedule"), "{frame}");
+                assert!(frame.contains(text), "{frame}");
+            }
+        }
+    }
+
     /// A row rebuilt for a tool whose record holds `streamed`, what it wrote
     /// while it ran.
     fn rebuilt_tool_row_that_wrote(

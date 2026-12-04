@@ -100,8 +100,13 @@ pub(crate) fn terminal_notification_for_event(
     state: &AppState,
 ) -> Option<TerminalNotification> {
     let message = match event {
-        TuiEvent::ApprovalNeeded { tool, target, .. }
-            if !state.approval_is_allowlisted(tool, target.as_deref()) =>
+        TuiEvent::ApprovalNeeded {
+            tool,
+            target,
+            preview,
+            ..
+        } if crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
+            || !state.approval_is_allowlisted(tool, target.as_deref()) =>
         {
             "Approval required"
         }
@@ -190,8 +195,12 @@ pub(crate) fn handle_runtime_event(
     let initial_status = state.status;
     let terminal_notification = terminal_notification_for_event(&tui_event, state);
     if let TuiEvent::ApprovalNeeded {
-        key, tool, target, ..
+        key,
+        tool,
+        target,
+        preview,
     } = &tui_event
+        && !crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
         && state.approval_is_allowlisted(tool, target.as_deref())
     {
         vim_state.flush_pending_insert_escape(textarea);

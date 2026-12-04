@@ -34,6 +34,14 @@ pub(crate) fn resolve_approval_option(
         .approval_dialog
         .as_ref()
         .map(|dialog| dialog.tool.clone());
+    if state
+        .approval_dialog
+        .as_ref()
+        .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+        && !matches!(option, ApprovalOption::Once | ApprovalOption::Deny)
+    {
+        return;
+    }
     let dialog_target = state
         .approval_dialog
         .as_ref()
@@ -178,7 +186,12 @@ fn resolve_approval(
             key: interaction,
             response,
         });
-        if approved {
+        if approved
+            || state
+                .approval_dialog
+                .as_ref()
+                .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+        {
             state.enter_running();
         } else {
             state.denied_approval_stops_turn = true;

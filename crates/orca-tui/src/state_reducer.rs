@@ -23,7 +23,7 @@ use crate::surface_projection::{
 };
 use crate::transcript_state::ChatMessage;
 use crate::types::{
-    AppState, AppStatus, ApprovalDialog, PanelMode, PlanApprovalDialog, RecapState,
+    AppState, AppStatus, ApprovalDialog, ApprovalOption, PanelMode, PlanApprovalDialog, RecapState,
     SideConversationUiState, SideParentStatus, TaskTranscriptViewState,
 };
 use crate::user_input_dialog::UserInputDialog;
@@ -1048,7 +1048,11 @@ impl AppState {
                 self.interaction.pending_submission = None;
                 self.close_transcript_search();
                 self.set_status(AppStatus::WaitingApproval);
-                let options = ApprovalDialog::options_for(&tool, target.as_deref());
+                let options = if ApprovalDialog::is_schedule_preview(&tool, preview.as_deref()) {
+                    vec![ApprovalOption::Once, ApprovalOption::Deny]
+                } else {
+                    ApprovalDialog::options_for(&tool, target.as_deref())
+                };
                 self.approval_dialog = Some(ApprovalDialog {
                     id: key.request_id.clone(),
                     interaction: Some(key),

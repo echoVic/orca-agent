@@ -5868,6 +5868,42 @@ struct ApprovalDialogGeometry {
     first_option_row: u16,
 }
 
+fn schedule_preview_lines(diff: &str, width: usize) -> Vec<String> {
+    crate::terminal_output::printable_output(diff)
+        .lines()
+        .flat_map(|line| {
+            let (indent, text) = line
+                .strip_prefix("  ")
+                .map_or(("", line), |text| ("  ", text));
+            let width = width.saturating_sub(indent.len()).max(1);
+            let mut rows = Vec::new();
+            let mut row = String::from(indent);
+            let mut used = 0;
+            for grapheme in text.graphemes(true) {
+                let columns = UnicodeWidthStr::width(grapheme);
+                if used > 0 && used + columns > width {
+                    rows.push(std::mem::replace(&mut row, String::from(indent)));
+                    used = 0;
+                }
+                row.push_str(grapheme);
+                used += columns;
+            }
+            rows.push(row);
+            rows
+        })
+        .collect()
+}
+
+fn approval_preview_line_count(dialog: &ApprovalDialog, width: u16) -> usize {
+    dialog.diff.as_deref().map_or(0, |diff| {
+        if dialog.is_schedule_card() {
+            schedule_preview_lines(diff, usize::from(width.saturating_sub(6))).len()
+        } else {
+            diff.lines().count()
+        }
+    })
+}
+
 /// Mirrors `user_input_region_height`: an upper-bound row budget for the
 /// composer slot so `render()` can size `chunks[6]` before the panel exists.
 /// `approval_dialog_geometry` then lays the actual content out within
@@ -5875,7 +5911,7 @@ struct ApprovalDialogGeometry {
 fn approval_region_height(frame: Rect, dialog: &ApprovalDialog) -> u16 {
     let tool_rows = u16::from(dialog.permission_kind.is_some());
     let target_rows = u16::from(dialog.target.is_some());
-    let diff_line_count = dialog.diff.as_ref().map_or(0, |diff| diff.lines().count());
+    let diff_line_count = approval_preview_line_count(dialog, frame.width);
     // A diff takes up to a third of the screen; PgUp/PgDn page through the
     // rest of it.
     let diff_cap = usize::from((frame.height / 3).max(8));
@@ -5895,6 +5931,13 @@ pub(crate) fn approval_preview_page(state: &AppState) -> usize {
     }
 }
 
+pub(crate) fn approval_preview_last_page(state: &AppState, page: usize) -> usize {
+    state.approval_dialog.as_ref().map_or(0, |dialog| {
+        let width = state.viewport.input_area.map_or(0, |area| area.width);
+        approval_preview_line_count(dialog, width).saturating_sub(page)
+    })
+}
+
 fn approval_dialog_geometry(area: Rect, dialog: &ApprovalDialog) -> ApprovalDialogGeometry {
     // `area` is the composer slot itself now (sized by `approval_region_height`),
     // not the whole frame, so the popup fills it exactly instead of being
@@ -5909,11 +5952,7 @@ fn approval_dialog_geometry(area: Rect, dialog: &ApprovalDialog) -> ApprovalDial
     let fixed_content_rows = header_rows + dialog.options.len() as u16 + 3;
     let max_content_rows = max_height.saturating_sub(2);
     let available_diff_rows = max_content_rows.saturating_sub(fixed_content_rows) as usize;
-    let source_diff_lines = dialog
-        .diff
-        .as_ref()
-        .map(|diff| diff.lines().count())
-        .unwrap_or(0);
+    let source_diff_lines = approval_preview_line_count(dialog, area.width);
     let diff_truncated = source_diff_lines > available_diff_rows;
     let truncation_row = usize::from(diff_truncated && available_diff_rows > 0);
     let shown_diff_lines =
@@ -5985,12 +6024,24 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
     }
     if let Some(diff) = &dialog.diff {
         let rail = Span::styled("│ ".to_string(), theme.dim_style());
-        let diff = crate::terminal_output::printable_output(diff);
-        let total = diff.lines().count();
+        let width = inner_width.saturating_sub(2);
+        let printable = crate::terminal_output::printable_output(diff);
+        let wrapped;
+        let lines: Vec<&str> = if dialog.is_schedule_card() {
+            wrapped = schedule_preview_lines(diff, width);
+            wrapped.iter().map(String::as_str).collect()
+        } else {
+            printable.lines().collect()
+        };
+        let total = lines.len();
         let first = dialog
             .diff_scroll
             .min(total.saturating_sub(geometry.shown_diff_lines));
-        for line in diff.lines().skip(first).take(geometry.shown_diff_lines) {
+        for line in lines
+            .into_iter()
+            .skip(first)
+            .take(geometry.shown_diff_lines)
+        {
             let color = if line.starts_with('+') {
                 theme.diff_add
             } else if line.starts_with('-') {
@@ -6025,7 +6076,11 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
     let labels: Vec<String> = dialog
         .options
         .iter()
-        .map(|option| approval_option_label(*option, &dialog.tool, dialog.target.as_deref()))
+        .map(|option| match (*option, dialog.is_schedule_card()) {
+            (ApprovalOption::Once, true) => "Confirm".to_owned(),
+            (ApprovalOption::Deny, true) => "Refuse".to_owned(),
+            _ => approval_option_label(*option, &dialog.tool, dialog.target.as_deref()),
+        })
         .collect();
     let label_width = labels
         .iter()
@@ -6039,7 +6094,11 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
             &option.key().to_string(),
             &labels[index],
             label_width,
-            approval_option_detail(*option, &dialog.tool, dialog.target.as_deref()),
+            if dialog.is_schedule_card() {
+                ""
+            } else {
+                approval_option_detail(*option, &dialog.tool, dialog.target.as_deref())
+            },
             inner_width,
         ));
     }
@@ -6061,7 +6120,14 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
             ("↑↓", "move"),
             (pick_keys.as_str(), "pick"),
             ("Enter", "confirm"),
-            ("Esc", "deny"),
+            (
+                "Esc",
+                if dialog.is_schedule_card() {
+                    "refuse"
+                } else {
+                    "deny"
+                },
+            ),
         ],
     ));
     // Permission-specific risk titles stay in `ApprovalDialog::title()`; the
@@ -11004,6 +11070,76 @@ mod tests {
         assert!(rendered.contains("4  Deny"));
         assert!(rendered.contains("of 20 · PgUp/PgDn scroll"));
         assert!(rendered.contains("↑↓ move · 1/2/3/4 pick"));
+    }
+
+    #[test]
+    fn schedule_approval_wraps_the_prompt_and_offers_only_confirm_and_refuse() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for title in ["New recurring task", "Change recurring task s1"] {
+            for mode in ["auto-edit", "full-auto"] {
+                let mut state = test_state();
+                let mode_line = if mode == "full-auto" {
+                    "full-auto\nUnattended, with full access: this task can push code, use the network and run commands outside the sandbox."
+                } else {
+                    "auto-edit. It edits files in this project. Its shell commands have no network."
+                };
+                let heading = if title.starts_with("Change") {
+                    "Each run is given (changed):"
+                } else {
+                    "Each run is given:"
+                };
+                state.update(TuiEvent::ApprovalNeeded {
+                    key: interaction_key(TuiInteractionKind::Approval, "schedule-card"),
+                    tool: "schedule".to_owned(),
+                    target: Some("Daily commit summary".into()),
+                    preview: Some(format!(
+                        "{title}\nName:      Daily commit summary\nWhen:      Every day at 09:00\nNext runs: Sat 2026-12-05 09:00 · Sun 2026-12-06 09:00 · Mon 2026-12-07 09:00\nMode:      {mode_line}\nModel:     the conversation's model at the time of each run\nLimits:    30 min a run; paused after 3 failed runs in a row\n{heading}\n  {}end-of-prompt",
+                        "record commits ".repeat(96)
+                    )),
+                });
+                let (tx, rx) = crossbeam_channel::unbounded();
+                let rendered = frame_string(&mut state, 64, 40);
+                for text in [
+                    title,
+                    mode,
+                    "1  Confirm",
+                    "4  Refuse",
+                    "Next runs: Sat 2026-12-05 09:00",
+                    "Limits:",
+                ] {
+                    assert!(rendered.contains(text), "missing {text}: {rendered}");
+                }
+                if mode == "full-auto" {
+                    assert!(
+                        rendered.contains("Unattended, with full access:"),
+                        "{rendered}"
+                    );
+                }
+                assert!(!rendered.contains("end-of-prompt"), "{rendered}");
+                for _ in 0..5 {
+                    crate::approval_dialog_actions::handle_approval_dialog_key(
+                        &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                        &mut state,
+                        &tx,
+                    );
+                }
+                let last = frame_string(&mut state, 64, 40);
+                assert!(last.contains("end-of-prompt"), "{last}");
+                assert!(last.contains("│   record"), "{last}");
+                for key in ['2', '3', '5', '6', '7', 'a', 'A'] {
+                    crate::approval_dialog_actions::handle_approval_dialog_key(
+                        &KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                        &mut state,
+                        &tx,
+                    );
+                    assert!(state.approval_dialog.is_some());
+                    assert!(rx.try_recv().is_err());
+                }
+                let dialog = state.approval_dialog.as_ref().unwrap();
+                assert_eq!(dialog.option_for_key('y'), Some(ApprovalOption::Once));
+                assert_eq!(dialog.option_for_key('n'), Some(ApprovalOption::Deny));
+            }
+        }
     }
 
     #[test]
