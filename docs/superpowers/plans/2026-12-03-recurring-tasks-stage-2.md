@@ -1060,10 +1060,78 @@ Task 9 came back as `01e726b9` and `bbfe2771` after two stops (S67, S68). The co
 
 One commit: `fix(tui): find a run's saved conversation without reading all of it`.
 
+**Accepted at `c0a9a6c9`.** The correction came back as `c0a9a6c9` (`fix(tui): find a run's saved conversation without reading all of it`): the catalog's check stops at the marker or at the first record a turn writes (168 of 820,168 bytes read in its test), answers once for a path, and knows a run whose marker is not written yet by the agent scope in the conversation's first record. Natively at `bbfe2771`: `orca-tui --lib` 2,488 passed, 24 ignored; `runtime_host` 129 passed; `orca-runtime --lib` 2,754 passed, 9 ignored. Natively at `c0a9a6c9`: 2,490 passed, 24 ignored; 129 passed; 2,755 passed, 9 ignored. No failure in any of the six. In a real terminal with the real provider, at `bbfe2771`: the detail kept the card's columns and the prompt's indent; a run started with `Ctrl+R` stood in the dock (`Slow job · scheduled · running`), in `/agents` and in the Overview (`Subagents · 1`), and the ended run's conversation was not in the Overview's saved list; Enter opened the run's conversation, a typed message was queued there and answered by the run, Esc returned to the main conversation; `s` on a second run's row gave `Stopping "Slow job · scheduled".`, the row went, and the detail read `Last run:  2026-12-04 15:22 · interrupted`.
+
+Noted, not changed: a run that is sent a message goes on to answer it, and the report that reaches the main conversation is then the run's last message, the answer to the person, and not what it said before (A20: the person wrote to it). In a run's own view `/agents` says `No tasks yet`, as a child's view does today. A read error while the catalog looks at a conversation is kept as "not a run" for the life of that catalog.
+
 ---
 
-## Task 10
+## Amendments before Task 10 (2026-12-04)
 
-Written in full when Task 9 has been accepted.
+Task 10 ends the stage: leaving the conversation, the lists that must not offer a run's conversation, the release note and the last proofs. Facts read by the controller, each to be checked by Step 1:
 
-Leaving, by A19: `/new`, `/fork` and opening another conversation with a run under way stop the run as quitting does (`ScheduleControl::Leave`) and say so, and the quit line counts runs. `--resume latest` and the pickers never choose a run's conversation. Then the release note in `docs/releases/unreleased.md`, the four released versions opening a conversation that holds tasks, a `schedule` call and a report, and the controller's last run in a real terminal. To prove there, from Task 4's review: whether a run that takes longer than two seconds to stop when the conversation is left keeps its thread alive in the host afterwards. Left for stage 3 with the rest of its kind (R1): a notification for a report that arrives while an agent's view is on screen, and opening a run's conversation from its report or from history.
+- `/new` and `/fork` refuse unless the terminal UI is idle (`slash_command_actions.rs:268`, `:480`), and a switch refuses when the surface has work that has not ended (`hosted_session_lifecycle.rs:153`, `ensure_current_session_switchable`). A run under way is in neither check, and `ScheduleControl::Leave` is sent only when the controller's loop exits (quit).
+- The quit warning counts agents: `1 agent is still running. Press Ctrl+C again to quit and stop it.` / `<n> agents are still running. Press Ctrl+C again to quit and stop them.` (`global_actions.rs:99`).
+- A run's saved conversation is a child conversation with the marker; Task 9's catalog leaves it out of the Overview's saved list (S63, S69).
+
+**S70. Leaving stops the conversation's runs and says so (A19).**
+
+- `/new`, `/fork`, and opening another conversation (the session list, the console's Threads, `/resume`) with a run under way are not refused on account of the run. Before the conversation is left, it is sent `ScheduleControl::Leave`, as quitting sends it (S22): each run under way is cancelled with the cause `Leaving` and ends `interrupted`, without waiting. Whatever refuses a switch today refuses it as today, and then nothing is sent.
+- The person is told once, where the switch's own notice or the first line of the new view is shown: `Stopped 1 run of a recurring task.` or `Stopped <n> runs of recurring tasks.` Nothing is said when no run was under way.
+- A run is counted in the quit warning as an agent is: with one agent and one run, `2 agents are still running. Press Ctrl+C again to quit and stop them.` The words do not change.
+- Coming back to the conversation shows what any reopen shows: no row for the run, ` · last interrupted` in `/schedule`, the next run at the time the timetable gives (A21: an interrupted run is not a failure and does not move an `at` timetable).
+- A conversation left with `/fork`: the fork has no tasks (S13); the conversation forked from keeps its tasks and loses its runs under way, as with `/new`.
+
+**S71. No list offers a run's conversation, and `--resume latest` never picks one.** `--resume latest`, `orca resume` and its picker, `/resume` and the session list, the console's Threads with its search, and any other place Step 1 finds that lists or chooses saved conversations: a run's conversation is not listed, not counted and not chosen, live or ended, plain, archived or compressed. Where such a place already leaves out every child conversation, a test pins that it does so for a run's; where it lists children under their parent, the catalog's answer (S69) is used and nothing reads a conversation a second time. Opening a run's conversation by its id (`orca resume <id>`) stays possible, as S14 found it. Opening it from a report or from history is stage 3.
+
+**S72. The release note.** `docs/releases/unreleased.md` gains the sections below, word for word, above the line that is there. If a sentence is not true of the code as built, stop on that sentence and say what is true.
+
+```markdown
+## Changes
+
+### Recurring tasks
+
+- **Ask Orca to do something on a timetable.** The main agent proposes a recurring task with its `schedule` tool: every so many minutes, hours or days, or at a time of day on chosen weekdays. You confirm each new task and each change on a card that shows the name, the timetable, the next three runs, the mode and the prompt. The card opens in every approval mode, and nothing is saved until you confirm.
+- **Each run is a new agent.** A run starts with the task's prompt and knows nothing of the conversation. It cannot ask you anything: an operation that would need your approval ends the run as failed. Its report arrives in the conversation as one line and does not start a turn; the agent reads it with your next message.
+- **Two modes.** `auto-edit` runs edit files in the project, and their shell commands have no network. `full-auto` runs have full access; the card says so in a line of its own.
+- **`/schedule` lists alarms and recurring tasks together.** For the selected task, `Ctrl+S` pauses or resumes it, `Ctrl+R` runs it now and `Ctrl+D` deletes it; its history is kept. The dock shows the next alarm or run.
+- **A run under way is one of the agents.** It stands in `/agents`, in the dock and in the console's Overview as `<task name> · scheduled`. Open it to read along or send it a message, and stop it as you stop an agent; a stopped run is recorded as interrupted, not as failed.
+- **A task pauses itself after three failed runs in a row.** The dock says so, and `/schedule` resumes it. A run is stopped after 30 minutes.
+- **Tasks run only while their conversation is open in the terminal UI.** A run that came due while it was closed is made up once when the conversation is resumed. Leaving the conversation, by `/new`, `/fork`, opening another one or quitting, stops its runs under way.
+
+## Compatibility
+
+- **`orca exec`, the app server, ACP and the daemon have no recurring tasks.** In the terminal UI, the built-in `schedule` tool replaces any configured external tool named `schedule`.
+- **Orca 0.5.25 through 0.5.32 open a conversation saved with recurring tasks and ignore them.** Its tasks do not run there, and they are still there when a newer version opens it again. Older versions refuse to open it.
+- **`orca storage` does not delete the conversations of runs** while their task's conversation is kept.
+```
+
+Step 1 checks each sentence against the code and the earlier reports (the limits of 30 minutes and three failures, the make-up run, the replaced external tool, `orca storage`), and names the test or the report that shows it.
+
+---
+
+### Task 10: Leaving, the lists, the release note, the last proofs
+
+Two commits: `feat(tui): stop a conversation's runs when it is left`, then `docs: release note for recurring tasks`. Report: `task-30-report.md`.
+
+**Files (expected; Step 1 corrects the list):**
+- Modify: `crates/orca-tui/src/slash_command_actions.rs`, `hosted_session_lifecycle.rs`, `hosted_controller.rs`, `global_actions.rs`, the session list's and the console Threads' sources (`session_catalog.rs`, `surfaces/sessions.rs`, `console/`), the place `--resume latest` chooses its conversation; the validator for the `Leave` sites S68 allows
+- Modify: `docs/releases/unreleased.md`
+- Test: beside each, and the hosted TUI tests beside Task 9's
+
+**Interfaces — consumes:** `RuntimeThreadHandle::schedule_control(ScheduleControl::Leave)`; `AppState.schedules`; `SessionCatalog`'s answer of S69. **Produces:** nothing a later task uses.
+
+- [ ] **Step 1: Read first, and write the answers into the report.**
+  1. Every way the terminal UI leaves the main conversation (`/new`, `/fork`, `/resume` and the session list, the console's Threads, quit, and any other), the check each makes before it, and the point at which the old conversation's thread is let go. Where `Leave` is sent today.
+  2. What `Leave` does and answers, and whether a run that takes longer than two seconds to stop keeps its thread alive in the host after the conversation is left: write the test (a run whose tool does not end at once) and report what is alive afterwards, in the host and on disk. If a thread outlives the leaving for good, stop on that and say what it would take.
+  3. Where the notice of a switch is shown, and what carries a count from the conversation left to the view that follows.
+  4. Every place that lists or chooses saved conversations (S71's list and what else there is), and for each whether a child conversation, and a run's, can appear or be chosen today.
+  5. S72's sentences, each against the code or a report.
+  Stop after Step 1 only if an answer contradicts a ruling or asks for a boundary, a saved format or a new field of the runtime's surface; otherwise go on.
+- [ ] **Step 2: Leaving (S70).** Tests, hosted, with a run held open by a scripted provider: `/new`, `/fork` and opening another conversation each end the run `interrupted` with the cause `Leaving` and show the notice with the right count; with no run under way nothing is said; a switch that is refused today is refused as today and the run goes on; the quit warning's count with an agent and a run; the conversation reopened shows no row, ` · last interrupted`, and the next due time the timetable gives.
+- [ ] **Step 3: The lists (S71).** A test for each place of Step 1's fourth answer, with a run's conversation live, ended, archived and compressed beside an ordinary conversation and an ordinary agent's; `--resume latest` with a run's conversation the newest file on disk; `orca resume <id>` of a run's conversation still opens it.
+- [ ] **Step 4: Proof and first commit.** `cargo test -p orca-runtime --lib`, `--test runtime_host`, `cargo test -p orca-tui --lib`, each with `-j 4 -- --test-threads 2`; `cargo check --tests -j 4` at the root; `cargo fmt --all --check`; clippy still 530; the four validators, with any pin that moves named in the report.
+- [ ] **Step 5: The release note (S72).** The text, and second commit. `node scripts/release/verify-version-sync.mjs` and its test still pass.
+- [ ] **Step 6: The released versions.** With the runner of Task 2 (`/tmp/orca-stage3/rt2-probes.py`; if it is gone, write its equal and say so) and the released 0.5.25, 0.5.30, 0.5.31 and 0.5.32 binaries: a conversation made by this build that holds two tasks (one paused), a `schedule` call with its card confirmed, a run's report and its delivery record, and a run's interrupted end, opens as `healthy` in each; a turn taken there leaves the schedule's records in the file byte for byte; opened again by this build, the tasks, the history and the report's line are as they were. This step needs the network for nothing and the real provider for nothing; if a release's binary is not on this machine, list the step under "For the controller to run".
+
+For the controller, after the task: the same targets natively; and the stage's last run in a real terminal with the real provider, from an empty home: a task proposed in words, refused, proposed again and confirmed; a run by `run now` and one by its timetable, at the shortest interval the store allows; the report's line and the agent's use of it at the next message; `/schedule` and the dock; a run opened, written to and stopped; `/new` with a run under way and the notice; quit with a run under way and the warning; `--resume latest` choosing the main conversation; the make-up run after a reopen past a due time; a task paused after three failed runs and resumed. `/compact` is left out (S16).
