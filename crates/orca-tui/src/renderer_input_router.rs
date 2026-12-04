@@ -1557,6 +1557,78 @@ mod tests {
         assert!(fixture.state.agent_hit_areas.is_empty());
     }
 
+    fn assert_console_keeps_foreground_activity(width: u16, height: u16) {
+        let mut fixture = console_conversation_fixture();
+        fixture.state.status = AppStatus::Running;
+        draw_surface_fixture(&mut fixture, width, height);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, width, height);
+        let composer = fixture.state.viewport.input_area.unwrap();
+        let activity = frame.lines().nth(usize::from(composer.y - 1)).unwrap();
+        assert!(activity.contains("Running 0s · writing"), "{frame}");
+        assert!(!frame.contains("Agents 1 active"), "{frame}");
+        assert!(fixture.state.agent_hit_areas.is_empty());
+    }
+
+    #[test]
+    fn three_column_console_keeps_foreground_activity() {
+        assert_console_keeps_foreground_activity(160, 40);
+    }
+
+    #[test]
+    fn two_column_console_keeps_foreground_activity() {
+        assert_console_keeps_foreground_activity(120, 34);
+    }
+
+    #[test]
+    fn console_main_activity_row_returns_from_child_to_main() {
+        let mut fixture = console_conversation_fixture();
+        fixture.state.update(TuiEvent::ChildFocusChanged {
+            task_id: Some("reviewer".into()),
+        });
+        fixture.state.main_behind_child = Some(crate::types::SideParentStatus::Running);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let row = frame
+            .lines()
+            .position(|line| line.contains("Main is running · Esc return"))
+            .unwrap_or_else(|| panic!("missing main activity row\n{frame}"));
+        let center = fixture.state.viewport.stack_area.unwrap();
+        route_surface_event(&mut fixture, mouse_down(center.x + 4, row as u16));
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::ReturnToParentThread)
+        ));
+    }
+
+    #[test]
+    fn console_shows_the_next_alarm_on_main() {
+        let mut fixture = console_conversation_fixture();
+        let now = 1_800_000_000_000;
+        fixture.state.alarm_now_ms = Some(Box::new(move || Some(now)));
+        fixture
+            .state
+            .update(TuiEvent::AlarmsUpdated(Some(orca_runtime::AlarmsView {
+                alarms: vec![orca_runtime::Alarm {
+                    id: "a1".into(),
+                    note: "Review the build".into(),
+                    set_at_ms: now,
+                    due_at_ms: now + 120_000,
+                }],
+                ..Default::default()
+            })));
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame
+                .lines()
+                .any(|line| line.contains('◷') && line.contains("Review the build")),
+            "{frame}"
+        );
+    }
+
     fn assert_console_overview_lists_agents(width: u16, height: u16, overview_over_center: bool) {
         let mut fixture = console_conversation_fixture();
         let ordinary = draw_surface_fixture(&mut fixture, width, height);

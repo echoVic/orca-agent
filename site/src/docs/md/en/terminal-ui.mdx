@@ -131,7 +131,7 @@ rewinds to before it and the message returns to the input so you can edit it.
 
 ## While Orca works
 
-With the console closed, a running turn shows an activity line above the input. The queue preview below it also appears in the console.
+A running turn shows an activity line above the input. The queue preview below it also appears in the console.
 
 ~~~text
  ⠼ Running 12s · edit src/auth/token.rs · Esc interrupt
@@ -146,9 +146,8 @@ With the console closed, a running turn shows an activity line above the input. 
   keeps it with `(stopped at the output limit)`.
   You can ask Orca to continue, including after you reopen the session.
 - Before its first model request, a turn waits for any MCP server still
-  connecting, so the model is offered its tools. In the ordinary conversation view,
-  the activity line says `connecting MCP servers` meanwhile. `Esc` interrupts the
-  wait with the turn.
+  connecting, so the model is offered its tools. The activity line says
+  `connecting MCP servers` while it waits. `Esc` interrupts the wait and the turn.
 - `Enter` queues your message. Queued messages run in order once the turn
   finishes, and each appears in the conversation as your next message.
   Interrupting pauses the queue; sending a new message resumes it, and
@@ -261,7 +260,7 @@ how many it paused. When you resume, an overdue alarm wakes the conversation
 after its history appears. If you open it by title at startup, it waits for your
 first message.
 
-With the console closed, the tasks dock shows the next alarm, for example `◷ 14:32 · note · 2 more`.
+The main conversation shows the next alarm above the input, for example `◷ 14:32 · note · 2 more`.
 Open `/schedule` to list alarms, type to search, or use `Ctrl+D` to cancel one
 with confirmation. After 20 alarm wakes in a row without a message from you,
 Orca holds alarms until you send a message or press `Enter` in `/schedule`.
