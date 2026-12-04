@@ -325,6 +325,10 @@ fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
 
     // A disk asset envelope is also a complete JSON record; hydration is
     // performed by the authoritative scan before tail repair.
+    if line.iter().all(u8::is_ascii_whitespace) {
+        file.seek(SeekFrom::End(0))?;
+        return file.write_all(b"\n");
+    }
     match serde_json::from_slice::<serde_json::Value>(&line) {
         Ok(_) => {
             file.seek(SeekFrom::End(0))?;
@@ -2109,8 +2113,133 @@ pub struct SessionWriter {
     session_id: Option<String>,
 }
 
+pub(super) fn select_transcript_sibling(path: &Path) -> io::Result<Option<PathBuf>> {
+    let plain_path = SessionWriter::append_path(path);
+    if plain_path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return Ok(None);
+    }
+    let compressed_path = plain_path.with_extension("jsonl.zst");
+    for candidate in [&plain_path, &compressed_path] {
+        match candidate.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(sibling_error(&plain_path, &compressed_path, error)),
+        }
+    }
+    let keep_plain = compare_transcript_siblings(&plain_path, &compressed_path)
+        .map_err(|error| sibling_error(&plain_path, &compressed_path, error))?;
+    Ok(Some(if keep_plain {
+        plain_path
+    } else {
+        compressed_path
+    }))
+}
+
+fn sibling_error(plain: &Path, compressed: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "cannot reconcile '{}' and '{}': {error}",
+            plain.display(),
+            compressed.display()
+        ),
+    )
+}
+
+// Reports whether plaintext contains all the recoverable bytes. The compressed
+// copy wins only after a matching plaintext prefix and a successful full decode.
+fn compare_transcript_siblings(plain: &Path, compressed: &Path) -> io::Result<bool> {
+    let mut plain = BufReader::new(open_regular_history_file(plain)?);
+    let mut encoded = BufReader::new(open_regular_history_file(compressed)?);
+    let header = encoded.fill_buf()?;
+    if header.is_empty() {
+        return Ok(true);
+    }
+    let magic = [0x28, 0xb5, 0x2f, 0xfd];
+    let has_zstd_header = header.starts_with(&magic) || magic.starts_with(header);
+    let mut decoded = BufReader::new(zstd::stream::read::Decoder::with_buffer(encoded)?);
+    let mut matched_bytes = false;
+    loop {
+        let decoded_bytes = match decoded.fill_buf() {
+            Ok([]) => return Ok(true),
+            Ok(bytes) => bytes,
+            Err(error)
+                if error.kind() == io::ErrorKind::UnexpectedEof
+                    && (matched_bytes || has_zstd_header) =>
+            {
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
+        let plain_bytes = plain.fill_buf()?;
+        if plain_bytes.is_empty() {
+            io::copy(&mut decoded, &mut io::sink())?;
+            return Ok(false);
+        }
+        let count = plain_bytes.len().min(decoded_bytes.len());
+        if plain_bytes[..count] != decoded_bytes[..count] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "transcript contents differ",
+            ));
+        }
+        plain.consume(count);
+        decoded.consume(count);
+        matched_bytes = true;
+    }
+}
+
 fn restore_plaintext_transcript(path: PathBuf) -> io::Result<PathBuf> {
+    let _lock = acquire_file_lock(&path)?;
     let plain_path = SessionWriter::append_path(&path);
+    if let Some(survivor) = select_transcript_sibling(&path)? {
+        let compressed_path = plain_path.with_extension("jsonl.zst");
+        let reconcile = || {
+            let mut records = iter_records(&survivor, HydrateImages::NotToolMessages)?;
+            for record in records.by_ref() {
+                record?;
+            }
+            // Ordinary append can trim a recoverable tail. In a pair, keep all
+            // source bytes if the survivor cannot be appended without trimming.
+            if records.health != StoredSessionHealth::Healthy {
+                return Err(session_health_error(
+                    &survivor,
+                    records.health,
+                    records.issue.as_ref(),
+                ));
+            }
+            if survivor == compressed_path {
+                atomic_write_with(&plain_path, AtomicWritePolicy::NoFollow, |output| {
+                    zstd::stream::copy_decode(open_regular_history_file(&compressed_path)?, output)
+                })
+                .map_err(io::Error::other)?;
+            } else {
+                // FlushFileBuffers on Windows requires a write handle.
+                OpenOptions::new()
+                    .write(true)
+                    .open(&plain_path)?
+                    .sync_all()?;
+                #[cfg(unix)]
+                if let Some(parent) = plain_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                {
+                    File::open(parent)?.sync_all()?;
+                }
+            }
+            fs::remove_file(&compressed_path)?;
+            #[cfg(not(test))]
+            let _ = session_index::remove_path(&compressed_path);
+            Ok(())
+        };
+        reconcile().map_err(|error| sibling_error(&plain_path, &compressed_path, error))?;
+        return Ok(plain_path);
+    }
+
+    // Classify the original bytes before restoring or repairing an incomplete tail.
+    for record in iter_records(&path, HydrateImages::NotToolMessages)? {
+        record?;
+    }
     if plain_path == path {
         return Ok(path);
     }
@@ -2125,7 +2254,6 @@ fn publish_restored_transcript(
     plain_path: &Path,
     write_plaintext: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let _lock = acquire_file_lock(path)?;
     let parent = plain_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2251,12 +2379,6 @@ impl SessionWriter {
                 io::ErrorKind::NotFound,
                 format!("history file not found: {}", path.display()),
             ));
-        }
-        // Classify the original bytes before any resume path can restore a
-        // compressed file or repair a recoverable plaintext tail. A bounded
-        // catalog inspection does not replace this complete validation.
-        for record in iter_records(&path, HydrateImages::NotToolMessages)? {
-            record?;
         }
         // Appends write plaintext JSONL; raw bytes after a zstd frame would
         // make the whole transcript undecodable, so a compressed session must
@@ -4443,10 +4565,71 @@ mod tests {
         fs::write(&compressed, &bytes).unwrap();
         fs::write(&path, b"existing plain copy").unwrap();
 
-        let error = restore_plaintext_transcript(compressed.clone()).unwrap_err();
+        let error = publish_restored_transcript(&compressed, &path, |output| {
+            zstd::stream::copy_decode(open_regular_history_file(&compressed)?, output)
+        })
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(path).unwrap(), b"existing plain copy");
         assert_eq!(fs::read(compressed).unwrap(), bytes);
+    }
+
+    #[test]
+    fn archive_siblings_open_from_plain_with_an_empty_compressed_file() {
+        let (_directory, path, _writer) = new_transcript();
+        let plain = fs::read(&path).unwrap();
+        let compressed = path.with_extension("jsonl.zst");
+        fs::write(&compressed, []).unwrap();
+
+        SessionWriter::append_to_existing(path.clone()).unwrap();
+        assert_eq!(fs::read(path).unwrap(), plain);
+        assert!(!compressed.exists());
+    }
+
+    #[test]
+    fn archive_siblings_preserve_an_unverified_compressed_file() {
+        let (_directory, path, _writer) = new_transcript();
+        let plain = fs::read(&path).unwrap();
+        let compressed = path.with_extension("jsonl.zst");
+        let unrelated = b"invalid zstd data";
+        fs::write(&compressed, unrelated).unwrap();
+
+        assert!(SessionWriter::append_to_existing(path.clone()).is_err());
+        assert_eq!(fs::read(path).unwrap(), plain);
+        assert_eq!(fs::read(compressed).unwrap(), unrelated);
+    }
+
+    #[test]
+    fn archive_siblings_keep_a_unique_unfinished_plaintext_tail() {
+        let (_directory, path, _writer) = new_transcript();
+        let mut plain = fs::read(&path).unwrap();
+        let compressed = path.with_extension("jsonl.zst");
+        let prefix = zstd::stream::encode_all(plain.as_slice(), 0).unwrap();
+        fs::write(&compressed, &prefix).unwrap();
+        plain.extend_from_slice(b"{\"type\":\"unfinished");
+        fs::write(&path, &plain).unwrap();
+
+        assert!(SessionWriter::append_to_existing(path.clone()).is_err());
+        assert_eq!(fs::read(path).unwrap(), plain);
+        assert_eq!(fs::read(compressed).unwrap(), prefix);
+    }
+
+    #[test]
+    fn archive_siblings_keep_unique_trailing_whitespace() {
+        let (_directory, path, _writer) = new_transcript();
+        let mut plain = fs::read(&path).unwrap();
+        let compressed = path.with_extension("jsonl.zst");
+        fs::write(
+            &compressed,
+            zstd::stream::encode_all(plain.as_slice(), 0).unwrap(),
+        )
+        .unwrap();
+        plain.extend_from_slice(b" \t");
+        fs::write(&path, &plain).unwrap();
+
+        SessionWriter::append_to_existing(path.clone()).unwrap();
+        assert!(fs::read(path).unwrap().starts_with(&plain));
+        assert!(!compressed.exists());
     }
 
     #[test]
