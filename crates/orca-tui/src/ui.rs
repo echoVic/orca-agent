@@ -5877,18 +5877,31 @@ fn schedule_preview_lines(diff: &str, width: usize) -> Vec<String> {
                 .map_or(("", line), |text| ("  ", text));
             let width = width.saturating_sub(indent.len()).max(1);
             let mut rows = Vec::new();
-            let mut row = String::from(indent);
-            let mut used = 0;
-            for grapheme in text.graphemes(true) {
-                let columns = UnicodeWidthStr::width(grapheme);
-                if used > 0 && used + columns > width {
-                    rows.push(std::mem::replace(&mut row, String::from(indent)));
-                    used = 0;
+            let mut remaining = text;
+            loop {
+                let mut used = 0;
+                let mut last_space = None;
+                let mut end = remaining.len();
+                for (offset, grapheme) in remaining.grapheme_indices(true) {
+                    if offset > 0 && grapheme == " " {
+                        last_space = Some(offset);
+                    }
+                    let columns = UnicodeWidthStr::width(grapheme);
+                    if used > 0 && used + columns > width {
+                        end = last_space.unwrap_or(offset);
+                        break;
+                    }
+                    used += columns;
                 }
-                row.push_str(grapheme);
-                used += columns;
+                rows.push(format!("{indent}{}", &remaining[..end]));
+                if end == remaining.len() {
+                    break;
+                }
+                remaining = remaining[end..].trim_start_matches(' ');
+                if remaining.is_empty() {
+                    break;
+                }
             }
-            rows.push(row);
             rows
         })
         .collect()
@@ -11093,8 +11106,10 @@ mod tests {
                     tool: "schedule".to_owned(),
                     target: Some("Daily commit summary".into()),
                     preview: Some(format!(
-                        "{title}\nName:      Daily commit summary\nWhen:      Every day at 09:00\nNext runs: Sat 2026-12-05 09:00 · Sun 2026-12-06 09:00 · Mon 2026-12-07 09:00\nMode:      {mode_line}\nModel:     the conversation's model at the time of each run\nLimits:    30 min a run; paused after 3 failed runs in a row\n{heading}\n  {}end-of-prompt",
-                        "record commits ".repeat(96)
+                        "{title}\nName:      Daily commit summary\nWhen:      Every day at 09:00\nNext runs: Sat 2026-12-05 09:00 · Sun 2026-12-06 09:00 · Mon 2026-12-07 09:00\nMode:      {mode_line}\nModel:     the conversation's model at the time of each run\nLimits:    30 min a run; paused after 3 failed runs in a row\n{heading}\n  {}\n  {} complete-unit\n  {}long-word-tail\n  end-of-prompt",
+                        "record commits ".repeat(96),
+                        "a".repeat(50),
+                        "x".repeat(56),
                     )),
                 });
                 let (tx, rx) = crossbeam_channel::unbounded();
@@ -11126,6 +11141,9 @@ mod tests {
                 let last = frame_string(&mut state, 64, 40);
                 assert!(last.contains("end-of-prompt"), "{last}");
                 assert!(last.contains("│   record"), "{last}");
+                assert!(last.contains("│   complete-unit"), "{last}");
+                assert!(last.contains(&format!("│   {}", "x".repeat(56))), "{last}");
+                assert!(last.contains("│   long-word-tail"), "{last}");
                 for key in ['2', '3', '5', '6', '7', 'a', 'A'] {
                     crate::approval_dialog_actions::handle_approval_dialog_key(
                         &KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),

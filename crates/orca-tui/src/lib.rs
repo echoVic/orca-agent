@@ -233,6 +233,52 @@ pub(crate) mod test_support {
         (r#"{"action":"list","path":"alarm"}"#, None),
     ];
 
+    pub(crate) const SCHEDULE_ROW_CASES: &[(&str, &str, Option<&str>)] = &[
+        (
+            "schedule",
+            r#"{"action":"create","name":"Daily\n  commit\t summary","prompt":"Read commits","every":{"n":1,"unit":"days"},"model":null}"#,
+            Some("create · Daily commit summary"),
+        ),
+        (
+            "schedule",
+            r#"{"action":"update","id":"s1","model":null}"#,
+            Some("update s1"),
+        ),
+        (
+            "schedule",
+            r#"{"action":"pause","id":"s1"}"#,
+            Some("pause s1"),
+        ),
+        (
+            "schedule",
+            r#"{"action":"resume","id":"s1"}"#,
+            Some("resume s1"),
+        ),
+        (
+            "schedule",
+            r#"{"action":"run_now","id":"s1"}"#,
+            Some("run now s1"),
+        ),
+        (
+            "schedule",
+            r#"{"action":"delete","id":"s1"}"#,
+            Some("delete s1"),
+        ),
+        ("schedule", r#"{"action":"list","id":null}"#, Some("list")),
+        ("schedule", r#"{"action":"list","path":"fallback"}"#, None),
+        (
+            "schedule",
+            r#"{"action":"create","name":"Missing timetable and prompt"}"#,
+            None,
+        ),
+        (
+            "schedule",
+            r#"{"action":"create","name":"Other scheduler","prompt":"Run","every":{"seconds":5}}"#,
+            None,
+        ),
+        ("mcp__server__schedule", r#"{"action":"list"}"#, None),
+    ];
+
     pub(crate) fn blocking_layer_states()
     -> impl Iterator<Item = (&'static str, crate::types::AppState)> {
         use crate::types::{

@@ -770,7 +770,7 @@ impl AppState {
 }
 
 fn tool_row_target(request: &SurfaceToolRequest) -> Option<String> {
-    orca_core::alarm_display::alarm_row_target(
+    crate::hosted_session::alarm_or_schedule_row_target(
         request.name.as_str(),
         request.raw_arguments.as_str(),
     )
@@ -4209,27 +4209,32 @@ mod tests {
     }
 
     #[test]
-    fn alarm_rows_describe_arguments_in_live_surface_requests_and_surface_replay() {
+    fn alarm_and_schedule_rows_describe_arguments_in_live_surface_requests_and_surface_replay() {
         use crate::transcript_state::ChatMessage;
 
-        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
-            let expected = expected.or(Some("alarm"));
-            let events = tool_request_with_target_events("alarm", arguments, Some("alarm"));
+        let alarms = crate::test_support::ALARM_ROW_CASES
+            .iter()
+            .map(|&(arguments, expected)| ("alarm", arguments, expected));
+        for (tool, arguments, expected) in
+            alarms.chain(crate::test_support::SCHEDULE_ROW_CASES.iter().copied())
+        {
+            let expected = expected.or(Some(tool));
+            let events = tool_request_with_target_events(tool, arguments, Some(tool));
             assert!(
                 matches!(&events[0], TuiEvent::ToolRequested { name, target, .. }
-                if name == "alarm" && target.as_deref() == expected),
+                if name == tool && target.as_deref() == expected),
                 "live: {arguments} {events:?}"
             );
             let rebuilt = rebuilt_tool_row(
-                "alarm",
-                Some("alarm"),
+                tool,
+                Some(tool),
                 arguments,
                 SurfaceToolResultKind::Success,
                 "ok",
             );
             assert!(
                 matches!(&rebuilt, ChatMessage::ToolCall { name, target, .. }
-                if name == "alarm" && target.as_deref() == expected),
+                if name == tool && target.as_deref() == expected),
                 "replay: {arguments} {rebuilt:?}"
             );
         }
@@ -4280,7 +4285,7 @@ mod tests {
         use crate::transcript_state::ChatMessage;
         use crate::types::AppState;
 
-        let args = r#"{"action":"create","name":"Daily commit summary"}"#;
+        let args = r#"{"action":"create","name":"Daily commit summary","prompt":"Read commits","at":{"time":"09:00"}}"#;
         for (kind, status, text) in [
             (
                 SurfaceToolResultKind::Success,
@@ -4313,8 +4318,8 @@ mod tests {
             let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
             for row in [live, &rebuilt] {
                 assert!(
-                    matches!(row, ChatMessage::ToolCall { name, status: shown, output, .. }
-                    if name == "schedule" && shown == status && output.as_deref() == Some(text)),
+                    matches!(row, ChatMessage::ToolCall { name, status: shown, output, target, .. }
+                    if name == "schedule" && target.as_deref() == Some("create · Daily commit summary") && shown == status && output.as_deref() == Some(text)),
                     "{row:?}"
                 );
                 let frame = crate::ui::build_lines_for_message(row, &theme, 150, 0, true, None)
@@ -4322,7 +4327,7 @@ mod tests {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join("\n");
-                assert!(frame.contains("schedule"), "{frame}");
+                assert!(frame.contains("create · Daily commit summary"), "{frame}");
                 assert!(frame.contains(text), "{frame}");
             }
         }

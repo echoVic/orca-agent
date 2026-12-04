@@ -359,7 +359,7 @@ fn runtime_event_to_tui(event: &EventEnvelope) -> Option<TuiEvent> {
         EventType::ToolCallRequested => {
             let name = string("name")?;
             let target = string("raw_arguments")
-                .and_then(|arguments| orca_core::alarm_display::alarm_row_target(name, arguments))
+                .and_then(|arguments| alarm_or_schedule_row_target(name, arguments))
                 .or_else(|| string("target").map(str::to_string));
             Some(TuiEvent::ToolRequested {
                 id: string("id")?.to_string(),
@@ -1258,8 +1258,80 @@ pub(crate) struct HistoryReplay {
     scripts: HashMap<String, Option<String>>,
 }
 
+pub(crate) fn alarm_or_schedule_row_target(name: &str, arguments: &str) -> Option<String> {
+    orca_core::alarm_display::alarm_row_target(name, arguments)
+        .or_else(|| schedule_row_target(name, arguments))
+}
+
+/// Describe a schedule call whose wire name and argument shape match the built-in.
+fn schedule_row_target(name: &str, raw_arguments: &str) -> Option<String> {
+    if name != "schedule" {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(raw_arguments).ok()?;
+    let args = value.as_object()?;
+    let action = args.get("action")?.as_str()?;
+    let edits = matches!(action, "create" | "update");
+    let accepts_id = matches!(action, "update" | "pause" | "resume" | "run_now" | "delete");
+    if !args.iter().all(|(key, value)| {
+        value.is_null()
+            || match key.as_str() {
+                "action" => true,
+                "id" => accepts_id && value.is_string(),
+                "name" | "prompt" | "mode" | "model" => edits && value.is_string(),
+                "every" => {
+                    edits
+                        && value.as_object().is_some_and(|rule| {
+                            rule.len() == 2
+                                && rule.get("n").is_some_and(serde_json::Value::is_u64)
+                                && rule.get("unit").is_some_and(serde_json::Value::is_string)
+                        })
+                }
+                "at" => {
+                    edits
+                        && value.as_object().is_some_and(|rule| {
+                            rule.get("time").is_some_and(serde_json::Value::is_string)
+                                && rule.iter().all(|(key, value)| match key.as_str() {
+                                    "time" => true,
+                                    "days" => {
+                                        value.is_null() || value.is_string() || value.is_array()
+                                    }
+                                    _ => false,
+                                })
+                        })
+                }
+                "run_limit_minutes" | "failure_limit" => edits && value.is_u64(),
+                _ => false,
+            }
+    }) {
+        return None;
+    }
+    let every = args.get("every").is_some_and(serde_json::Value::is_object);
+    let at = args.get("at").is_some_and(serde_json::Value::is_object);
+    match action {
+        "create" if every != at => {
+            args.get("prompt")?.as_str()?;
+            let name = args.get("name")?.as_str()?;
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(format!("create · {name}"))
+        }
+        "update" if every && at => None,
+        "update" | "pause" | "resume" | "run_now" | "delete" => {
+            let id = args.get("id")?.as_str().filter(|id| !id.is_empty())?;
+            let label = if action == "run_now" {
+                "run now"
+            } else {
+                action
+            };
+            Some(format!("{label} {id}"))
+        }
+        "list" => Some("list".to_owned()),
+        _ => None,
+    }
+}
+
 fn tool_target_from_arguments(name: &str, arguments: &str) -> Option<String> {
-    if let Some(target) = orca_core::alarm_display::alarm_row_target(name, arguments) {
+    if let Some(target) = alarm_or_schedule_row_target(name, arguments) {
         return Some(target);
     }
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
@@ -1993,8 +2065,13 @@ mod tests {
     }
 
     #[test]
-    fn alarm_rows_describe_arguments_in_wake_events() {
-        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+    fn alarm_and_schedule_rows_describe_arguments_in_wake_events() {
+        let alarms = crate::test_support::ALARM_ROW_CASES
+            .iter()
+            .map(|&(arguments, expected)| ("alarm", arguments, expected));
+        for (tool, arguments, expected) in
+            alarms.chain(crate::test_support::SCHEDULE_ROW_CASES.iter().copied())
+        {
             let event = EventEnvelope {
                 version: "1".into(),
                 run_id: "wake".into(),
@@ -2003,32 +2080,37 @@ mod tests {
                 event_type: EventType::ToolCallRequested,
                 payload: serde_json::json!({
                     "id": "call-1",
-                    "name": "alarm",
-                    "target": "alarm",
+                    "name": tool,
+                    "target": tool,
                     "raw_arguments": arguments,
                 }),
             };
             let projected = runtime_event_to_tui(&event);
             assert!(
                 matches!(&projected, Some(TuiEvent::ToolRequested { name, target, .. })
-                if name == "alarm" && target.as_deref() == expected.or(Some("alarm"))),
+                if name == tool && target.as_deref() == expected.or(Some(tool))),
                 "{arguments} {projected:?}"
             );
         }
     }
 
     #[test]
-    fn alarm_rows_describe_arguments_in_saved_transcript_replay() {
+    fn alarm_and_schedule_rows_describe_arguments_in_saved_transcript_replay() {
         use orca_core::conversation::RawToolCall;
 
-        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
+        let alarms = crate::test_support::ALARM_ROW_CASES
+            .iter()
+            .map(|&(arguments, expected)| ("alarm", arguments, expected));
+        for (tool, arguments, expected) in
+            alarms.chain(crate::test_support::SCHEDULE_ROW_CASES.iter().copied())
+        {
             let call = Message::Assistant {
                 cut_short: None,
                 content: None,
                 reasoning_content: None,
                 tool_calls: vec![RawToolCall {
                     id: "call-1".into(),
-                    function_name: "alarm".into(),
+                    function_name: tool.into(),
                     arguments: arguments.into(),
                 }],
                 pinned: false,
@@ -2041,9 +2123,11 @@ mod tests {
                 pinned: false,
             };
             let rows = HistoryReplay::default().convert_all(vec![call, result]);
+            let arguments_value: serde_json::Value = serde_json::from_str(arguments).unwrap();
+            let expected = expected.or_else(|| arguments_value["path"].as_str());
             assert!(
                 matches!(rows.as_slice(), [ChatMessage::ToolCall { name, target, .. }]
-                if name == "alarm" && target.as_deref() == expected.or(Some("alarm"))),
+                if name == tool && target.as_deref() == expected),
                 "{arguments} {rows:?}"
             );
         }
