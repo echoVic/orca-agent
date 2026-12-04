@@ -11,14 +11,25 @@ use ratatui::layout::Rect;
 pub(crate) enum AgentHitTarget {
     /// The dock's header or its overflow row: the Agents panel.
     Workspace,
-    /// The dock's Main row: back to the main conversation.
+    /// The main-turn activity line under a child's conversation.
     Main,
+    /// The dock's Main row: back to the main conversation.
+    DockMain,
     /// A subagent in the dock, through its name row or its detail row.
     DockAgent(String),
     /// A row of the Agents panel's list, by index.
     WorkspaceRow(usize),
     /// The tasks dock's row counting background approvals: the first one.
     BackgroundApproval,
+}
+
+impl AgentHitTarget {
+    pub(crate) fn is_dock_target(&self) -> bool {
+        matches!(
+            self,
+            Self::Workspace | Self::DockMain | Self::DockAgent(_) | Self::BackgroundApproval
+        )
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -193,11 +193,7 @@ pub(crate) fn render_conversation_stack(
     let (activity_lines, activity_targets): (Vec<_>, Vec<_>) = if previewing {
         (vec![], vec![])
     } else {
-        // The console Overview lists agents and background tasks.
-        let include_dock = state.console_layout() == crate::console::ConsoleLayout::Off;
-        activity_rows(state, theme, area.width, include_dock)
-            .into_iter()
-            .unzip()
+        activity_rows(state, theme, area.width).into_iter().unzip()
     };
     let queue_preview_lines = if previewing {
         vec![]
@@ -4860,7 +4856,7 @@ const MAX_EXPANDED_SUBAGENTS: usize = 6;
 
 #[cfg(test)]
 fn activity_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
-    activity_rows(state, theme, width, true)
+    activity_rows(state, theme, width)
         .into_iter()
         .map(|(line, _)| line)
         .collect()
@@ -4871,7 +4867,6 @@ fn activity_rows(
     state: &AppState,
     theme: &Theme,
     width: u16,
-    include_dock: bool,
 ) -> Vec<(Line<'static>, Option<AgentHitTarget>)> {
     let mut rows = Vec::new();
     if state.composer_images.is_paste_in_flight() {
@@ -4896,7 +4891,8 @@ fn activity_rows(
         rows.push((line, None));
     }
 
-    if include_dock
+    // The console Overview lists agents and background tasks.
+    if let Some(focus) = state.agent_dock_focus()
         && matches!(
             state.panel_mode,
             PanelMode::Conversation | PanelMode::Agents
@@ -4906,7 +4902,7 @@ fn activity_rows(
             state.workflow_tasks(),
             theme,
             state.tick,
-            state.agent_dock_focus(),
+            focus,
             state.tasks_dock_visible(),
             state.status == AppStatus::Idle,
             width,
@@ -5225,7 +5221,7 @@ fn background_task_activity_rows(
         }
         lines.push((
             activity_row("  ○ Main [default]".to_string(), theme.text),
-            Some(AgentHitTarget::Main),
+            Some(AgentHitTarget::DockMain),
         ));
 
         for task in dock_rows(&visible_subagents, focus, subagent_cap) {

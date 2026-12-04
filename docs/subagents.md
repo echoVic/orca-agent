@@ -114,10 +114,11 @@ this section is about the others.
 Main normally waits for the subagents it starts before ending its turn.
 In the TUI:
 
-- Open a subagent while it runs or after it ends. Mark its row under the
-  conversation with Shift+↑↓ and press Enter, or open `/agents`, select its
-  row and press Enter. The hint reads `Enter open conversation`. The first
-  message is the task it was given. Its text, tool calls and results follow.
+- Open a subagent while it runs or after it ends. In the console, select it
+  in Overview and press Enter. With the console closed and the composer empty,
+  mark its row in the dock with Shift+↑↓ and press Enter. You can also open
+  `/agents`, select its row and press Enter. The hint reads `Enter open conversation`.
+  The first message is the task it was given. Its text, tool calls and results follow.
   Esc returns to main and interrupts nothing. If the slash menu, Agents
   panel, an expanded list of agents, search, shortcuts help or a selection is
   open, Esc closes that first. Press Esc again when the conversation is
@@ -125,9 +126,10 @@ In the TUI:
 - Under the subagent's conversation, `Main is running · Esc return` means
   main is still working. If main needs approval or an answer, the line says
   so. Under a finished agent it reads `Main is idle · Esc return` when main
-  is idle. The agent you open is marked. Shift+↑↓ moves the mark; Enter
-  opens the marked agent without going back to main. A nested agent's row
-  in this view opens the Agents panel instead.
+  is idle. With the console closed, the agent you open is marked in the dock.
+  With an empty composer, Shift+↑↓ moves the mark and Enter opens the marked
+  agent without going back to main. A nested agent's row in this view opens
+  the Agents panel instead.
 - In a running subagent's view, `Enter` queues a message for that agent. It
   takes the next message when its current turn ends. On success, the task
   finishes when the agent has answered and its queue is empty.

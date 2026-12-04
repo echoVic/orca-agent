@@ -438,7 +438,16 @@ impl AppState {
             });
     }
 
-    pub(crate) fn agent_dock_focus(&self) -> AgentDockFocus<'_> {
+    pub(crate) fn conversation_includes_dock(&self) -> bool {
+        self.console_layout() == crate::console::ConsoleLayout::Off
+    }
+
+    pub(crate) fn agent_dock_focus(&self) -> Option<AgentDockFocus<'_>> {
+        self.conversation_includes_dock()
+            .then(|| self.retained_agent_dock_focus())
+    }
+
+    fn retained_agent_dock_focus(&self) -> AgentDockFocus<'_> {
         AgentDockFocus {
             selected: self.agent_dock_selected_task_id.as_deref(),
             viewed: self.conversation_target().task_id(),
@@ -446,7 +455,7 @@ impl AppState {
     }
 
     pub(crate) fn selected_agent_dock_task(&self) -> Option<&BackgroundTaskSummary> {
-        let focus = self.agent_dock_focus();
+        let focus = self.retained_agent_dock_focus();
         let selected = focus.selected?;
         self.workflow_panel
             .tasks()
@@ -455,10 +464,11 @@ impl AppState {
     }
 
     fn agent_dock_ids(&self) -> Vec<String> {
+        let focus = self.retained_agent_dock_focus();
         self.workflow_panel
             .tasks()
             .iter()
-            .filter(|task| self.agent_dock_focus().includes(task))
+            .filter(|task| focus.includes(task))
             .map(|task| task.id.clone())
             .collect()
     }
@@ -599,7 +609,8 @@ impl AppState {
     /// through this method rather than reading `tasks_dock_expanded`
     /// directly, so the two can never independently drift apart.
     pub fn tasks_dock_visible(&self) -> bool {
-        self.tasks_dock_expanded
+        self.conversation_includes_dock()
+            && self.tasks_dock_expanded
             && matches!(self.panel_mode, PanelMode::Conversation | PanelMode::Agents)
     }
 

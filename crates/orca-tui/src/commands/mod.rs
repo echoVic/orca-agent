@@ -270,7 +270,7 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
         ("/workflow:<name>", "Run a saved workflow"),
         ("/workflows", "Show workflow tasks"),
         ("/agents", "Open Agent Workspace"),
-        ("/tasks", "Toggle the tasks dock"),
+        ("/tasks", "Toggle the tasks dock outside the console"),
         ("/schedule", "Show alarms set in this conversation"),
         ("/skills", "Browse and insert a skill"),
         ("/remember", "Save a note to memory"),

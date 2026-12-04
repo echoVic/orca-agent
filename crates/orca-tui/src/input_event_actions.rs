@@ -702,8 +702,10 @@ pub(crate) fn handle_mouse_event(
                     .agent_hit_areas
                     .iter()
                     .find(|hit| {
-                        hit.rect
-                            .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                        (!hit.target.is_dock_target() || state.conversation_includes_dock())
+                            && hit
+                                .rect
+                                .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
                     })
                     .map(|hit| hit.target.clone())
             {
@@ -714,7 +716,7 @@ pub(crate) fn handle_mouse_event(
                         state.show_agents();
                         MouseFlow::Handled
                     }
-                    AgentHitTarget::Main => MouseFlow::ReturnToMain,
+                    AgentHitTarget::Main | AgentHitTarget::DockMain => MouseFlow::ReturnToMain,
                     AgentHitTarget::BackgroundApproval => {
                         // Opening it takes over the status line, so not
                         // over a running turn.

@@ -438,7 +438,9 @@ fn dispatch_slash_command(
             state.show_agents();
         }
         SlashCommand::TaskWorkspace => {
-            state.toggle_tasks_dock();
+            if state.conversation_includes_dock() {
+                state.toggle_tasks_dock();
+            }
         }
         SlashCommand::TaskFollowUp { task_id, prompt } => {
             let _ = action_tx.send(UserAction::FollowUpTask { task_id, prompt });

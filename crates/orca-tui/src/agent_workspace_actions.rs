@@ -1216,7 +1216,7 @@ mod tests {
         let _ = rx.try_recv();
         render_once(&mut state);
 
-        let main = clicks_on(&state, &AgentHitTarget::Main);
+        let main = clicks_on(&state, &AgentHitTarget::DockMain);
         assert_eq!(main.len(), 1);
         assert_eq!(click(&mut state, main[0]), MouseFlow::ReturnToMain);
         return_to_main(&mut state, &tx);
