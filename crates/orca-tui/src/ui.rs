@@ -5942,7 +5942,7 @@ struct ApprovalDialogGeometry {
     first_option_row: u16,
 }
 
-fn schedule_preview_lines(diff: &str, width: usize) -> Vec<String> {
+pub(crate) fn schedule_preview_lines(diff: &str, width: usize) -> Vec<String> {
     crate::terminal_output::printable_output(diff)
         .lines()
         .flat_map(|line| {

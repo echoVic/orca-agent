@@ -210,6 +210,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recurring_detail_frame_preserves_card_columns_and_prompt_indent() {
+        let store = ScheduleStore::restore(None, None);
+        store.set_clock(Arc::new(|| 0));
+        let mut task = create_task(&store, "Commit digest", 10);
+        task.revision += 1;
+        task.prompt =
+            "Review the changes and summarize the tests and failures before reporting.".into();
+        store.commit(task).unwrap();
+        let mut state = crate::test_support::test_state();
+        state.schedules = Some(store.view());
+        state.alarms = Some(AlarmsView {
+            alarms: vec![Alarm {
+                id: "a1".into(),
+                note: "Alarm:    keep old wrapping".into(),
+                set_at_ms: 0,
+                due_at_ms: 1_000,
+            }],
+            ..AlarmsView::default()
+        });
+        open(&mut state);
+        let surface = state.command_surface.as_mut().unwrap();
+        surface.selected = 1;
+        surface.detail_open = true;
+        let frame = crate::test_support::frame_string(&mut state, 46, 44);
+        let lines: Vec<_> = frame.lines().collect();
+        assert!(frame.contains("Name:      Commit digest"), "{frame}");
+        let prompt = lines
+            .iter()
+            .position(|line| line.contains("Each run is given:"))
+            .unwrap();
+        let column = lines[prompt].find("Each run is given:").unwrap();
+        assert!(
+            lines[prompt + 1][column..].starts_with("  Review"),
+            "{frame}"
+        );
+        assert!(lines[prompt + 2][column..].starts_with("  "), "{frame}");
+        assert!(lines[prompt + 2].contains("reporting."), "{frame}");
+        state.command_surface.as_mut().unwrap().selected = 0;
+        let frame = crate::test_support::frame_string(&mut state, 46, 44);
+        assert!(frame.contains("Alarm: keep old wrapping"), "{frame}");
+    }
+
+    #[test]
     fn recurring_schedule_rows_order_search_and_offer_only_applicable_controls() {
         let store = ScheduleStore::restore(None, None);
         store.set_clock(Arc::new(|| 0));
