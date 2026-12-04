@@ -949,6 +949,12 @@ A task paused by the person adds nothing: they did it, and `/schedule` shows it.
 
 From here on the rule for a missing value is narrower: stop only when a ruled sentence cannot be produced in a state a person reaches in ordinary use. For a state that lasts between two publications of the store, or that no timetable reaches in practice, take the nearest ruled wording, pin it with a test, list it under Concerns, and go on.
 
+**S62. The validator's entry for S58's store calls** (Task 8's third stop). `scripts/validate-runtime-surface-contract.mjs` reads every `.pause(` and `.resume(` in the terminal UI as a runtime mutation and knows them on a goal only, so the S58 adapter (`action_dispatcher.rs:apply_schedule_command`) fails as an unclassified same-name method. The calls are what S58 rules and they do mutate a store the runtime owns, so they are entered as what they are, the way a goal's are, and not as harmless same-name calls:
+
+- `pause` and `resume` gain one classification for the schedule store's receiver, with the API name `schedule.mutate`; the name is added wherever the validator lists such names.
+- The direct runtime mutation inventory gains the sites of S58 and no other: the store's `pause`, `resume` and, if the scanner asks for them, `delete` and the handle's `schedule_run_now`, in the adapter and in the controller's second place.
+- Each count, list or digest that moves for this, in the script, its test script or a manifest, is named in the report with its old and new value. Nothing else in a validator moves; the `UserAction` count going from 59 to 60 was already allowed.
+
 ---
 
 ### Task 8: Tasks in `/schedule`, the dock row, the person's controls
