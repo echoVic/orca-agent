@@ -5893,6 +5893,43 @@ while IFS= read -r line; do
     }
 
     #[test]
+    fn compressed_archive_resumes_through_headless_controller() {
+        use crate::thread_store::{archive_session, compress_session, load_session};
+
+        crate::history::with_redirected_orca_home("compressed-exec-resume", |home| {
+            let mut config = config(SubagentConfig::default());
+            config.cwd = Some(home.to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config.clone(), "saved exec conversation")
+                .unwrap();
+            let id = thread.session_id().unwrap().to_owned();
+            host.shutdown().unwrap();
+            let plain = archive_session(&id).unwrap();
+            let compressed = compress_session(&id).unwrap();
+            config.history_mode = HistoryMode::Resume(id.clone());
+            config.prompt = "mock_usage".into();
+            let status = run_inner(
+                config,
+                io::sink(),
+                ControllerRunOptions::default(),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(status, 0);
+            let saved = load_session(&id).unwrap();
+            assert_eq!(saved.path, plain);
+            assert!(!compressed.exists());
+            assert!(saved.messages.iter().any(|message| {
+                matches!(message, Message::User { .. })
+                    && message.content_str() == Some("mock_usage")
+            }));
+        });
+    }
+
+    #[test]
     fn headless_controller_propagates_borrowed_writer_failure() {
         struct BrokenWriter;
 

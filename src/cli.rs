@@ -1459,6 +1459,18 @@ mod tests {
     }
 
     #[test]
+    fn terminal_resume_requires_the_resume_option() {
+        let bare = Cli::try_parse_from(["orca", "resume", "session-id"]).unwrap();
+        assert!(bare.command.is_none());
+        assert!(bare.resume.is_none());
+        assert_eq!(bare.prompt.join(" "), "resume session-id");
+
+        let explicit = Cli::try_parse_from(["orca", "--resume", "session-id"]).unwrap();
+        assert_eq!(explicit.resume.as_deref(), Some("session-id"));
+        assert!(explicit.prompt.is_empty());
+    }
+
+    #[test]
     fn yolo_selects_full_auto_for_exec_and_resume() {
         for args in [
             vec!["--yolo", "fix the test"],

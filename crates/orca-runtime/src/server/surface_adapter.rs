@@ -3178,6 +3178,25 @@ mod tests {
             .unwrap_or_else(|_| panic!("{failure}"));
     }
 
+    #[test]
+    fn compressed_archive_resumes_through_app_server_adapter() {
+        use crate::thread_store::{archive_session, compress_session};
+
+        crate::history::with_redirected_orca_home("compressed-jsonl-resume", |home| {
+            let config = test_run_config(home.to_path_buf());
+            let mut seed = JsonlSurfaceAdapter::start().unwrap();
+            let id = seed.start_thread(&config).unwrap();
+            seed.shutdown().unwrap();
+            let plain = archive_session(&id).unwrap();
+            let compressed = compress_session(&id).unwrap();
+            let mut server = JsonlSurfaceAdapter::start().unwrap();
+            assert_eq!(server.resume_thread(&config, &id).unwrap(), id);
+            assert!(plain.is_file());
+            assert!(!compressed.exists());
+            server.shutdown().unwrap();
+        });
+    }
+
     fn test_interactions() -> JsonlInteractionTransport {
         let admission = JsonlConnectionAdmission::new_ephemeral();
         JsonlInteractionTransport::new(

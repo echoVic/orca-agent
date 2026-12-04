@@ -9118,6 +9118,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn compressed_main_and_agent_resume_with_their_hosted_rows() {
+        use crate::transcript_state::ChatMessage;
+        use orca_core::config::HistoryMode;
+        use orca_runtime::thread_store::{archive_session, compress_session, list_session_page};
+
+        let rows = |thread: &super::RuntimeThreadHandle, mode: &HistoryMode| {
+            let (sender, events) = crossbeam_channel::unbounded();
+            crate::hosted_session::emit_typed_history_snapshot(thread, mode, None, &sender)
+                .unwrap();
+            let super::TuiEvent::HistoryLoaded { messages, .. } = events.try_recv().unwrap() else {
+                panic!("expected hosted history rows");
+            };
+            messages
+        };
+        let parent = ChildThread::configured(|config| {
+            config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        });
+        let (sender, _) = crossbeam_channel::unbounded();
+        run_child_turn(
+            &parent.thread,
+            parent.config.clone(),
+            "subagent sync mock_usage",
+            &sender,
+        );
+        let main = parent.thread.session_id().unwrap().to_owned();
+        let agent = list_session_page(0, 100, false, None)
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|session| session.parent_id.as_deref() == Some(main.as_str()))
+            .unwrap()
+            .session_id;
+        parent.host.shutdown().unwrap();
+
+        let host = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let paths =
+            [(main, "subagent sync mock_usage"), (agent, "mock_usage")].map(|(id, prompt)| {
+                let mut config = parent.config.clone();
+                config.history_mode = HistoryMode::Resume(id.clone());
+                let active = host
+                    .start_thread(config.clone(), "ended conversation")
+                    .unwrap();
+                let expected = rows(&active, &config.history_mode);
+                assert!(
+                    expected
+                        .iter()
+                        .any(|row| matches!(row, ChatMessage::User(text) if text == prompt)),
+                    "{expected:?}"
+                );
+                active.shutdown().unwrap();
+                let archived = archive_session(&id).unwrap();
+                let plain = host
+                    .start_thread(config.clone(), "plain archive")
+                    .unwrap_or_else(|error| panic!("plain archive {id}: {error}"));
+                assert_eq!(
+                    format!("{:?}", rows(&plain, &config.history_mode)),
+                    format!("{expected:?}")
+                );
+                plain.shutdown().unwrap();
+                let compressed = compress_session(&id).unwrap();
+                let resumed = host.start_thread(config, "compressed archive");
+                (id, archived, compressed, expected, resumed)
+            });
+        let errors = paths
+            .iter()
+            .filter_map(|(id, _, _, _, result)| {
+                result.as_ref().err().map(|error| format!("{id}: {error}"))
+            })
+            .collect::<Vec<_>>();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        for (id, archived, compressed, expected, resumed) in paths {
+            let thread = resumed.unwrap();
+            assert_eq!(thread.session_id(), Some(id.as_str()));
+            let actual = rows(&thread, &HistoryMode::Resume(id.clone()));
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            assert!(archived.is_file());
+            assert!(!compressed.exists());
+            let page = list_session_page(0, 100, true, None).unwrap();
+            let saved = page
+                .sessions
+                .iter()
+                .filter(|session| session.session_id == id);
+            let [saved]: [_; 1] = saved.collect::<Vec<_>>().try_into().unwrap();
+            assert!(saved.archived);
+            assert_eq!(saved.path, archived);
+            thread.shutdown().unwrap();
+        }
+        host.shutdown().unwrap();
+    }
+
+    #[test]
     fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
         use crate::console::threads::{ThreadRow, thread_rows};
         use crate::surfaces::{SurfaceCommand, sessions, view};
@@ -9298,7 +9389,7 @@ pub(crate) mod tests {
                     release.send(()).unwrap();
                     wait_for_schedule(|| parent.thread.schedules().unwrap().view().live.is_empty());
                 }
-                "ended" | "archived" => {
+                "ended" | "archived" | "compressed" => {
                     if phase == "ended" {
                         parent.thread.shutdown().unwrap();
                         wait_for_schedule(|| {
@@ -9311,17 +9402,15 @@ pub(crate) mod tests {
                     let explicit = parent
                         .host
                         .start_thread(reopen, "open the run by id")
-                        .unwrap();
+                        .unwrap_or_else(|error| panic!("{phase}: {error}"));
                     assert_eq!(explicit.session_id(), Some(run_id.as_str()));
                     explicit.shutdown().unwrap();
                     if phase == "ended" {
                         archive_session(&run_id).unwrap();
-                    } else {
+                    } else if phase == "archived" {
                         compress_session(&run_id).unwrap();
                     }
                 }
-                // The exact-ID read above covers the compressed transcript.
-                "compressed" => {}
                 _ => unreachable!("unknown catalog phase"),
             }
         }

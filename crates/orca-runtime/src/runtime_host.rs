@@ -2934,7 +2934,7 @@ impl RuntimeThreadStartRequest {
                     });
                 }
                 let thread_id = transcript.meta.session_id.clone();
-                let path = transcript.path.clone();
+                let path = crate::thread_store::SessionWriter::append_path(&transcript.path);
                 self.preloaded = Some(transcript);
                 (thread_id, path)
             }
@@ -11620,19 +11620,32 @@ fn bootstrap_recorded_surface(
             }
         })?;
 
-    let owner_lease = surface_owner.owner_lease;
-    let current_owner_epoch = surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch());
-    let initial_owner_epoch = current_owner_epoch.get().saturating_sub(1).max(1);
-    let snapshot = initial_surface_snapshot(
+    let mut owner_lease = surface_owner.owner_lease;
+    let mut snapshot = initial_surface_snapshot(
         thread_id,
         incarnation,
-        surface::ThreadOwnerEpoch::new(initial_owner_epoch),
+        surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch()),
         surface::ThreadPersistence::RecordedCatalogued,
         config,
         title,
         restored_context_tokens,
     )?;
     let ledger = surface::JsonlSurfaceCommitLedger::new(path, snapshot.cursor.clone());
+    // Archive moves and older compressed resumes can leave the epoch sidecar
+    // behind. Keep the acquired lock and fence the epochs in the transcript.
+    let recorded_epoch = ledger.latest_recorded_owner_epoch().map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to recover typed runtime surface: {error:?}"),
+        }
+    })?;
+    owner_lease
+        .advance_past_recorded_epoch(recorded_epoch)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to advance typed surface owner lease: {error:?}"),
+        })?;
+    let current_owner_epoch = surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch());
+    let initial_owner_epoch = current_owner_epoch.get().saturating_sub(1).max(1);
+    snapshot.thread.owner_epoch = surface::ThreadOwnerEpoch::new(initial_owner_epoch);
     let mut coordinator = surface::RuntimeCommitCoordinator::recover_with_owned_lease(
         ledger,
         surface::SurfaceReducerState::new(snapshot),

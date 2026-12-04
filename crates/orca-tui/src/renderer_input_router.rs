@@ -5727,29 +5727,35 @@ mod tests {
 
     #[test]
     fn sessions_toggle_to_archived_and_unarchive_without_confirmation() {
-        let mut fixture = saved_sessions_fixture();
-        assert!(
-            draw_surface_fixture(&mut fixture, 120, 34)
-                .contains("Ctrl+G to show archived conversations")
-        );
-        let mut page = paged_sessions(
-            &[("stored", "/project"), ("archived", "/project")],
-            None,
-            true,
-        );
-        page.sessions[1].archived = true;
-        fixture.state.workspace_path = "/project".into();
-        crate::surfaces::sessions::with_pages([(0, page)], || {
-            surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
-        });
-        assert_eq!(selected_session_id(&fixture), "archived");
-        let frame = draw_surface_fixture(&mut fixture, 120, 34);
-        assert!(frame.contains("Ctrl+E to unarchive"), "{frame}");
-        surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
-        assert!(fixture.state.confirm.is_none());
-        assert!(
-            matches!(fixture.action_rx.try_recv(), Ok(UserAction::UnarchiveSavedSession { session_id }) if session_id == "archived")
-        );
+        for path in ["archived.jsonl", "archived.jsonl.zst"] {
+            let mut fixture = saved_sessions_fixture();
+            assert!(
+                draw_surface_fixture(&mut fixture, 120, 34)
+                    .contains("Ctrl+G to show archived conversations")
+            );
+            let mut page = paged_sessions(
+                &[("stored", "/project"), ("archived", "/project")],
+                None,
+                true,
+            );
+            page.sessions[1].archived = true;
+            page.sessions[1].path = path.into();
+            fixture.state.workspace_path = "/project".into();
+            crate::surfaces::sessions::with_pages([(0, page)], || {
+                surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+            });
+            assert_eq!(selected_session_id(&fixture), "archived");
+            let frame = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(frame.contains("Ctrl+E to unarchive"), "{frame}");
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(selected_session_id(&fixture), "archived");
+            assert!(fixture.action_rx.is_empty());
+            surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+            assert!(fixture.state.confirm.is_none());
+            assert!(
+                matches!(fixture.action_rx.try_recv(), Ok(UserAction::UnarchiveSavedSession { session_id }) if session_id == "archived")
+            );
+        }
     }
 
     #[test]

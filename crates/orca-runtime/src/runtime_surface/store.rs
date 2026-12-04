@@ -3508,6 +3508,21 @@ impl JsonlSurfaceCommitLedger {
         &self.path
     }
 
+    pub(crate) fn latest_recorded_owner_epoch(&self) -> Result<u64, SurfaceLedgerError> {
+        let index = self.commit_index.as_ref().map_err(Clone::clone)?;
+        Ok(index
+            .ordered
+            .iter()
+            .filter_map(|entry| match entry.header.commit_class {
+                CommitClass::Recorded {
+                    thread_owner_epoch, ..
+                } => Some(thread_owner_epoch.get()),
+                CommitClass::Ephemeral { .. } => None,
+            })
+            .max()
+            .unwrap_or(0))
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn inject_terminal_append_failure_once(path: impl Into<PathBuf>) {
         TERMINAL_APPEND_FAILURES
@@ -5074,7 +5089,7 @@ impl ExclusiveOwnerLease {
             PlatformError::LockContended { .. } => OwnerLeaseError::AlreadyOwned,
             _ => OwnerLeaseError::DurableEpochUnavailable,
         })?;
-        let owner_epoch = advance_owner_epoch(&epoch_path)?;
+        let owner_epoch = advance_owner_epoch(&epoch_path, 0)?;
         Ok(Self {
             backend: OwnerLeaseBackend::Durable {
                 _lock: lock,
@@ -5091,6 +5106,22 @@ impl ExclusiveOwnerLease {
 
     pub fn owner_epoch(&self) -> u64 {
         self.owner_epoch
+    }
+
+    pub(crate) fn advance_past_recorded_epoch(
+        &mut self,
+        recorded_epoch: u64,
+    ) -> Result<(), OwnerLeaseError> {
+        if self.owner_epoch <= recorded_epoch {
+            let OwnerLeaseBackend::Durable { epoch_path, .. } = &self.backend else {
+                return Err(OwnerLeaseError::IdentityMismatch);
+            };
+            if !self.has_current_authority() {
+                return Err(OwnerLeaseError::IdentityMismatch);
+            }
+            self.owner_epoch = advance_owner_epoch(epoch_path, recorded_epoch)?;
+        }
+        Ok(())
     }
 
     pub fn kind(&self) -> OwnerLeaseKind {
@@ -5164,12 +5195,13 @@ fn read_owner_epoch(path: &Path) -> Result<u64, OwnerLeaseError> {
         .map_err(|_| OwnerLeaseError::DurableEpochUnavailable)
 }
 
-fn advance_owner_epoch(path: &Path) -> Result<u64, OwnerLeaseError> {
+fn advance_owner_epoch(path: &Path, recorded_epoch: u64) -> Result<u64, OwnerLeaseError> {
     let parent = path
         .parent()
         .ok_or(OwnerLeaseError::DurableEpochUnavailable)?;
     std::fs::create_dir_all(parent).map_err(|_| OwnerLeaseError::DurableEpochUnavailable)?;
     let next = read_owner_epoch(path)?
+        .max(recorded_epoch)
         .checked_add(1)
         .ok_or(OwnerLeaseError::EpochExhausted)?;
     atomic_write(

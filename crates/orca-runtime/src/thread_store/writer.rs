@@ -2087,11 +2087,7 @@ fn redact_string_in_place(value: &mut String) -> bool {
 }
 
 pub(crate) fn acquire_file_lock(path: &Path) -> io::Result<ExclusiveFileLock> {
-    let logical_path = if path.extension().and_then(|extension| extension.to_str()) == Some("zst") {
-        path.with_extension("")
-    } else {
-        path.to_path_buf()
-    };
+    let logical_path = SessionWriter::append_path(path);
     let mut lock_path = logical_path.as_os_str().to_os_string();
     lock_path.push(".lock");
     ExclusiveFileLock::acquire(Path::new(&lock_path)).map_err(io::Error::other)
@@ -2114,30 +2110,63 @@ pub struct SessionWriter {
 }
 
 fn restore_plaintext_transcript(path: PathBuf) -> io::Result<PathBuf> {
-    if path.extension().and_then(|ext| ext.to_str()) != Some("zst") {
+    let plain_path = SessionWriter::append_path(&path);
+    if plain_path == path {
         return Ok(path);
     }
-    let plain_path = path.with_extension("");
-    let _lock = acquire_file_lock(&path)?;
-    let result = (|| {
-        let input = open_regular_history_file(&path)?;
-        let output = File::create(&plain_path)?;
-        if let Err(error) = zstd::stream::copy_decode(input, output) {
-            let _ = fs::remove_file(&plain_path);
-            return Err(io::Error::other(error));
-        }
-        fs::remove_file(&path)?;
-        #[cfg(not(test))]
-        {
-            let archived = plain_path.starts_with(super::local::archive_dir());
-            let _ = session_index::move_path(&path, &plain_path, archived);
-        }
-        Ok(plain_path)
-    })();
-    result
+    publish_restored_transcript(&path, &plain_path, |output| {
+        zstd::stream::copy_decode(open_regular_history_file(&path)?, output)
+    })?;
+    Ok(plain_path)
+}
+
+fn publish_restored_transcript(
+    path: &Path,
+    plain_path: &Path,
+    write_plaintext: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let _lock = acquire_file_lock(path)?;
+    let parent = plain_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(orca_platform::fs::extended_length_path(parent))?;
+    write_plaintext(temporary.as_file_mut())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(orca_platform::fs::extended_length_path(plain_path))
+        .map_err(|error| error.error)?;
+    let remove_source = || {
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        fs::remove_file(path)
+    };
+    if let Err(error) = remove_source() {
+        fs::remove_file(plain_path).map_err(|cleanup| {
+            io::Error::other(format!(
+                "compressed transcript cleanup failed: {error}; plaintext rollback failed: {cleanup}"
+            ))
+        })?;
+        return Err(error);
+    }
+    #[cfg(not(test))]
+    {
+        let archived = plain_path.starts_with(super::local::archive_dir());
+        let _ = session_index::move_path(path, plain_path, archived);
+    }
+    Ok(())
 }
 
 impl SessionWriter {
+    pub(crate) fn append_path(path: &Path) -> PathBuf {
+        if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
+            path.with_extension("")
+        } else {
+            path.to_path_buf()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_manual_compaction_snapshot_failure_once(path: impl Into<PathBuf>) {
         MANUAL_COMPACTION_SNAPSHOT_FAILURES
@@ -4404,6 +4433,52 @@ mod tests {
             fs::read(path.path()).expect("read source after resume"),
             source
         );
+    }
+
+    #[test]
+    fn compressed_archive_restore_does_not_overwrite_an_existing_plain_copy() {
+        let (_directory, path, _writer) = new_transcript();
+        let compressed = path.with_extension("jsonl.zst");
+        let bytes = zstd::stream::encode_all(fs::read(&path).unwrap().as_slice(), 0).unwrap();
+        fs::write(&compressed, &bytes).unwrap();
+        fs::write(&path, b"existing plain copy").unwrap();
+
+        let error = restore_plaintext_transcript(compressed.clone()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(path).unwrap(), b"existing plain copy");
+        assert_eq!(fs::read(compressed).unwrap(), bytes);
+    }
+
+    #[test]
+    fn compressed_archive_restore_can_retry_after_a_partial_write_failure() {
+        let (directory, path, writer) = new_transcript();
+        drop(writer);
+        let plain = fs::read(&path).unwrap();
+        let bytes = zstd::stream::encode_all(plain.as_slice(), 0).unwrap();
+        let compressed = path.with_extension("jsonl.zst");
+        fs::write(&compressed, &bytes).unwrap();
+        fs::remove_file(&path).unwrap();
+        drop(acquire_file_lock(&path).unwrap());
+        let count = fs::read_dir(directory.path()).unwrap().count();
+
+        let error = publish_restored_transcript(&compressed, &path, |output| {
+            output.write_all(&plain[..plain.len() / 2])?;
+            assert!(!path.exists());
+            assert_eq!(fs::read(&compressed).unwrap(), bytes);
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected write failure");
+        assert!(!path.exists());
+        assert_eq!(fs::read(&compressed).unwrap(), bytes);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), count);
+
+        assert_eq!(
+            restore_plaintext_transcript(compressed.clone()).unwrap(),
+            path
+        );
+        assert_eq!(fs::read(path).unwrap(), plain);
+        assert!(!compressed.exists());
     }
 
     #[test]
