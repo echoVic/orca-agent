@@ -1108,11 +1108,27 @@ Task 10 ends the stage: leaving the conversation, the lists that must not offer 
 
 Step 1 checks each sentence against the code and the earlier reports (the limits of 30 minutes and three failures, the make-up run, the replaced external tool, `orca storage`), and names the test or the report that shows it.
 
+**S73. After Task 10's Step 1** (five answers in `task-30-report.md`; a failing test uncommitted in `runtime_host.rs`; Codex session `01a24024-68c8-7740-90eb-383dd686bc7d`). The answers are accepted. Four things are ruled.
+
+1. *A run that ends after its owner is gone closes its own thread.* The test shows it: a run whose tool does not return within the owner's two seconds ends later, finds the owner's receiver closed, settles the registry and drops its thread's handle without closing the thread, which then stays alive and idle in the host with nothing left to reap it. That contradicts S23. The worker's closed-receiver path closes the child's thread by the cleanup the owner uses for an ended run, after the registry is settled. The owner's two-second bound stays, and the ends the owner did receive go the way they go today. The test `a_scheduled_child_that_finishes_after_owner_shutdown_is_reaped` turns green and is committed with the change, in a commit of its own before the others: `fix(runtime): close a run's thread when it ends after its conversation was left`.
+2. *What is saved for such a run is what a reopen saves today.* Nothing more is written at shutdown: the owner's snapshot keeps the run in flight, and the next opening of the conversation records it `interrupted` by the recovery that exists (`schedules.rs`, the path a crash takes), without usage and without the run's conversation id, with the reason that path gives. S70's "ends `interrupted`" is met at that opening. The reason reads `Orca quit during the run` there even when the conversation was left by a switch; noted for stage 3, where reasons are shown, and not changed now. A run that ends within the two seconds is settled as today (`The conversation was closed during the run`).
+3. *The count in S70's notice* is the number of live entries in the view when the conversation is left, the rows the person saw. A run whose end was waiting to be saved at that instant is counted; a test pins it.
+4. *S71 is about the terminal UI's lists and the `latest` selector.* `latest` already skips every child conversation, and the session list, the picker and the console's Threads already leave children out of their rows and counts: a test pins each for a run's conversation, and nothing is changed there. That a child's text can bring its parent into a Threads search, and that a child takes a place in a raw page, is so for an agent's conversation today and stays so for a run's. ACP's `session/list` and the app server's and daemon's `thread/list` and `thread/search` list agents' conversations today and list runs' the same way: they are the runtime's surface, are not changed in this stage, and are noted for stage 3 with `--include-scheduled-runs`.
+
+*S72's text, after the audit.* The replacements of the report stand with these wordings; the rest of S72 is as drafted:
+
+- `You confirm each new task and each proposed update on a card that shows the name, the timetable, the next three runs, the mode and the prompt. The card opens in every approval mode, and Orca saves the proposal only when you confirm it.`
+- `Its report appears as a note in the conversation and does not start a turn; the agent reads it with its next request.`
+- `The dock shows the next alarm or run and how many more are waiting.`
+- `**A task pauses itself after failed runs.** By default, after three failed runs in a row; the dock says so, and `/schedule` resumes it. By default a run is stopped after 30 minutes.`
+- `**New runs start only while their conversation is open in the terminal UI.** When you reopen the conversation, each active task makes up at most one missed run. Leaving the conversation, by `/new`, `/fork`, opening another one or quitting, stops its runs under way.`
+- `**`orca storage` keeps the conversations of runs**, even when their task's conversation has been deleted.`
+
 ---
 
 ### Task 10: Leaving, the lists, the release note, the last proofs
 
-Two commits: `feat(tui): stop a conversation's runs when it is left`, then `docs: release note for recurring tasks`. Report: `task-30-report.md`.
+Three commits: `fix(runtime): close a run's thread when it ends after its conversation was left` (S73), `feat(tui): stop a conversation's runs when it is left`, then `docs: release note for recurring tasks`. Report: `task-30-report.md`.
 
 **Files (expected; Step 1 corrects the list):**
 - Modify: `crates/orca-tui/src/slash_command_actions.rs`, `hosted_session_lifecycle.rs`, `hosted_controller.rs`, `global_actions.rs`, the session list's and the console Threads' sources (`session_catalog.rs`, `surfaces/sessions.rs`, `console/`), the place `--resume latest` chooses its conversation; the validator for the `Leave` sites S68 allows
