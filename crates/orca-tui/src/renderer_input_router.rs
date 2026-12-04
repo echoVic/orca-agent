@@ -1606,6 +1606,45 @@ mod tests {
     }
 
     #[test]
+    fn conversation_preview_hides_activity_rows_even_with_console_layout_off() {
+        let mut fixture = console_threads_fixture();
+        click_console_row(&mut fixture, "Saved parser tests", 2);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                fixture.state.viewport.frame_area = Some(frame.area());
+                crate::ui::render_conversation_stack(
+                    frame,
+                    frame.area(),
+                    &mut fixture.state,
+                    &fixture.textarea,
+                    &fixture.theme,
+                    crate::ui::StackOptions {
+                        status_line: false,
+                        option_row: true,
+                    },
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            fixture.state.console_layout(),
+            crate::console::ConsoleLayout::Off
+        );
+        assert!(
+            fixture
+                .state
+                .console
+                .as_ref()
+                .unwrap()
+                .preview
+                .area
+                .is_some()
+        );
+        assert!(fixture.state.agent_hit_areas.is_empty());
+    }
+
+    #[test]
     fn console_center_keeps_the_running_plan_step_and_queued_preview() {
         let mut fixture = console_conversation_fixture();
         let queued = crate::queued_input::QueuedUserMessage::from_composer(

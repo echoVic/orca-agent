@@ -192,7 +192,7 @@ pub(crate) fn render_conversation_stack(
     };
     // The console Overview lists agents and background tasks.
     let (activity_lines, activity_targets): (Vec<_>, Vec<_>) =
-        if state.console_layout() == crate::console::ConsoleLayout::Off {
+        if !previewing && state.console_layout() == crate::console::ConsoleLayout::Off {
             activity_rows(state, theme, area.width).into_iter().unzip()
         } else {
             (vec![], vec![])
