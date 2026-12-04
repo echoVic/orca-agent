@@ -1165,3 +1165,70 @@ Three commits: `fix(runtime): close a run's thread when it ends after its conver
 - [ ] **Step 6: The released versions.** With the runner of Task 2 (`/tmp/orca-stage3/rt2-probes.py`; if it is gone, write its equal and say so) and the released 0.5.25, 0.5.30, 0.5.31 and 0.5.32 binaries: a conversation made by this build that holds two tasks (one paused), a `schedule` call with its card confirmed, a run's report and its delivery record, and a run's interrupted end, opens as `healthy` in each; a turn taken there leaves the schedule's records in the file byte for byte; opened again by this build, the tasks, the history and the report's line are as they were. This step needs the network for nothing and the real provider for nothing; if a release's binary is not on this machine, list the step under "For the controller to run".
 
 For the controller, after the task: the same targets natively; and the stage's last run in a real terminal with the real provider, from an empty home: a task proposed in words, refused, proposed again and confirmed; a run by `run now` and one by its timetable, at the shortest interval the store allows; the report's line and the agent's use of it at the next message; `/schedule` and the dock; a run opened, written to and stopped; `/new` with a run under way and the notice; quit with a run under way and the warning; `--resume latest` choosing the main conversation; the make-up run after a reopen past a due time; a task paused after three failed runs and resumed. `/compact` is left out (S16).
+
+### Task 10 accepted (2026-12-04)
+
+At `a734fb08`: `cf817b96` (S73), `553a25e7` (S75), `4c6bfcbb`, `a734fb08`. Three stops (S73, S74, S75). Read by the controller: the approval of a `schedule` call keeps the committed descriptor and Task 7's exception is gone from the reducer; the card's name comes from the approval's description; `install_hosted_session` sends `Leave` after the replacement is validated and carries the count of live runs into one notice; the quit warning adds the live runs to the agents. Codex's proof with the released binaries (`/tmp/orca-stage3/rt10-s75-compat-proof.log`): 0.5.25, 0.5.30, 0.5.31 and 0.5.32 each read the fixture (two tasks, one paused; cards confirmed, refused and open at closing; a report with its delivery record; an interrupted run) as `healthy`, took a turn, and left 9 schedule and delivery lines, 4 approval requests, 3 answers and 2 journals byte for byte; this build then showed the tasks, the report and ` · last interrupted`.
+
+Natively at `a734fb08`, with the machine's load between 16 and 27 from other programs: `orca-runtime --lib` 2,755 passed, 9 ignored; `runtime_host` 133 passed; `orca-tui --lib` 2,492 passed, 24 ignored, 4 failed on timeouts (`app::tests::resumed_tui_projects_reconciled_terminal_legacy_task_as_non_actionable`, `app::tests::resumed_uuid_session_emits_typed_history_before_accepting_initial_turn`, `hosted_controller::tests::quitting_stops_the_agents_the_tui_keeps`, `hosted_controller::tests::the_token_of_a_submit_comes_back_on_the_activation_of_its_own_operation_only`). Alone, three passed (the quit test three times of three); the first passed two times of six, and is recorded as timing out under load since the live-subagent stage 1 (`progress.md` there, line 575). The whole native run is repeated at the branch's last commit before the merge.
+
+Noted, not changed: recovery writes `Orca quit during the run` after a switch as well; the console's Threads search can show the owning conversation when a run's title matches; ACP and the app server list runs' conversations (stage 3).
+
+---
+
+## Two older defects, fixed before the release (2026-12-04)
+
+The owner's word on 2026-12-04: the two defects this stage found and did not cause (S16, S74) are fixed before the branch is merged and released. Each is a commit of its own on this branch (the machine has room for one build tree), after Task 10, by its own task. Neither changes what a recurring task does.
+
+**S76. A compressed conversation opens by its id.** Today `--resume <id>` of a conversation that is archived and compressed ends in `Unable to restore saved conversation` (`prepared surface owner identity changed during materialization`): the owner is prepared on the `.jsonl.zst` path, the writer restores the file to `.jsonl`, and the two no longer agree (`runtime_host.rs:2936`, `thread_store/writer.rs:2116`, `runtime_host.rs:11603`; controls in `task-30-report.md`). It is so for a main conversation, an agent's and a run's.
+
+1. Every way the terminal UI opens a saved conversation by choosing or naming it (`--resume <id>`, `orca resume <id>`, the picker and `/resume` in their archived mode, the console's Threads) opens a compressed one as it opens an archived one that is not compressed: the same rows, the same place on disk afterwards as that one has (Step 1 says whether an archived conversation stays archived when it is opened), one copy of the conversation on disk, and the compressed file not removed before the plain one is whole.
+2. The other surfaces that open a saved conversation (`orca exec --resume`, the app server's `thread/resume`, ACP's `session/load`, the daemon): Step 1 says what each does with a compressed one today. One that fails with the same error is mended by the same change and pinned by a test; a different failure is reported and left.
+3. S74's split in Task 10's test is undone: a run's conversation opens by `--resume <id>` in all three saved states.
+4. A conversation opened from its compressed state by this build, with a turn taken in it, opens in 0.5.25, 0.5.30, 0.5.31 and 0.5.32.
+5. No saved format changes and no boundary moves. If the mending needs either, stop.
+
+**S77. `/compact` when the conversation keeps tool results.** Today a compaction whose kept part holds a tool result ends in `manual compaction surface batch failed precommit validation` (S16; `task-22-report.md`, "Probe 8b"): the batch removes the conversation's items and adds back the kept ones, and the reducer accepts a tool result's item only with its completion in the same batch. It is so in 0.5.30, 0.5.31, 0.5.32 and this build.
+
+1. `/compact` succeeds, and so does every other compaction that builds its batch the same way (Step 1 says which there are: the automatic one, the one before a request that would not fit), when the kept part holds: one tool result; several in one turn; a failed tool's; a refused tool's; a `schedule` call with its card; an alarm still pending; an agent's result. The words shown are those of a compaction today.
+2. Afterwards the conversation goes on: the next request carries what a compaction keeps today, the rows on screen are the kept ones in their order, and the conversation reopened in this build shows the same.
+3. A conversation in which a compaction failed before the fix (a `context.compaction.started` with nothing after it) opens and compacts.
+4. A conversation compacted by this build with kept tool results opens in 0.5.25, 0.5.30, 0.5.31 and 0.5.32 and a turn is taken there. The released reducers apply the same rule to a saved batch, so the batch this build saves must be one they accept. Step 1 finds the shapes that are (the released binaries are under `/tmp/orca-stage3/rel2/`) before any code; if there is none, stop: whether to mend the compaction or keep the promise is the owner's.
+5. The reducer's rule is not loosened for batches other than a compaction's, and no boundary moves. A change of a saved record's form is allowed only as item 4 proves it.
+
+---
+
+### Task 11: A compressed conversation opens by its id (S76)
+
+One commit: `fix(runtime): open a compressed conversation by its id`. Report: `task-31-report.md`.
+
+**Files (expected; Step 1 corrects the list):** `crates/orca-runtime/src/runtime_host.rs`, `crates/orca-runtime/src/thread_store/writer.rs`, their tests; `crates/orca-tui/src/hosted_child.rs` (Task 10's catalog test).
+
+- [ ] **Step 1: Read first, and write the answers into the report.**
+  1. The cause, followed from the reproduction of `task-30-report.md` (`/tmp/orca-stage3/rt10-s74.py`): where the owner's identity is prepared, where the file is restored, where the two are compared, and which of them is wrong about a compressed conversation. Since which release it is so (the released binaries are under `/tmp/orca-stage3/rel2/`).
+  2. What opening an archived conversation that is not compressed does today: the rows shown, where the file is afterwards, whether it stays archived, what the index holds.
+  3. Every way a saved conversation is opened (S76's items 1 and 2), and what each does with a compressed one today.
+  Stop after Step 1 only if the mending needs a saved format, a boundary or a new field of the runtime's surface; otherwise go on.
+- [ ] **Step 2: The failing tests.** A compressed main conversation, an agent's and a run's, each opened by `--resume <id>` through the hosted path; the other ways of Step 1's third answer that fail the same way. Each fails with the error of today before the change.
+- [ ] **Step 3: The mending.** At the cause; nothing loosened elsewhere. Afterwards: one copy on disk, in the place Step 1's second answer names; a failure halfway leaves the compressed file whole (a test with a writer that fails).
+- [ ] **Step 4: S74's split undone.** Task 10's catalog test asserts `--resume <id>` for a run's conversation in all three states.
+- [ ] **Step 5: Proof and commit.** The three targets with `-j 4 -- --test-threads 2`; `cargo check --tests -j 4`; `cargo fmt --all --check`; clippy still 530; the four validators. With the released binaries: a conversation opened from its compressed state by this build, a turn taken, opens in each of the four with `healthy` and takes a turn.
+
+### Task 12: `/compact` when the conversation keeps tool results (S77)
+
+One commit: `fix(runtime): compact a conversation that keeps tool results`. Report: `task-32-report.md`.
+
+**Files (expected; Step 1 corrects the list):** `crates/orca-runtime/src/runtime_actor/generation_context.rs`, `crates/orca-runtime/src/runtime_surface/commit.rs`, `crates/orca-runtime/src/runtime_surface/reducer.rs` only as S77's item 5 allows, their tests; `crates/orca-runtime/tests/runtime_host.rs`.
+
+- [ ] **Step 1: Read first, and write the answers into the report.**
+  1. The cause, checked again at this head from `task-22-report.md`'s "Probe 8b" (`/tmp/orca-stage3/rt2b-compact.py`).
+  2. Every compaction that builds a batch of this kind, and what starts each.
+  3. The shapes of a compaction's batch that the four released versions accept when they open the conversation, each proved with the released binaries on a conversation saved by a build that writes that shape (a throwaway patch is enough for the proof; it is not committed): at the least, a batch that leaves the kept items in place and removes only the others, and a batch that carries each kept tool result's completion. For each shape: what the released version shows after opening, and whether a turn can be taken.
+  4. What the next request to the provider holds after a compaction today (text-only case), so that item 2 of S77 can be compared.
+  Stop after Step 1 if no shape is accepted by all four released versions, or if the accepted shape needs a boundary or a new field of the runtime's surface. Otherwise choose the shape that changes the least and go on, and say why that one.
+- [ ] **Step 2: The failing tests.** S77's item 1, each case, through the hosted path with a scripted provider; item 3's conversation.
+- [ ] **Step 3: The mending.**
+- [ ] **Step 4: After the compaction.** The next request, the rows live, the rows after a reopen (item 2), for a case with several tool results and a `schedule` card; a recurring task's report delivered after the compaction lands where S45 puts it.
+- [ ] **Step 5: Proof and commit.** As Task 11's Step 5; with the released binaries, item 4 for each case of item 1 that the runner can script.
+
+For the controller, after both: the same targets natively; and the stage's last run in a real terminal (Task 10's list) gains `/compact` after a turn with tool calls and a confirmed card, and a conversation archived, compressed and opened by its id.
