@@ -1257,3 +1257,15 @@ Also seen and left: `run now` moves an interval task's next due time to one inte
    - anything else: refused, both kept, with an error that names both files.
 3. In each of these states the lists show the conversation once. If they show it twice today and the mending is not in this code, report it and leave it.
 4. Tests for the four cases, failing first where the behaviour changes; the three targets, the root check, formatting, clippy at 530, the validators. One commit: `fix(runtime): open a conversation whose plain and compressed files are both present`.
+
+## Task 11 accepted (2026-12-04)
+
+`069ff801` and the correction `1c1e0c6f` were read by the controller and run natively at `1c1e0c6f`: `orca-tui --lib` 2,497 passed, 24 ignored; `runtime_host` 133 passed; `orca-runtime --lib` 2,770 passed, 9 ignored; `cargo check --tests` ok; clippy 529 `^warning` lines against the baseline of 530, no errors. No failures.
+
+What S78's correction does, as read:
+
+- An opening by id with both files present compares the bytes under the conversation's lock before anything is written. The same content, or a compressed file that decodes (as far as it decodes) to a beginning of the plain one: the compressed file is removed and the plain one opened. A plain file that is a beginning of the whole compressed content: the plain file is replaced atomically by the whole content, then the compressed file is removed. Anything else, a compressed file that is not zstd, and a surviving file that is not healthy to its end: refused, both kept, the error names both paths.
+- `load_session` reads the file that holds everything, so the checks made before an opening (workspace, policy) see the whole conversation.
+- Beyond S78's words, accepted: a tail of white space with no newline at the end of a plain conversation is kept and ended with a newline where it used to be cut off, and the metadata rewrite at a hosted resume passes lines of white space through. 0.5.25 and 0.5.32 both skip such lines when they read.
+
+Left as it is, as S78 allows: an index rebuilt while both files are present lists the conversation twice until it is opened once; `thread/read` reads the file the index names.
