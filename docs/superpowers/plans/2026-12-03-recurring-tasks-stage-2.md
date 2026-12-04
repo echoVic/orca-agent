@@ -1232,3 +1232,28 @@ One commit: `fix(runtime): compact a conversation that keeps tool results`. Repo
 - [ ] **Step 5: Proof and commit.** As Task 11's Step 5; with the released binaries, item 4 for each case of item 1 that the runner can script.
 
 For the controller, after both: the same targets natively; and the stage's last run in a real terminal (Task 10's list) gains `/compact` after a turn with tool calls and a confirmed card, and a conversation archived, compressed and opened by its id.
+
+---
+
+## After Task 10's run in a real terminal (2026-12-04)
+
+At `a734fb08`, with the real provider and an empty home, every item of Task 10's list was seen: the card with the task's name as its heading; a refusal that saves nothing; the second proposal confirmed; `run now` and two runs by the timetable; the report as a note that starts no turn, and the agent's use of it; a run opened from `/agents`, written to and stopped; `/new` with a run under way (`Stopped 1 run of a recurring task.`) and ` · last interrupted` after the reopen; the quit warning; one make-up run after a reopen past a due time; three runs stopped by a limit of one minute, the third `failed, now paused`, and `Ctrl+S` resuming it.
+
+**The machine's sleep is stage 3's (the owner's word, 2026-12-04).** Seen in that run: the lid was closed for about half an hour with a run under way; the run's limit of five minutes did not count the sleep (the row said 27 minutes when the machine woke), and the other task's runs due in that time were recorded `skipped`. Stage 2 leaves both as they are. Stage 3 decides whether a limit is measured by the clock on the wall after a wake, and whether a wake makes up a run as a reopen does.
+
+Also seen and left: `run now` moves an interval task's next due time to one interval after it.
+
+## Task 11 correction (2026-12-04)
+
+`069ff801` was read by the controller. Accepted in it beyond S76's words: the owner's epoch is advanced past the highest epoch recorded in the conversation when the sidecar lags (an archived conversation that had been opened more than once could not be opened again, in 0.5.32 as well; the sidecar stays behind when a conversation is moved to the archive); `orca resume <id>` without the dashes is a prompt, not a resume, and the archived picker's Enter does not open, both as for a plain archive.
+
+**S78. Both files present.** The restore now publishes the plain file whole and refuses when a plain file is already there (`AlreadyExists`, both kept). That is safer than before (the old restore emptied the plain file before decoding), and it leaves one state that never mends itself: a crash between publishing the plain file and removing the compressed one leaves both, and every later opening is refused. A compression cut short leaves both too (`compress_session` writes `.jsonl.zst` in place and removes `.jsonl` afterwards), and so does a restore by a released version cut short (a plain file that is a beginning, beside the whole compressed one).
+
+1. First, into the report: each way both files can come to be present; and what the lists, the readers by id (`load_session`, `thread/read`) and an opening do today with both present.
+2. An opening by id with both present never loses a byte that only one of them holds, and opens the conversation whenever one file is shown to hold everything the other does:
+   - the same content: the compressed file is removed and the plain one opened;
+   - the plain file's content is a beginning of the compressed one's: the plain file is replaced by the whole content, published as the restore publishes, the compressed file removed, the conversation opened;
+   - what the compressed file decodes to, as far as it decodes, is a beginning of the plain file's content: the compressed file is removed and the plain one opened;
+   - anything else: refused, both kept, with an error that names both files.
+3. In each of these states the lists show the conversation once. If they show it twice today and the mending is not in this code, report it and leave it.
+4. Tests for the four cases, failing first where the behaviour changes; the three targets, the root check, formatting, clippy at 530, the validators. One commit: `fix(runtime): open a conversation whose plain and compressed files are both present`.
