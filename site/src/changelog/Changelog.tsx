@@ -79,7 +79,7 @@ const copy = {
     },
     summaries: {
       "v0.5.33":
-        "Press Ctrl+S to search Threads by conversation title. Review lets you stage or unstage files and hunks with s, commit staged changes with c, and see every push URL before confirming with p. Press o to open a file in your editor or Enter on a hunk to quote it in the main conversation's draft.",
+        "Press Ctrl+S to search Threads by conversation title. Review lets you stage or unstage files and hunks with s, commit staged changes with c, and see every push URL before confirming with p. Press o to open a file in your editor or Enter on a hunk to quote it in the main conversation's draft. The console lists agents and background tasks only in its Overview.",
       "v0.5.32":
         "When an async subagent gets a large tool result, its parent can still receive the result through task_wait. Type / during a turn to open the command menu in main or in the subagent's conversation. Esc closes the menu first. Saved conversations show each completed tool call once. A pending stop notice still tells main who stopped the subagent after a resume. Returning from its conversation keeps the panel or command page you just opened. git_status honours cancellation before it starts.",
       "v0.5.31":
@@ -741,7 +741,7 @@ const copy = {
     },
     summaries: {
       "v0.5.33":
-        "在控制台按 Ctrl+S，可以按会话标题搜索 Threads。在 Review 中，按 s 暂存或取消暂存文件与改动块，按 c 提交已暂存的改动，按 p 查看所有推送地址并确认。按 o 用编辑器打开文件，在改动块上按 Enter 可把它引用到主对话的草稿里。",
+        "在控制台按 Ctrl+S，可以按会话标题搜索 Threads。在 Review 中，按 s 暂存或取消暂存文件与改动块，按 c 提交已暂存的改动，按 p 查看所有推送地址并确认。按 o 用编辑器打开文件，在改动块上按 Enter 可把它引用到主对话的草稿里。控制台中的子代理和后台任务只在 Overview 里列出。",
       "v0.5.32":
         "工具结果太长被截断时，异步子代理可以继续运行，主代理仍能通过 task_wait 收到结果。主对话和运行中的子代理对话都可以输入 / 打开命令菜单，按 Esc 先关闭菜单。重新打开已保存的对话时，已完成的工具调用只显示一次。恢复会话后，尚未送达的停止通知仍会告诉主代理是你停的。回到主对话时，刚打开的面板或命令页也会保留。git_status 收到取消请求时，如果还没启动，就直接返回 cancelled。",
       "v0.5.31":
