@@ -931,6 +931,17 @@ Task 8 of the outline is two tasks. Task 8 is what the person sees and does abou
 
 A task paused by the person adds nothing: they did it, and `/schedule` shows it. A run under way is not this row's: it is an agent's row (Task 9). With nothing in any part there is no row.
 
+**S60. After Task 8's Step 1** (six answers in `task-28-report.md`, no code; Codex session `01a23f45-c543-7e60-84dd-724c9b36c958`). The answers are accepted: a separate watcher for the schedules on the alarms' stop token; the schedule store's clock for a task's times, bound into the state where `alarm_now_ms` is bound; the page's own wrapping and scrolling for the detail.
+
+1. *`Last run` in the detail.* A task holds `last_started_at_ms` and `last_outcome`, and they are not always of one run: a skip sets the outcome and puts the start back to the run before it, and a run under way has set the start while the outcome is still the last ended attempt's. The line is built from the task alone, with no history read and `task_details`'s arguments as ruled. Let *t* be the start of the last run that began and is not the one under way: `in_flight.previous_started_at_ms` when the task has a run in flight, otherwise `last_started_at_ms`.
+   - No `last_outcome`: no line.
+   - `last_outcome` is `skipped`: `Last run:  skipped`, and when *t* is known, ` · last started <YYYY-MM-DD HH:MM>` after it.
+   - Any other outcome: `Last run:  <YYYY-MM-DD HH:MM> · <outcome>` with *t*; if *t* can be absent there, the line is `Last run:  <outcome>` and the report says how.
+   - With a run under way, a line `Started:   <YYYY-MM-DD HH:MM>` (the run's `started_at_ms`) stands before `Last run:`.
+   The row's ` · last <outcome>` is `last_outcome` as the tool's `list` says it.
+2. *A query that matches nothing* reads `Nothing matches.` whatever the page holds, alarms alone included; `No alarms match.` goes, and the test that pins it changes with it. This is a fourth text S57 replaces.
+3. *Delete with a run under way.* The confirmation's sentence is `The current run will continue.` (Step 1's fourth answer: the run goes on, its outcome is kept in the history, and nothing is scheduled after it.)
+
 ---
 
 ### Task 8: Tasks in `/schedule`, the dock row, the person's controls
