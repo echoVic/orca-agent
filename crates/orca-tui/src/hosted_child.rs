@@ -8988,7 +8988,18 @@ pub(crate) mod tests {
             "{frame}"
         );
         reopened.state.command_surface = None;
-        assert_eq!(load_schedule_catalog(&mut reopened.state, &parent).len(), 2);
+        let mut saved_runs = load_schedule_catalog(&mut reopened.state, &parent);
+        assert_eq!(saved_runs.len(), 2);
+        let frame = crate::test_support::frame_string(&mut reopened.state, 145, 40);
+        assert!(!frame.contains("Subagents ·"), "{frame}");
+        for id in &saved_runs {
+            let path = orca_runtime::thread_store::compress_session(id).unwrap();
+            assert_eq!(path.extension().unwrap(), "zst");
+        }
+        let mut compressed_runs = load_schedule_catalog(&mut reopened.state, &parent);
+        saved_runs.sort();
+        compressed_runs.sort();
+        assert_eq!(compressed_runs, saved_runs);
         let frame = crate::test_support::frame_string(&mut reopened.state, 145, 40);
         assert!(!frame.contains("Subagents ·"), "{frame}");
         crate::surfaces::schedule::open(&mut reopened.state);

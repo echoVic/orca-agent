@@ -5559,6 +5559,31 @@ mod scheduled_runs {
 
     #[test]
     fn scheduled_child_has_marker_before_first_request() {
+        fn record_positions(history: impl io::BufRead) -> (usize, usize) {
+            let mut marker = None;
+            let mut first_turn_record = None;
+            for (index, line) in history.lines().enumerate() {
+                let record: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                match record["type"].as_str().unwrap() {
+                    "runtime.scheduled_run.marker" => assert!(marker.replace(index).is_none()),
+                    "conversation.message"
+                        if record["turn_id"].is_null() && record["message"]["role"] == "system" => {
+                    }
+                    "session.meta" | "runtime.surface_owner_epoch" => {}
+                    _ => {
+                        first_turn_record.get_or_insert(index);
+                    }
+                }
+            }
+            let marker = marker.expect("scheduled run marker");
+            let first_turn_record = first_turn_record.expect("at least one turn record");
+            assert!(
+                marker < first_turn_record,
+                "marker at {marker}, first turn record at {first_turn_record}"
+            );
+            (marker, first_turn_record)
+        }
+
         with_orca_home(|_| {
             let cwd = tempfile::tempdir().unwrap();
             let mut config = config(&cwd);
@@ -5589,6 +5614,20 @@ mod scheduled_runs {
                 live.run_id,
             );
             assert_eq!(bytes.lines().filter(|line| *line == expected).count(), 1);
+            let plain_positions = record_positions(bytes.as_bytes());
+            let page = orca_runtime::thread_store::list_session_page(0, 100, false, None).unwrap();
+            let mut summary = page
+                .sessions
+                .into_iter()
+                .find(|summary| Some(summary.session_id.as_str()) == child.session_id())
+                .expect("run in the saved catalog");
+            assert!(summary.is_scheduled_run_for_catalog().unwrap());
+            // The initial metadata can be visible before the controller writes the marker.
+            let before_marker = cwd.path().join("initial-child.jsonl");
+            fs::write(&before_marker, bytes.lines().next().unwrap()).unwrap();
+            summary.path = before_marker;
+            assert!(!summary.is_scheduled_run().unwrap());
+            assert!(summary.is_scheduled_run_for_catalog().unwrap());
             parent
                 .schedule_control(ScheduleControl::StopRun {
                     run_id: live.run_id.clone(),
@@ -5599,6 +5638,16 @@ mod scheduled_runs {
             if let Some(path) = std::env::var_os("ORCA_TEST_SCHEDULED_RUN_TRANSCRIPT") {
                 fs::copy(transcript(&child).path, path).unwrap();
             }
+            let compressed =
+                orca_runtime::thread_store::compress_session(child.session_id().unwrap()).unwrap();
+            let decoder =
+                zstd::stream::read::Decoder::new(fs::File::open(&compressed).unwrap()).unwrap();
+            assert_eq!(
+                record_positions(io::BufReader::new(decoder)),
+                plain_positions
+            );
+            summary.path = compressed;
+            assert!(summary.is_scheduled_run_for_catalog().unwrap());
         });
     }
 

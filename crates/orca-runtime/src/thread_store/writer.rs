@@ -767,6 +767,37 @@ pub(crate) fn open_history_reader(path: &Path) -> io::Result<Box<dyn BufRead>> {
     Ok(Box::new(BufReader::new(file)))
 }
 
+pub(super) fn catalog_scheduled_run(mut reader: impl BufRead) -> io::Result<bool> {
+    let mut line = Vec::new();
+    let mut scheduled_scope = false;
+    while let Some((size, _)) = read_bounded_line(&mut reader, &mut line, MAX_SESSION_LINE_BYTES)? {
+        if size > MAX_SESSION_LINE_BYTES {
+            break;
+        }
+        match serde_json::from_slice::<SessionRecord>(&line) {
+            Ok(SessionRecord::ScheduledRunMarker { .. }) => return Ok(true),
+            Ok(SessionRecord::Meta(meta)) => {
+                // The catalog can see the metadata before the launcher appends the marker.
+                scheduled_scope = meta.agent_scope.is_some_and(|scope| {
+                    crate::tasks::TaskRecord::is_scheduled_run_id(&scope.task_id)
+                });
+            }
+            // An initial system prompt is recorded during thread creation, outside any turn.
+            Ok(
+                SessionRecord::Message {
+                    turn_id: None,
+                    message: StoredMessage::System { .. },
+                    ..
+                }
+                | SessionRecord::SurfaceOwnerEpoch { .. },
+            ) => {}
+            _ => break,
+        }
+        line.clear();
+    }
+    Ok(scheduled_scope)
+}
+
 pub(crate) fn read_session_meta(path: &Path) -> io::Result<SessionMeta> {
     let mut meta = None;
     for record in iter_records(path, HydrateImages::NotToolMessages)? {
@@ -2912,6 +2943,18 @@ mod tests {
     const APPEND_PROBE_PATH: &str = "ORCA_THREAD_STORE_APPEND_PROBE_PATH";
     const APPEND_PROBE_WORKER: &str = "ORCA_THREAD_STORE_APPEND_PROBE_WORKER";
     const APPEND_PROBE_COUNT: &str = "ORCA_THREAD_STORE_APPEND_PROBE_COUNT";
+
+    #[test]
+    fn catalog_scheduled_run_consumes_only_through_the_first_turn_record() {
+        let startup = r#"{"type":"conversation.message","message":{"role":"system","content":"system prompt"}}"#;
+        let first_turn =
+            r#"{"type":"conversation.message","message":{"role":"user","content":"do the work"}}"#;
+        let prefix = format!("{startup}\n{first_turn}\n");
+        let history = format!("{prefix}{}", format!("{first_turn}\n").repeat(10_000));
+        let mut reader = io::Cursor::new(history.as_bytes());
+        assert!(!catalog_scheduled_run(&mut reader).unwrap());
+        assert_eq!(reader.position(), prefix.len() as u64);
+    }
 
     fn usage(input_tokens: u64, output_tokens: u64, cache_tokens: u64, cost: f64) -> UsageTotals {
         UsageTotals {

@@ -31,7 +31,7 @@ pub(crate) struct SessionCatalog {
     loaded_pages: usize,
     seen: HashSet<String>,
     children: HashMap<String, Vec<usize>>,
-    scheduled_children: HashSet<PathBuf>,
+    scheduled_children: HashMap<PathBuf, bool>,
     revision: u64,
     project_keys: HashMap<String, ProjectKey>,
 }
@@ -50,7 +50,7 @@ impl SessionCatalog {
             },
             seen: HashSet::new(),
             children: HashMap::new(),
-            scheduled_children: HashSet::new(),
+            scheduled_children: HashMap::new(),
             revision: 0,
             project_keys: HashMap::new(),
         };
@@ -94,7 +94,7 @@ impl SessionCatalog {
         }
         self.page = page;
         self.loaded_pages = 1;
-        self.rebuild_child_index();
+        self.rebuild_child_index(SessionSummary::is_scheduled_run_for_catalog);
     }
 
     pub(crate) fn has_more(&self) -> bool {
@@ -126,7 +126,7 @@ impl SessionCatalog {
         self.page.next_offset = page.next_offset.filter(|next| *next > offset);
         self.page.backfill_complete = page.backfill_complete;
         self.loaded_pages += 1;
-        self.rebuild_child_index();
+        self.rebuild_child_index(SessionSummary::is_scheduled_run_for_catalog);
         Ok(true)
     }
 
@@ -212,26 +212,24 @@ impl SessionCatalog {
         self.revision
     }
 
-    fn rebuild_child_index(&mut self) {
+    fn rebuild_child_index(&mut self, classify: impl Fn(&SessionSummary) -> io::Result<bool>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.children.clear();
-        self.scheduled_children = self
-            .page
-            .sessions
-            .iter()
-            .filter(|session| {
-                session.is_child_thread() && session.is_scheduled_run().unwrap_or(false)
-            })
-            .map(|session| session.path.clone())
-            .collect();
         let sessions = &self.page.sessions;
         for (index, session) in sessions.iter().enumerate() {
             if session.archived == self.archived
                 && session.is_child_thread()
                 && let Some(parent) = &session.parent_id
             {
+                let scheduled = self
+                    .scheduled_children
+                    .entry(session.path.clone())
+                    .or_insert_with(|| classify(session).unwrap_or(false));
+                if *scheduled {
+                    continue;
+                }
                 self.children.entry(parent.clone()).or_default().push(index);
             }
         }
@@ -249,7 +247,6 @@ impl SessionCatalog {
             .into_iter()
             .flatten()
             .map(|&index| &self.page.sessions[index])
-            .filter(|session| !self.scheduled_children.contains(&session.path))
     }
 }
 
@@ -344,6 +341,74 @@ mod tests {
                 backfill_complete: true,
             },
         )
+    }
+
+    const RUN_MARKER: &str = concat!(
+        r#"{"type":"runtime.scheduled_run.marker","ignorable":true,"version":1,"owner_session":"parent","task_id":"s1","run_id":"r1","due_at_ms":0}"#,
+        "\n"
+    );
+
+    #[test]
+    fn child_catalog_stops_at_the_first_turn_record() {
+        let home = tempfile::tempdir().unwrap();
+        let mut child = summary("ordinary", "/work/current");
+        child.parent_id = Some("parent".into());
+        child.path = home.path().join("ordinary.jsonl");
+        let message = "{\"type\":\"conversation.message\",\"message\":{\"role\":\"user\",\"content\":\"work\"}}\n";
+        std::fs::write(
+            &child.path,
+            format!("{}{RUN_MARKER}", message.repeat(10_000)),
+        )
+        .unwrap();
+        assert!(child.is_scheduled_run().unwrap());
+        assert_eq!(catalog(vec![child]).children_of("parent").count(), 1);
+    }
+
+    #[test]
+    fn child_catalog_keeps_classifications_when_pages_change() {
+        let home = tempfile::tempdir().unwrap();
+        let child = |id: &str| {
+            let mut session = summary(id, "/work/current");
+            session.parent_id = Some("parent".into());
+            session.path = home.path().join(format!("{id}.jsonl"));
+            session
+        };
+        let ordinary = child("ordinary");
+        let scheduled = child("scheduled");
+        let additional = child("additional");
+        std::fs::write(&ordinary.path, "").unwrap();
+        std::fs::write(&scheduled.path, RUN_MARKER).unwrap();
+        std::fs::write(&additional.path, RUN_MARKER).unwrap();
+        let page = SessionSummaryPage {
+            sessions: vec![ordinary.clone(), scheduled.clone()],
+            next_offset: Some(2),
+            backfill_complete: true,
+        };
+        let mut catalog = SessionCatalog::from_page("/work/current", page.clone());
+        let visible = |catalog: &SessionCatalog| {
+            catalog
+                .children_of("parent")
+                .map(|row| row.session_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&catalog), ["ordinary"]);
+        catalog.rebuild_child_index(|_| panic!("read a cached conversation again"));
+        assert_eq!(visible(&catalog), ["ordinary"]);
+        // Make a second read of either path observable in the list.
+        std::fs::write(&ordinary.path, RUN_MARKER).unwrap();
+        std::fs::remove_file(&scheduled.path).unwrap();
+        catalog.replace_page(page);
+        assert_eq!(visible(&catalog), ["ordinary"]);
+        assert!(
+            catalog
+                .load_more_with(|_, _, _| Ok(SessionSummaryPage {
+                    sessions: vec![additional],
+                    next_offset: None,
+                    backfill_complete: true,
+                }))
+                .unwrap()
+        );
+        assert_eq!(visible(&catalog), ["ordinary"]);
     }
 
     #[test]

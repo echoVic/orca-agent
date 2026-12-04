@@ -160,6 +160,11 @@ impl SessionSummary {
         super::retention::has_scheduled_run_marker(&self.path)
     }
 
+    /// Classifies a saved child from the records before and including its first turn record.
+    pub fn is_scheduled_run_for_catalog(&self) -> io::Result<bool> {
+        super::writer::catalog_scheduled_run(super::writer::open_history_reader(&self.path)?)
+    }
+
     /// A thread a subagent or workflow child ran in: it records the thread
     /// that started it, and unlike a fork it is not a conversation of its
     /// own to resume.
