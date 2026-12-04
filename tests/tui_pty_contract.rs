@@ -3805,8 +3805,6 @@ fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
 fn tui_console_overview_click_opens_a_running_agents_conversation() {
     let (mut process, mut output, _home, cwd) = surface_terminal(None);
     resize_console_wide(&mut process, &mut output);
-    process.write(b"\x14").unwrap();
-    assert_screen_shows(&process, &mut output, "Threads", "open the console");
 
     let marker = cwd.path().join("release-overview-agent");
     process
@@ -3818,29 +3816,25 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
             .as_bytes(),
         )
         .unwrap();
+    // The dock shows when the running task has started its own turn.
+    assert_screen_has_text(&process, &mut output, "thinking,", "child has not started");
+    process.write(b"\x14").unwrap();
+    let is_running_agent_row = |line: &str| {
+        let right = line.chars().skip(113).collect::<String>();
+        right.contains("mock_stream_release_marker") && right.contains("· running")
+    };
     let frame = wait_for_screen(
         &process,
         &mut output,
         |screen| {
             screen.contains("Subagents · 1")
-                && screen.lines().any(|line| {
-                    line.chars()
-                        .skip(113)
-                        .collect::<String>()
-                        .contains("· running")
-                })
+                && screen.lines().any(is_running_agent_row)
+                && screen.contains("· local")
         },
         "Overview did not show the running agent",
     );
     assert!(!frame.contains("Agents 1 active"), "{frame}");
-    let row = frame
-        .lines()
-        .position(|line| {
-            let right = line.chars().skip(113).collect::<String>();
-            right.contains("mock_stream_release_marker") && right.contains("· running")
-        })
-        .unwrap()
-        + 1;
+    let row = frame.lines().position(is_running_agent_row).unwrap() + 1;
     process
         .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
         .unwrap();
@@ -3873,10 +3867,14 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
         |screen| {
             screen.lines().any(|line| {
                 line.contains("← Main · mock_stream_release_marker") && line.contains("· done")
-            }) && screen.contains("Main is idle")
+            })
         },
         "the agent view did not settle after release",
     );
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Main is idle", "main did not settle");
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "reopen the console");
     process.write(b"\x1b[<0;10;3M\x1b[<0;10;3m").unwrap();
     wait_for_screen(
         &process,
