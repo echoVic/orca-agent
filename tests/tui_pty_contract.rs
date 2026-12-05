@@ -5079,8 +5079,12 @@ done
     wait_for_screen(
         &process,
         &mut output,
-        |screen| screen.contains("Message Orca") && !screen.contains("mock_offered_tools"),
-        "new conversation composer",
+        |screen| {
+            screen.contains("Started a new conversation.")
+                && screen.contains("Message Orca")
+                && !screen.contains("mock_offered_tools")
+        },
+        "new conversation started and composer ready",
     );
     process.write(b"/mcp\r").unwrap();
     assert_screen_shows(
