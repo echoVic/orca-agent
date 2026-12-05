@@ -172,7 +172,7 @@ impl SessionCatalog {
                 .map(|session| session_catalog_identity(session).to_owned())
                 .collect();
             cache_project_key(&mut self.project_keys, &summary.cwd);
-            self.rebuild_child_index();
+            self.rebuild_child_index(SessionSummary::is_scheduled_run_for_catalog);
         }
     }
 
