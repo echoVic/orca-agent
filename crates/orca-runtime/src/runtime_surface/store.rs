@@ -4090,11 +4090,12 @@ impl JsonlSurfaceCommitLedger {
                 &event.event,
                 SurfaceEvent::Context(SurfaceContextSnapshot {
                     compaction: CompactionState::Completed {
-                        reason: CompactionReason::Manual,
+                        reason: CompactionReason::Automatic,
+                        status_text,
                         ..
                     },
                     ..
-                })
+                }) if status_text.as_str() == "compacted context manually"
             )
         });
         if !completes_manual_compaction {

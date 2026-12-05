@@ -2456,7 +2456,7 @@ mod alarm_firing {
         }
     }
 
-    fn idle(thread: &RuntimeThreadHandle) {
+    pub(super) fn idle(thread: &RuntimeThreadHandle) {
         wait_for(
             || matches!(thread.state(), Ok(RuntimeThreadState::Idle)),
             "thread did not go idle",
@@ -3585,11 +3585,18 @@ mod scheduled_runs {
     fn schedule_card_follow(
         thread: &RuntimeThreadHandle,
     ) -> orca_runtime::runtime_host::QueueSurfaceFollow {
+        follow_queued_turn(thread, "schedule my work")
+    }
+
+    fn follow_queued_turn(
+        thread: &RuntimeThreadHandle,
+        prompt: &str,
+    ) -> orca_runtime::runtime_host::QueueSurfaceFollow {
         let (sender, follows) = mpsc::channel();
         thread.set_prompt_queue_surface_observer(Arc::new(|_: &EventEnvelope| Ok(())), sender);
         thread
             .prompt_queue(PromptQueueAction::Add {
-                input: PromptQueueInput::text("schedule my work"),
+                input: PromptQueueInput::text(prompt),
             })
             .unwrap();
         follows.recv_timeout(LIVENESS).unwrap()
@@ -3642,6 +3649,355 @@ mod scheduled_runs {
                 .unwrap(),
             MutationReply::Committed { .. }
         ));
+    }
+
+    fn compact_attachment(
+        thread: &RuntimeThreadHandle,
+    ) -> orca_runtime::surface::FreshSurfaceAttachment {
+        let AttachResult::FreshAttached { attachment } =
+            thread.surface().attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([
+                    SurfaceCapability::ReadSnapshot,
+                    SurfaceCapability::SubmitOperation,
+                    SurfaceCapability::ControlBoundOperation,
+                ]),
+                interaction_capabilities: BTreeSet::new(),
+            })
+        else {
+            panic!("attach for manual compaction");
+        };
+        attachment
+    }
+
+    fn compact(thread: &RuntimeThreadHandle) {
+        let attachment = compact_attachment(thread);
+        let MutationReply::Committed { value, .. } = attachment
+            .client
+            .manual_compact(
+                SurfaceRequestId::new(),
+                attachment.baseline.snapshot.context.revision,
+            )
+            .unwrap()
+        else {
+            panic!("manual compaction was rejected");
+        };
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(SurfaceRequestId::new(), value.operation_id)
+            .unwrap();
+        let WaitOperationTerminalResult::Terminal { value } = terminal else {
+            panic!("manual compaction did not reach a terminal");
+        };
+        assert!(
+            matches!(value.terminal, SurfaceOperationTerminal::Succeeded { .. }),
+            "manual compaction must succeed: {:?}",
+            value.terminal
+        );
+    }
+
+    fn reply_with_usage(request: super::alarm_firing::Request) {
+        request.reply(
+            json!({"choices": [{"delta": {"content": "usage reply"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 123, "completion_tokens": 10, "total_tokens": 133}}),
+        );
+    }
+
+    fn usage_turn(thread: &RuntimeThreadHandle, provider: &Provider, kept: &[&str]) {
+        let follow = follow_queued_turn(thread, "reply after manual compaction");
+        let request = provider.next();
+        let messages = request.body()["messages"].as_array().unwrap();
+        for id in kept {
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m["role"] == "tool" && m["tool_call_id"] == *id)
+            );
+            assert!(messages.iter().any(|m| {
+                m["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| calls.iter().any(|call| call["id"] == *id))
+            }));
+        }
+        reply_with_usage(request);
+        let terminal = follow
+            .client
+            .wait_operation_terminal(SurfaceRequestId::new(), follow.operation)
+            .unwrap();
+        assert!(
+            matches!(terminal, WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, SurfaceOperationTerminal::Succeeded { .. }))
+        );
+        assert_eq!(surface_snapshot(thread).context.used_tokens, 123);
+    }
+
+    fn saved_batches(thread: &RuntimeThreadHandle) -> Vec<serde_json::Value> {
+        fs::read_to_string(transcript(thread).path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|r| r["type"] == "runtime.surface_commit.prepared")
+            .map(|r| r["batch"]["events"].clone())
+            .collect()
+    }
+
+    fn manual_compaction_case(case: &str) {
+        use orca_runtime::surface::{SurfaceAllowDeny, SurfaceItem, SurfaceToolResultKind};
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            fs::write(cwd.path().join("kept.txt"), "kept contents").unwrap();
+            let mut config = config(&cwd);
+            if case == "denied" {
+                config.permission_rules.rules.push(
+                    orca_core::approval_rules::PermissionRule::whole_tool(
+                        "edit",
+                        orca_core::approval_types::Decision::Prompt,
+                    ),
+                );
+            }
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config.clone(), case).unwrap();
+            let alarm = (case == "alarm").then(|| {
+                let store = thread.alarms().unwrap();
+                (
+                    store.clone(),
+                    store
+                        .set(store.now_ms() + 60 * MINUTE, "pending alarm")
+                        .unwrap(),
+                )
+            });
+            if case == "agent" {
+                finish_background_agent(&thread, "kept agent result");
+            }
+            let mut follow = schedule_card_follow(&thread);
+            let call = |id, name, arguments: serde_json::Value, index| {
+                json!({
+                    "index": index, "id": id, "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                })
+            };
+            let (kept, kind) = match case {
+                "text" | "alarm" | "agent" => (vec![], SurfaceToolResultKind::Success),
+                "multiple" => (vec!["kept-1", "kept-2"], SurfaceToolResultKind::Success),
+                "failed" => (vec!["kept-1"], SurfaceToolResultKind::Failed),
+                "denied" => (vec!["kept-1"], SurfaceToolResultKind::Denied),
+                _ => (vec!["kept-1"], SurfaceToolResultKind::Success),
+            };
+            let request = provider.next();
+            if case == "agent" {
+                assert!(
+                    request
+                        .body()
+                        .to_string()
+                        .contains("kept agent result: done")
+                );
+            }
+            if kept.is_empty() {
+                request.finish();
+            } else {
+                match case {
+                    "multiple" => request.reply(json!({"choices": [{"delta": {
+                        "reasoning_content": "Read twice.", "tool_calls": [
+                            call("kept-1", "read_file", json!({"path":"kept.txt"}), 0),
+                            call("kept-2", "read_file", json!({"path":"kept.txt"}), 1)
+                        ]}, "finish_reason": "tool_calls"}]})),
+                    "failed" => request.call("kept-1", "read_file", json!({"path":"missing.txt"})),
+                    "denied" => request.call("kept-1", "edit", json!({"path":"kept.txt", "old_text":"kept", "new_text":"changed"})),
+                    "schedule" => request.call("kept-1", "schedule", json!({"action":"create", "name":"Kept card", "prompt":"Count commits.", "every":{"n":1,"unit":"days"}})),
+                    _ => request.call("kept-1", "read_file", json!({"path":"kept.txt"})),
+                }
+                if matches!(case, "schedule" | "denied") {
+                    let card = next_schedule_card(&mut follow);
+                    answer_schedule_card(
+                        &follow,
+                        card,
+                        if case == "denied" {
+                            SurfaceAllowDeny::Deny
+                        } else {
+                            SurfaceAllowDeny::Allow
+                        },
+                    );
+                }
+                if case != "denied" {
+                    provider.next().finish();
+                }
+            }
+            let terminal = follow
+                .client
+                .wait_operation_terminal(SurfaceRequestId::new(), follow.operation.clone())
+                .unwrap();
+            let WaitOperationTerminalResult::Terminal { value } = terminal else {
+                panic!("seed turn did not settle");
+            };
+            if case != "denied" {
+                assert!(matches!(
+                    value.terminal,
+                    SurfaceOperationTerminal::Succeeded { .. }
+                ));
+            }
+            let client = follow.client.clone();
+            drop(follow);
+            thread.detach_prompt_queue_surface();
+            let _ = thread.surface().detach(
+                &client,
+                orca_runtime::surface::DetachRequest {
+                    request_id: SurfaceRequestId::new(),
+                },
+            );
+            super::alarm_firing::idle(&thread);
+            let before = surface_snapshot(&thread);
+            for id in &kept {
+                assert!(
+                    before.items.iter().any(|item| matches!(item,
+                    SurfaceItem::ToolResultMessage { tool_call_id, terminal, .. }
+                    if tool_call_id.as_str() == *id && terminal.kind == kind)),
+                    "missing result {id} of kind {kind:?}: {:?}",
+                    before.tools
+                );
+            }
+            if case == "schedule" {
+                assert_eq!(thread.schedules().unwrap().list()[0].name, "Kept card");
+            }
+            compact(&thread);
+            if case == "text" {
+                usage_turn(&thread, &provider, &kept);
+            }
+            let saved = saved_batches(&thread);
+            let receipt = saved
+                .iter()
+                .position(|batch| {
+                    batch.as_array().unwrap().iter().any(|entry| {
+                        entry["event"]["Context"]["compaction"]["Completed"]["status_text"]
+                            == "compacted context manually"
+                    })
+                })
+                .expect("manual receipt");
+            let completion = saved[receipt].as_array().unwrap();
+            assert_eq!(completion.len(), 1, "completion changes no item");
+            let context = &completion[0]["event"]["Context"];
+            assert_eq!(context["compaction"]["Completed"]["reason"], "Automatic");
+            let idle = saved[receipt + 1].as_array().unwrap();
+            assert_eq!(idle.len(), 1);
+            assert_eq!(idle[0]["event"]["Context"]["compaction"], "Idle");
+            assert_eq!(
+                idle[0]["event"]["Context"]["window_id"],
+                context["window_id"]
+            );
+            if let Some((store, alarm)) = alarm {
+                assert!(store.list().contains(&alarm));
+            }
+            let id = thread.session_id().unwrap().to_owned();
+            host.shutdown().unwrap();
+            config.history_mode = HistoryMode::Resume(id);
+            let host = RuntimeHost::start().unwrap();
+            let reopened = host
+                .start_thread(config, "reopen compacted conversation")
+                .unwrap();
+            let after = surface_snapshot(&reopened);
+            assert!(
+                after.items.starts_with(&before.items),
+                "reopen must retain original rows in order"
+            );
+            if case != "text" {
+                assert_eq!(before.items, after.items);
+                assert_eq!(before.transcript_positions, after.transcript_positions);
+                usage_turn(&reopened, &provider, &kept);
+            }
+            let saved = saved_batches(&reopened);
+            assert!(
+                !saved[receipt + 1..].iter().any(|batch| batch
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| !entry["event"]["Context"]["compaction"]["Completed"].is_null())),
+                "ordinary updates must not repeat the compaction receipt"
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn s80_manual_compaction_text_usage() {
+        manual_compaction_case("text");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_one_result() {
+        manual_compaction_case("one");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_multiple_results() {
+        manual_compaction_case("multiple");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_failed_result() {
+        manual_compaction_case("failed");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_refused_result() {
+        manual_compaction_case("denied");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_schedule_card() {
+        manual_compaction_case("schedule");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_pending_alarm() {
+        manual_compaction_case("alarm");
+    }
+    #[test]
+    fn s80_manual_compaction_keeps_agent_result() {
+        manual_compaction_case("agent");
+    }
+
+    #[test]
+    fn s80_legacy_completed_manual_can_take_usage_and_compact_again() {
+        with_orca_home(|home| {
+            // The fixture was recorded by the pre-S80 hosted path. It has a
+            // committed Manual completion with an exact rebuild, but no Idle.
+            let fixture = zstd::decode_all(
+                &include_bytes!("fixtures/manual-compaction-before-s80.jsonl.zst")[..],
+            )
+            .unwrap();
+            let fixture = String::from_utf8(fixture).unwrap();
+            let meta: serde_json::Value =
+                serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+            let id = meta["session_id"].as_str().unwrap().to_owned();
+            let cwd = tempfile::tempdir().unwrap();
+            let fixture = fixture.replace(
+                "\"S80_FIXTURE_WORKSPACE\"",
+                &serde_json::to_string(cwd.path()).unwrap(),
+            );
+            let sessions = home.join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(sessions.join(format!("{id}.jsonl")), fixture).unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            config.history_mode = HistoryMode::Resume(id);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config, "legacy completed manual compaction")
+                .unwrap();
+            let batches = saved_batches(&thread);
+            assert!(
+                batches
+                    .iter()
+                    .any(|batch| batch.as_array().unwrap().iter().any(
+                        |entry| entry["event"]["Context"]["compaction"]["Completed"]["reason"]
+                            == "Manual"
+                    ))
+            );
+            usage_turn(&thread, &provider, &[]);
+            assert_eq!(
+                surface_snapshot(&thread).context.compaction,
+                CompactionState::Idle
+            );
+            let before = surface_snapshot(&thread);
+            compact(&thread);
+            assert_eq!(surface_snapshot(&thread).items, before.items);
+            host.shutdown().unwrap();
+        });
     }
 
     fn schedule_card_saves_committed_call(
@@ -7874,6 +8230,9 @@ fn capability_controller_trace_equivalence() {
                     {
                         trace.push("compaction_completed");
                     }
+                    CompactionState::Idle if trace.last() == Some(&"compaction_completed") => {
+                        trace.push("compaction_idle");
+                    }
                     _ => {}
                 },
                 SurfaceEvent::Operation(OperationPatch::Terminal { record })
@@ -7890,6 +8249,7 @@ fn capability_controller_trace_equivalence() {
         vec![
             "compaction_running",
             "compaction_completed",
+            "compaction_idle",
             "terminal_committed",
         ]
     );

@@ -665,7 +665,6 @@ impl ThreadActor {
                 self.operation_recovery.pending_manual_compaction = Some(pending);
                 return;
             }
-            pending.active.surface_manual_compaction_committed = true;
             if let Err(error) =
                 self.finish_generation(pending.active, Ok(pending.result), pending.allow_resume)
             {
@@ -1501,7 +1500,10 @@ impl ThreadActor {
         if self.active.is_some()
             || self.operation_recovery.pending_manual_compaction.is_some()
             || !self.background_controller.is_empty()
-            || !self.resident_surface.interactions.is_empty()
+            || self
+                .resident_surface
+                .interactions
+                .has_unsettled_interactions()
             || !self
                 .resident_surface
                 .interactions
@@ -1549,7 +1551,7 @@ impl ThreadActor {
             .context
             .revision
             .get()
-            .checked_add(2)
+            .checked_add(3)
             .and_then(|revision| surface::ContextRevision::try_new(revision).ok())
             .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
         let operation_id =

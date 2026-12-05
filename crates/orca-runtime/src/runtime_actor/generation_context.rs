@@ -420,7 +420,9 @@ impl GenerationContextController {
             surface::ContextWindowId::for_compaction(&context.window_id, &fence.operation_id);
         context.compaction = surface::CompactionState::Completed {
             operation_id: fence.operation_id.clone(),
-            reason: surface::CompactionReason::Manual,
+            // The surface reason describes item treatment. Manual means the
+            // historical rebuild. Automatic keeps the transcript items.
+            reason: surface::CompactionReason::Automatic,
             strategy: surface::NonEmptyText::try_new(
                 compaction.map_or("manual", |outcome| outcome.strategy),
             )
@@ -430,33 +432,12 @@ impl GenerationContextController {
             collapsed_messages: before_messages.saturating_sub(after_messages),
             status_text: surface::DisplayText::new("compacted context manually"),
         };
-        let scope = surface::SurfaceScope::Generation {
-            fence: fence.clone(),
-        };
-        let mut events = Vec::new();
-        if let Some(compaction) = compaction {
-            let item_patches =
-                surface::manual_compaction_item_patches(&snapshot.items, &compaction.after)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "manual compaction result cannot materialize every typed item",
-                        )
-                    })?;
-            events.extend(
-                item_patches
-                    .into_iter()
-                    .map(|patch| (scope.clone(), surface::SurfaceEvent::Item(patch))),
-            );
-        }
-        events.push((scope, surface::SurfaceEvent::Context(context)));
-        if events.len() as u64 > surface::SURFACE_COMMIT_BATCH_EVENT_LIMIT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "typed manual compaction completion exceeds one durable batch",
-            ));
-        }
-        Ok(events)
+        Ok(vec![(
+            surface::SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            surface::SurfaceEvent::Context(context),
+        )])
     }
 
     pub(crate) fn manual_compaction_idle_events(
@@ -467,11 +448,12 @@ impl GenerationContextController {
         if !matches!(
             &snapshot.context.compaction,
             surface::CompactionState::Running { operation_id, .. }
+                | surface::CompactionState::Completed { operation_id, .. }
                 if operation_id == &fence.operation_id
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "typed manual compaction context is not running",
+                "typed manual compaction context belongs to another operation or is idle",
             ));
         }
         let mut context = snapshot.context.clone();
@@ -1101,6 +1083,9 @@ pub(crate) fn next_provider_context_snapshot(
     let mut next = current.clone();
     next.revision = revision;
     next.used_tokens = used_tokens;
+    if matches!(next.compaction, surface::CompactionState::Completed { .. }) {
+        next.compaction = surface::CompactionState::Idle;
+    }
     Some(next)
 }
 

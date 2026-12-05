@@ -162,8 +162,13 @@ impl<ToolRecoveryOwner, PermissionRecoveryOwner, ContinuationRecoveryOwner, Deta
         self.interactions.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.interactions.is_empty()
+    pub(crate) fn has_unsettled_interactions(&self) -> bool {
+        self.interactions.values().any(|interaction| {
+            (interaction.winning_receipt.is_none() && interaction.cancelled.is_none())
+                || interaction.waiter.is_some()
+        }) || !self.cold_recovery_owners.is_empty()
+            || !self.cold_recovery_permission_owners.is_empty()
+            || !self.continuation_turn_owners.is_empty()
     }
 }
 

@@ -12160,6 +12160,12 @@ fn surface_context_limit_event(
     context.revision =
         surface::ContextRevision::try_new(context.revision.get().checked_add(1)?).ok()?;
     context.limit_tokens = limit_tokens;
+    if matches!(
+        context.compaction,
+        surface::CompactionState::Completed { .. }
+    ) {
+        context.compaction = surface::CompactionState::Idle;
+    }
     // The reducer rejects usage above the ceiling; provider usage is clamped
     // to it the same way.
     context.used_tokens = context.used_tokens.min(limit_tokens);
@@ -15599,7 +15605,6 @@ struct ActiveOperation {
     generation: ActiveGeneration,
     surface_operation: Option<surface::SurfaceOperationFence>,
     surface_manual_compaction_before_messages: Option<u64>,
-    surface_manual_compaction_committed: bool,
     surface_manual_compaction_prepared: Option<surface::SurfaceCommitBatch>,
     surface_terminalization: Option<surface::TerminalizationCause>,
     surface_execution_failure: Option<surface::GenerationExecutionFailureClass>,
@@ -21468,7 +21473,6 @@ impl ThreadActor {
                     generation,
                     surface_operation: None,
                     surface_manual_compaction_before_messages: None,
-                    surface_manual_compaction_committed: false,
                     surface_manual_compaction_prepared: None,
                     surface_terminalization: None,
                     surface_execution_failure: None,
@@ -23830,9 +23834,26 @@ impl ThreadActor {
                             .take_manual_compaction_outcome()
                     })
                     .flatten();
-                if active.surface_manual_compaction_before_messages.is_some()
-                    && !active.surface_manual_compaction_committed
+                while active.surface_manual_compaction_before_messages.is_some()
+                    && !matches!(
+                        self.resident_surface
+                            .coordinator
+                            .state()
+                            .snapshot()
+                            .context
+                            .compaction,
+                        surface::CompactionState::Idle
+                    )
                 {
+                    let running = matches!(
+                        self.resident_surface
+                            .coordinator
+                            .state()
+                            .snapshot()
+                            .context
+                            .compaction,
+                        surface::CompactionState::Running { .. }
+                    );
                     let completed = matches!(
                         &result.outcome,
                         GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
@@ -23840,7 +23861,7 @@ impl ThreadActor {
                             ..
                         })
                     );
-                    let batch = if completed {
+                    let batch = if running && completed {
                         if manual_compaction.is_some() {
                             active
                                 .surface_manual_compaction_prepared
@@ -23884,7 +23905,6 @@ impl ThreadActor {
                             });
                         return Ok(());
                     }
-                    active.surface_manual_compaction_committed = true;
                 }
                 surface_usage = result.usage_delta;
                 self.usage_ledger.add(result.usage_delta);
@@ -31292,11 +31312,10 @@ mod tests {
                 )
         ));
         let refreshed = fresh_surface_attachment(&surface);
-        assert!(matches!(
-            &refreshed.baseline.snapshot.context.compaction,
-            surface::CompactionState::Completed { operation_id, .. }
-                if operation_id == &output.operation_id
-        ));
+        assert_eq!(
+            refreshed.baseline.snapshot.context.compaction,
+            surface::CompactionState::Idle
+        );
         assert_ne!(
             refreshed.baseline.snapshot.context.window_id, initial_window_id,
             "successful compaction must advance the model-visible context identity"
