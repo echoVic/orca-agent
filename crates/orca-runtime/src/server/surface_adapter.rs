@@ -3178,6 +3178,116 @@ mod tests {
             .unwrap_or_else(|_| panic!("{failure}"));
     }
 
+    #[test]
+    fn compressed_archive_resumes_through_app_server_adapter() {
+        use crate::thread_store::{archive_session, compress_session};
+
+        crate::history::with_redirected_orca_home("compressed-jsonl-resume", |home| {
+            let config = test_run_config(home.to_path_buf());
+            let mut seed = JsonlSurfaceAdapter::start().unwrap();
+            let id = seed.start_thread(&config).unwrap();
+            seed.shutdown().unwrap();
+            let plain = archive_session(&id).unwrap();
+            let compressed = compress_session(&id).unwrap();
+            let mut server = JsonlSurfaceAdapter::start().unwrap();
+            assert_eq!(server.resume_thread(&config, &id).unwrap(), id);
+            assert!(plain.is_file());
+            assert!(!compressed.exists());
+            server.shutdown().unwrap();
+        });
+    }
+
+    enum ArchiveSiblings {
+        Equal,
+        ShortPlain,
+        ShortCompressed,
+        Divergent,
+        TrailingWhitespace,
+    }
+
+    fn resume_archive_siblings(case: ArchiveSiblings) {
+        use crate::thread_store::{archive_session, load_session};
+        use std::fs;
+
+        crate::history::with_redirected_orca_home("archive-siblings", |home| {
+            let config = test_run_config(home.to_path_buf());
+            let mut seed = JsonlSurfaceAdapter::start().unwrap();
+            let id = seed.start_thread(&config).unwrap();
+            seed.shutdown().unwrap();
+            let plain = archive_session(&id).unwrap();
+            let compressed = plain.with_extension("jsonl.zst");
+            let whole = fs::read(&plain).unwrap();
+            let prefix_len = whole.iter().position(|byte| *byte == b'\n').unwrap() / 2;
+            let (prefix, suffix) = whole.split_at(prefix_len);
+            let encode = |bytes: &[u8]| zstd::stream::encode_all(bytes, 0).unwrap();
+            let mut plain_bytes = whole.clone();
+            let mut compressed_bytes = encode(&whole);
+            match case {
+                ArchiveSiblings::Equal => {}
+                ArchiveSiblings::ShortPlain => plain_bytes.truncate(prefix_len),
+                ArchiveSiblings::ShortCompressed => {
+                    compressed_bytes = encode(prefix);
+                    compressed_bytes.extend_from_slice(&encode(suffix)[..6]);
+                }
+                ArchiveSiblings::Divergent => {
+                    plain_bytes.extend_from_slice(b" \n");
+                    let mut different = whole.clone();
+                    different.extend_from_slice(b"\t\n");
+                    compressed_bytes = encode(&different);
+                }
+                ArchiveSiblings::TrailingWhitespace => plain_bytes.extend_from_slice(b" \t"),
+            }
+            fs::write(&plain, &plain_bytes).unwrap();
+            fs::write(&compressed, &compressed_bytes).unwrap();
+
+            let mut server = JsonlSurfaceAdapter::start().unwrap();
+            let result = server.resume_thread(&config, &id);
+            if matches!(case, ArchiveSiblings::Divergent) {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&*plain.to_string_lossy()), "{error}");
+                assert!(error.contains(&*compressed.to_string_lossy()), "{error}");
+                assert_eq!(fs::read(&plain).unwrap(), plain_bytes);
+                assert_eq!(fs::read(&compressed).unwrap(), compressed_bytes);
+            } else {
+                assert_eq!(result.unwrap(), id);
+                assert!(!compressed.exists());
+                let expected = if matches!(case, ArchiveSiblings::TrailingWhitespace) {
+                    &plain_bytes
+                } else {
+                    &whole
+                };
+                assert!(fs::read(&plain).unwrap().starts_with(expected));
+                assert_eq!(load_session(&id).unwrap().path, plain);
+            }
+            server.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_equal_contents() {
+        resume_archive_siblings(ArchiveSiblings::Equal);
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_short_plaintext() {
+        resume_archive_siblings(ArchiveSiblings::ShortPlain);
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_truncated_compression() {
+        resume_archive_siblings(ArchiveSiblings::ShortCompressed);
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_divergent_contents_is_refused() {
+        resume_archive_siblings(ArchiveSiblings::Divergent);
+    }
+
+    #[test]
+    fn resume_archive_siblings_preserves_unique_trailing_whitespace() {
+        resume_archive_siblings(ArchiveSiblings::TrailingWhitespace);
+    }
+
     fn test_interactions() -> JsonlInteractionTransport {
         let admission = JsonlConnectionAdmission::new_ephemeral();
         JsonlInteractionTransport::new(

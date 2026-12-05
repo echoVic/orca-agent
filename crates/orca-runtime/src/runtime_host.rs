@@ -95,6 +95,8 @@ use crate::runtime_actor::operation_recovery::{
 };
 use crate::runtime_execution_policy::RuntimeExecutionPolicyHandle;
 use crate::runtime_surface as surface;
+use crate::schedules::delivery::{DeliveryFeed, PresentedDelivery};
+use crate::schedules::{RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView};
 use crate::tasks::{
     DetachedPermissionRequest, DurableTypedProviderOutcome, MainSessionTerminalUpdate,
     TaskRegistry, detached_permission_interaction_id,
@@ -115,6 +117,8 @@ mod thread_actor_goal;
 mod thread_actor_interaction;
 #[path = "runtime_actor/thread_actor_operation.rs"]
 mod thread_actor_operation;
+#[path = "runtime_actor/thread_actor_schedules.rs"]
+mod thread_actor_schedules;
 #[path = "runtime_actor/thread_actor_shell_tasks.rs"]
 mod thread_actor_shell_tasks;
 #[path = "runtime_actor/thread_actor_task_workflow.rs"]
@@ -174,6 +178,13 @@ pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
 pub enum AlarmControl {
     Cancel { id: String },
     Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleControl {
+    RunNow { id: String },
+    StopRun { run_id: String },
+    Leave,
 }
 
 const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
@@ -2568,6 +2579,7 @@ pub struct RuntimeThreadStartRequest {
     agent_type: Option<orca_core::subagent_types::SubagentType>,
     agent_task_id: Option<String>,
     agent_task_registry: Option<TaskRegistry>,
+    scheduled_run: Option<Arc<crate::schedules::run::ScheduledRunContext>>,
     mcp_registry: Option<McpRegistry>,
     prepared_record_meta: Option<SessionMeta>,
     prepared_runtime_thread_id: Option<String>,
@@ -2636,6 +2648,7 @@ impl RuntimeThreadStartRequest {
             agent_type: None,
             agent_task_id: None,
             agent_task_registry: None,
+            scheduled_run: None,
             mcp_registry: None,
             prepared_record_meta: None,
             prepared_runtime_thread_id: None,
@@ -2921,7 +2934,7 @@ impl RuntimeThreadStartRequest {
                     });
                 }
                 let thread_id = transcript.meta.session_id.clone();
-                let path = transcript.path.clone();
+                let path = crate::thread_store::SessionWriter::append_path(&transcript.path);
                 self.preloaded = Some(transcript);
                 (thread_id, path)
             }
@@ -3426,6 +3439,8 @@ impl fmt::Debug for OperationHandle {
 #[derive(Clone)]
 pub struct RuntimeThreadHandle {
     alarms: Option<Arc<AlarmStore>>,
+    schedules: Option<Arc<ScheduleStore>>,
+    delivery_feed: Option<Arc<DeliveryFeed>>,
     thread_id: String,
     session_id: Option<String>,
     parent_thread_id: Option<String>,
@@ -3447,6 +3462,21 @@ pub struct RuntimeThreadHandle {
     /// Whether an interactive surface shows this thread now: set with the
     /// surface's event observer, cleared when the surface moves elsewhere.
     prompt_queue_surface_attached: Arc<AtomicBool>,
+}
+
+pub(crate) struct ScheduleRunNow(tokio_mpsc::Sender<ThreadCommand>);
+
+impl ScheduleRunNow {
+    pub(crate) fn run(&self, id: &str) -> Result<RunNowOutcome, ScheduleError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.0
+            .try_send(ThreadCommand::ScheduleRunNow {
+                id: id.to_owned(),
+                reply,
+            })
+            .map_err(|_| ScheduleError::NotAttached)?;
+        result.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
 }
 
 pub struct QueueSurfaceFollow {
@@ -4402,6 +4432,34 @@ impl RuntimeThreadHandle {
         result.recv().unwrap_or(Err(AlarmError::RuntimeUnavailable))
     }
 
+    pub fn schedules(&self) -> Option<Arc<ScheduleStore>> {
+        self.schedules.clone()
+    }
+
+    pub fn subscribe_schedules(&self) -> Option<tokio::sync::watch::Receiver<SchedulesView>> {
+        self.schedules.as_ref().map(|store| store.subscribe())
+    }
+
+    pub fn subscribe_deliveries(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Arc<[PresentedDelivery]>>> {
+        self.delivery_feed.as_ref().map(|feed| feed.subscribe())
+    }
+
+    pub fn schedule_control(
+        &self,
+        action: ScheduleControl,
+    ) -> Result<SchedulesView, ScheduleError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ScheduleControl { action, reply })
+            .map_err(|_| ScheduleError::NotAttached)?;
+        result.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+
+    pub fn schedule_run_now(&self, id: &str) -> Result<RunNowOutcome, ScheduleError> {
+        ScheduleRunNow(self.command_tx.clone()).run(id)
+    }
+
     /// Subscribe to authoritative queue revisions. Receivers can always read
     /// the latest full snapshot, so missed wakeups do not lose state.
     pub fn subscribe_prompt_queue(
@@ -4795,17 +4853,18 @@ impl RuntimeHostHandle {
         agent_task_registry: TaskRegistry,
         config: RunConfig,
         title: impl Into<String>,
+        scheduled_run: Option<Arc<crate::schedules::run::ScheduledRunContext>>,
     ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
-        self.start_thread_with_request(
-            RuntimeThreadStartRequest::new(config, title).with_agent_parent(
-                parent_thread_id,
-                root_thread_id,
-                depth,
-                agent_type,
-                agent_task_id,
-                agent_task_registry,
-            ),
-        )
+        let mut request = RuntimeThreadStartRequest::new(config, title).with_agent_parent(
+            parent_thread_id,
+            root_thread_id,
+            depth,
+            agent_type,
+            agent_task_id,
+            agent_task_registry,
+        );
+        request.scheduled_run = scheduled_run;
+        self.start_thread_with_request(request)
     }
 
     /// Subagents started under this host run on threads of this process
@@ -4912,6 +4971,17 @@ impl RuntimeHostHandle {
                 thread_id: thread_id.to_string(),
                 reply,
             })
+            .map_err(|_| RuntimeHostError::HostUnavailable)?;
+        receive_reply(receive, "runtime host")?
+    }
+
+    pub(crate) fn resolve_live_thread_from_worker(
+        &self,
+        thread_id: String,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .blocking_send(HostCommand::ResolveLiveThread { thread_id, reply })
             .map_err(|_| RuntimeHostError::HostUnavailable)?;
         receive_reply(receive, "runtime host")?
     }
@@ -5394,6 +5464,14 @@ enum ThreadCommand {
                 crate::prompt_queue::PromptQueueMutationError,
             >,
         >,
+    },
+    ScheduleRunNow {
+        id: String,
+        reply: SyncSender<Result<RunNowOutcome, ScheduleError>>,
+    },
+    ScheduleControl {
+        action: ScheduleControl,
+        reply: SyncSender<Result<SchedulesView, ScheduleError>>,
     },
     AlarmControl {
         action: AlarmControl,
@@ -6060,6 +6138,7 @@ struct SurfaceActorTestProbe {
     pending_workflow_completion: bool,
     pending_admission_repair: bool,
     exact_interaction_selector: Option<surface::InteractionSelector>,
+    cold_recovery_tool_approval_owner: bool,
     resident_interaction_count: usize,
     secret_bearing_interaction_count: usize,
     pending_capability_loss: Option<PendingCapabilityLossTestProbe>,
@@ -6177,11 +6256,15 @@ fn prepare_and_start_runtime_thread(
     let agent_task_registry = request.agent_task_registry.clone();
     let actor_config = request.config.clone();
     let mcp_registry_owned = request.mcp_registry.is_none();
+    let scheduled_run = request.scheduled_run.clone();
     let thread = request
         .start()
         .map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: error.to_string(),
         })?;
+    if let Some(run) = scheduled_run {
+        thread.thread_extensions().insert(run);
+    }
     // Surface recovery runs on the host supervisor. Wait on this preparation
     // worker only when a durable response needs the asynchronously loaded MCP
     // catalog, so unrelated host commands stay responsive.
@@ -6460,6 +6543,8 @@ async fn run_host_supervisor(
                 thread.thread_extensions().insert(Arc::clone(&mcp_startup));
                 let handle = RuntimeThreadHandle {
                     alarms: None,
+                    schedules: None,
+                    delivery_feed: None,
                     thread_id: thread_id.clone(),
                     session_id,
                     parent_thread_id,
@@ -8716,7 +8801,7 @@ fn reconcile_durable_provider_outcomes_on_start(
             Some(&mcp_registry),
             &config.external_tools,
             apply_patch,
-            config.alarms.interactive,
+            config.alarms,
         );
         // Recorded before the completion named its tool calls: name them the
         // way the completion commits (or committed) them.
@@ -11536,19 +11621,32 @@ fn bootstrap_recorded_surface(
             }
         })?;
 
-    let owner_lease = surface_owner.owner_lease;
-    let current_owner_epoch = surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch());
-    let initial_owner_epoch = current_owner_epoch.get().saturating_sub(1).max(1);
-    let snapshot = initial_surface_snapshot(
+    let mut owner_lease = surface_owner.owner_lease;
+    let mut snapshot = initial_surface_snapshot(
         thread_id,
         incarnation,
-        surface::ThreadOwnerEpoch::new(initial_owner_epoch),
+        surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch()),
         surface::ThreadPersistence::RecordedCatalogued,
         config,
         title,
         restored_context_tokens,
     )?;
     let ledger = surface::JsonlSurfaceCommitLedger::new(path, snapshot.cursor.clone());
+    // Archive moves and older compressed resumes can leave the epoch sidecar
+    // behind. Keep the acquired lock and fence the epochs in the transcript.
+    let recorded_epoch = ledger.latest_recorded_owner_epoch().map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to recover typed runtime surface: {error:?}"),
+        }
+    })?;
+    owner_lease
+        .advance_past_recorded_epoch(recorded_epoch)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to advance typed surface owner lease: {error:?}"),
+        })?;
+    let current_owner_epoch = surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch());
+    let initial_owner_epoch = current_owner_epoch.get().saturating_sub(1).max(1);
+    snapshot.thread.owner_epoch = surface::ThreadOwnerEpoch::new(initial_owner_epoch);
     let mut coordinator = surface::RuntimeCommitCoordinator::recover_with_owned_lease(
         ledger,
         surface::SurfaceReducerState::new(snapshot),
@@ -12063,6 +12161,12 @@ fn surface_context_limit_event(
     context.revision =
         surface::ContextRevision::try_new(context.revision.get().checked_add(1)?).ok()?;
     context.limit_tokens = limit_tokens;
+    if matches!(
+        context.compaction,
+        surface::CompactionState::Completed { .. }
+    ) {
+        context.compaction = surface::CompactionState::Idle;
+    }
     // The reducer rejects usage above the ceiling; provider usage is clamped
     // to it the same way.
     context.used_tokens = context.used_tokens.min(limit_tokens);
@@ -13097,6 +13201,7 @@ struct ThreadActor {
     last_child_results_wake_owed: Vec<String>,
     last_alarm_wake: Option<Instant>,
     last_alarm_wake_due: Vec<String>,
+    schedule_runs: thread_actor_schedules::ScheduleRuns,
     recap_cancellations: HashMap<crate::recap::RecapRequestId, CancelToken>,
     recap_workers: HashMap<crate::recap::RecapRequestId, thread::JoinHandle<()>>,
     recap_inflight_keys: HashMap<String, crate::recap::RecapRequestId>,
@@ -15501,7 +15606,6 @@ struct ActiveOperation {
     generation: ActiveGeneration,
     surface_operation: Option<surface::SurfaceOperationFence>,
     surface_manual_compaction_before_messages: Option<u64>,
-    surface_manual_compaction_committed: bool,
     surface_manual_compaction_prepared: Option<surface::SurfaceCommitBatch>,
     surface_terminalization: Option<surface::TerminalizationCause>,
     surface_execution_failure: Option<surface::GenerationExecutionFailureClass>,
@@ -15839,7 +15943,7 @@ struct TypedProviderBackground {
     external_tools: Vec<orca_core::external_config::ExternalToolConfig>,
     reply_journal: Option<(Arc<EventFactory>, crate::history::SessionWriter)>,
     apply_patch: bool,
-    alarms_interactive: bool,
+    alarms: orca_core::config::AlarmsConfig,
     outcome: Arc<Mutex<Option<TypedProviderBackgroundOutcome>>>,
 }
 
@@ -17892,6 +17996,28 @@ impl ThreadActor {
             let store = AlarmStore::restore(prompt_queue_path.as_deref());
             thread.thread_extensions().insert(Arc::clone(&store));
             handle.alarms = Some(store);
+            let task_dir = handle
+                .session_id()
+                .and_then(|session| crate::tasks::scheduled_task_dir(session, "s1"))
+                .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
+            let store = ScheduleStore::restore(prompt_queue_path.as_deref(), task_dir);
+            store.settle_interrupted_on_restore(&chrono::Local);
+            if let Err(error) = store.recompute_at_rules(&chrono::Local)
+                && error != ScheduleError::ReadOnly
+            {
+                eprintln!("orca: failed to recompute restored schedules: {error}");
+            }
+            thread.thread_extensions().insert(Arc::clone(&store));
+            handle.schedules = Some(store);
+            thread
+                .thread_extensions()
+                .insert(ScheduleRunNow(handle.command_tx.clone()));
+            if let Some(surface) = &resident_surface {
+                thread.thread_extensions().insert(surface.hub.clone());
+            }
+            let feed = Arc::new(DeliveryFeed::default());
+            thread.thread_extensions().insert(Arc::clone(&feed));
+            handle.delivery_feed = Some(feed);
         }
         let prompt_queue_snapshot = prompt_queue_path
             .as_deref()
@@ -17968,6 +18094,7 @@ impl ThreadActor {
             last_child_results_wake_owed: Vec::new(),
             last_alarm_wake: None,
             last_alarm_wake_due: Vec::new(),
+            schedule_runs: thread_actor_schedules::ScheduleRuns::new(),
             recap_cancellations: HashMap::new(),
             recap_workers: HashMap::new(),
             recap_inflight_keys: HashMap::new(),
@@ -19248,6 +19375,8 @@ impl ThreadActor {
                 tokio::select! {
                     biased;
                     _ = subagent_relay_poll.tick() => {
+                        self.poll_schedules();
+                        self.deliver_idle_reports();
                         self.drain_subagent_relays_while_idle();
                         self.drain_detached_permission_requests(None);
                         if self.operation_recovery.pending_manual_compaction.is_none() {
@@ -19298,6 +19427,7 @@ impl ThreadActor {
                     }
                     command = command_rx.recv() => {
                         let Some(command) = command else {
+                            self.shutdown_scheduled_runs().await;
                             let _ = self
                                 .shutdown_background_tasks(
                                     surface::SurfaceShutdownReason::ThreadClose,
@@ -19307,6 +19437,7 @@ impl ThreadActor {
                             break;
                         };
                         if let ThreadCommand::ShutdownThread { reply, reason } = command {
+                            self.shutdown_scheduled_runs().await;
                             subscription_seal_reason = match reason {
                                 surface::SurfaceShutdownReason::HostShutdown => {
                                     surface::SurfaceSubscriptionSealReason::HostShutdown
@@ -19556,6 +19687,7 @@ impl ThreadActor {
                     self.active = Some(active);
                 }
                 _ = subagent_relay_poll.tick() => {
+                    self.poll_schedules();
                     if self.task_queue_stop_requested()
                         && !active.generation.user_interrupted
                         && let Err(error) = self.interrupt_current_generation(&mut active, None, false)
@@ -19608,6 +19740,7 @@ impl ThreadActor {
                 command = command_rx.recv() => {
                     match command {
                         Some(ThreadCommand::ShutdownThread { reply, reason }) => {
+                            self.shutdown_scheduled_runs().await;
                             subscription_seal_reason = match reason {
                                 surface::SurfaceShutdownReason::HostShutdown => {
                                     surface::SurfaceSubscriptionSealReason::HostShutdown
@@ -19903,6 +20036,7 @@ impl ThreadActor {
                             self.active = Some(active);
                         }
                         None => {
+                            self.shutdown_scheduled_runs().await;
                             let _ = self.pause_active_goal(
                                 &mut active,
                                 "goal run paused because runtime command channel closed",
@@ -19973,6 +20107,12 @@ impl ThreadActor {
             match command {
                 ThreadCommand::RegisterTaskPromptQueue { reply, .. } => {
                     let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ScheduleRunNow { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
+                }
+                ThreadCommand::ScheduleControl { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
                 }
                 ThreadCommand::AlarmControl { reply, .. } => {
                     let _ = reply.send(Err(AlarmError::RuntimeUnavailable));
@@ -20481,6 +20621,12 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.register_task_prompt_queue(close, cancel, *turn));
+            }
+            ThreadCommand::ScheduleRunNow { id, reply } => {
+                let _ = reply.send(self.apply_schedule_run_now(&id));
+            }
+            ThreadCommand::ScheduleControl { action, reply } => {
+                let _ = reply.send(self.apply_schedule_control(action));
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
@@ -21154,6 +21300,12 @@ impl ThreadActor {
                         &self.resident_surface,
                         &operation_id,
                     ),
+                    cold_recovery_tool_approval_owner: self
+                        .resident_surface
+                        .interactions
+                        .cold_recovery_owners
+                        .values()
+                        .any(|owner| owner.operation_id() == &operation_id),
                     resident_interaction_count: self.resident_surface.interactions.len(),
                     secret_bearing_interaction_count: self
                         .resident_surface
@@ -21328,7 +21480,6 @@ impl ThreadActor {
                     generation,
                     surface_operation: None,
                     surface_manual_compaction_before_messages: None,
-                    surface_manual_compaction_committed: false,
                     surface_manual_compaction_prepared: None,
                     surface_terminalization: None,
                     surface_execution_failure: None,
@@ -21647,6 +21798,12 @@ impl ThreadActor {
                 let _ = reply.send(Err(RuntimeHostError::OperationActive {
                     operation_id: active.operation_id,
                 }));
+            }
+            ThreadCommand::ScheduleRunNow { id, reply } => {
+                let _ = reply.send(self.apply_schedule_run_now(&id));
+            }
+            ThreadCommand::ScheduleControl { action, reply } => {
+                let _ = reply.send(self.apply_schedule_control(action));
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
@@ -22663,6 +22820,12 @@ impl ThreadActor {
                         &self.resident_surface,
                         &operation_id,
                     ),
+                    cold_recovery_tool_approval_owner: self
+                        .resident_surface
+                        .interactions
+                        .cold_recovery_owners
+                        .values()
+                        .any(|owner| owner.operation_id() == &operation_id),
                     resident_interaction_count: self.resident_surface.interactions.len(),
                     secret_bearing_interaction_count: self
                         .resident_surface
@@ -23444,7 +23607,7 @@ impl ThreadActor {
                 external_tools: pending.active.config.external_tools.clone(),
                 reply_journal,
                 apply_patch: pending.active.config.tools.apply_patch,
-                alarms_interactive: pending.active.config.alarms.interactive,
+                alarms: pending.active.config.alarms,
                 outcome: Arc::new(Mutex::new(None)),
             }),
         )
@@ -23684,9 +23847,26 @@ impl ThreadActor {
                             .take_manual_compaction_outcome()
                     })
                     .flatten();
-                if active.surface_manual_compaction_before_messages.is_some()
-                    && !active.surface_manual_compaction_committed
+                while active.surface_manual_compaction_before_messages.is_some()
+                    && !matches!(
+                        self.resident_surface
+                            .coordinator
+                            .state()
+                            .snapshot()
+                            .context
+                            .compaction,
+                        surface::CompactionState::Idle
+                    )
                 {
+                    let running = matches!(
+                        self.resident_surface
+                            .coordinator
+                            .state()
+                            .snapshot()
+                            .context
+                            .compaction,
+                        surface::CompactionState::Running { .. }
+                    );
                     let completed = matches!(
                         &result.outcome,
                         GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
@@ -23694,7 +23874,7 @@ impl ThreadActor {
                             ..
                         })
                     );
-                    let batch = if completed {
+                    let batch = if running && completed {
                         if manual_compaction.is_some() {
                             active
                                 .surface_manual_compaction_prepared
@@ -23738,7 +23918,6 @@ impl ThreadActor {
                             });
                         return Ok(());
                     }
-                    active.surface_manual_compaction_committed = true;
                 }
                 surface_usage = result.usage_delta;
                 self.usage_ledger.add(result.usage_delta);
@@ -26389,7 +26568,7 @@ mod tests {
             None,
             &child.config.external_tools,
             child.config.tools.apply_patch,
-            child.config.alarms.interactive,
+            child.config.alarms,
         );
         assert!(registry.resolve("alarm").is_none());
         assert_eq!(child.config.startup_approval_mode, None);
@@ -31146,11 +31325,10 @@ mod tests {
                 )
         ));
         let refreshed = fresh_surface_attachment(&surface);
-        assert!(matches!(
-            &refreshed.baseline.snapshot.context.compaction,
-            surface::CompactionState::Completed { operation_id, .. }
-                if operation_id == &output.operation_id
-        ));
+        assert_eq!(
+            refreshed.baseline.snapshot.context.compaction,
+            surface::CompactionState::Idle
+        );
         assert_ne!(
             refreshed.baseline.snapshot.context.window_id, initial_window_id,
             "successful compaction must advance the model-visible context identity"
@@ -48728,6 +48906,135 @@ mod tests {
     }
 
     #[test]
+    fn recovered_tool_approval_releases_owner_when_its_surface_detaches() {
+        const SEED: &str = "ORCA_TEST_RECOVERED_APPROVAL_DETACH_SEED";
+        if let Some(cwd) = std::env::var_os(SEED) {
+            let cwd = PathBuf::from(cwd);
+            let executor = test_support::FakeComputerExecutor::new(
+                orca_computer_use::fake::FakeDesktop::with_textedit(),
+            );
+            let host = RuntimeHost::start_with_executor(Arc::new(executor)).unwrap();
+            let mut config = surface_test_config(cwd.clone(), HistoryMode::Record);
+            config.approval_mode = ApprovalMode::AutoEdit;
+            config.computer_use.interactive = true;
+            let thread = host
+                .start_thread(config, "seed recovered approval")
+                .unwrap();
+            let handle = thread.surface();
+            let attachment = fresh_surface_goal_approval_attachment(&handle);
+            let mut subscription = handle.claim_subscription(&attachment.subscription).unwrap();
+            admit_surface_turn(
+                &handle,
+                &attachment,
+                r#"computer {"action":"observe","app":"TextEdit"}"#,
+            );
+            let interaction = collect_requested_surface_interaction(&mut subscription);
+            assert!(
+                interaction
+                    .recovery_disposition
+                    .restartable_tool_approval_capsule()
+                    .unwrap()
+                    .is_some()
+            );
+            std::fs::write(cwd.join("session-id"), thread.thread_id()).unwrap();
+            std::process::exit(0);
+        }
+
+        crate::history::with_redirected_orca_home("recovered-approval-detach", |home| {
+            let cwd = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("runtime_host::tests::recovered_tool_approval_releases_owner_when_its_surface_detaches")
+                .arg("--test-threads=2")
+                .env(SEED, cwd.path())
+                .env("ORCA_HOME", home)
+                .status()
+                .unwrap();
+            assert!(status.success(), "seed pending tool approval");
+            let session_id = std::fs::read_to_string(cwd.path().join("session-id")).unwrap();
+            let mut config =
+                surface_test_config(cwd.path().to_owned(), HistoryMode::Resume(session_id));
+            config.approval_mode = ApprovalMode::AutoEdit;
+            config.computer_use.interactive = true;
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config, "recover pending tool approval")
+                .unwrap();
+            let handle = thread.surface();
+            let responder = fresh_surface_goal_approval_attachment(&handle);
+            let interaction = responder
+                .baseline
+                .snapshot
+                .interactions
+                .iter()
+                .find(|view| {
+                    view.kind == surface::SurfaceInteractionKind::ToolApproval
+                        && matches!(
+                            view.lifecycle,
+                            surface::SurfaceInteractionLifecycle::Requested
+                        )
+                })
+                .expect("pending recovered tool approval");
+            let operation_id = interaction.fence.operation_id.clone();
+            assert!(
+                thread
+                    .surface_actor_probe_for_test(operation_id.clone())
+                    .unwrap()
+                    .cold_recovery_tool_approval_owner
+            );
+            // A by-ID answer assigns the recovered route before validating the answer kind.
+            let route_only = responder
+                .client
+                .respond_interaction_by_id(
+                    surface_request_id(),
+                    interaction.interaction_id.clone(),
+                    surface::SurfaceClientInteractionAnswer::UserInput {
+                        decision: surface::SurfaceUserInputDecision::Cancel,
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                route_only,
+                surface::MutationReply::Uncommitted { .. }
+            ));
+            detach_surface_attachment(&handle, &responder);
+
+            let observer = fresh_surface_attachment(&handle);
+            let snapshot = &observer.baseline.snapshot;
+            assert!(
+                snapshot.interactions.iter().any(|view| {
+                    view.interaction_id == interaction.interaction_id
+                        && matches!(
+                            view.lifecycle,
+                            surface::SurfaceInteractionLifecycle::Cancelled {
+                                reason: surface::InteractionCancelReason::CapabilityUnavailable,
+                            }
+                        )
+                }),
+                "detach must cancel the recovered interaction"
+            );
+            let owner_remains = thread
+                .surface_actor_probe_for_test(operation_id.clone())
+                .unwrap()
+                .cold_recovery_tool_approval_owner;
+            let terminal = snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == operation_id && operation.terminal.is_some()
+            });
+            let compact = observer
+                .client
+                .manual_compact(surface_request_id(), snapshot.context.revision);
+            let compact_error = compact.as_ref().err();
+            assert!(
+                !owner_remains
+                    && terminal
+                    && matches!(compact, Ok(surface::MutationReply::Committed { .. })),
+                "after detach: owner remains={owner_remains}, operation terminal={terminal}, compact error={compact_error:?}"
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn computer_surface_approval_projects_resolved_bundle_without_mutating_provider_identity() {
         crate::history::with_redirected_orca_home("computer-surface-approval", |_| {
             let cwd = tempfile::tempdir().unwrap();
@@ -50515,6 +50822,8 @@ mod tests {
         let thread_id = raw_thread_id.to_string();
         let handle = RuntimeThreadHandle {
             alarms: None,
+            schedules: None,
+            delivery_feed: None,
             thread_id: thread_id.clone(),
             session_id: None,
             parent_thread_id: None,

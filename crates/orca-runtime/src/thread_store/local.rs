@@ -30,7 +30,7 @@ use super::types::{
 use super::writer::{
     acquire_file_lock, conversation_record_from_semantic_event, open_regular_history_file,
     read_history_lines, read_session_meta, read_transcript, read_transcript_until,
-    rewrite_records_unlocked, scan_session, write_durable_record,
+    rewrite_records_unlocked, scan_session, select_transcript_sibling, write_durable_record,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -550,7 +550,10 @@ pub fn load_session(selector: &str) -> io::Result<SessionTranscript> {
         })?
     };
 
-    read_transcript(&path)
+    // Resume callers also use this read for workspace and policy checks. Let
+    // them see the complete source before the writer reconciles it under lock.
+    let source = select_transcript_sibling(&path)?;
+    read_transcript(source.as_deref().unwrap_or(&path))
 }
 
 pub(crate) fn load_session_preview(
@@ -1163,7 +1166,9 @@ impl ThreadStore for JsonlThreadStore {
             )
         })?;
         let _lock = acquire_file_lock(&path)?;
-        let records = iter_records(&path, HydrateImages::All)?.require_metadata();
+        let records = iter_records(&path, HydrateImages::All)?
+            .require_metadata()
+            .preserve_whitespace();
         let mut patched = false;
         let records = records.map(|record| {
             let mut record = record?;

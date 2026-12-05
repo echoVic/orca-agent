@@ -473,6 +473,50 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
     (directory, cwd)
 }
 
+async fn load_compressed_archive(shared: bool) {
+    use crate::thread_store::{archive_session, compress_session};
+
+    let (_directory, cwd) = workspace();
+    let host = RuntimeHost::start().unwrap();
+    let mut config = test_config(cwd.clone());
+    config.history_mode = orca_core::config::HistoryMode::Record;
+    let thread = host.start_thread(config, "saved ACP conversation").unwrap();
+    let id = thread.session_id().unwrap().to_owned();
+    host.shutdown().unwrap();
+    let plain = archive_session(&id).unwrap();
+    let compressed = compress_session(&id).unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let mut endpoint = if shared {
+        Endpoint::daemon(host, &cwd)
+    } else {
+        Endpoint::stdio(host, &cwd)
+    };
+    let mut peer = endpoint.connect();
+    initialize(&mut peer, 1, json!({})).await;
+    let response = peer
+        .request(
+            json!(2),
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(response.get("result").is_some(), "{response}");
+    assert!(plain.is_file());
+    assert!(!compressed.exists());
+    peer.hang_up().await;
+    endpoint.shut_down().await;
+}
+
+#[test]
+fn compressed_archive_loads_over_acp_stdio() {
+    run(load_compressed_archive(false));
+}
+
+#[test]
+fn compressed_archive_loads_over_shared_daemon_acp() {
+    run(load_compressed_archive(true));
+}
+
 #[test]
 fn wire_baseline_stdio_session_lifecycle() {
     run(async {

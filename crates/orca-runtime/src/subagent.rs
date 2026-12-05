@@ -127,12 +127,24 @@ pub fn create_subagent_request(tool_request: &ToolRequest) -> SubagentRequest {
 }
 
 /// Resolve the live parent request before the child is queued or detached.
+pub(crate) fn scheduled_resume_refusal(request: &SubagentRequest) -> Option<&'static str> {
+    request
+        .resume_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| crate::tasks::TaskRecord::is_scheduled_run_id(id))
+        .map(|_| crate::tasks::SCHEDULED_RUN_REFUSAL)
+}
+
 pub(crate) fn prepare_fork_request(
     request: &mut SubagentRequest,
     config: &RunConfig,
     parent: Option<&Conversation>,
     task_registry: &crate::tasks::TaskRegistry,
 ) -> Result<Option<&'static str>, String> {
+    if let Some(reason) = scheduled_resume_refusal(request) {
+        return Err(reason.into());
+    }
     if request.context == RoleContextPolicy::Fresh {
         return Ok(None);
     }
@@ -198,7 +210,7 @@ pub(crate) fn discover_agents(config: &RunConfig, cwd: &Path, mcp: &McpRegistry)
         Some(mcp),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     let tools = registry
         .iter()
@@ -207,6 +219,7 @@ pub(crate) fn discover_agents(config: &RunConfig, cwd: &Path, mcp: &McpRegistry)
                 || tool.spec().exposure == orca_core::tool_types::ToolExposure::Deferred)
                 && tool.name() != "computer"
                 && tool.spec().name != ToolName::Alarm
+                && tool.spec().name != ToolName::Schedule
         })
         .flat_map(|tool| {
             std::iter::once(tool.name().to_string()).chain(
@@ -363,7 +376,7 @@ fn canonical_tool_ceiling(
         Some(mcp),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     ceiling
         .iter()

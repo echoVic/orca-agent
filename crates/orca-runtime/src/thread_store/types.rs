@@ -155,6 +155,16 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
+    /// Reads the existing marker from the saved transcript, including compressed transcripts.
+    pub fn is_scheduled_run(&self) -> io::Result<bool> {
+        super::retention::has_scheduled_run_marker(&self.path)
+    }
+
+    /// Classifies a saved child from the records before and including its first turn record.
+    pub fn is_scheduled_run_for_catalog(&self) -> io::Result<bool> {
+        super::writer::catalog_scheduled_run(super::writer::open_history_reader(&self.path)?)
+    }
+
     /// A thread a subagent or workflow child ran in: it records the thread
     /// that started it, and unlike a fork it is not a conversation of its
     /// own to resume.
@@ -164,9 +174,16 @@ impl SessionSummary {
 }
 
 #[derive(Clone, Debug)]
+pub struct TranscriptDelivery {
+    pub message: usize,
+    pub delivery: crate::schedules::delivery::PresentedDelivery,
+}
+
+#[derive(Clone, Debug)]
 pub struct SessionTranscript {
     pub meta: SessionMeta,
     pub messages: Vec<Message>,
+    pub deliveries: Vec<TranscriptDelivery>,
     pub repeat_tool_streak: Option<orca_core::conversation::RepeatToolStreak>,
     pub compactions: Vec<CompactionRecord>,
     pub summaries: Vec<ContextSummaryRecord>,
@@ -294,6 +311,31 @@ pub(crate) enum SessionRecord {
     PromptQueueSnapshot(crate::prompt_queue::PromptQueueSnapshot),
     #[serde(rename = "runtime.alarms.snapshot")]
     AlarmsSnapshot(crate::alarms::AlarmsRecord),
+    #[serde(rename = "runtime.schedules.snapshot")]
+    SchedulesSnapshot(crate::schedules::SchedulesRecord),
+    #[serde(rename = "runtime.scheduled_run.marker")]
+    ScheduledRunMarker {
+        ignorable: bool,
+        version: u32,
+        owner_session: String,
+        task_id: String,
+        run_id: String,
+        due_at_ms: i64,
+    },
+    #[serde(rename = "runtime.delivery.presented")]
+    DeliveryPresented {
+        ignorable: bool,
+        version: u32,
+        id: String,
+        kind: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_session: Option<String>,
+        at_ms: i64,
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_seq: Option<u64>,
+    },
     #[serde(rename = "plan.state")]
     PlanState {
         explanation: Option<String>,

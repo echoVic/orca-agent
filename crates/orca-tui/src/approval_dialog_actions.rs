@@ -21,6 +21,15 @@ pub(crate) fn handle_approval_dialog_key(
         resolve_approval_option(state, action_tx, option);
         return;
     }
+    // `a` also falls back to Allow once in the shared shortcuts.
+    if key.code == KeyCode::Char('a')
+        && state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+    {
+        return;
+    }
 
     match resolve_shortcut(ShortcutContext::Approval, *key) {
         Some(ShortcutAction::Approval(ApprovalShortcut::SelectAllow)) => {
@@ -63,11 +72,8 @@ pub(crate) fn handle_approval_dialog_key(
         }
         Some(ShortcutAction::Approval(ApprovalShortcut::PreviewPageDown)) => {
             let page = crate::ui::approval_preview_page(state);
+            let last_page = crate::ui::approval_preview_last_page(state, page);
             if let Some(dialog) = &mut state.approval_dialog {
-                let last_page = dialog
-                    .diff
-                    .as_deref()
-                    .map_or(0, |diff| diff.lines().count().saturating_sub(page));
                 dialog.diff_scroll = (dialog.diff_scroll + page).min(last_page);
             }
         }

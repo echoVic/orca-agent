@@ -1164,11 +1164,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         const FIXTURE: &str = "ORCA_PATCH_MODE_FIXTURE";
         if let Some(path) = std::env::var_os(FIXTURE) {
-            let result = crate::registry::tool_registry_for_session(None, &[], true, false)
-                .execute(
-                    &request("*** Update File: source\n*** Move to: dest"),
-                    &crate::ToolContext::new(Path::new(&path)),
-                );
+            let result =
+                crate::registry::tool_registry_for_session(None, &[], true, Default::default())
+                    .execute(
+                        &request("*** Update File: source\n*** Move to: dest"),
+                        &crate::ToolContext::new(Path::new(&path)),
+                    );
             assert_eq!(result.status, orca_core::tool_types::ToolStatus::Failed);
             return;
         }
@@ -1254,7 +1255,7 @@ mod tests {
             fs::write(dir.path().join(name), text).unwrap();
         }
         let execute = |body| {
-            crate::registry::tool_registry_for_session(None, &[], true, false)
+            crate::registry::tool_registry_for_session(None, &[], true, Default::default())
                 .execute(&request(body), &crate::ToolContext::new(dir.path()))
         };
         let rejected =
@@ -1401,10 +1402,12 @@ mod tests {
         fs::write(source_dir.join("a"), "before\n").unwrap();
         let saved_permissions = fs::metadata(&source_dir).unwrap().permissions();
         fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        let result = crate::registry::tool_registry_for_session(None, &[], true, false).execute(
-            &request("*** Update File: source/a\n*** Move to: dest\n@@\n-before\n+after"),
-            &crate::ToolContext::new(dir.path()),
-        );
+        let result =
+            crate::registry::tool_registry_for_session(None, &[], true, Default::default())
+                .execute(
+                    &request("*** Update File: source/a\n*** Move to: dest\n@@\n-before\n+after"),
+                    &crate::ToolContext::new(dir.path()),
+                );
         fs::set_permissions(&source_dir, saved_permissions).unwrap();
         if !source_dir.join("a").exists() {
             return;

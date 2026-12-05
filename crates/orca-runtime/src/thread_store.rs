@@ -20,7 +20,6 @@ pub(crate) use orca_core::history_redaction::redact_sensitive_text;
 
 pub(crate) use assets::HydrateImages;
 pub use live_thread::LiveThread;
-#[cfg(test)]
 pub(crate) use local::find_session_path;
 pub(crate) use local::sessions_dir;
 pub use local::{
@@ -55,7 +54,7 @@ pub use types::{
     StoredThreadProjection, StoredThreadSearchDiagnostic, StoredThreadSearchHit,
     StoredThreadSearchPage, StoredThreadSummary, StoredThreadSummaryPage, StoredThreadTurn,
     StoredThreadTurnPage, ThreadListFilters, ThreadMetadataPatch, ThreadRelationFilter,
-    ThreadSortKey, ThreadStore, TurnItemsView,
+    ThreadSortKey, ThreadStore, TranscriptDelivery, TurnItemsView,
 };
 pub use writer::SessionWriter;
 #[allow(unused_imports)]
@@ -64,7 +63,7 @@ pub(crate) use writer::{
     read_latest_context_tokens, read_manual_compaction_snapshot, read_prompt_queue_snapshot,
     read_session_meta, read_snapshot_retention, read_snapshots, read_transcript_before_message,
     read_transcript_split_at_message, read_transcript_until_effective,
-    stored_session_health_error_details, truncate_transcript_at_boundary,
+    stored_session_health_error_details, truncate_transcript_at_boundary, write_durable_record,
     write_prompt_queue_snapshot,
 };
 pub(crate) use writer::{redact_fragment_metadata, redact_json_value, redact_prompt_record};

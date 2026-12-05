@@ -942,6 +942,7 @@ const TUI_RUNTIME_MUTATION_APIS = new Map([
       /\bupdate_goal_status_for_session\s*\(/g,
     ],
   ],
+  ["schedule.mutate", []],
   ["workflow.continue", [/\bsubmit_pending_workflow_notification\s*\(/g]],
   [
     "task.mutate",
@@ -970,6 +971,7 @@ const TUI_RUNTIME_MUTATION_APIS = new Map([
 
 const TUI_RUNTIME_RECEIVER_METHODS = new Map([
   ["tool_result_images", [["thread", "thread.tool_result_images"]]],
+  ["schedule_control", [["thread", "schedule.mutate"]]],
   [
     "shutdown",
     [
@@ -995,11 +997,11 @@ const TUI_RUNTIME_RECEIVER_METHODS = new Map([
   ],
   [
     "pause",
-    [["goal", "goal.mutate"]],
+    [["goal", "goal.mutate"], ["schedule_store", "schedule.mutate"]],
   ],
   [
     "resume",
-    [["goal", "goal.mutate"]],
+    [["goal", "goal.mutate"], ["schedule_store", "schedule.mutate"]],
   ],
   [
     "resume_into",
@@ -1107,6 +1109,10 @@ function tuiRuntimeAssociatedMethods() {
 const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
+  ["crates/orca-tui/src/action_dispatcher.rs:apply_schedule_command:schedule.mutate", 2],
+  ["crates/orca-tui/src/action_dispatcher.rs:stop_scheduled_run:schedule.mutate", 1],
+  ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:schedule.mutate", 1],
+  ["crates/orca-tui/src/hosted_session_lifecycle.rs:install_hosted_session:schedule.mutate", 1],
   ["crates/orca-tui/src/console/review/keys.rs:comment_key:user_action.route", 1],
   ["crates/orca-tui/src/console/actions.rs:handle_console_key:user_action.route", 3],
   ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
@@ -1399,6 +1405,10 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     1,
   ],
   [
+    "crates/orca-tui/src/operation_controller.rs:hand_off_deliveries:last_delivery_ids.insert",
+    1,
+  ],
+  [
     "crates/orca-tui/src/operation_controller.rs:await_queue_interaction:hosted.queue_interactions.insert",
     1,
   ],
@@ -1498,6 +1508,11 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/ui.rs:render_markdown:table_rows.clear", 2],
   ["crates/orca-tui/src/ui.rs:render_table_as_records:lines.insert", 1],
   ["crates/orca-tui/src/ui.rs:render_textarea_visual_line:attached_zero_width.clear", 1],
+  ["crates/orca-tui/src/hosted_session.rs:place_deliveries:seen.insert", 1],
+  ["crates/orca-tui/src/hosted_session.rs:convert_transcript:seen.insert", 1],
+  ["crates/orca-tui/src/types.rs:replace_messages:self.transcript.pending_deliveries.clear", 1],
+  ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.pending_deliveries.clear", 1],
+  ["crates/orca-tui/src/ui.rs:append_message_lines:line.spans.insert", 1],
   ["crates/orca-tui/src/hosted_session.rs:convert:self.tool_names.insert", 1],
   ["crates/orca-tui/src/hosted_session.rs:convert:self.scripts.insert", 1],
   ["crates/orca-tui/src/operation_controller.rs:newest_first_order:ordered_ids.insert", 1],
@@ -1965,11 +1980,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 59 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 60 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 59,
-          "current_tui_user_actions must contain 59 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 60,
+          "current_tui_user_actions must contain 60 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,
@@ -2844,7 +2859,7 @@ export function validateManifestStructure(manifest, { reviewedManifest } = {}) {
     manifest.closed_inventory.private_thread_command_additions,
     "private_thread_command_additions",
   );
-  assertCondition(privateCommands.length === 1, "private_thread_command_additions must contain 1 variant");
+  assertCondition(privateCommands.length === 3, "private_thread_command_additions must contain 3 variants");
   assertUnique(privateCommands, "private_thread_command_additions");
   validateRuntimeSurfacePublicExportManifest(manifest);
   validateCommands(manifest, "thread_commands", "surface_commands", "thread_command_dispositions");
@@ -3877,6 +3892,7 @@ function receiverFamiliesForType(typeName) {
   if (/\bRuntimeThreadHandle\b/.test(typeName)) families.add("thread");
   if (/\bRuntimeHost(?:Handle)?\b/.test(typeName)) families.add("host");
   if (/\bGoalRuntimeHandle\b/.test(typeName)) families.add("goal");
+  if (/\bScheduleStore\b/.test(typeName)) families.add("schedule_store");
   if (/\bOperationHandle\b/.test(typeName)) families.add("operation");
   if (/\b(?:Tui)?InteractionBroker\b/.test(typeName)) families.add("interaction_broker");
   if (/\bTuiOperationController\b/.test(typeName)) families.add("operation_controller");
@@ -4263,6 +4279,17 @@ function receiverFamiliesAtCall(source, callIndex, receiver, relativePath) {
 
   let index = functionInfo.bodyStart + 1;
   while (index < callIndex) {
+    if (source.startsWith("if let Some(", index)) {
+      const binding = source.slice(index).match(
+        /^if let Some\((\w+)\)\s*=\s*[^{};]+?\.or\(\s*(\w+\.as_ref\(\))\s*\)\s*(?:&&[^{};]+)?\{/,
+      );
+      if (binding) {
+        // Either operand of Option::or supplies the same type to Some.
+        scopes.push(new Map([[binding[1], resolve(binding[2])]]));
+        index += binding[0].length;
+        continue;
+      }
+    }
     if (source[index] === "{") {
       scopes.push(new Map());
       index += 1;

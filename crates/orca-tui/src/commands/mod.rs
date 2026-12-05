@@ -274,7 +274,10 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
             "/tasks",
             "Toggle tasks dock or show tasks in console Overview",
         ),
-        ("/schedule", "Show alarms set in this conversation"),
+        (
+            "/schedule",
+            "Show this conversation's alarms and recurring tasks",
+        ),
         ("/skills", "Browse and insert a skill"),
         ("/remember", "Save a note to memory"),
         ("/trust", "Manage folder trust for the OS sandbox"),
@@ -706,7 +709,10 @@ mod tests {
     fn schedule_is_a_slash_menu_command_under_tasks() {
         assert_eq!(parse("/schedule"), Some(SlashCommand::Schedule));
         assert_eq!(parse("/schedule extra"), None);
-        assert!(all_commands().contains(&("/schedule", "Show alarms set in this conversation")));
+        assert!(all_commands().contains(&(
+            "/schedule",
+            "Show this conversation's alarms and recurring tasks"
+        )));
         assert_eq!(command_group("/schedule"), "Tasks");
     }
 

@@ -102,6 +102,9 @@ pub enum ToolName {
     Bash,
     Computer,
     Alarm,
+    Schedule,
+    ScheduleNotesWrite,
+    ScheduleNothingToReport,
     TaskReadOutput,
     SubagentMessage,
     TaskSendInput,
@@ -228,6 +231,9 @@ impl ToolName {
             Self::Bash => "bash",
             Self::Computer => "computer",
             Self::Alarm => "alarm",
+            Self::Schedule => "schedule",
+            Self::ScheduleNotesWrite => "schedule_notes_write",
+            Self::ScheduleNothingToReport => "schedule_nothing_to_report",
             Self::TaskReadOutput => "task_read_output",
             Self::SubagentMessage => "subagent_message",
             Self::TaskSendInput => "task_send_input",
@@ -284,6 +290,9 @@ impl ToolName {
             Self::Bash => "bash",
             Self::Computer => "computer",
             Self::Alarm => "alarm",
+            Self::Schedule => "schedule",
+            Self::ScheduleNotesWrite => "schedule_notes_write",
+            Self::ScheduleNothingToReport => "schedule_nothing_to_report",
             Self::TaskReadOutput => "task_read_output",
             Self::SubagentMessage => "subagent_message",
             Self::TaskSendInput => "task_send_input",
@@ -411,6 +420,9 @@ impl ToolName {
                 | Self::ListSkills
                 | Self::ReadSkill
                 | Self::Alarm
+                | Self::Schedule
+                | Self::ScheduleNotesWrite
+                | Self::ScheduleNothingToReport
         )
     }
 }
@@ -460,6 +472,7 @@ pub enum ToolCapability {
     TaskControl,
     PlanUpdate,
     Alarm,
+    ScheduleRunState,
     GoalUpdate,
     UserInputRequest,
     PermissionRequest,
@@ -522,6 +535,7 @@ impl CapabilitySet {
                             | ToolCapability::TaskRead
                             | ToolCapability::PlanUpdate
                             | ToolCapability::Alarm
+                            | ToolCapability::ScheduleRunState
                             | ToolCapability::GoalUpdate
                             | ToolCapability::UserInputRequest
                             | ToolCapability::McpResourceRead

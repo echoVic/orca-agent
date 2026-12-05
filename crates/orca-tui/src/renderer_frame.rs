@@ -93,7 +93,7 @@ impl RendererFrameOwner {
         // still schedules the final redraw that removes it from the screen.
         let animation_active = state.status == AppStatus::Running
             || state
-                .workflow_tasks()
+                .agent_display_tasks()
                 .iter()
                 .any(|task| task.status.is_active())
             || state.viewport.copy_notice.is_some()

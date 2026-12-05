@@ -197,6 +197,12 @@ fn execute_bash(
             );
         }
     };
+    if invocation.config.alarms.scheduled_run && lifetime == crate::tasks::TaskLifetime::Workspace {
+        return ToolResult::invalid_input(
+            &invocation.request,
+            "a scheduled run cannot keep a service running after it ends; use lifetime: \"task\"",
+        );
+    }
     // A zero deadline would mean both "expire immediately" and "no limit", so
     // it is rejected rather than guessed at.
     if args.timeout_ms == Some(0) {

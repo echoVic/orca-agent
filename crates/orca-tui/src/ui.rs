@@ -2847,6 +2847,7 @@ fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool 
         | ChatMessage::Diagnostic(_)
         | ChatMessage::Error(_)
         | ChatMessage::System { .. }
+        | ChatMessage::Delivery(_)
         | ChatMessage::ProposedPlan(_)
         | ChatMessage::PlanUpdate { .. } => true,
         ChatMessage::Assistant(_) | ChatMessage::AssistantChunk { .. } => matches!(
@@ -2855,6 +2856,7 @@ fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool 
                 | ChatMessage::Diagnostic(_)
                 | ChatMessage::Error(_)
                 | ChatMessage::System { .. }
+                | ChatMessage::Delivery(_)
                 | ChatMessage::User(_)
                 | ChatMessage::Image(_)
         ),
@@ -3123,6 +3125,15 @@ fn append_message_lines(
         }
         ChatMessage::Diagnostic(diagnostic) => {
             append_diagnostic_lines(lines, diagnostic, theme);
+        }
+        ChatMessage::Delivery(delivery) => {
+            lines.extend(system_notice_lines(&delivery.label, theme.muted_style()));
+            if let Some(body) = &delivery.body {
+                for mut line in render_markdown(body, width.saturating_sub(6), theme) {
+                    line.spans.insert(0, Span::raw("      "));
+                    lines.push(line);
+                }
+            }
         }
         ChatMessage::System { text, expanded } => {
             append_system_lines(lines, text, *expanded, force_expand, width, theme);
@@ -4883,12 +4894,18 @@ fn activity_rows(
     if let Some(line) = main_behind_child_line(state, theme) {
         rows.push((line, Some(AgentHitTarget::Main)));
     }
-    if state.main_alarm_view_visible()
-        && let Some(view) = state.alarms.as_ref().filter(|view| !view.alarms.is_empty())
-        && let Some(now_ms) = state.alarm_now_ms.as_ref().and_then(|now| now())
-        && let Some(line) = alarm_activity_row(view, now_ms, &chrono::Local, width, theme)
-    {
-        rows.push((line, None));
+    if state.main_alarm_view_visible() {
+        let alarms = state
+            .alarms
+            .as_ref()
+            .zip(state.alarm_now_ms.as_ref().and_then(|now| now()));
+        let schedules = state
+            .schedules
+            .as_ref()
+            .zip(state.schedule_now_ms.as_ref().and_then(|now| now()));
+        if let Some(line) = schedule_activity_row(alarms, schedules, &chrono::Local, width, theme) {
+            rows.push((line, None));
+        }
     }
 
     // The console Overview lists agents and background tasks.
@@ -4899,7 +4916,7 @@ fn activity_rows(
         )
     {
         rows.extend(background_task_activity_rows(
-            state.workflow_tasks(),
+            state.agent_display_tasks(),
             theme,
             state.tick,
             focus,
@@ -5098,6 +5115,7 @@ fn dock_rows<'a>(
     picked.into_iter().map(|index| visible[index]).collect()
 }
 
+#[cfg(test)]
 fn alarm_activity_row<Tz: chrono::TimeZone>(
     view: &AlarmsView,
     now_ms: i64,
@@ -5108,37 +5126,104 @@ fn alarm_activity_row<Tz: chrono::TimeZone>(
 where
     Tz::Offset: std::fmt::Display,
 {
-    use crate::chrome::truncate_renderer_width;
+    schedule_activity_row(Some((view, now_ms)), None, tz, width, theme)
+}
 
-    let nearest = view.alarms.first()?;
-    let count = view.alarms.len();
-    let width = usize::from(width);
-    let noun = if count == 1 { "alarm" } else { "alarms" };
-    let text = match view.hold {
-        Some(AlarmHold::Limit) => format!(
-            " ◷ {count} {noun} held after {MAX_UNATTENDED_ALARM_WAKES} wakes without you · /schedule to continue"
-        ),
-        Some(AlarmHold::Interrupted) => format!(" ◷ {count} {noun} waiting for your next message"),
-        None => {
-            let time =
-                crate::surfaces::schedule::format_due_time(nearest.due_at_ms, Some(now_ms), tz);
-            let prefix = format!(" ◷ {time} · ");
-            let suffix = if count > 1 {
-                format!(" · {} more", count - 1)
-            } else {
-                String::new()
-            };
-            let note_width = width.saturating_sub(prefix.width() + suffix.width());
-            if note_width == 0 {
-                format!("{prefix}…{suffix}")
-            } else {
-                let note = truncate_renderer_width(&one_line_label(&nearest.note), note_width);
-                format!("{prefix}{note}{suffix}")
+fn schedule_activity_row<Tz: chrono::TimeZone>(
+    alarms: Option<(&AlarmsView, i64)>,
+    schedules: Option<(&orca_runtime::schedules::SchedulesView, i64)>,
+    tz: &Tz,
+    width: u16,
+    theme: &Theme,
+) -> Option<Line<'static>>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use crate::chrome::truncate_renderer_width;
+    use crate::surfaces::schedule::format_due_time;
+    use orca_runtime::schedules::{PausedBy, TaskState};
+
+    let alarm_count = alarms.map_or(0, |(view, _)| view.alarms.len());
+    let nearest_alarm = alarms.and_then(|(view, now)| {
+        view.alarms
+            .first()
+            .map(|alarm| (alarm.due_at_ms, now, alarm.note.as_str()))
+    });
+    let hold = alarms
+        .filter(|_| alarm_count > 0)
+        .and_then(|(view, _)| view.hold);
+    let mut task_count = 0;
+    let mut failure_count = 0;
+    let mut nearest_task = None;
+    if let Some((view, now)) = schedules {
+        for task in &view.tasks {
+            match task.state {
+                TaskState::Active => {
+                    if let Some(due) = task.next_due_at_ms {
+                        task_count += 1;
+                        if nearest_task.is_none_or(|(nearest, _, _)| due < nearest) {
+                            nearest_task = Some((due, now, task.name.as_str()));
+                        }
+                    }
+                }
+                TaskState::Paused {
+                    by: PausedBy::Failures,
+                } => failure_count += 1,
+                _ => {}
             }
         }
+    }
+    let mut prefix = " ◷ ".to_owned();
+    let mut suffix = String::new();
+    let label = if let Some(hold) = hold {
+        let noun = if alarm_count == 1 { "alarm" } else { "alarms" };
+        prefix.push_str(&match hold {
+            AlarmHold::Limit => format!("{alarm_count} {noun} held after {MAX_UNATTENDED_ALARM_WAKES} wakes without you · /schedule to continue"),
+            AlarmHold::Interrupted => format!("{alarm_count} {noun} waiting for your next message"),
+        });
+        nearest_task.map(|(due, now, name)| {
+            let time = format_due_time(due, Some(now), tz);
+            prefix.push_str(&format!(" · next task {time} · "));
+            name
+        })
+    } else {
+        let nearest = [nearest_alarm, nearest_task]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(due, _, _)| due);
+        nearest.map(|(due, now, name)| {
+            let time = format_due_time(due, Some(now), tz);
+            prefix.push_str(&format!("{time} · "));
+            let others = alarm_count + task_count - 1;
+            if others > 0 {
+                suffix = format!(" · {others} more");
+            }
+            name
+        })
     };
+    if failure_count > 0 {
+        let noun = if failure_count == 1 { "task" } else { "tasks" };
+        let failed = format!("{failure_count} {noun} paused after failed runs");
+        if hold.is_none() && label.is_none() {
+            prefix.push_str(&format!("{failed} · /schedule"));
+        } else {
+            suffix.push_str(&format!(" · {failed}"));
+        }
+    } else if hold.is_none() && label.is_none() {
+        return None;
+    }
+    let width = usize::from(width);
+    if let Some(label) = label {
+        let available = width.saturating_sub(prefix.width() + suffix.width());
+        if available == 0 {
+            prefix.push('…');
+        } else {
+            prefix.push_str(&truncate_renderer_width(&one_line_label(label), available));
+        }
+    }
+    prefix.push_str(&suffix);
     Some(Line::styled(
-        truncate_renderer_width(&text, width),
+        truncate_renderer_width(&prefix, width),
         Style::default().fg(theme.muted),
     ))
 }
@@ -5858,6 +5943,55 @@ struct ApprovalDialogGeometry {
     first_option_row: u16,
 }
 
+pub(crate) fn schedule_preview_lines(diff: &str, width: usize) -> Vec<String> {
+    crate::terminal_output::printable_output(diff)
+        .lines()
+        .flat_map(|line| {
+            let (indent, text) = line
+                .strip_prefix("  ")
+                .map_or(("", line), |text| ("  ", text));
+            let width = width.saturating_sub(indent.len()).max(1);
+            let mut rows = Vec::new();
+            let mut remaining = text;
+            loop {
+                let mut used = 0;
+                let mut last_space = None;
+                let mut end = remaining.len();
+                for (offset, grapheme) in remaining.grapheme_indices(true) {
+                    if offset > 0 && grapheme == " " {
+                        last_space = Some(offset);
+                    }
+                    let columns = UnicodeWidthStr::width(grapheme);
+                    if used > 0 && used + columns > width {
+                        end = last_space.unwrap_or(offset);
+                        break;
+                    }
+                    used += columns;
+                }
+                rows.push(format!("{indent}{}", &remaining[..end]));
+                if end == remaining.len() {
+                    break;
+                }
+                remaining = remaining[end..].trim_start_matches(' ');
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            rows
+        })
+        .collect()
+}
+
+fn approval_preview_line_count(dialog: &ApprovalDialog, width: u16) -> usize {
+    dialog.diff.as_deref().map_or(0, |diff| {
+        if dialog.is_schedule_card() {
+            schedule_preview_lines(diff, usize::from(width.saturating_sub(6))).len()
+        } else {
+            diff.lines().count()
+        }
+    })
+}
+
 /// Mirrors `user_input_region_height`: an upper-bound row budget for the
 /// composer slot so `render()` can size `chunks[6]` before the panel exists.
 /// `approval_dialog_geometry` then lays the actual content out within
@@ -5865,7 +5999,7 @@ struct ApprovalDialogGeometry {
 fn approval_region_height(frame: Rect, dialog: &ApprovalDialog) -> u16 {
     let tool_rows = u16::from(dialog.permission_kind.is_some());
     let target_rows = u16::from(dialog.target.is_some());
-    let diff_line_count = dialog.diff.as_ref().map_or(0, |diff| diff.lines().count());
+    let diff_line_count = approval_preview_line_count(dialog, frame.width);
     // A diff takes up to a third of the screen; PgUp/PgDn page through the
     // rest of it.
     let diff_cap = usize::from((frame.height / 3).max(8));
@@ -5885,6 +6019,13 @@ pub(crate) fn approval_preview_page(state: &AppState) -> usize {
     }
 }
 
+pub(crate) fn approval_preview_last_page(state: &AppState, page: usize) -> usize {
+    state.approval_dialog.as_ref().map_or(0, |dialog| {
+        let width = state.viewport.input_area.map_or(0, |area| area.width);
+        approval_preview_line_count(dialog, width).saturating_sub(page)
+    })
+}
+
 fn approval_dialog_geometry(area: Rect, dialog: &ApprovalDialog) -> ApprovalDialogGeometry {
     // `area` is the composer slot itself now (sized by `approval_region_height`),
     // not the whole frame, so the popup fills it exactly instead of being
@@ -5899,11 +6040,7 @@ fn approval_dialog_geometry(area: Rect, dialog: &ApprovalDialog) -> ApprovalDial
     let fixed_content_rows = header_rows + dialog.options.len() as u16 + 3;
     let max_content_rows = max_height.saturating_sub(2);
     let available_diff_rows = max_content_rows.saturating_sub(fixed_content_rows) as usize;
-    let source_diff_lines = dialog
-        .diff
-        .as_ref()
-        .map(|diff| diff.lines().count())
-        .unwrap_or(0);
+    let source_diff_lines = approval_preview_line_count(dialog, area.width);
     let diff_truncated = source_diff_lines > available_diff_rows;
     let truncation_row = usize::from(diff_truncated && available_diff_rows > 0);
     let shown_diff_lines =
@@ -5975,12 +6112,24 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
     }
     if let Some(diff) = &dialog.diff {
         let rail = Span::styled("│ ".to_string(), theme.dim_style());
-        let diff = crate::terminal_output::printable_output(diff);
-        let total = diff.lines().count();
+        let width = inner_width.saturating_sub(2);
+        let printable = crate::terminal_output::printable_output(diff);
+        let wrapped;
+        let lines: Vec<&str> = if dialog.is_schedule_card() {
+            wrapped = schedule_preview_lines(diff, width);
+            wrapped.iter().map(String::as_str).collect()
+        } else {
+            printable.lines().collect()
+        };
+        let total = lines.len();
         let first = dialog
             .diff_scroll
             .min(total.saturating_sub(geometry.shown_diff_lines));
-        for line in diff.lines().skip(first).take(geometry.shown_diff_lines) {
+        for line in lines
+            .into_iter()
+            .skip(first)
+            .take(geometry.shown_diff_lines)
+        {
             let color = if line.starts_with('+') {
                 theme.diff_add
             } else if line.starts_with('-') {
@@ -6015,7 +6164,11 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
     let labels: Vec<String> = dialog
         .options
         .iter()
-        .map(|option| approval_option_label(*option, &dialog.tool, dialog.target.as_deref()))
+        .map(|option| match (*option, dialog.is_schedule_card()) {
+            (ApprovalOption::Once, true) => "Confirm".to_owned(),
+            (ApprovalOption::Deny, true) => "Refuse".to_owned(),
+            _ => approval_option_label(*option, &dialog.tool, dialog.target.as_deref()),
+        })
         .collect();
     let label_width = labels
         .iter()
@@ -6029,7 +6182,11 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
             &option.key().to_string(),
             &labels[index],
             label_width,
-            approval_option_detail(*option, &dialog.tool, dialog.target.as_deref()),
+            if dialog.is_schedule_card() {
+                ""
+            } else {
+                approval_option_detail(*option, &dialog.tool, dialog.target.as_deref())
+            },
             inner_width,
         ));
     }
@@ -6051,7 +6208,14 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
             ("↑↓", "move"),
             (pick_keys.as_str(), "pick"),
             ("Enter", "confirm"),
-            ("Esc", "deny"),
+            (
+                "Esc",
+                if dialog.is_schedule_card() {
+                    "refuse"
+                } else {
+                    "deny"
+                },
+            ),
         ],
     ));
     // Permission-specific risk titles stay in `ApprovalDialog::title()`; the
@@ -7017,6 +7181,89 @@ mod tests {
             },
             now,
         )
+    }
+
+    #[test]
+    fn recurring_dock_combines_pending_held_and_failure_paused_tasks() {
+        use orca_runtime::schedules::{PausedBy, ScheduleStore};
+        let (mut alarms, now) = alarm_dock_fixture();
+        alarms.alarms[0].due_at_ms = now + 360_000;
+        let store = ScheduleStore::restore(None, None);
+        store.set_clock(Arc::new(move || now));
+        let task =
+            crate::surfaces::schedule::tests::create_task(&store, "Weekly dependency digest", 5);
+        let failed = crate::surfaces::schedule::tests::create_task(&store, "Tests", 10);
+        store.pause(&failed.id, PausedBy::Person).unwrap();
+        let theme = Theme::named(ThemeName::Dark);
+        let row = |alarms: Option<&AlarmsView>, width| {
+            schedule_activity_row(
+                alarms.map(|view| (view, now)),
+                Some((&store.view(), now)),
+                &chrono::Utc,
+                width,
+                &theme,
+            )
+            .map(|line| line.to_string())
+        };
+        assert_eq!(
+            row(None, 120).unwrap(),
+            " ◷ 14:35 · Weekly dependency digest"
+        );
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 14:35 · Weekly dependency digest · 1 more"
+        );
+        let narrow = row(Some(&alarms), 25).unwrap();
+        assert!(
+            narrow.starts_with(" ◷ 14:35 · Week") && narrow.ends_with("… · 1 more"),
+            "{narrow}"
+        );
+        alarms.alarms[0].due_at_ms = now + 300_000;
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 14:35 · look at CI run 123 · 1 more"
+        );
+        alarms.hold = Some(AlarmHold::Interrupted);
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 1 alarm waiting for your next message · next task 14:35 · Weekly dependency digest"
+        );
+        store.pause(&failed.id, PausedBy::Failures).unwrap();
+        assert_eq!(
+            row(Some(&alarms), 120).unwrap(),
+            " ◷ 1 alarm waiting for your next message · next task 14:35 · Weekly dependency digest · 1 task paused after failed runs"
+        );
+        store.pause(&task.id, PausedBy::Person).unwrap();
+        assert_eq!(
+            row(None, 120).unwrap(),
+            " ◷ 1 task paused after failed runs · /schedule"
+        );
+        store.pause(&failed.id, PausedBy::Person).unwrap();
+        assert!(row(None, 120).is_none());
+    }
+
+    #[test]
+    fn recurring_dock_ignores_active_tasks_without_a_due_time() {
+        let (alarms, now) = alarm_dock_fixture();
+        let store = orca_runtime::schedules::ScheduleStore::restore(None, None);
+        crate::surfaces::schedule::tests::create_task(&store, "No dates", 10);
+        let mut schedules = store.view();
+        schedules.tasks[0].next_due_at_ms = None;
+        let theme = Theme::named(ThemeName::Dark);
+        let render = |alarm_view| {
+            schedule_activity_row(
+                alarm_view,
+                Some((&schedules, now)),
+                &chrono::Utc,
+                80,
+                &theme,
+            )
+        };
+        assert!(render(None).is_none());
+        assert_eq!(
+            render(Some((&alarms, now))).unwrap().to_string(),
+            " ◷ 14:32 · look at CI run 123"
+        );
     }
 
     #[test]
@@ -10994,6 +11241,81 @@ mod tests {
         assert!(rendered.contains("4  Deny"));
         assert!(rendered.contains("of 20 · PgUp/PgDn scroll"));
         assert!(rendered.contains("↑↓ move · 1/2/3/4 pick"));
+    }
+
+    #[test]
+    fn schedule_approval_wraps_the_prompt_and_offers_only_confirm_and_refuse() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for title in ["New recurring task", "Change recurring task s1"] {
+            for mode in ["auto-edit", "full-auto"] {
+                let mut state = test_state();
+                let mode_line = if mode == "full-auto" {
+                    "full-auto\nUnattended, with full access: this task can push code, use the network and run commands outside the sandbox."
+                } else {
+                    "auto-edit. It edits files in this project. Its shell commands have no network."
+                };
+                let heading = if title.starts_with("Change") {
+                    "Each run is given (changed):"
+                } else {
+                    "Each run is given:"
+                };
+                state.update(TuiEvent::ApprovalNeeded {
+                    key: interaction_key(TuiInteractionKind::Approval, "schedule-card"),
+                    tool: "schedule".to_owned(),
+                    target: Some("Daily commit summary".into()),
+                    preview: Some(format!(
+                        "{title}\nName:      Daily commit summary\nWhen:      Every day at 09:00\nNext runs: Sat 2026-12-05 09:00 · Sun 2026-12-06 09:00 · Mon 2026-12-07 09:00\nMode:      {mode_line}\nModel:     the conversation's model at the time of each run\nLimits:    30 min a run; paused after 3 failed runs in a row\n{heading}\n  {}\n  {} complete-unit\n  {}long-word-tail\n  end-of-prompt",
+                        "record commits ".repeat(96),
+                        "a".repeat(50),
+                        "x".repeat(56),
+                    )),
+                });
+                let (tx, rx) = crossbeam_channel::unbounded();
+                let rendered = frame_string(&mut state, 64, 40);
+                for text in [
+                    title,
+                    mode,
+                    "1  Confirm",
+                    "4  Refuse",
+                    "Next runs: Sat 2026-12-05 09:00",
+                    "Limits:",
+                ] {
+                    assert!(rendered.contains(text), "missing {text}: {rendered}");
+                }
+                if mode == "full-auto" {
+                    assert!(
+                        rendered.contains("Unattended, with full access:"),
+                        "{rendered}"
+                    );
+                }
+                assert!(!rendered.contains("end-of-prompt"), "{rendered}");
+                for _ in 0..5 {
+                    crate::approval_dialog_actions::handle_approval_dialog_key(
+                        &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                        &mut state,
+                        &tx,
+                    );
+                }
+                let last = frame_string(&mut state, 64, 40);
+                assert!(last.contains("end-of-prompt"), "{last}");
+                assert!(last.contains("│   record"), "{last}");
+                assert!(last.contains("│   complete-unit"), "{last}");
+                assert!(last.contains(&format!("│   {}", "x".repeat(56))), "{last}");
+                assert!(last.contains("│   long-word-tail"), "{last}");
+                for key in ['2', '3', '5', '6', '7', 'a', 'A'] {
+                    crate::approval_dialog_actions::handle_approval_dialog_key(
+                        &KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                        &mut state,
+                        &tx,
+                    );
+                    assert!(state.approval_dialog.is_some());
+                    assert!(rx.try_recv().is_err());
+                }
+                let dialog = state.approval_dialog.as_ref().unwrap();
+                assert_eq!(dialog.option_for_key('y'), Some(ApprovalOption::Once));
+                assert_eq!(dialog.option_for_key('n'), Some(ApprovalOption::Deny));
+            }
+        }
     }
 
     #[test]
@@ -16279,6 +16601,89 @@ mod tests {
 
         assert_eq!(state.transcript.message_revisions[0], before[0]);
         assert_ne!(state.transcript.message_revisions[1], before[1]);
+    }
+
+    #[test]
+    fn delivery_frames_show_labels_and_markdown() {
+        use orca_runtime::schedules::delivery::DeliveryKind;
+
+        for (label, body, kind, width, expected) in [
+            (
+                "Daily report",
+                Some("First **finding**.\n\nSecond paragraph."),
+                DeliveryKind::Report,
+                80,
+                vec![
+                    "Daily report",
+                    "      First finding.",
+                    "      Second paragraph.",
+                ],
+            ),
+            (
+                "Daily failed",
+                Some("Provider timed out."),
+                DeliveryKind::Report,
+                80,
+                vec!["Daily failed", "      Provider timed out."],
+            ),
+            (
+                "Daily failed. Task paused after 3 failed runs.",
+                Some("Provider timed out."),
+                DeliveryKind::Report,
+                80,
+                vec![
+                    "Task paused after 3 failed runs.",
+                    "      Provider timed out.",
+                ],
+            ),
+            (
+                "Alarm due: check CI",
+                None,
+                DeliveryKind::Alarm,
+                80,
+                vec!["Alarm due: check CI"],
+            ),
+            (
+                "A long report label that must wrap without losing words",
+                None,
+                DeliveryKind::Report,
+                32,
+                vec!["A long report label", "without losing", "      words"],
+            ),
+        ] {
+            let mut state = test_state();
+            let theme = Theme::named(orca_core::config::ThemeName::Dark);
+            let mut delivery = crate::test_support::delivery("one", label, body);
+            delivery.kind = kind;
+            state.update(TuiEvent::Delivery(delivery));
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 22)).unwrap();
+            terminal
+                .draw(|frame| render(frame, &mut state, &TextArea::default(), &theme))
+                .unwrap();
+            let drawn = format!("{:?}", terminal.backend().buffer());
+            for text in expected {
+                assert!(drawn.contains(text), "{text:?} in {drawn}");
+            }
+            assert!(!drawn.contains("**finding**"));
+            let query = label.split_whitespace().next().unwrap();
+            state.push_message(ChatMessage::Assistant(format!(
+                "Neighboring reply includes {query}."
+            )));
+            state.open_transcript_search();
+            state.replace_transcript_search_query(query);
+            terminal
+                .draw(|frame| render(frame, &mut state, &TextArea::default(), &theme))
+                .unwrap();
+            state.refresh_transcript_search();
+            assert_eq!(state.transcript.search.match_count(), 2, "{label}");
+            if let Some(body) = body {
+                let body_query = body.split_whitespace().next().unwrap();
+                state.replace_transcript_search_query(body_query);
+                state.refresh_transcript_search();
+                assert_eq!(state.transcript.search.match_count(), 1, "{body}");
+            }
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use orca_core::config::{HistoryMode, RunConfig};
 use orca_runtime::history;
 use orca_runtime::runtime_host::{
     HostedOperationKind, RuntimeHostHandle, RuntimeThreadHandle, RuntimeThreadStartRequest,
+    ScheduleControl,
 };
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
 
@@ -121,7 +122,7 @@ pub(crate) fn start_new_hosted_session(
     preloaded: &Arc<Mutex<Option<history::SessionTranscript>>>,
     pending_workflow_notifications: &bridge::PendingWorkflowNotifications,
     control: &TuiSurfaceTaskControl,
-) -> Result<SurfaceProjectionState, String> {
+) -> Result<(SurfaceProjectionState, usize), String> {
     ensure_current_session_switchable(thread.as_ref())?;
 
     let mut next_config = config_for_attachment(config, control);
@@ -138,7 +139,7 @@ pub(crate) fn start_new_hosted_session(
         .map_err(|error| format!("failed to start a new conversation: {error}"))?;
     let (started, projection) = preflight_started_session(started, "start a new conversation")?;
 
-    install_hosted_session(
+    let stopped_runs = install_hosted_session(
         thread,
         started,
         next_config,
@@ -147,7 +148,7 @@ pub(crate) fn start_new_hosted_session(
         pending_workflow_notifications,
         control,
     )?;
-    Ok(projection)
+    Ok((projection, stopped_runs))
 }
 
 fn ensure_current_session_switchable(current: Option<&RuntimeThreadHandle>) -> Result<(), String> {
@@ -257,7 +258,7 @@ fn install_hosted_session(
     preloaded: &Arc<Mutex<Option<history::SessionTranscript>>>,
     pending_workflow_notifications: &bridge::PendingWorkflowNotifications,
     control: &TuiSurfaceTaskControl,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let snapshot = match TuiSurfaceActions::new(started.typed_surface()).read_snapshot() {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -274,6 +275,10 @@ fn install_hosted_session(
             "failed to apply restored runtime settings: {error:?}"
         ));
     }
+    let stopped_runs = thread
+        .as_ref()
+        .and_then(|thread| thread.schedule_control(ScheduleControl::Leave).ok())
+        .map_or(0, |view| view.live.len());
     let previous = control.with_hosted_session_install(&started.clone(), || {
         let previous = thread.replace(started);
         *config.lock().unwrap() = next_config;
@@ -289,7 +294,7 @@ fn install_hosted_session(
     if let Some(previous) = previous {
         reap_hosted_thread(previous);
     }
-    Ok(())
+    Ok(stopped_runs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,7 +306,7 @@ pub(crate) fn start_forked_hosted_session(
     pending_workflow_notifications: &bridge::PendingWorkflowNotifications,
     title: Option<String>,
     control: &TuiSurfaceTaskControl,
-) -> Result<(HistoryMode, SurfaceProjectionState), String> {
+) -> Result<(HistoryMode, SurfaceProjectionState, usize), String> {
     ensure_current_session_switchable(thread.as_ref())?;
     let source_id = thread
         .as_ref()
@@ -324,7 +329,7 @@ pub(crate) fn start_forked_hosted_session(
         .map_err(|error| format!("failed to fork conversation: {error}"))?;
     let (started, projection) = preflight_started_session(started, "fork conversation")?;
 
-    install_hosted_session(
+    let stopped_runs = install_hosted_session(
         thread,
         started,
         next_config,
@@ -333,7 +338,7 @@ pub(crate) fn start_forked_hosted_session(
         pending_workflow_notifications,
         control,
     )?;
-    Ok((mode, projection))
+    Ok((mode, projection, stopped_runs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,7 +351,7 @@ pub(crate) fn switch_saved_hosted_session(
     mode: HistoryMode,
     title: Option<String>,
     control: &TuiSurfaceTaskControl,
-) -> Result<(HistoryMode, SurfaceProjectionState), String> {
+) -> Result<(HistoryMode, SurfaceProjectionState, usize), String> {
     ensure_current_session_switchable(thread.as_ref())?;
     let selector = match &mode {
         HistoryMode::Resume(selector)
@@ -379,7 +384,7 @@ pub(crate) fn switch_saved_hosted_session(
         .map_err(|error| format!("failed to switch saved conversation: {error}"))?;
     let (started, projection) = preflight_started_session(started, "switch conversation")?;
 
-    install_hosted_session(
+    let stopped_runs = install_hosted_session(
         thread,
         started,
         next_config,
@@ -388,7 +393,7 @@ pub(crate) fn switch_saved_hosted_session(
         pending_workflow_notifications,
         control,
     )?;
-    Ok((mode, projection))
+    Ok((mode, projection, stopped_runs))
 }
 
 pub(crate) fn refresh_saved_session_picker(event_tx: &mpsc::Sender<TuiEvent>, notice: String) {
@@ -450,10 +455,16 @@ pub(crate) fn handle_hosted_session_action(
     } else {
         None
     };
-    let announce_leaving = |event_tx: &mpsc::Sender<TuiEvent>| {
+    let announce_leaving = |event_tx: &mpsc::Sender<TuiEvent>, stopped_runs| {
         if let Some(notice) = leaving_notice {
             let _ = event_tx.send(TuiEvent::Notice(notice));
         }
+        let notice = match stopped_runs {
+            0 => return,
+            1 => "Stopped 1 run of a recurring task.".into(),
+            count => format!("Stopped {count} runs of recurring tasks."),
+        };
+        let _ = event_tx.send(TuiEvent::Notice(notice));
     };
     match action {
         HostedSessionAction::New => match start_new_hosted_session(
@@ -464,7 +475,7 @@ pub(crate) fn handle_hosted_session_action(
             pending_workflow_notifications,
             control,
         ) {
-            Ok(projection) => {
+            Ok((projection, stopped_runs)) => {
                 rotate_attached_event_sender(
                     root_event_tx,
                     session_attachment,
@@ -478,7 +489,7 @@ pub(crate) fn handle_hosted_session_action(
                     control,
                 );
                 let _ = event_tx.send(TuiEvent::NewSessionStarted);
-                announce_leaving(event_tx);
+                announce_leaving(event_tx, stopped_runs);
             }
             Err(error) => {
                 let _ = event_tx.send(TuiEvent::OperationRejected(error));
@@ -493,7 +504,7 @@ pub(crate) fn handle_hosted_session_action(
             title,
             control,
         ) {
-            Ok((mode, projection)) => {
+            Ok((mode, projection, stopped_runs)) => {
                 rotate_attached_event_sender(
                     root_event_tx,
                     session_attachment,
@@ -501,11 +512,6 @@ pub(crate) fn handle_hosted_session_action(
                     Some(attachment_routing),
                 );
                 let _ = event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
-                announce_runtime_ready(
-                    thread.as_ref().expect("forked hosted thread"),
-                    event_tx,
-                    control,
-                );
                 if let Some(runtime_thread) = thread.as_ref() {
                     if let Err(error) = emit_typed_history_snapshot(
                         runtime_thread,
@@ -517,8 +523,9 @@ pub(crate) fn handle_hosted_session_action(
                             "failed to project forked conversation: {error}"
                         )));
                     } else {
-                        announce_leaving(event_tx);
+                        announce_leaving(event_tx, stopped_runs);
                     }
+                    announce_runtime_ready(runtime_thread, event_tx, control);
                 }
             }
             Err(error) => {
@@ -569,7 +576,7 @@ pub(crate) fn handle_hosted_session_action(
                 None,
                 control,
             ) {
-                Ok((mode, projection)) => {
+                Ok((mode, projection, stopped_runs)) => {
                     rotate_attached_event_sender(
                         root_event_tx,
                         session_attachment,
@@ -586,7 +593,7 @@ pub(crate) fn handle_hosted_session_action(
                                 "failed to project resumed conversation: {error}"
                             )));
                         } else {
-                            announce_leaving(event_tx);
+                            announce_leaving(event_tx, stopped_runs);
                         }
                         // Binding the observer can start an overdue alarm's wake.
                         announce_runtime_ready(runtime_thread, event_tx, control);
@@ -608,7 +615,7 @@ pub(crate) fn handle_hosted_session_action(
                 None,
                 control,
             ) {
-                Ok((mode, projection)) => {
+                Ok((mode, projection, stopped_runs)) => {
                     rotate_attached_event_sender(
                         root_event_tx,
                         session_attachment,
@@ -618,7 +625,6 @@ pub(crate) fn handle_hosted_session_action(
                     if let Some(runtime_thread) = thread.as_ref() {
                         let _ =
                             event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
-                        announce_runtime_ready(runtime_thread, event_tx, control);
                         if let Err(error) = emit_typed_history_snapshot(
                             runtime_thread,
                             &mode,
@@ -629,8 +635,9 @@ pub(crate) fn handle_hosted_session_action(
                                 "failed to project forked conversation: {error}"
                             )));
                         } else {
-                            announce_leaving(event_tx);
+                            announce_leaving(event_tx, stopped_runs);
                         }
+                        announce_runtime_ready(runtime_thread, event_tx, control);
                     }
                 }
                 Err(error) => {

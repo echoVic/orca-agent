@@ -472,6 +472,8 @@ pub enum TuiEvent {
     },
     PromptQueueUpdated(orca_runtime::prompt_queue::PromptQueueSnapshot),
     AlarmsUpdated(Option<orca_runtime::AlarmsView>),
+    SchedulesUpdated(Option<orca_runtime::schedules::SchedulesView>),
+    Delivery(orca_runtime::schedules::delivery::PresentedDelivery),
     AlarmLimitReached,
     /// The running turn accepted a `SubmitNow` follow-up; the model sees it
     /// before its next request.
@@ -497,6 +499,7 @@ pub enum TuiEvent {
         retry: Option<orca_core::provider_types::ProviderRetry>,
     },
     AssistantResponseCompleted(Option<String>, Option<String>),
+    AssistantStreamClosed,
     AssistantReplyKept(orca_core::conversation::CutShort),
     ToolRequested {
         id: String,
@@ -699,6 +702,8 @@ pub enum TuiEvent {
         ends_operation: bool,
     },
     AlarmControlRejected(String),
+    ScheduleCommandDone(String),
+    ScheduleCommandRejected(String),
     CommandAccepted(OptimisticCommand),
     CommandRefused {
         text: String,
@@ -937,6 +942,7 @@ pub struct ChildInputContext {
     pub(crate) thread_id: String,
     pub(crate) surface: RuntimeSurfaceThreadHandle,
     pub(crate) roots: Vec<std::path::PathBuf>,
+    pub(crate) scheduled_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -979,6 +985,14 @@ impl SubmissionTarget {
             MessageTarget::Agent { .. } | MessageTarget::ReadOnly
         )
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum ScheduleCommand {
+    Pause { id: String },
+    Resume { id: String },
+    Delete { id: String },
+    RunNow { id: String },
 }
 
 #[derive(Debug, Clone)]
@@ -1057,6 +1071,7 @@ pub enum UserAction {
         SubmissionTarget,
     ),
     AlarmControl(orca_runtime::runtime_host::AlarmControl),
+    ScheduleCommand(ScheduleCommand),
     SubmitQueued {
         target: SubmissionTarget,
         id: u64,

@@ -85,6 +85,7 @@ pub(crate) struct SessionRecords {
     pub line_number: u64,
     done: bool,
     missing_meta: bool,
+    preserve_whitespace: bool,
     pub health: StoredSessionHealth,
     pub issue: Option<StoredSessionHealthIssue>,
     /// Catalog metadata can be read from a newer header without replaying it.
@@ -218,6 +219,7 @@ impl SessionRecords {
             line_number: 0,
             done: false,
             missing_meta: false,
+            preserve_whitespace: false,
             health: StoredSessionHealth::Healthy,
             issue: None,
             newer_meta: None,
@@ -226,6 +228,11 @@ impl SessionRecords {
 
     pub(super) fn require_metadata(mut self) -> Self {
         self.missing_meta = true;
+        self
+    }
+
+    pub(super) fn preserve_whitespace(mut self) -> Self {
+        self.preserve_whitespace = true;
         self
     }
 
@@ -435,6 +442,9 @@ impl Iterator for SessionRecords {
                 return self.fail("record_bytes_limit", start);
             }
             if self.line.iter().all(u8::is_ascii_whitespace) {
+                if self.preserve_whitespace {
+                    return Some(Ok(SessionRecord::Ignorable(std::mem::take(&mut self.line))));
+                }
                 continue;
             }
             let text = match std::str::from_utf8(&self.line) {

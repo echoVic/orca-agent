@@ -15,7 +15,7 @@ pub(crate) fn open_agent_task(
     task_id: &str,
 ) -> bool {
     let Some(task) = state
-        .workflow_tasks()
+        .agent_display_tasks()
         .iter()
         .find(|task| task.id == task_id && task.task_type == TaskType::Subagent)
     else {
@@ -36,7 +36,9 @@ pub(crate) fn open_agent_task(
     let Some(expected_revision) = task.publication_revision else {
         return false;
     };
-    if agent_open_target(state, task) != AgentOpenTarget::Panel {
+    if orca_runtime::tasks::TaskRecord::is_scheduled_run_id(task_id)
+        || agent_open_target(state, task) != AgentOpenTarget::Panel
+    {
         let _ = action_tx.send(UserAction::FocusChildThread {
             task_id: task_id.to_string(),
             expected_revision,

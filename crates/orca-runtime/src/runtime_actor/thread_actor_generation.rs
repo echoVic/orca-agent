@@ -2355,7 +2355,7 @@ impl ThreadActor {
                     Some(&self.handle.mcp_registry),
                     &active.config.external_tools,
                     active.config.tools.apply_patch,
-                    active.config.alarms.interactive,
+                    active.config.alarms,
                 ),
             )?;
         if events.is_empty() {
@@ -3744,7 +3744,7 @@ impl ThreadActor {
                     Some(&self.handle.mcp_registry),
                     &config.external_tools,
                     config.tools.apply_patch,
-                    config.alarms.interactive,
+                    config.alarms,
                 ),
             )
             || tool.raw_arguments.as_str() != raw_arguments

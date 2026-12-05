@@ -80,6 +80,7 @@ fn message_text_bytes(message: &ChatMessage) -> usize {
         | ChatMessage::Reasoning { text, .. }
         | ChatMessage::AssistantChunk { text, .. }
         | ChatMessage::System { text, .. } => text.len(),
+        ChatMessage::Delivery(delivery) => delivery.label.len() + optional(&delivery.body),
         ChatMessage::ToolCall {
             id,
             name,
@@ -404,19 +405,7 @@ fn spawn_preview_load(
         return Ok(false);
     };
     #[cfg(not(test))]
-    let loader = |selector: &str| {
-        const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
-        let saved = orca_runtime::surface::RuntimeSurfaceHostHandle::load_saved_session_preview(
-            selector,
-            MAX_DECODED_BYTES,
-        )
-        .map_err(|error| format!("Could not load saved conversation {selector}: {error}"))?
-        .ok_or("This conversation is too large to preview.")?;
-        Ok(crate::hosted_session::HistoryReplay::default()
-            .convert_all(saved.messages)
-            .into_iter()
-            .collect())
-    };
+    let loader = load_preview_rows;
     std::thread::Builder::new()
         .name("orca-tui-conversation-preview".into())
         .spawn(move || {
@@ -430,6 +419,26 @@ fn spawn_preview_load(
             });
         })?;
     Ok(true)
+}
+
+fn load_preview_rows(selector: &str) -> Result<PreviewHistory, String> {
+    const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+    let saved = orca_runtime::surface::RuntimeSurfaceHostHandle::load_saved_session_preview(
+        selector,
+        MAX_DECODED_BYTES,
+    )
+    .map_err(|error| format!("Could not load saved conversation {selector}: {error}"))?
+    .ok_or("This conversation is too large to preview.")?;
+    Ok(crate::hosted_session::HistoryReplay::default()
+        .convert_transcript(
+            saved.messages,
+            saved
+                .deliveries
+                .into_iter()
+                .map(|entry| (entry.message, entry.delivery)),
+        )
+        .into_iter()
+        .collect())
 }
 
 pub(crate) fn apply_loaded(
@@ -781,4 +790,43 @@ mod tests {
         assert_eq!(history.messages.len(), MAX_MESSAGES);
         assert!(matches!(history.messages.front(), Some(ChatMessage::User(text)) if text == "1"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_threads_preview_projects_delivery_rows_by_message_index() {
+    use crate::test_support::{
+        DELIVERY_REPORT_NOTICE, append_saved_delivery, delivery, isolate_orca_home,
+    };
+    use orca_core::conversation::Message;
+    use orca_runtime::{
+        history, runtime_host::ALARM_WAKE_PROMPT, schedules::delivery::DeliveryKind,
+    };
+    let home = isolate_orca_home();
+    let mut writer =
+        history::SessionWriter::start(home.path(), "mock", None, "Threads preview").unwrap();
+    writer.enter_turn(orca_core::thread_identity::TurnId::new());
+    let saved = history::list_sessions(1).unwrap().remove(0);
+    let mut report = delivery("r1", "Report one", None);
+    report.surface_seq = Some(100);
+    append_saved_delivery(&saved.path, &report, DELIVERY_REPORT_NOTICE);
+    writer
+        .append_message(&Message::user("between".into()))
+        .unwrap();
+    let mut alarm = delivery("a1", "Alarm due: check CI", None);
+    alarm.kind = DeliveryKind::Alarm;
+    append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+    writer
+        .append_message(&Message::user(ALARM_WAKE_PROMPT.into()))
+        .unwrap();
+    append_saved_delivery(
+        &saved.path,
+        &delivery("r2", "Report two", None),
+        DELIVERY_REPORT_NOTICE,
+    );
+    let rows = load_preview_rows(&saved.session_id).unwrap();
+    assert!(
+        matches!(rows.messages.iter().collect::<Vec<_>>().as_slice(), [ChatMessage::Delivery(one), ChatMessage::User(text), ChatMessage::Delivery(alarm), ChatMessage::Delivery(two)] if one.label == "Report one" && one.body.as_deref() == Some("Findings") && text == "between" && alarm.label == "Alarm due: check CI" && two.label == "Report two"),
+        "{rows:?}"
+    );
 }

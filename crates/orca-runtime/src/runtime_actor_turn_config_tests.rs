@@ -22,6 +22,8 @@ fn turn_config_actor(cwd: &std::path::Path) -> ThreadActor {
     let mcp = prepared.thread.session().mcp_registry().clone();
     let handle = RuntimeThreadHandle {
         alarms: None,
+        schedules: None,
+        delivery_feed: None,
         thread_id: prepared.thread.thread_id().to_string(),
         session_id: prepared.thread.session().session_id().map(str::to_string),
         parent_thread_id: None,
@@ -707,7 +709,7 @@ async fn background_response_classifies_external_tools_with_turn_override() {
             external_tools: active.config.external_tools.clone(),
             reply_journal: None,
             apply_patch: active.config.tools.apply_patch,
-            alarms_interactive: active.config.alarms.interactive,
+            alarms: active.config.alarms,
             outcome: Arc::new(Mutex::new(Some(TypedProviderBackgroundOutcome {
                 response: Some(response),
                 status: RunStatus::Success,

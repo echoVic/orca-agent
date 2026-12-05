@@ -48,6 +48,8 @@ pub enum RuntimeInteractionToolDispatch {
 pub enum RuntimeSpecialToolDispatch {
     Computer,
     Alarm,
+    Schedule,
+    ScheduleRunState,
     ReportBlocker,
     GetGoal,
     CreateGoal,
@@ -108,6 +110,10 @@ impl RuntimeToolActorContext {
         match request.name {
             ToolName::Computer => RuntimeSpecialToolDispatch::Computer,
             ToolName::Alarm => RuntimeSpecialToolDispatch::Alarm,
+            ToolName::Schedule => RuntimeSpecialToolDispatch::Schedule,
+            ToolName::ScheduleNotesWrite | ToolName::ScheduleNothingToReport => {
+                RuntimeSpecialToolDispatch::ScheduleRunState
+            }
             ToolName::ReportBlocker => RuntimeSpecialToolDispatch::ReportBlocker,
             ToolName::GetGoal if goal_mode => RuntimeSpecialToolDispatch::GetGoal,
             ToolName::CreateGoal if goal_mode => RuntimeSpecialToolDispatch::CreateGoal,
@@ -469,6 +475,9 @@ impl RuntimeToolActorContext {
         let tasks = task_registry
             .list()
             .into_iter()
+            .filter(|task| {
+                task.status.is_active() || !crate::tasks::TaskRecord::is_scheduled_run_id(&task.id)
+            })
             .map(task_summary_json)
             .collect::<Vec<_>>();
         ToolResult::completed(request, json!({ "tasks": tasks }).to_string(), false)
@@ -502,8 +511,11 @@ impl RuntimeToolActorContext {
         else {
             return ToolResult::invalid_input(request, "missing required field: message");
         };
-        if task_registry.get(task_id).is_none() {
+        let Some(task) = task_registry.get(task_id) else {
             return ToolResult::failed(request, format!("task '{task_id}' not found"), None);
+        };
+        if task.is_scheduled_run() {
+            return ToolResult::failed(request, crate::tasks::SCHEDULED_RUN_REFUSAL, None);
         }
         match task_registry.queue_child_message(task_id, message) {
             Ok(queued) => ToolResult::completed(

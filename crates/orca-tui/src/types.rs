@@ -407,6 +407,14 @@ pub struct ApprovalDialog {
 }
 
 impl ApprovalDialog {
+    pub(crate) fn is_schedule_preview(tool: &str, preview: Option<&str>) -> bool {
+        tool == "schedule" && preview.is_some()
+    }
+
+    pub(crate) fn is_schedule_card(&self) -> bool {
+        Self::is_schedule_preview(&self.tool, self.diff.as_deref())
+    }
+
     /// Tools whose target is inherently dynamic (e.g. search queries) —
     /// the "always allow this exact call" option would never match again,
     /// so we hide it to reduce noise.
@@ -679,6 +687,8 @@ pub struct AppState {
     pub(crate) composer_images: ComposerImageState,
     pub(crate) queued_submission: QueuedSubmissionState,
     pub(crate) alarms: Option<orca_runtime::AlarmsView>,
+    pub(crate) schedules: Option<orca_runtime::schedules::SchedulesView>,
+    pub(crate) schedule_now_ms: Option<Box<dyn Fn() -> Option<i64> + Send>>,
     pub(crate) alarm_now_ms: Option<Box<dyn Fn() -> Option<i64> + Send>>,
     #[cfg(test)]
     pub(crate) alarm_time_zone: Option<chrono::FixedOffset>,
@@ -861,6 +871,8 @@ impl AppState {
         self.conversation_target = target;
         if !self.tracks_main_turn_usage() {
             self.alarms = None;
+            self.schedules = None;
+            self.refresh_agent_display_tasks();
         }
     }
 
@@ -1236,6 +1248,8 @@ impl AppState {
             composer_images: ComposerImageState::default(),
             queued_submission: QueuedSubmissionState::default(),
             alarms: None,
+            schedules: None,
+            schedule_now_ms: None,
             alarm_now_ms: None,
             #[cfg(test)]
             alarm_time_zone: None,
@@ -1589,6 +1603,7 @@ impl AppState {
 
     pub(crate) fn replace_messages(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
         self.reset_assistant_stream();
+        self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
         self.transcript.messages = messages.into_iter().collect();
         self.turn_diagnostic_seen = self
@@ -1610,6 +1625,7 @@ impl AppState {
 
     pub(crate) fn clear_messages(&mut self) {
         self.reset_assistant_stream();
+        self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
         self.transcript.search.reset();
         self.transcript.messages.clear();
@@ -1643,6 +1659,8 @@ impl AppState {
         // being projected, and start afresh when its session is replaced.
         self.queued_submission = QueuedSubmissionState::default();
         self.alarms = None;
+        self.schedules = None;
+        self.refresh_agent_display_tasks();
         self.runtime_turn_id = None;
         self.surface_session.reset();
         self.lifecycle_cursor = None;
@@ -1980,7 +1998,7 @@ impl AppState {
     pub fn advance_tick(&mut self) {
         if self.status == AppStatus::Running
             || self
-                .workflow_tasks()
+                .agent_display_tasks()
                 .iter()
                 .any(|task| task.status.is_active())
         {
@@ -2209,6 +2227,7 @@ impl AppState {
             | ChatMessage::Image(_)
             | ChatMessage::Diagnostic(_)
             | ChatMessage::Error(_)
+            | ChatMessage::Delivery(_)
             | ChatMessage::System { .. }
             | ChatMessage::PlanUpdate { .. } => true,
         }

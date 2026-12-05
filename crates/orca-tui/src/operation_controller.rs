@@ -9,6 +9,7 @@ use std::{
 
 use crossbeam_channel::Sender;
 use orca_core::cancel::{OperationId, OperationIdAllocator};
+use orca_runtime::schedules::delivery::PresentedDelivery;
 
 use crate::prestart_mcp::{McpServers, PrestartedMcp};
 use crate::process_interrupt::ProcessInterruptHandle;
@@ -90,6 +91,7 @@ struct HostedOperationInner {
     settings_target_thread_id: Option<String>,
     settings_restricted: bool,
     queue_watcher_stop: Option<Arc<AtomicBool>>,
+    last_delivery_ids: HashMap<String, String>,
     queue_interactions: HashMap<TuiInteractionKey, PendingQueueInteraction>,
     queue_interactions_closed: bool,
     /// The MCP servers that started with the TUI, until a thread takes them.
@@ -632,6 +634,11 @@ impl TuiSurfaceTaskControl {
         self.lock_hosted().queue_runtime.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_watcher_stop_for_test(&self) -> Option<Arc<AtomicBool>> {
+        self.lock_hosted().queue_watcher_stop.clone()
+    }
+
     /// Main's thread, even while visiting an agent or a side conversation.
     pub(crate) fn main_runtime(&self) -> Option<orca_runtime::runtime_host::RuntimeThreadHandle> {
         let hosted = self.lock_hosted();
@@ -976,6 +983,49 @@ impl TuiSurfaceTaskControl {
 
     pub(crate) fn prompt_queue_event_sender(&self) -> Arc<Mutex<Option<Sender<TuiEvent>>>> {
         self.lock_hosted().queue_event_tx.clone()
+    }
+
+    pub(crate) fn hand_off_deliveries(
+        &self,
+        stop: &Arc<AtomicBool>,
+        deliveries: &[PresentedDelivery],
+    ) -> bool {
+        // Keep the handoff and cursor update ordered with runtime rebinding.
+        let mut hosted = self.lock_hosted();
+        if stop.load(Ordering::Acquire)
+            || hosted
+                .queue_watcher_stop
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, stop))
+        {
+            return false;
+        }
+        let HostedOperationInner {
+            queue_runtime,
+            queue_event_tx,
+            last_delivery_ids,
+            ..
+        } = &mut *hosted;
+        let Some(runtime) = queue_runtime.as_ref() else {
+            return false;
+        };
+        let thread_id = runtime.thread_id();
+        let start = last_delivery_ids
+            .get(thread_id)
+            .and_then(|id| deliveries.iter().position(|delivery| &delivery.id == id))
+            .map_or(0, |index| index + 1);
+        let sender = queue_event_tx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(sender) = sender.as_ref() {
+            for delivery in &deliveries[start..] {
+                if sender.send(TuiEvent::Delivery(delivery.clone())).is_err() {
+                    return false;
+                }
+                last_delivery_ids.insert(thread_id.to_owned(), delivery.id.clone());
+            }
+        }
+        true
     }
 
     pub(crate) fn await_queue_interaction(
@@ -1395,6 +1445,14 @@ impl TuiSurfaceTaskControl {
                 preview,
                 ..
             } => {
+                let target = if crate::types::ApprovalDialog::is_schedule_preview(
+                    tool.name.as_str(),
+                    preview.as_ref().map(|value| value.as_str()),
+                ) {
+                    Some(description.as_str().to_owned())
+                } else {
+                    tool.target.as_ref().map(|value| value.as_str().to_owned())
+                };
                 let key = TuiInteractionKey::new(
                     active.ui_operation_id,
                     request_id.clone(),
@@ -1405,7 +1463,7 @@ impl TuiSurfaceTaskControl {
                     TuiEvent::ApprovalNeeded {
                         key,
                         tool: tool.name.as_str().to_string(),
-                        target: tool.target.as_ref().map(|value| value.as_str().to_string()),
+                        target,
                         preview: preview
                             .as_ref()
                             .or(Some(description))

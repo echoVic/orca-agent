@@ -1268,6 +1268,31 @@ impl ThreadActor {
                 });
             let tool =
                 self.surface_tool_for_runtime_request(snapshot, &fence, &request, &active.config)?;
+            let schedule = active.config.alarms.interactive
+                && tool.name.as_str() == "schedule"
+                && approval.tool.as_deref() == Some("schedule")
+                && approval.preview.is_some();
+            if schedule {
+                let preferred = self
+                    .resident_surface
+                    .interactions
+                    .operation_origin_attachments
+                    .get(&fence.operation_id);
+                if self
+                    .resident_surface
+                    .hub
+                    .select_interaction_attachment_for(
+                        surface::SurfaceInteractionKind::ToolApproval,
+                        preferred,
+                    )
+                    .is_none()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "no runtime surface can answer tool approval",
+                    ));
+                }
+            }
             let authority = Self::surface_authority_for_tool(&snapshot, &fence, &tool)?;
             let intent = surface::ToolInvocationIntent::before_invocation(tool, authority.clone())
                 .with_computer_approval(approval.clone());
@@ -1307,7 +1332,7 @@ impl ThreadActor {
                                 .find(|tool| tool.name == name)
                                 == Some(turn_tool)
                         }));
-            let recovery_disposition = if can_restore_tool_definition {
+            let recovery_disposition = if can_restore_tool_definition && !schedule {
                 let execution_context_fingerprint =
                     cold_recovery_tool_approval_config_fingerprint(&self.config, &snapshot);
                 let capsule = surface::DurableInteractionContinuationCapsule::try_new_restartable(
@@ -5858,16 +5883,6 @@ impl ThreadActor {
         interaction_ids: &[surface::SurfaceInteractionId],
     ) {
         for interaction_id in interaction_ids {
-            let cold_recovery_owner = self
-                .resident_surface
-                .interactions
-                .cold_recovery_owners
-                .remove(interaction_id);
-            let cold_recovery_permission_owner = self
-                .resident_surface
-                .interactions
-                .cold_recovery_permission_owners
-                .remove(interaction_id);
             let continuation_turn_owner = self
                 .resident_surface
                 .interactions
@@ -5917,20 +5932,7 @@ impl ThreadActor {
                     }
                 }
             }
-            if let Some(owner) = cold_recovery_owner
-                && let Err(error) = self.terminalize_cold_recovery_tool_approval(&owner)
-            {
-                self.operation_recovery.terminal_blocked = Some(format!(
-                    "cancelled cold-recovery ToolApproval terminalization failed: {error}"
-                ));
-            }
-            if let Some(owner) = cold_recovery_permission_owner
-                && let Err(error) = self.terminalize_cold_recovery_permission(&owner)
-            {
-                self.operation_recovery.terminal_blocked = Some(format!(
-                    "cancelled cold-recovery PermissionRequest terminalization failed: {error}"
-                ));
-            }
+            self.terminalize_cancelled_cold_recovery_owners(interaction_id);
             if let Some(owner) = continuation_turn_owner
                 && let Err(error) =
                     self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation")
@@ -5939,6 +5941,31 @@ impl ThreadActor {
                     "cancelled cold-recovery continuation terminalization failed: {error}"
                 ));
             }
+        }
+    }
+
+    fn terminalize_cancelled_cold_recovery_owners(
+        &mut self,
+        interaction_id: &surface::SurfaceInteractionId,
+    ) {
+        let interactions = &mut self.resident_surface.interactions;
+        let tool_owner = interactions.cold_recovery_owners.remove(interaction_id);
+        let permission_owner = interactions
+            .cold_recovery_permission_owners
+            .remove(interaction_id);
+        if let Some(owner) = tool_owner
+            && let Err(error) = self.terminalize_cold_recovery_tool_approval(&owner)
+        {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cancelled cold-recovery ToolApproval terminalization failed: {error}"
+            ));
+        }
+        if let Some(owner) = permission_owner
+            && let Err(error) = self.terminalize_cold_recovery_permission(&owner)
+        {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cancelled cold-recovery PermissionRequest terminalization failed: {error}"
+            ));
         }
     }
 
@@ -6161,6 +6188,13 @@ impl ThreadActor {
                     }
                 }
             }
+        }
+        for prepared in transition
+            .interactions
+            .iter()
+            .filter(|entry| entry.cancelled)
+        {
+            self.terminalize_cancelled_cold_recovery_owners(&prepared.interaction_id);
         }
         for owner in cancelled_continuation_owners {
             if let Err(error) =

@@ -134,7 +134,7 @@ fn status_items(state: &AppState, data: &UsageStatusState) -> Vec<SurfaceItem> {
         data.shell_sandbox.clone()
     };
     let active = state
-        .workflow_tasks()
+        .agent_display_tasks()
         .iter()
         .filter(|task| task.status.is_active() || task.status.requires_attention())
         .count();

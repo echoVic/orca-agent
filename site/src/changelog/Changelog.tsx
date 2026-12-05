@@ -78,6 +78,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.34":
+        "Ask Orca to run a recurring task and confirm its timetable, mode, and prompt. Each run starts a fresh agent while its conversation is open in the terminal UI. Reports appear as notes, and /schedule lets you pause, resume, run, or delete a task. You can continue a conversation after /compact and reopen a compressed archive with --resume <id>.",
       "v0.5.33":
         "Press Ctrl+S to search Threads by conversation title. Review lets you stage or unstage files and hunks with s, commit staged changes with c, and see every push URL before confirming with p. Press o to open a file in your editor or Enter on a hunk to quote it in the main conversation's draft. The console lists agents and background tasks only in its Overview.",
       "v0.5.32":
@@ -740,6 +742,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.5.34":
+        "可以请 Orca 定期做一件事，在卡片上确认执行时间、权限模式和提示词。只要会话开在终端界面里，每次运行都会启动一个新代理，报告会以备注的形式出现在会话里。用 /schedule 暂停、恢复、立即运行或删除任务。现在执行 /compact 后可以继续对话，也能用 --resume <id> 打开压缩归档。",
       "v0.5.33":
         "在控制台按 Ctrl+S，可以按会话标题搜索 Threads。在 Review 中，按 s 暂存或取消暂存文件与改动块，按 c 提交已暂存的改动，按 p 查看所有推送地址并确认。按 o 用编辑器打开文件，在改动块上按 Enter 可把它引用到主对话的草稿里。控制台中的子代理和后台任务只在 Overview 里列出。",
       "v0.5.32":

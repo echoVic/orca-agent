@@ -355,7 +355,7 @@ fn execute_subagent_batch(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
-        config.alarms.interactive,
+        config.alarms,
     );
     for (idx, tool_request) in tool_requests.iter().enumerate() {
         if event_error.is_some() {
@@ -4866,6 +4866,7 @@ done
                 task_registry.clone(),
                 config_in(cwd.path(), SubagentConfig::default()),
                 "never settles",
+                None,
             )
             .expect("start the child's thread");
         let wait = Duration::from_millis(300);
@@ -4917,6 +4918,7 @@ done
                 task_registry.clone(),
                 config_in(cwd.path(), SubagentConfig::default()),
                 "continued",
+                None,
             )
             .expect("start the child's thread");
         task_registry

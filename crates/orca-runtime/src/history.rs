@@ -1280,6 +1280,7 @@ mod tests {
                 },
                 Message::user("second".to_string()),
             ],
+            deliveries: Vec::new(),
             repeat_tool_streak: None,
             compactions: Vec::new(),
             summaries: Vec::new(),

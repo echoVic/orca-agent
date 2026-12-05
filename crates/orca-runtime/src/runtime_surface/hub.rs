@@ -1067,6 +1067,15 @@ impl SurfaceHub {
         send_acp_dispatch_retrying_full(&sender, dispatch)
     }
 
+    pub(crate) fn latest_committed_sequence(&self) -> Option<u64> {
+        lock(&self.inner)
+            .snapshot
+            .cursor
+            .next_seq
+            .get()
+            .checked_sub(1)
+    }
+
     pub(crate) fn apply_committed(
         &self,
         snapshot: Arc<SurfaceSnapshot>,

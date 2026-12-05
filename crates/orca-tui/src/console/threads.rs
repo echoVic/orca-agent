@@ -392,6 +392,7 @@ fn search_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
     });
     let mut matches_in_order: Vec<_> = sessions
         .iter()
+        .filter(|session| !catalog.is_some_and(|catalog| catalog.is_scheduled_child(session)))
         .filter(|session| search.matches(&session.title))
         .collect();
     if let Some(catalog) = catalog {

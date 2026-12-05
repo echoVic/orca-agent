@@ -10,7 +10,7 @@
   },
   "normative_document": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.md",
   "closed_inventory": {
-    "private_thread_command_additions": ["AlarmControl"],
+    "private_thread_command_additions": ["AlarmControl", "ScheduleControl", "ScheduleRunNow"],
     "queue_surface_follow_field_additions": ["wake: Option<RuntimeWake>"],
     "surface_event_families": [
       "Operation",
@@ -250,6 +250,7 @@
       "SubmitNow",
       "PromptQueueControl",
       "AlarmControl",
+      "ScheduleCommand",
       "SubmitQueued",
       "PasteImages",
       "ImplementApprovedPlan",
@@ -4439,6 +4440,28 @@
       "uses_runtime_authority"
     ],
     [
+      "ScheduleCommand",
+      "current",
+      [
+        "crates/orca-tui/src/protocol.rs:1058",
+        "crates/orca-tui/src/surfaces/schedule.rs:658",
+        "crates/orca-tui/src/action_dispatcher.rs:551",
+        "crates/orca-tui/src/hosted_controller.rs:795"
+      ],
+      "runtime_mutation",
+      "UserAction::ScheduleCommand(command)",
+      "ScheduleCommand(Pause|Resume|Delete|RunNow)",
+      "RuntimeThreadHandle::schedules and RuntimeThreadHandle::schedule_run_now",
+      [
+        "ReadSnapshot",
+        "SubmitOperation"
+      ],
+      [],
+      "SchedulesView or ScheduleError",
+      "TUI consumes the schedules watcher projection and displays the command outcome",
+      "uses_runtime_authority"
+    ],
+    [
       "SubmitQueued",
       "current",
       [
@@ -8005,7 +8028,7 @@
   ],
   "phase_0a_manifest_invariants": [
     "source_facts has exactly 59 unique variants matching EventType source facts",
-    "closed_inventory.current_tui_user_actions has exactly 59 unique variants matching UserAction at baseline",
+    "closed_inventory.current_tui_user_actions has exactly 60 unique variants matching UserAction at baseline",
     "thread_commands has exactly 22 unique names matching closed_inventory.surface_commands",
     "host_commands has exactly 24 unique names matching closed_inventory.surface_host_commands including ControlJsonlTurn",
     "every row length equals its declared column count and every inventory id is unique",

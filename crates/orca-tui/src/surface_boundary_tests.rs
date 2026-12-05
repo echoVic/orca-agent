@@ -6,7 +6,7 @@ use crate::protocol::UserAction;
 const MANIFEST: &str = include_str!(
     "../../../docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json"
 );
-const CURRENT_ACTIONS: [(&str, &str); 59] = [
+const CURRENT_ACTIONS: [(&str, &str); 60] = [
     ("OpenToolImages", "authoritative_read"),
     ("StartSideConversation", "host_session_lifecycle_mutation"),
     ("ToggleSideConversation", "host_session_lifecycle_mutation"),
@@ -28,6 +28,7 @@ const CURRENT_ACTIONS: [(&str, &str); 59] = [
     ("SubmitNow", "runtime_mutation"),
     ("PromptQueueControl", "runtime_mutation"),
     ("AlarmControl", "runtime_mutation"),
+    ("ScheduleCommand", "runtime_mutation"),
     ("SubmitQueued", "runtime_mutation"),
     ("PasteImages", "presentation_side_effect"),
     ("ImplementApprovedPlan", "runtime_mutation"),
@@ -92,6 +93,7 @@ fn current_user_action_name(action: &UserAction) -> &'static str {
         UserAction::SubmitNow { .. } => "SubmitNow",
         UserAction::PromptQueueControl(..) => "PromptQueueControl",
         UserAction::AlarmControl(_) => "AlarmControl",
+        UserAction::ScheduleCommand(_) => "ScheduleCommand",
         UserAction::SubmitQueued { .. } => "SubmitQueued",
         UserAction::PasteImages { .. } => "PasteImages",
         UserAction::ImplementApprovedPlan { .. } => "ImplementApprovedPlan",

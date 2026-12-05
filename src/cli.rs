@@ -1306,6 +1306,21 @@ pub fn run() -> i32 {
                             candidate.path.display()
                         );
                     }
+                    for path in &report.skipped {
+                        if !report
+                            .candidates
+                            .iter()
+                            .any(|candidate| &candidate.path == path)
+                        {
+                            println!("skipped: {}", path.display());
+                        }
+                    }
+                    if !report.kept_scheduled_runs.is_empty() {
+                        println!(
+                            "Kept {} conversations of recurring tasks' runs.",
+                            report.kept_scheduled_runs.len(),
+                        );
+                    }
                     0
                 }
                 Err(error) => {
@@ -1450,6 +1465,18 @@ mod tests {
             },
             Err(error) => panic!("parse failed: {error}"),
         }
+    }
+
+    #[test]
+    fn terminal_resume_requires_the_resume_option() {
+        let bare = Cli::try_parse_from(["orca", "resume", "session-id"]).unwrap();
+        assert!(bare.command.is_none());
+        assert!(bare.resume.is_none());
+        assert_eq!(bare.prompt.join(" "), "resume session-id");
+
+        let explicit = Cli::try_parse_from(["orca", "--resume", "session-id"]).unwrap();
+        assert_eq!(explicit.resume.as_deref(), Some("session-id"));
+        assert!(explicit.prompt.is_empty());
     }
 
     #[test]

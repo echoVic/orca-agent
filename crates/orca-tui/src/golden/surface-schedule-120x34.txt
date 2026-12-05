@@ -26,7 +26,7 @@
  ◷ 3 alarms held after 20 wakes without you · /schedule to continue
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Schedule                                                                                 Held after 20 wakes without you
-⌕ Search alarms
+⌕ Search alarms and tasks
 › a1 · 14:19 (3 min late) · Review the build
   a2 · 14:32 (in 10 min) · Check CI Read the full report
   a3 · Dec 3 09:00 (in 42 h 38 min) · Review the release

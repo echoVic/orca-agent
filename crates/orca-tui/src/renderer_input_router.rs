@@ -2614,6 +2614,40 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_offers_an_ordinary_agent_but_not_a_scheduled_run() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let temp = tempfile::tempdir().unwrap();
+        let mut page = paged_sessions(
+            &[
+                ("Digest helper", &workspace),
+                ("Digest scheduled run", &workspace),
+            ],
+            None,
+            true,
+        );
+        for session in &mut page.sessions {
+            session.parent_id = Some("current".into());
+        }
+        let run = &mut page.sessions[1];
+        run.path = temp.path().join("scheduled.jsonl");
+        std::fs::write(
+            &run.path,
+            r#"{"type":"runtime.scheduled_run.marker","ignorable":true,"version":1,"owner_session":"current","task_id":"schedule","run_id":"run","due_at_ms":0}"#,
+        )
+        .unwrap();
+
+        crate::console::actions::start_resume_search(&mut fixture.state, "Digest".into());
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.search.as_mut().unwrap().catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Digest helper"), "{frame}");
+        assert!(!frame.contains("Digest scheduled run"), "{frame}");
+    }
+
+    #[test]
     fn center_closes_a_selection_preview_after_opening_a_search_result() {
         let mut fixture = console_threads_fixture();
         route_surface_event(&mut fixture, Event::Paste("other".into()));
@@ -7040,29 +7074,35 @@ mod tests {
 
     #[test]
     fn sessions_toggle_to_archived_and_unarchive_without_confirmation() {
-        let mut fixture = saved_sessions_fixture();
-        assert!(
-            draw_surface_fixture(&mut fixture, 120, 34)
-                .contains("Ctrl+G to show archived conversations")
-        );
-        let mut page = paged_sessions(
-            &[("stored", "/project"), ("archived", "/project")],
-            None,
-            true,
-        );
-        page.sessions[1].archived = true;
-        fixture.state.workspace_path = "/project".into();
-        crate::surfaces::sessions::with_pages([(0, page)], || {
-            surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
-        });
-        assert_eq!(selected_session_id(&fixture), "archived");
-        let frame = draw_surface_fixture(&mut fixture, 120, 34);
-        assert!(frame.contains("Ctrl+E to unarchive"), "{frame}");
-        surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
-        assert!(fixture.state.confirm.is_none());
-        assert!(
-            matches!(fixture.action_rx.try_recv(), Ok(UserAction::UnarchiveSavedSession { session_id }) if session_id == "archived")
-        );
+        for path in ["archived.jsonl", "archived.jsonl.zst"] {
+            let mut fixture = saved_sessions_fixture();
+            assert!(
+                draw_surface_fixture(&mut fixture, 120, 34)
+                    .contains("Ctrl+G to show archived conversations")
+            );
+            let mut page = paged_sessions(
+                &[("stored", "/project"), ("archived", "/project")],
+                None,
+                true,
+            );
+            page.sessions[1].archived = true;
+            page.sessions[1].path = path.into();
+            fixture.state.workspace_path = "/project".into();
+            crate::surfaces::sessions::with_pages([(0, page)], || {
+                surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
+            });
+            assert_eq!(selected_session_id(&fixture), "archived");
+            let frame = draw_surface_fixture(&mut fixture, 120, 34);
+            assert!(frame.contains("Ctrl+E to unarchive"), "{frame}");
+            surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(selected_session_id(&fixture), "archived");
+            assert!(fixture.action_rx.is_empty());
+            surface_key(&mut fixture, KeyCode::Char('e'), KeyModifiers::CONTROL);
+            assert!(fixture.state.confirm.is_none());
+            assert!(
+                matches!(fixture.action_rx.try_recv(), Ok(UserAction::UnarchiveSavedSession { session_id }) if session_id == "archived")
+            );
+        }
     }
 
     #[test]
@@ -7288,10 +7328,79 @@ mod tests {
             .state
             .update(TuiEvent::AlarmsUpdated(Some(Default::default())));
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
-        assert!(
-            frame.contains("No alarms are pending. The agent sets one with its alarm tool."),
-            "{frame}"
-        );
+        assert!(frame.contains("Nothing is scheduled."), "{frame}");
+    }
+
+    fn assert_recurring_schedule_shortcut(key: char) {
+        let store = orca_runtime::schedules::ScheduleStore::restore(None, None);
+        store.set_clock(std::sync::Arc::new(|| 0));
+        crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+        for console in [false, true] {
+            let mut fixture = schedule_fixture();
+            draw_surface_fixture(&mut fixture, 160, 40);
+            if fixture.state.console.is_some() != console {
+                fixture.state.toggle_console().unwrap();
+            }
+            assert_eq!(fixture.state.console.is_some(), console);
+            fixture.state.alarms = None;
+            fixture.state.schedules = Some(store.view());
+            fixture.state.schedule_now_ms = Some(Box::new(|| Some(0)));
+            draw_surface_fixture(&mut fixture, 160, 40);
+            assert_eq!(
+                fixture.state.console_layout() != crate::console::ConsoleLayout::Off,
+                console
+            );
+            console_key(&mut fixture, key);
+            let action = fixture.action_rx.try_recv().unwrap();
+            match (key, action) {
+                (
+                    's',
+                    UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::Pause { id }),
+                )
+                | (
+                    'r',
+                    UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::RunNow { id }),
+                ) => assert_eq!(id, "s1"),
+                (_, action) => panic!("unexpected action {action:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recurring_schedule_ctrl_s_reaches_both_layouts() {
+        assert_recurring_schedule_shortcut('s');
+    }
+
+    #[test]
+    fn recurring_schedule_ctrl_s_resumes_a_paused_task_in_both_layouts() {
+        use orca_runtime::schedules::{PausedBy, ScheduleStore};
+
+        let store = ScheduleStore::restore(None, None);
+        store.set_clock(std::sync::Arc::new(|| 0));
+        let task = crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+        store.pause(&task.id, PausedBy::Person).unwrap();
+        for console in [false, true] {
+            let mut fixture = schedule_fixture();
+            draw_surface_fixture(&mut fixture, 160, 40);
+            if fixture.state.console.is_some() != console {
+                fixture.state.toggle_console().unwrap();
+            }
+            fixture.state.alarms = None;
+            fixture.state.schedules = Some(store.view());
+            fixture.state.schedule_now_ms = Some(Box::new(|| Some(0)));
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(frame.contains("Ctrl+S to resume"), "{frame}");
+            console_key(&mut fixture, 's');
+            assert!(matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::Resume { id })) if id == task.id
+            ));
+        }
+    }
+
+    #[test]
+    fn recurring_schedule_ctrl_r_reaches_both_layouts() {
+        assert_recurring_schedule_shortcut('r');
     }
 
     #[test]
@@ -7342,7 +7451,7 @@ mod tests {
                 Some(AlarmHold::Interrupted),
                 "Waiting for your next message",
             ),
-            (None, "No alarms match."),
+            (None, "Nothing matches."),
         ] {
             view.hold = hold;
             fixture
@@ -7375,7 +7484,7 @@ mod tests {
         route_surface_event(&mut fixture, Event::Paste("/schedule".into()));
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(frame.contains("Search alarms"), "{frame}");
+        assert!(frame.contains("Search alarms and tasks"), "{frame}");
         assert!(fixture.action_rx.try_recv().is_err());
 
         console_key(&mut fixture, 'o');

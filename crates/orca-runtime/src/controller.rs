@@ -2389,14 +2389,24 @@ fn drain_turn_start_notices(
     }
     let alarms = thread_extensions.and_then(ExtensionData::get::<Arc<crate::AlarmStore>>);
     let service = thread_extensions.and_then(ExtensionData::get::<TerminalService>);
+    let schedules =
+        thread_extensions.and_then(ExtensionData::get::<Arc<crate::schedules::ScheduleStore>>);
+    let feed = thread_extensions
+        .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
+    let surface = thread_extensions.and_then(ExtensionData::get::<crate::surface::SurfaceHub>);
     let parts = session.runtime_parts();
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,
         parts.writer,
         parts.task_registry,
         None,
-        alarms.as_deref().map(Arc::as_ref),
-        service.as_deref(),
+        crate::runtime_turn_loop::BoundaryNoticeSources {
+            alarms: alarms.as_deref().map(Arc::as_ref),
+            schedules: schedules.as_deref().map(Arc::as_ref),
+            feed: feed.as_deref().map(Arc::as_ref),
+            terminal: service.as_deref(),
+            surface: surface.as_deref(),
+        },
         |_| Ok(()),
     )?;
     Ok(())
@@ -5883,6 +5893,43 @@ while IFS= read -r line; do
     }
 
     #[test]
+    fn compressed_archive_resumes_through_headless_controller() {
+        use crate::thread_store::{archive_session, compress_session, load_session};
+
+        crate::history::with_redirected_orca_home("compressed-exec-resume", |home| {
+            let mut config = config(SubagentConfig::default());
+            config.cwd = Some(home.to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config.clone(), "saved exec conversation")
+                .unwrap();
+            let id = thread.session_id().unwrap().to_owned();
+            host.shutdown().unwrap();
+            let plain = archive_session(&id).unwrap();
+            let compressed = compress_session(&id).unwrap();
+            config.history_mode = HistoryMode::Resume(id.clone());
+            config.prompt = "mock_usage".into();
+            let status = run_inner(
+                config,
+                io::sink(),
+                ControllerRunOptions::default(),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(status, 0);
+            let saved = load_session(&id).unwrap();
+            assert_eq!(saved.path, plain);
+            assert!(!compressed.exists());
+            assert!(saved.messages.iter().any(|message| {
+                matches!(message, Message::User { .. })
+                    && message.content_str() == Some("mock_usage")
+            }));
+        });
+    }
+
+    #[test]
     fn headless_controller_propagates_borrowed_writer_failure() {
         struct BrokenWriter;
 
@@ -7713,6 +7760,7 @@ while IFS= read -r line; do
         let mut runtime = RuntimeToolActorContext::new(events.run_id().to_string());
         let result = RuntimeToolRouter::new(&mut runtime)
             .dispatch(RuntimeToolInvocationContext {
+                schedule_approval: None,
                 parent_conversation: None,
                 config: &config,
                 cwd: cwd.path(),
@@ -7792,6 +7840,7 @@ while IFS= read -r line; do
             let mut event_error = None;
             let result = RuntimeToolRouter::with_tool_call_runtime(&mut runtime, tool_calls)
                 .dispatch(RuntimeToolInvocationContext {
+                    schedule_approval: None,
                     parent_conversation: None,
                     config: &config,
                     cwd: cwd.path(),

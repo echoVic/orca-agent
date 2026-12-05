@@ -55,8 +55,9 @@ where
                         && task.subagent_child_thread_id.is_some()
                 })
                 .count();
+            let running_schedules = state.schedules.as_ref().map_or(0, |view| view.live.len());
             state.push_message(ChatMessage::System {
-                text: quit_line(running_agents),
+                text: quit_line(running_agents + running_schedules),
                 expanded: false,
             });
             state.scroll_to_bottom();
@@ -325,6 +326,37 @@ mod tests {
             Some(ChatMessage::System { text, .. })
                 if text == "2 agents are still running. Press Ctrl+C again to quit and stop them."
         ));
+    }
+
+    #[test]
+    fn leaving_runs_counts_one_agent_and_one_recurring_run_on_quit() {
+        use orca_runtime::schedules::{LiveRun, SchedulesView};
+        let (send, actions) = mpsc::unbounded();
+        let mut state = AppState::new(send.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.replace_workflow_tasks_for_test(vec![agent_task(
+            "kept",
+            TaskStatus::Running,
+            Some("child"),
+        )]);
+        state.update(TuiEvent::SchedulesUpdated(Some(SchedulesView {
+            live: vec![LiveRun {
+                task_id: "s1".into(),
+                task_name: "Digest".into(),
+                run_id: "run".into(),
+                agent_task_id: "scheduled-agent".into(),
+                thread_id: Some("run-child".into()),
+                started_at_ms: 1_000,
+            }],
+            ..Default::default()
+        })));
+        let flow =
+            handle_global_shortcut(GlobalShortcut::Cancel, &mut state, &send, || Ok(())).unwrap();
+        assert!(matches!(flow, super::GlobalShortcutFlow::Continue));
+        assert!(actions.is_empty());
+        assert!(
+            matches!(state.transcript.messages.last(), Some(ChatMessage::System { text, .. })
+            if text == "2 agents are still running. Press Ctrl+C again to quit and stop them.")
+        );
     }
 
     #[test]

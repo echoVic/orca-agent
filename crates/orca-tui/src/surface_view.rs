@@ -203,11 +203,33 @@ fn minimum_body_rows(
     }
 }
 
+fn scheduled_task_detail(view: &SurfaceView, surface: &CommandSurface) -> bool {
+    surface.kind == SurfaceKind::Schedule
+        && view
+            .items
+            .get(surface.selected)
+            .is_some_and(|item| item.id.starts_with('s'))
+}
+
+fn scheduled_detail_lines(view: &SurfaceView, width: u16) -> Vec<String> {
+    crate::ui::schedule_preview_lines(
+        &view
+            .detail
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        usize::from(width),
+    )
+}
+
 fn detail_row_count(view: &SurfaceView, surface: &CommandSurface, width: u16) -> usize {
     if !has_selected_detail(view, surface) {
         0
     } else if surface.kind == SurfaceKind::Rewind {
         view.detail.len()
+    } else if scheduled_task_detail(view, surface) {
+        scheduled_detail_lines(view, width).len()
     } else {
         view.detail
             .iter()
@@ -243,7 +265,9 @@ pub(crate) fn surface_height(
     let hints = chrome::wrap_hint_sentences(width, &hint_texts(view)).len();
     let list_height = full_list_height(&view.items, surface.kind == SurfaceKind::Schedule).max(1);
     let narrow = narrow_detail_placement(width, false, surface.kind);
-    let detail_width = if narrow {
+    let detail_width = if scheduled_task_detail(view, surface) {
+        width
+    } else if narrow {
         width.saturating_sub(4)
     } else {
         width.saturating_sub(width * 55 / 100)
@@ -481,6 +505,15 @@ pub(crate) fn render_command_surface(
         if !geometry.detail.is_empty() && surface.kind == SurfaceKind::Rewind {
             frame.render_widget(
                 Paragraph::new(view.detail.clone()).scroll((surface.detail_scroll, 0)),
+                geometry.detail,
+            );
+        } else if !geometry.detail.is_empty() && scheduled_task_detail(view, surface) {
+            let lines: Vec<_> = scheduled_detail_lines(view, geometry.detail.width)
+                .into_iter()
+                .map(Line::from)
+                .collect();
+            frame.render_widget(
+                Paragraph::new(lines).scroll((surface.detail_scroll, 0)),
                 geometry.detail,
             );
         } else if !geometry.detail.is_empty() {

@@ -2493,6 +2493,63 @@ fn approval_needed_event_populates_dialog_options_and_diff() {
 }
 
 #[test]
+fn schedule_card_ignores_session_grants_and_refuses_always_options() {
+    let mut state = state();
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_tool("schedule"));
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_target(
+            "schedule",
+            "Daily commit summary",
+        ));
+    let ordinary = TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "external-schedule"),
+        tool: "schedule".into(),
+        target: None,
+        preview: None,
+    };
+    assert!(
+        crate::runtime_event_actions::terminal_notification_for_event(&ordinary, &state).is_none()
+    );
+    state.update(ordinary);
+    assert!(
+        state
+            .approval_dialog
+            .as_ref()
+            .unwrap()
+            .options
+            .contains(&ApprovalOption::AlwaysTool)
+    );
+    state.update(TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "schedule-card"),
+        tool: "schedule".into(),
+        target: Some("Daily commit summary".into()),
+        preview: Some("New recurring task".into()),
+    });
+    let (tx, rx) = mpsc::unbounded();
+    let saved = state.approval_allowlist.clone();
+    crate::approval_actions::resolve_approval_option(
+        &mut state,
+        &tx,
+        ApprovalOption::AlwaysTargetSaved,
+    );
+    assert!(state.approval_dialog.is_some());
+    assert_eq!(state.approval_allowlist, saved);
+    assert!(rx.try_recv().is_err());
+    crate::approval_actions::resolve_approval_option(&mut state, &tx, ApprovalOption::Deny);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            response: crate::protocol::TuiInteractionResponse::Approval(false),
+            ..
+        })
+    ));
+    assert!(!state.denied_approval_stops_turn);
+}
+
+#[test]
 fn surface_subagent_projection_updates_dock_without_parent_transcript_materialization() {
     let mut state = state();
     let mut task = workflow_task_summary("agent-1", "inspect repo");
@@ -3014,6 +3071,38 @@ fn an_alarm_wake_is_labelled_by_its_reason_live() {
         queued.update(TuiEvent::RuntimeTurnStarted { turn_id, wake });
         assert_eq!(transcript_lines(&queued), ["user: queued follow-up"]);
     }
+}
+
+#[test]
+fn recurring_schedules_follow_the_main_projection() {
+    let mut state = state();
+    let view = orca_runtime::schedules::SchedulesView::default();
+    let update = || TuiEvent::SchedulesUpdated(Some(view.clone()));
+    state.update(update());
+    assert_eq!(state.schedules, Some(view.clone()));
+    state.set_conversation_target(ConversationTarget::subagent("agent"));
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    assert_eq!(state.schedules, None);
+    state.set_conversation_target(ConversationTarget::Main);
+    state.update(update());
+    state.update(TuiEvent::SideConversationChanged {
+        active: true,
+        available: true,
+        parent_thread_id: "main".into(),
+        parent_title: "Main".into(),
+        parent_status: crate::types::SideParentStatus::Idle,
+    });
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    assert_eq!(state.schedules, None);
+    state.side_conversation_visible = false;
+    state.update(update());
+    state.update(TuiEvent::SchedulesUpdated(None));
+    assert_eq!(state.schedules, None);
+    state.update(update());
+    state.reset_view_projection();
+    assert_eq!(state.schedules, None);
 }
 
 #[test]
@@ -9570,4 +9659,119 @@ fn every_blocking_layer_is_an_allowed_kind() {
             | BlockingLayer::CommandSurface => {}
         }
     }
+}
+
+#[test]
+fn delivery_waits_for_an_open_reply_and_deduplicates_pending_and_restored_rows() {
+    let report = crate::test_support::delivery("r1", "Daily report", Some("Findings"));
+    let event = TuiEvent::Delivery(report.clone());
+    let mut idle = state();
+    idle.update(event.clone());
+    idle.update(event.clone());
+    assert_eq!(idle.status, AppStatus::Idle);
+    assert!(
+        matches!(idle.transcript.messages.as_slice(), [ChatMessage::Delivery(d)] if d == &report)
+    );
+
+    let mut live = state();
+    live.enter_running();
+    live.update(TuiEvent::MessageDelta("first".into()));
+    live.update(event.clone());
+    live.update(event.clone());
+    assert!(
+        !live
+            .transcript
+            .messages
+            .iter()
+            .any(|row| matches!(row, ChatMessage::Delivery(_)))
+    );
+    live.update(TuiEvent::MessageDelta(" and last\n".into()));
+    live.update(TuiEvent::AssistantResponseCompleted(
+        Some("first and last".into()),
+        None,
+    ));
+    live.update(TuiEvent::AssistantStreamClosed);
+    assert!(
+        matches!(live.transcript.messages.last(), Some(ChatMessage::Delivery(d)) if d == &report)
+    );
+    live.update(TuiEvent::SessionCompleted {
+        status: "success".into(),
+    });
+    assert!(
+        matches!(live.transcript.messages.as_slice(), [ChatMessage::Assistant(text), ChatMessage::Delivery(d)] if text.trim() == "first and last" && d == &report)
+    );
+
+    assert_eq!(
+        live.nth_final_assistant_response(1).map(str::trim),
+        Some("first and last")
+    );
+    assert_eq!(live.nth_final_assistant_response(2), None);
+    assert!(
+        live.transcript
+            .messages
+            .iter()
+            .all(|row| !matches!(row, ChatMessage::User(_)))
+    );
+    live.remove_after_last_user();
+    assert_eq!(live.transcript.messages.len(), 2);
+
+    let mut restored = state();
+    restored.update(TuiEvent::HistoryLoaded {
+        agent_lines: Default::default(),
+        messages: vec![ChatMessage::Delivery(report)],
+        plan: None,
+        label: "Resumed".into(),
+    });
+    restored.update(event);
+    assert_eq!(restored.transcript.messages.len(), 2);
+}
+
+#[test]
+fn delivery_waits_for_streamed_reasoning_to_finish() {
+    let mut live = state();
+    live.enter_running();
+    live.update(TuiEvent::ReasoningDelta("first".into()));
+    live.update(TuiEvent::Delivery(crate::test_support::delivery(
+        "r1",
+        "Daily report",
+        None,
+    )));
+    live.update(TuiEvent::ReasoningDelta(" and last".into()));
+    assert!(matches!(
+        live.transcript.messages.as_slice(),
+        [ChatMessage::Reasoning { text, .. }] if text == "first and last"
+    ));
+    live.update(TuiEvent::AssistantStreamClosed);
+    assert!(matches!(
+        live.transcript.messages.as_slice(),
+        [ChatMessage::Reasoning { text, .. }, ChatMessage::Delivery(row)]
+            if text == "first and last" && row.id == "r1"
+    ));
+}
+
+#[test]
+fn alarm_delivery_replaces_the_fixed_wake_live_in_either_order() {
+    use orca_runtime::{runtime_host::RuntimeWake, schedules::delivery::DeliveryKind};
+    let mut alarm = crate::test_support::delivery("a1", "Alarm due: check CI", None);
+    alarm.kind = DeliveryKind::Alarm;
+    let delivery = TuiEvent::Delivery(alarm.clone());
+    let wake = TuiEvent::RuntimeTurnStarted {
+        turn_id: "wake".into(),
+        wake: Some(RuntimeWake::Alarm),
+    };
+    for events in [[delivery.clone(), wake.clone()], [wake, delivery.clone()]] {
+        let mut live = state();
+        for event in events {
+            live.update(event);
+        }
+        assert!(
+            matches!(live.transcript.messages.as_slice(), [ChatMessage::Delivery(d)] if d == &alarm)
+        );
+    }
+    let mut live = state();
+    live.push_message(ChatMessage::User("continue".into()));
+    live.update(delivery);
+    assert!(
+        matches!(live.transcript.messages.as_slice(), [ChatMessage::User(_), ChatMessage::Delivery(d)] if d == &alarm)
+    );
 }

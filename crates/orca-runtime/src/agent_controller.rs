@@ -230,6 +230,11 @@ impl AgentSurfaceActivity {
     }
 }
 
+pub(crate) struct ScheduledRunLaunch {
+    pub marker: crate::thread_store::SessionRecord,
+    pub context: Arc<crate::schedules::run::ScheduledRunContext>,
+}
+
 pub(crate) struct AgentLaunchRequest {
     pub(crate) agent_id: String,
     pub(crate) task_registry: crate::tasks::TaskRegistry,
@@ -244,6 +249,7 @@ pub(crate) struct AgentLaunchRequest {
         Option<Arc<dyn crate::lifecycle::RuntimeApprovalHandler + Send + Sync>>,
     pub(crate) permission_handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
     pub(crate) surface_activity: Option<AgentSurfaceActivity>,
+    pub(crate) scheduled_run: Option<ScheduledRunLaunch>,
     pub(crate) batch_id: String,
     pub(crate) batch_size: u32,
 }
@@ -311,6 +317,13 @@ impl AgentController {
         self.registry.keeps_subagents_in_process()
     }
 
+    pub(crate) fn resolve_live_thread_from_worker(
+        &self,
+        thread_id: String,
+    ) -> Result<RuntimeThreadHandle, crate::runtime_host::RuntimeHostError> {
+        self.host.resolve_live_thread_from_worker(thread_id)
+    }
+
     pub(crate) fn launch(&self, request: AgentLaunchRequest) -> io::Result<AgentLaunchResult> {
         let surface_activity = request.surface_activity;
         let batch_id = surface_activity
@@ -365,6 +378,10 @@ impl AgentController {
             request.task_registry.clone(),
             child_config.clone(),
             request.description.clone(),
+            request
+                .scheduled_run
+                .as_ref()
+                .map(|run| Arc::clone(&run.context)),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -373,9 +390,22 @@ impl AgentController {
                 return Err(io::Error::other(message));
             }
         };
+        if let Some(run) = &request.scheduled_run
+            && let Err(error) = (|| {
+                let session_id = child
+                    .session_id()
+                    .ok_or_else(|| io::Error::other("scheduled child has no recorded session"))?;
+                let path = crate::thread_store::find_session_path(session_id, false)?
+                    .ok_or_else(|| io::Error::other("scheduled child transcript was not found"))?;
+                crate::thread_store::write_durable_record(&path, &run.marker)
+            })()
+        {
+            let _ = child.shutdown();
+            return Err(error);
+        }
         let thread_id = child.thread_id().to_string();
         let kept_in_process = self.keeps_subagents_in_process();
-        if kept_in_process
+        if (kept_in_process || crate::tasks::TaskRecord::is_scheduled_run_id(&request.agent_id))
             && let Err(error) = request
                 .task_registry
                 .bind_subagent_thread(&request.agent_id, &thread_id)
@@ -383,7 +413,9 @@ impl AgentController {
             tracing::warn!(task_id = %request.agent_id, %thread_id, %error, "could not bind the running subagent's thread");
         }
         // A child the host keeps is told that it asks nobody.
-        let unattended = if kept_in_process {
+        let unattended = if request.scheduled_run.is_some() {
+            crate::schedules::run::PINNED_CONTEXT
+        } else if kept_in_process {
             crate::child_refusal::UNATTENDED_CHILD_CONTEXT
         } else {
             ""
@@ -479,6 +511,8 @@ impl AgentController {
         // raw, as it did before: a turn on the surface has an activity
         // ingress and a parent fence, which decide where the child's own
         // subagents run.
+        let output_writer =
+            || AgentOutputWriter::new(publisher.clone(), request.scheduled_run.is_some());
         let on_surface = if kept_in_process {
             child
                 .start_delegated_turn_on_surface(
@@ -489,7 +523,7 @@ impl AgentController {
                         approval: request.approval_handler.clone(),
                         permission: permission_handler.clone(),
                     },
-                    AgentOutputWriter::new(publisher.clone()),
+                    output_writer(),
                 )
                 .ok()
         } else {
@@ -509,7 +543,7 @@ impl AgentController {
                 if let Some(handler) = permission_handler {
                     turn = turn.with_permission_handler(handler);
                 }
-                child.start_turn_with_output(turn, AgentOutputWriter::new(publisher.clone()))
+                child.start_turn_with_output(turn, output_writer())
             }
         };
         let operation = match started {
@@ -791,6 +825,7 @@ impl EventObserver for AgentEventPublisher {
 /// events and the terminal payload are its sole presentation path.
 struct AgentOutputWriter {
     publisher: Arc<AgentEventPublisher>,
+    pending_output: Option<Vec<u8>>,
 }
 
 struct AgentPermissionHandler {
@@ -835,24 +870,41 @@ impl RuntimePermissionRequestHandler for AgentPermissionHandler {
 }
 
 impl AgentOutputWriter {
-    fn new(publisher: Arc<AgentEventPublisher>) -> Self {
-        Self { publisher }
+    fn new(publisher: Arc<AgentEventPublisher>, scheduled_run: bool) -> Self {
+        Self {
+            publisher,
+            pending_output: scheduled_run.then(Vec::new),
+        }
+    }
+
+    fn publish_delta(&self, text: String) -> io::Result<()> {
+        self.publisher.append_registry_event(
+            &self.publisher.thread_id,
+            orca_core::agent_event::AgentEvent::OutputDelta { text },
+        )
     }
 }
 
 impl Write for AgentOutputWriter {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if !buffer.is_empty() {
-            let text = String::from_utf8_lossy(buffer).into_owned();
-            self.publisher.append_registry_event(
-                &self.publisher.thread_id,
-                orca_core::agent_event::AgentEvent::OutputDelta { text },
-            )?;
+        if let Some(pending) = &mut self.pending_output {
+            pending.extend_from_slice(buffer);
+        } else if !buffer.is_empty() {
+            self.publish_delta(String::from_utf8_lossy(buffer).into_owned())?;
         }
         Ok(buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        // EventSink flushes each completed event. A scheduled run needs one
+        // durable append here for the entire event, including its newline.
+        if let Some(pending) = &mut self.pending_output
+            && !pending.is_empty()
+        {
+            let text = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            self.publish_delta(text)?;
+        }
         Ok(())
     }
 }

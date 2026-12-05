@@ -93,7 +93,7 @@ impl RuntimeNormalToolInvocation {
             Some(mcp_registry),
             external_tools,
             config.tools.apply_patch,
-            config.alarms.interactive,
+            config.alarms,
         );
         let control = registry
             .control_semantics(&request.name)

@@ -22,6 +22,10 @@ use crate::runtime_conversation_bootstrap::RuntimePreparedConversation;
 use crate::runtime_turn_iteration::{
     RuntimeTurnIterationInput, RuntimeTurnIterationResult, RuntimeTurnIterationStep,
 };
+use crate::schedules::ScheduleStore;
+use crate::schedules::delivery::{
+    DeliveryFeed, DeliveryKind, PresentedDelivery, alarm_label, append_presented_delivery,
+};
 use crate::terminal_service::TerminalService;
 use crate::tool_invocation::AgentToolPolicyContext;
 use crate::workflow::ipc::WorkflowIpcContext;
@@ -298,8 +302,22 @@ impl RuntimeTurnLoopStep {
             agent_controller,
         )?;
         let mut summary_provider_config = None;
+        let scheduled_run = input
+            .loop_state
+            .runtime
+            .extensions
+            .extension_context()
+            .stores()
+            .thread_store()
+            .get::<Arc<crate::schedules::run::ScheduledRunContext>>();
 
         loop {
+            if scheduled_run
+                .as_ref()
+                .is_some_and(|run| run.refusal().is_some())
+            {
+                input.loop_state.runtime.cancel.cancel();
+            }
             park_pending_task_wait(&mut input)?;
             deliver_loop_notices(&mut input, true)?;
             if let Some(task_id) = input.request.turn_context.task_id.as_deref() {
@@ -410,7 +428,14 @@ impl RuntimeTurnLoopStep {
                     )?;
                     continue;
                 }
-                RuntimeTurnIterationResult::Return(result) => {
+                RuntimeTurnIterationResult::Return(mut result) => {
+                    // A configured deny reaches no handler. The rule's text is
+                    // already in the failed terminal, but a run cannot park.
+                    if scheduled_run.is_some()
+                        && result.status == orca_core::event_schema::RunStatus::ApprovalRequired
+                    {
+                        result.status = orca_core::event_schema::RunStatus::Failed;
+                    }
                     let root_or_main =
                         input
                             .request
@@ -517,8 +542,18 @@ fn deliver_loop_notices<W: io::Write>(
         .extension_context()
         .stores()
         .thread_store();
-    let alarms = (include_shell && input.request.turn_context.task_id.is_none())
+    let root_boundary = include_shell && input.request.turn_context.task_id.is_none();
+    let alarms = root_boundary
         .then(|| store.get::<Arc<AlarmStore>>())
+        .flatten();
+    let schedules = root_boundary
+        .then(|| store.get::<Arc<ScheduleStore>>())
+        .flatten();
+    let feed = root_boundary
+        .then(|| store.get::<Arc<DeliveryFeed>>())
+        .flatten();
+    let surface = root_boundary
+        .then(|| store.get::<crate::surface::SurfaceHub>())
         .flatten();
     let service = include_shell.then(|| terminal_service(input)).flatten();
     let usage = input.operation.controller.usage();
@@ -530,10 +565,24 @@ fn deliver_loop_notices<W: io::Write>(
         writer,
         registry,
         parent,
-        alarms.as_deref().map(Arc::as_ref),
-        service.as_deref(),
+        BoundaryNoticeSources {
+            alarms: alarms.as_deref().map(Arc::as_ref),
+            schedules: schedules.as_deref().map(Arc::as_ref),
+            feed: feed.as_deref().map(Arc::as_ref),
+            terminal: service.as_deref(),
+            surface: surface.as_deref(),
+        },
         |conversation| checkpoint_child(conversation, observer, usage),
     )
+}
+
+#[derive(Default)]
+pub(crate) struct BoundaryNoticeSources<'a> {
+    pub alarms: Option<&'a AlarmStore>,
+    pub schedules: Option<&'a ScheduleStore>,
+    pub feed: Option<&'a DeliveryFeed>,
+    pub terminal: Option<&'a TerminalService>,
+    pub surface: Option<&'a crate::surface::SurfaceHub>,
 }
 
 /// Append and acknowledge notices at a settled tool boundary, child results first.
@@ -542,15 +591,23 @@ pub(crate) fn deliver_boundary_notices(
     mut writer: Option<&mut crate::thread_store::SessionWriter>,
     registry: &crate::tasks::TaskRegistry,
     parent: Option<&str>,
-    alarms: Option<&AlarmStore>,
-    terminal: Option<&TerminalService>,
+    BoundaryNoticeSources {
+        alarms,
+        schedules,
+        feed,
+        terminal,
+        surface,
+    }: BoundaryNoticeSources<'_>,
     mut checkpoint: impl FnMut(&Conversation) -> io::Result<()>,
 ) -> io::Result<bool> {
     if conversation_has_open_tool_calls(conversation) {
         return Ok(false);
     }
-    let mut append = |content: String| {
-        if let Some(writer) = writer.as_deref_mut() {
+    let surface_seq = || surface.and_then(crate::surface::SurfaceHub::latest_committed_sequence);
+    let append = |content: String,
+                  conversation: &mut Conversation,
+                  writer: Option<&mut crate::thread_store::SessionWriter>| {
+        if let Some(writer) = writer {
             writer.append_system_delivery_once(&content)?;
         }
         if !conversation.messages.iter().any(
@@ -558,7 +615,7 @@ pub(crate) fn deliver_boundary_notices(
         ) {
             conversation.add_system(content);
         }
-        checkpoint(conversation)
+        Ok::<(), io::Error>(())
     };
     let mut children = registry
         .claim_subagent_results_for_parent(parent)
@@ -566,7 +623,13 @@ pub(crate) fn deliver_boundary_notices(
     let delivered_children = children.len() != 0;
     while let Some(child) = children.next() {
         let ack = crate::tasks::DeliveryAck::from(&child);
-        if let Err(error) = append(child.model_notification()) {
+        if let Err(error) = append(
+            child.model_notification(),
+            conversation,
+            writer.as_deref_mut(),
+        )
+        .and_then(|()| checkpoint(conversation))
+        {
             registry.release_subagent_result_claim(&ack);
             for remaining in children {
                 registry
@@ -578,15 +641,48 @@ pub(crate) fn deliver_boundary_notices(
     }
     if let Some(store) = alarms {
         for alarm in store.deliverable() {
-            append(alarm_notice(&alarm, store.now_ms(), &chrono::Local))?;
+            let at_ms = store.now_ms();
+            let content = alarm_notice(&alarm, at_ms, &chrono::Local);
+            let delivery = PresentedDelivery {
+                id: format!("alarm-{}-{}", alarm.id, alarm.set_at_ms),
+                kind: DeliveryKind::Alarm,
+                label: alarm_label(&alarm.note),
+                body: None,
+                run_session: None,
+                at_ms,
+                item: String::new(),
+                surface_seq: surface_seq(),
+            };
+            let delivery =
+                append_presented_delivery(conversation, writer.as_deref_mut(), content, delivery)?;
+            checkpoint(conversation)?;
+            if let Some(feed) = feed {
+                feed.publish(delivery);
+            }
             store
                 .delivered(&alarm.id)
                 .map_err(|error| io::Error::other(error.to_string()))?;
         }
     }
+    if let (Some(store), Some(feed)) = (schedules, feed)
+        && let Err(error) = feed.deliver_reports(
+            store,
+            conversation,
+            writer.as_deref_mut(),
+            surface_seq,
+            &mut checkpoint,
+        )
+    {
+        tracing::warn!(%error, "recurring task delivery could not be saved");
+    }
     if let Some(service) = terminal {
         for completion in service.pending_completions() {
-            append(completion.model_notification())?;
+            append(
+                completion.model_notification(),
+                conversation,
+                writer.as_deref_mut(),
+            )?;
+            checkpoint(conversation)?;
             service.observe_completions(vec![completion.task_id]);
         }
     }
@@ -993,8 +1089,10 @@ mod tests {
             Some(&mut writer),
             &registry,
             None,
-            Some(&store),
-            None,
+            BoundaryNoticeSources {
+                alarms: Some(&store),
+                ..Default::default()
+            },
             |_| Ok(()),
         );
 

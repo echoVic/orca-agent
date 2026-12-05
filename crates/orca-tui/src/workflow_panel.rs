@@ -31,6 +31,7 @@ impl AgentDockFocus<'_> {
 pub(crate) struct WorkflowPanelState {
     selected: usize,
     tasks: Vec<BackgroundTaskSummary>,
+    agent_display_tasks: Option<Vec<BackgroundTaskSummary>>,
     /// The shell tasks of the task list. The panel does not show them: they
     /// only say how commands that outlived their calls ended, which their
     /// rows in the conversation show.
@@ -71,6 +72,10 @@ struct WorkflowTaskTreeRow {
 impl WorkflowPanelState {
     pub(crate) fn tasks(&self) -> &[BackgroundTaskSummary] {
         &self.tasks
+    }
+
+    fn agent_display_tasks(&self) -> &[BackgroundTaskSummary] {
+        self.agent_display_tasks.as_deref().unwrap_or(&self.tasks)
     }
 
     pub(crate) fn command_tasks(&self) -> &[BackgroundTaskSummary] {
@@ -383,17 +388,18 @@ fn valid_parent_index(
 impl AppState {
     pub fn show_agents(&mut self) {
         self.panel_mode = PanelMode::Agents;
-        self.agent_workspace.reconcile(self.workflow_panel.tasks());
+        self.agent_workspace
+            .reconcile(self.workflow_panel.agent_display_tasks());
     }
 
     pub(crate) fn select_previous_agent(&mut self) {
         self.agent_workspace
-            .select_previous(self.workflow_panel.tasks());
+            .select_previous(self.workflow_panel.agent_display_tasks());
     }
 
     pub(crate) fn select_next_agent(&mut self) {
         self.agent_workspace
-            .select_next(self.workflow_panel.tasks());
+            .select_next(self.workflow_panel.agent_display_tasks());
     }
 
     pub(crate) fn agent_selected_index(&self) -> usize {
@@ -401,12 +407,13 @@ impl AppState {
     }
 
     pub(crate) fn agent_rows(&self) -> Vec<AgentWorkspaceRow<'_>> {
-        self.agent_workspace.rows(self.workflow_panel.tasks())
+        self.agent_workspace
+            .rows(self.workflow_panel.agent_display_tasks())
     }
 
     pub(crate) fn selected_agent_row(&self) -> Option<AgentWorkspaceRow<'_>> {
         self.agent_workspace
-            .selected_row(self.workflow_panel.tasks())
+            .selected_row(self.workflow_panel.agent_display_tasks())
     }
 
     pub(crate) fn select_next_agent_dock_task(&mut self) {
@@ -457,16 +464,14 @@ impl AppState {
     pub(crate) fn selected_agent_dock_task(&self) -> Option<&BackgroundTaskSummary> {
         let focus = self.retained_agent_dock_focus();
         let selected = focus.selected?;
-        self.workflow_panel
-            .tasks()
+        self.agent_display_tasks()
             .iter()
             .find(|task| task.id == selected && focus.includes(task))
     }
 
     fn agent_dock_ids(&self) -> Vec<String> {
         let focus = self.retained_agent_dock_focus();
-        self.workflow_panel
-            .tasks()
+        self.agent_display_tasks()
             .iter()
             .filter(|task| focus.includes(task))
             .map(|task| task.id.clone())
@@ -475,12 +480,12 @@ impl AppState {
 
     pub(crate) fn select_agent_workspace_row(&mut self, index: usize) -> bool {
         self.agent_workspace
-            .select_index(self.workflow_panel.tasks(), index)
+            .select_index(self.workflow_panel.agent_display_tasks(), index)
     }
 
     pub(crate) fn select_agent_workspace_task(&mut self, task_id: &str) -> bool {
         self.agent_workspace
-            .select_task(self.workflow_panel.tasks(), task_id)
+            .select_task(self.workflow_panel.agent_display_tasks(), task_id)
     }
 
     pub fn select_previous_workflow_task(&mut self) {
@@ -489,6 +494,36 @@ impl AppState {
 
     pub fn select_next_workflow_task(&mut self) {
         self.workflow_panel.select_next();
+    }
+
+    pub(crate) fn agent_display_tasks(&self) -> &[BackgroundTaskSummary] {
+        self.workflow_panel.agent_display_tasks()
+    }
+
+    pub(crate) fn refresh_agent_display_tasks(&mut self) {
+        self.workflow_panel.agent_display_tasks = self
+            .schedules
+            .as_ref()
+            .filter(|view| !view.live.is_empty())
+            .map(|view| {
+                sort_workflow_tasks_for_panel(
+                    self.workflow_panel
+                        .tasks()
+                        .iter()
+                        .cloned()
+                        .chain(
+                            view.live
+                                .iter()
+                                .map(crate::surface_projection::scheduled_run_summary),
+                        )
+                        .collect(),
+                )
+            });
+        self.agent_workspace
+            .reconcile(self.workflow_panel.agent_display_tasks());
+        if self.selected_agent_dock_task().is_none() {
+            self.agent_dock_selected_task_id = None;
+        }
     }
 
     pub(crate) fn workflow_tasks(&self) -> &[BackgroundTaskSummary] {
@@ -746,16 +781,13 @@ impl AppState {
         if let Some(task_id) = selected_run {
             crate::surfaces::goals_workflows::restore_run_selection(self, &task_id);
         }
-        self.agent_workspace.reconcile(self.workflow_panel.tasks());
-        if self.selected_agent_dock_task().is_none() {
-            self.agent_dock_selected_task_id = None;
-        }
+        self.refresh_agent_display_tasks();
     }
 
     #[cfg(test)]
     pub(crate) fn replace_workflow_tasks_for_test(&mut self, tasks: Vec<BackgroundTaskSummary>) {
         self.workflow_panel.replace_tasks(tasks);
-        self.agent_workspace.reconcile(self.workflow_panel.tasks());
+        self.refresh_agent_display_tasks();
     }
 
     #[cfg(test)]

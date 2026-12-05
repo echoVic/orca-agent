@@ -770,7 +770,7 @@ impl AppState {
 }
 
 fn tool_row_target(request: &SurfaceToolRequest) -> Option<String> {
-    orca_core::alarm_display::alarm_row_target(
+    crate::hosted_session::alarm_or_schedule_row_target(
         request.name.as_str(),
         request.raw_arguments.as_str(),
     )
@@ -785,24 +785,64 @@ fn tool_row_target(request: &SurfaceToolRequest) -> Option<String> {
 pub(crate) fn history_messages_from_surface_snapshot(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
 ) -> Vec<crate::transcript_state::ChatMessage> {
+    positioned_history_from_surface_snapshot(snapshot)
+        .into_iter()
+        .map(|row| row.message)
+        .collect()
+}
+
+pub(crate) struct PositionedHistoryRow<'a> {
+    pub(crate) message: crate::transcript_state::ChatMessage,
+    pub(crate) position: Option<u64>,
+    pub(crate) system_text: Option<&'a str>,
+}
+
+pub(crate) fn positioned_history_from_surface_snapshot(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+) -> Vec<PositionedHistoryRow<'_>> {
+    let mut rows = Vec::new();
     let mut start = 0;
-    let mut messages = Vec::new();
-    for (boundary, text) in crate::subagent_lines::positioned_lines(snapshot) {
-        messages.extend(history_messages_from_surface_items(
-            &snapshot.items[start..boundary],
-            &snapshot.tools,
-        ));
-        messages.push(crate::transcript_state::ChatMessage::System {
-            text,
-            expanded: false,
+    let project_items = |items| {
+        history_rows_from_surface_items(items, &snapshot.tools)
+            .into_iter()
+            .map(|(item, message)| {
+                let id = match item {
+                    SurfaceItem::UserMessage { id, .. }
+                    | SurfaceItem::SystemMessage { id, .. }
+                    | SurfaceItem::AssistantMessage { id, .. }
+                    | SurfaceItem::AssistantReasoning { id, .. }
+                    | SurfaceItem::AssistantPlan { id, .. }
+                    | SurfaceItem::ToolResultMessage { id, .. } => id,
+                };
+                let position = snapshot
+                    .transcript_positions
+                    .get(&format!("item:{}", id.as_str()))
+                    .map(|position| position.get());
+                let system_text = match item {
+                    SurfaceItem::SystemMessage { content, .. } => Some(content.as_str()),
+                    _ => None,
+                };
+                PositionedHistoryRow {
+                    message,
+                    position,
+                    system_text,
+                }
+            })
+    };
+    for (boundary, position, text) in crate::subagent_lines::positioned_lines(snapshot) {
+        rows.extend(project_items(&snapshot.items[start..boundary]));
+        rows.push(PositionedHistoryRow {
+            message: crate::transcript_state::ChatMessage::System {
+                text,
+                expanded: false,
+            },
+            position: position.map(|position| position.get()),
+            system_text: None,
         });
         start = boundary;
     }
-    messages.extend(history_messages_from_surface_items(
-        &snapshot.items[start..],
-        &snapshot.tools,
-    ));
-    messages
+    rows.extend(project_items(&snapshot.items[start..]));
+    rows
 }
 
 #[cfg(test)]
@@ -830,12 +870,22 @@ pub(crate) fn history_messages_from_surface_items(
     items: &[SurfaceItem],
     tools: &[orca_runtime::surface::SurfaceToolView],
 ) -> Vec<crate::transcript_state::ChatMessage> {
+    history_rows_from_surface_items(items, tools)
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect()
+}
+
+fn history_rows_from_surface_items<'a>(
+    items: &'a [SurfaceItem],
+    tools: &[orca_runtime::surface::SurfaceToolView],
+) -> Vec<(&'a SurfaceItem, crate::transcript_state::ChatMessage)> {
     let mut messages = Vec::new();
     let mut index = 0;
     while index < items.len() {
         let Some(turn_id) = assistant_item_turn_id(&items[index]) else {
             if let Some(message) = history_message_from_surface_item(&items[index], tools) {
-                messages.push(message);
+                messages.push((&items[index], message));
             }
             index += 1;
             continue;
@@ -891,7 +941,7 @@ pub(crate) fn history_messages_from_surface_items(
                     None => history_message_from_surface_item(item, tools),
                 };
                 if let Some(message) = message {
-                    messages.push(message);
+                    messages.push((item, message));
                 }
             }
             for item in replies.into_iter().chain(plans) {
@@ -904,8 +954,9 @@ pub(crate) fn history_messages_from_surface_items(
                     ..
                 } = item
                 {
-                    messages.push(crate::transcript_state::ChatMessage::AssistantCutShort(
-                        *reason,
+                    messages.push((
+                        item,
+                        crate::transcript_state::ChatMessage::AssistantCutShort(*reason),
                     ));
                 }
             }
@@ -1663,6 +1714,11 @@ impl TuiSurfaceProjection {
                     }) = &envelope.event
                     {
                         projected.push(TuiEvent::AssistantReplyKept(*reason));
+                    } else if response.message_item.is_some()
+                        || response.reasoning_item.is_some()
+                        || response.plan_item.is_some()
+                    {
+                        projected.push(TuiEvent::AssistantStreamClosed);
                     }
                 }
                 SurfaceEvent::Tool(ToolPatch::Requested { request }) => {
@@ -2027,6 +2083,57 @@ pub(crate) fn task_name<'a>(
         .iter()
         .find(|run| &run.workflow_run_id == run_id)
         .map(|run| run.name.as_str())
+}
+
+pub(crate) fn scheduled_run_label(run: &orca_runtime::schedules::LiveRun) -> String {
+    format!("{} · scheduled", run.task_name)
+}
+
+pub(crate) fn scheduled_run_summary(
+    run: &orca_runtime::schedules::LiveRun,
+) -> BackgroundTaskSummary {
+    BackgroundTaskSummary {
+        id: run.agent_task_id.clone(),
+        parent_task_id: None,
+        task_type: TaskType::Subagent,
+        status: TaskStatus::Running,
+        is_backgrounded: false,
+        lifetime: TaskLifetime::Task,
+        description: scheduled_run_label(run),
+        created_at_ms: run.started_at_ms,
+        sequence: 0,
+        started_at_ms: Some(run.started_at_ms),
+        completed_at_ms: None,
+        command: None,
+        agent_type: None,
+        server: None,
+        tool: None,
+        pending_tool_call: None,
+        name: None,
+        workflow_run_id: None,
+        phase_count: None,
+        workflow_progress: None,
+        workflow_phases: Vec::new(),
+        workflow_agents: Vec::new(),
+        workflow_script_path: None,
+        workflow_launch_input: None,
+        workflow_final_summary: None,
+        workflow_failure_count: 0,
+        usage: None,
+        subagent_current_activity: None,
+        subagent_activity_history: Vec::new(),
+        subagent_child_thread_id: run.thread_id.clone(),
+        subagent_batch_id: None,
+        subagent_batch_size: None,
+        subagent_turn: None,
+        last_activity_at_ms: None,
+        continuation: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+        publication_revision: Some(0),
+    }
 }
 
 pub(crate) fn workflow_task_summaries(
@@ -4153,27 +4260,32 @@ mod tests {
     }
 
     #[test]
-    fn alarm_rows_describe_arguments_in_live_surface_requests_and_surface_replay() {
+    fn alarm_and_schedule_rows_describe_arguments_in_live_surface_requests_and_surface_replay() {
         use crate::transcript_state::ChatMessage;
 
-        for &(arguments, expected) in crate::test_support::ALARM_ROW_CASES {
-            let expected = expected.or(Some("alarm"));
-            let events = tool_request_with_target_events("alarm", arguments, Some("alarm"));
+        let alarms = crate::test_support::ALARM_ROW_CASES
+            .iter()
+            .map(|&(arguments, expected)| ("alarm", arguments, expected));
+        for (tool, arguments, expected) in
+            alarms.chain(crate::test_support::SCHEDULE_ROW_CASES.iter().copied())
+        {
+            let expected = expected.or(Some(tool));
+            let events = tool_request_with_target_events(tool, arguments, Some(tool));
             assert!(
                 matches!(&events[0], TuiEvent::ToolRequested { name, target, .. }
-                if name == "alarm" && target.as_deref() == expected),
+                if name == tool && target.as_deref() == expected),
                 "live: {arguments} {events:?}"
             );
             let rebuilt = rebuilt_tool_row(
-                "alarm",
-                Some("alarm"),
+                tool,
+                Some(tool),
                 arguments,
                 SurfaceToolResultKind::Success,
                 "ok",
             );
             assert!(
                 matches!(&rebuilt, ChatMessage::ToolCall { name, target, .. }
-                if name == "alarm" && target.as_deref() == expected),
+                if name == tool && target.as_deref() == expected),
                 "replay: {arguments} {rebuilt:?}"
             );
         }
@@ -4216,6 +4328,59 @@ mod tests {
                 .join("\n");
             assert!(text.contains("alarm"), "{text}");
             assert!(text.contains(refusal), "{text}");
+        }
+    }
+
+    #[test]
+    fn schedule_confirmed_and_refused_rows_read_the_same_live_and_reopened() {
+        use crate::transcript_state::ChatMessage;
+        use crate::types::AppState;
+
+        let args = r#"{"action":"create","name":"Daily commit summary","prompt":"Read commits","at":{"time":"09:00"}}"#;
+        for (kind, status, text) in [
+            (
+                SurfaceToolResultKind::Success,
+                "completed",
+                "Recurring task s1 \"Daily commit summary\" created. Next run: 2026-12-05 09:00.",
+            ),
+            (
+                SurfaceToolResultKind::Failed,
+                "failed",
+                "The person refused this recurring task. Nothing was saved. Do not propose it again unless they ask for it.",
+            ),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+            let mut result = completed_tool_view("call-1", "schedule", "", None)
+                .result
+                .unwrap();
+            result.output =
+                (kind == SurfaceToolResultKind::Success).then(|| DisplayText::new(text));
+            result.error = (kind == SurfaceToolResultKind::Failed).then(|| DisplayText::new(text));
+            result.terminal.kind = kind;
+            for event in tool_request_events("schedule", args)
+                .into_iter()
+                .chain(tool_patch_events(ToolPatch::Completed { result }))
+            {
+                state.update(event);
+            }
+            let live = state.transcript.messages.last().expect("live tool row");
+            let rebuilt = rebuilt_tool_row("schedule", None, args, kind, text);
+            let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+            for row in [live, &rebuilt] {
+                assert!(
+                    matches!(row, ChatMessage::ToolCall { name, status: shown, output, target, .. }
+                    if name == "schedule" && target.as_deref() == Some("create · Daily commit summary") && shown == status && output.as_deref() == Some(text)),
+                    "{row:?}"
+                );
+                let frame = crate::ui::build_lines_for_message(row, &theme, 150, 0, true, None)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(frame.contains("create · Daily commit summary"), "{frame}");
+                assert!(frame.contains(text), "{frame}");
+            }
         }
     }
 
@@ -4897,7 +5062,21 @@ mod tests {
         let mut projection =
             TuiSurfaceProjection::from_snapshot(before, &[reasoning_stream, message_stream]);
 
-        assert!(projection.reduce_typed_batch(&batch).unwrap().is_empty());
+        let mut state = kept_reply_test_state();
+        state.update(TuiEvent::MessageDelta("answer".into()));
+        state.update(TuiEvent::Delivery(crate::test_support::delivery(
+            "report",
+            "Daily report",
+            None,
+        )));
+        for event in projection.reduce_typed_batch(&batch).unwrap() {
+            state.update(event);
+        }
+        assert!(matches!(
+            state.transcript.messages.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text), crate::transcript_state::ChatMessage::Delivery(delivery)]
+                if text == "answer" && delivery.id == "report"
+        ));
         assert!(
             projection
                 .assistant_streams
@@ -4966,6 +5145,7 @@ mod tests {
             [
                 TuiEvent::AssistantResponseCompleted(Some(message), None),
                 TuiEvent::ProposedPlanDelta(plan),
+                TuiEvent::AssistantStreamClosed,
             ] if message == "Preface" && plan == "# Plan\n- inspect\n"
         ));
     }
@@ -5016,12 +5196,13 @@ mod tests {
         );
         let first_batch =
             commit_batch_with_events(cursor(0, 1), cursor(1, 2), vec![first_response], 2);
-        assert!(
+        assert!(matches!(
             projection
                 .reduce_typed_batch(&first_batch)
                 .unwrap()
-                .is_empty()
-        );
+                .as_slice(),
+            [TuiEvent::AssistantStreamClosed]
+        ));
         assert!(
             projection
                 .assistant_streams
@@ -5067,12 +5248,13 @@ mod tests {
         );
         let second_batch =
             commit_batch_with_events(cursor(1, 2), cursor(2, 3), vec![opened, second_response], 3);
-        assert!(
+        assert!(matches!(
             projection
                 .reduce_typed_batch(&second_batch)
                 .unwrap()
-                .is_empty()
-        );
+                .as_slice(),
+            [TuiEvent::AssistantStreamClosed]
+        ));
         assert!(
             projection
                 .assistant_streams
@@ -5101,7 +5283,7 @@ mod tests {
         let batch = commit_batch_with_events(cursor(0, 1), cursor(1, 2), vec![event], 2);
         assert!(matches!(
             projection.reduce_typed_batch(&batch).unwrap().as_slice(),
-            [TuiEvent::AssistantResponseCompleted(Some(message), None)]
+            [TuiEvent::AssistantResponseCompleted(Some(message), None), TuiEvent::AssistantStreamClosed]
                 if message == "completed answer"
         ));
     }

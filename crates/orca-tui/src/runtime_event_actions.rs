@@ -100,8 +100,13 @@ pub(crate) fn terminal_notification_for_event(
     state: &AppState,
 ) -> Option<TerminalNotification> {
     let message = match event {
-        TuiEvent::ApprovalNeeded { tool, target, .. }
-            if !state.approval_is_allowlisted(tool, target.as_deref()) =>
+        TuiEvent::ApprovalNeeded {
+            tool,
+            target,
+            preview,
+            ..
+        } if crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
+            || !state.approval_is_allowlisted(tool, target.as_deref()) =>
         {
             "Approval required"
         }
@@ -115,6 +120,14 @@ pub(crate) fn terminal_notification_for_event(
                     == Some(orca_runtime::AlarmHold::Limit) =>
         {
             crate::state_reducer::ALARM_LIMIT_NOTIFICATION
+        }
+        TuiEvent::Delivery(delivery)
+            if delivery.kind == orca_runtime::schedules::delivery::DeliveryKind::Report
+                && state.conversation_target
+                    == orca_core::conversation::ConversationTarget::Main
+                && !state.delivery_already_visible(&delivery.id) =>
+        {
+            return Some(TerminalNotification::new(&delivery.label));
         }
         TuiEvent::SessionCompleted { status } if status == "success" => "Task completed",
         TuiEvent::SessionCompleted { status } => {
@@ -245,8 +258,12 @@ pub(crate) fn handle_runtime_event(
     let initial_status = state.status;
     let terminal_notification = terminal_notification_for_event(&tui_event, state);
     if let TuiEvent::ApprovalNeeded {
-        key, tool, target, ..
+        key,
+        tool,
+        target,
+        preview,
     } = &tui_event
+        && !crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
         && state.approval_is_allowlisted(tool, target.as_deref())
     {
         vim_state.flush_pending_insert_escape(textarea);
@@ -1665,6 +1682,59 @@ mod tests {
         };
 
         assert!(terminal_notification_for_event(&event, &state).is_none());
+    }
+
+    #[test]
+    fn report_delivery_notifies_an_unfocused_terminal_once_with_its_label() {
+        use orca_runtime::schedules::delivery::DeliveryKind;
+
+        let labels = ["Daily report", "Backup · failed", "CI · failed, now paused"];
+        for (enabled, focused) in [(true, false), (true, true), (false, false)] {
+            let mut state = crate::test_support::test_state();
+            let (action_tx, _action_rx) = mpsc::unbounded();
+            let pending = bridge::PendingWorkflowNotifications::new();
+            let theme = Theme::named(ThemeName::Dark);
+            let mut presentation = TerminalPresentation::new(
+                enabled,
+                crate::terminal_presentation::TerminalPresentationProfile {
+                    osc9_supported: true,
+                    tmux_passthrough: false,
+                },
+            );
+            presentation.set_focused(focused);
+            let mut textarea = TextArea::default();
+            let mut vim = VimState::new(false);
+            let mut alarm = crate::test_support::delivery("alarm", "Alarm due: check CI", None);
+            alarm.kind = DeliveryKind::Alarm;
+            let deliveries = labels
+                .into_iter()
+                .map(|label| crate::test_support::delivery(label, label, Some("Private body")));
+            for delivery in deliveries.clone().chain(deliveries).chain([alarm]) {
+                handle_runtime_event(
+                    TuiEvent::Delivery(delivery),
+                    &mut state,
+                    &action_tx,
+                    &pending,
+                    &mut textarea,
+                    &mut vim,
+                    &theme,
+                    &mut presentation,
+                );
+            }
+            let mut bytes = Vec::new();
+            presentation
+                .write_pending(&mut bytes, AppStatus::Idle)
+                .unwrap();
+            let output = String::from_utf8(bytes).unwrap();
+            for label in labels {
+                assert_eq!(
+                    output.matches(&format!("\x1b]9;{label}\x1b\\")).count(),
+                    usize::from(enabled && !focused),
+                    "{output:?}"
+                );
+            }
+            assert!(!output.contains("Alarm due") && !output.contains("Private body"));
+        }
     }
 
     #[test]
