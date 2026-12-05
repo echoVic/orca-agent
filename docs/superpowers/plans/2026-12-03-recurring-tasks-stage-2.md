@@ -1333,3 +1333,26 @@ One correction: the fixture `tests/fixtures/manual-compaction-before-s80.jsonl.z
 6. Proof on the merged tree: the three targets, `cargo check --tests -j 4`, formatting, clippy (the count is main's baseline plus this branch's difference; say both numbers), the four validators and their tests, `node scripts/release/verify-version-sync.mjs`, `node scripts/test-repository-hygiene.mjs`.
 
 Report: `task-33-report.md`.
+
+## Task 13 read; the release is prepared (2026-12-05)
+
+`e7cd8b7e` (the merge), `3978b598`, `a594b7a1`, `c5a32df2`, `fa1517f9` were read with `task-33-report.md`. The five conflicts keep both sides; main's search of Threads offered a run's conversation and is mended (`fa1517f9`); 0.5.33 passes the three released-version proofs and has both older defects, so the note says `0.5.25 through 0.5.33`.
+
+The controller's run in a real terminal at `fa1517f9` with the real provider, from an empty throwaway home (deleted afterwards):
+
+- A turn that reads a file and proposes a task; the card confirmed; `/compact` → `Compacted conversation context manually: 8 -> 8 messages (local_truncation).`, the `read` row and the `schedule` row still there; the next message answered from the kept tool result; a second `/compact`; a run by `Ctrl+R` in `/schedule`, its report as a note; quit; reopened by id: the same rows, tool rows with theirs, no row for the system prompt, the report in its place, no compaction notice; the task paused; a turn that used the report.
+- `/new`, the session list (the run's conversation not listed), the conversation archived with `Ctrl+E` and its confirmation, the archived file compressed with `zstd`, `--resume <id>`: the rows shown, a turn taken, one `.jsonl` in the dated archive afterwards and no `.zst`.
+- The conversation that the old `/compact` had ended (`/tmp/orca-stage3/ctl12-text-compact-poisoned.jsonl`, its bytes unchanged, in its original path): opens, takes a turn, compacts, takes another.
+
+### Task 14: The release's documents and version (S82)
+
+**S82.** Two commits, in this order.
+
+1. `docs: recurring tasks in the README and the site`. Where alarms are described for people (`README.md` "Alarms", `README.zh-CN.md`, `site/src/docs/md/en/terminal-ui.mdx`, `site/src/docs/md/zh/terminal-ui.mdx`), a section on recurring tasks follows, in the same voice and length: what a task is and how it is proposed and confirmed; the two modes; what a run is and that it cannot ask; the report as a note; `/schedule` and its keys; a run among the agents; the pause after three failed runs and the 30 minutes; that tasks run only while their conversation is open in the terminal UI, the one make-up run, and that leaving stops runs under way; where there are none (`orca exec`, the app server, ACP, the daemon). Every sentence is one the release note already makes or the code shows; nothing is promised that stage 3 holds (sleep, runs while Orca is closed). The Chinese is written as Chinese, not translated word for word. Where those pages describe `/compact` or archived conversations in a way the fixes change, they are corrected.
+2. `release: prepare v0.5.34`, as `7e5dc55e` prepared v0.5.33: `Cargo.toml` (the version and the trailing `# release v0.5.34` comment if the file has one), `Cargo.lock` by `cargo check`, `npm/orca/package.json`, `site/index.html` if it names the version, `site/src/shared.ts` (`releaseVersion` and a new entry at the head of `releases`, dated 2026-12-05), `site/src/changelog/Changelog.tsx` (English and Chinese summaries), `site/public/sitemap.xml` (the `lastmod` values the SEO check ties to the latest release date, 2026-12-05), `docs/releases/v0.5.34.md` and `docs/releases/unreleased.md`.
+   - `docs/releases/v0.5.34.md` follows `v0.5.33.md`'s form: the title, one sentence, `## Changes` (the recurring-task items of `unreleased.md`, without the sub-heading if the house form has none), `## Fixes` (the two items), `## Compatibility` (the items as they stand), `## Verification`, `## Upgrade`. The verification paragraph says only what is true at the time of the commit: the proofs run with the released binaries 0.5.25, 0.5.30, 0.5.31, 0.5.32 and 0.5.33, the native runs, and that the pull request's and main's CI are to pass before the tag; it names no PR number and no check that has not run. Its command list is the one of `v0.5.33.md` with what this release adds.
+   - `docs/releases/unreleased.md` is left as main's convention leaves it after a release (a line that points at the v0.5.34 notes).
+   - The built-in prices are not changed; the note does not claim a price check.
+3. Proof: `node scripts/release/verify-version-sync.mjs` and its test, `node scripts/release/test-stage-npm.mjs`, `node scripts/release/test-verify-published.mjs`, `npm --prefix site ci` if needed then `npm --prefix site run build` and `npm --prefix site run check:seo`, `node scripts/test-repository-hygiene.mjs`, `cargo check --locked --tests -j 4` after the lock file is updated, `cargo fmt --all --check`, the four validators, `git diff --check`. The built binary says `orca 0.5.34`.
+
+Report: `task-34-report.md`.
