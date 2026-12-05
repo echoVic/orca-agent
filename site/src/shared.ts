@@ -9,7 +9,7 @@ export const releaseVersion = "v0.5.34";
 export const releases = [
   {
     version: "v0.5.34",
-    date: "2026-12-05",
+    date: "2026-12-06",
     title: "Run recurring tasks in the terminal UI",
     body: "Ask Orca to do something on a timetable and confirm the task. Each run starts a fresh agent and can leave a report in the conversation. Use /schedule to manage tasks. This release also fixes /compact and reopening compressed archives.",
     url: "https://github.com/echoVic/orca-agent/releases/tag/v0.5.34",
