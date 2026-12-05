@@ -255,18 +255,19 @@ Send Orca a message like “Check this CI run in 10 minutes.” The main agent u
 its `alarm` tool to set a one-time reminder for itself with a note and a time
 from 1 minute to 7 days ahead. A conversation can have up to 20 pending alarms.
 
-When an alarm wakes an idle conversation, you see an `Alarm due` row and the
-agent is asked to say first which alarm fired. During a running turn, the agent
-gets the alarm at its next step. Alarms run only in conversations open in the
-terminal UI. If you quit or switch conversations with alarms pending, Orca shows
-how many it paused. When you resume, an overdue alarm wakes the conversation
-after its history appears. If you open it by title at startup, it waits for your
-first message.
+When an alarm fires, you see an `Alarm due` row with its note. If the alarm
+wakes an idle conversation, the agent is asked to say first which alarm fired.
+During a running turn, the agent gets the alarm at its next step. Alarms run
+only in conversations open in the terminal UI. If you quit or switch
+conversations with alarms pending, Orca shows how many it paused. When you
+resume, an overdue alarm wakes the conversation after its history appears. If
+you open it by title at startup, it waits for your first message.
 
-The main conversation shows the next alarm above the input, for example `◷ 14:32 · note · 2 more`.
-Open `/schedule` to list alarms, type to search, or use `Ctrl+D` to cancel one
-with confirmation. After 20 alarm wakes in a row without a message from you,
-Orca holds alarms until you send a message or press `Enter` in `/schedule`.
+The main conversation shows the next alarm or recurring task above the input,
+for example `◷ 14:32 · note · 2 more`. Open `/schedule` to list both, type to
+search, or use `Ctrl+D` to cancel an alarm with confirmation. After 20 alarm
+wakes in a row without a message from you, Orca holds alarms until you send a
+message or press `Enter` in `/schedule`.
 Interrupting a turn with `Esc` also makes due alarms wait for your next message.
 Pressing `Enter` in `/schedule` can release that hold too. Notifications for the
 20-wake limit follow your existing settings.
@@ -277,6 +278,35 @@ still receive them. Alarms are unavailable in `orca exec`, the app server, ACP,
 and the daemon. Orca 0.5.25 through 0.5.30 can open conversations saved with
 alarms and ignore the alarms. Older versions refuse to open them because they
 were saved by a newer version.
+
+## Recurring tasks
+
+Ask Orca to do something on a timetable, such as “Summarize yesterday's local
+commits every weekday at 9.” The main agent proposes it with the `schedule`
+tool. Set an interval in minutes, hours, or days, or pick a time on chosen days
+of the week. Confirm a new task or a proposed change on a card that shows the
+name, timetable, next three runs, mode, and prompt. The card opens in every
+approval mode, and Orca saves the proposal only when you confirm it.
+
+With `auto-edit`, the run can edit project files in a trusted workspace, and
+its shell commands have no network access. A `full-auto` run has full access,
+which the card calls out. Each run starts a fresh agent with the task's prompt
+and without inheriting the main conversation's history. The agent cannot ask
+for input or approval. An operation that needs approval ends the run as failed.
+When there is a report, it appears as a note in the main conversation. The main
+agent reads it with its next request, and the note itself starts no turn.
+
+In `/schedule`, select a task and press `Ctrl+S` to pause or resume it,
+`Ctrl+R` to run it now if it is idle, or `Ctrl+D` and confirm to delete it.
+A running task appears as `<task name> · scheduled` in `/agents`, the dock,
+and the console's Overview. You can open its conversation, send it a message,
+or stop it like any other agent. By default, a task pauses after three failed
+runs in a row, and Orca stops any run that reaches 30 minutes.
+
+Tasks run only while their conversation is open in the terminal UI. Reopening
+the conversation makes up at most one missed run per active task. Switching
+conversations or quitting stops runs under way. Recurring tasks are unavailable
+in `orca exec`, the app server, ACP, and the daemon.
 
 ## Plan mode
 
@@ -402,7 +432,12 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 ## Sessions
 
-With the console hidden, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. `Ctrl+S` opens Sessions with its search field active. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
+With the console hidden, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. `Ctrl+S` opens Sessions with its search field active. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one.
+
+Use `orca --resume <id>` to reopen an archived conversation, even if it is compressed.
+You can reopen the same archive more than once. `/compact` compacts the model's
+context and leaves the conversation's visible history in place. See
+[Conversation continuity](session-commands.md) for command-line resume.
 
 ## Model, skills, usage, and goals
 
