@@ -1401,3 +1401,17 @@ The automatic reviewer left six comments on pull request #222 at `853a9fce`, eac
 7. Proof: each test failing before its fix and passing after; `cargo test -p orca-runtime --lib` and `--test runtime_host` whole; `cargo fmt --all --check`; the four validators and their tests (the surface contract's pins if an export moved); `node scripts/test-repository-hygiene.mjs`; `git diff --check`; four-crate clippy with both counts.
 
 Report: `task-36-report.md`.
+
+## Tasks 15 and 16 read (2026-12-05)
+
+Task 15 (`c85be1d8`, `84904565`): the PTY contract waits for the panel's present empty state; the `agent` case of the manual compaction tests has one seed turn whichever starts first (when the wake for the agent's result wins, the prompt behind it is deleted while the wake's request is unanswered), and every case asserts an empty, unpaused queue before `/compact`. The reading in "The pull request's first CI run" was shown by a hold between the observer and the added prompt: the paused queue and the timeout 3 of 3 before, none after.
+
+Task 16 (`6200e84b`, `86f17db7`, `8ffc36d1`, `c6be908f`, `d0145cf3`), read by the controller:
+
+- Retention keeps a file whose marker cannot be read, names it in the report's `skipped` (the CLI prints it), and goes on; the pending loop, the archived loop and the second look under the locks all do.
+- In a scheduled run `bash` with `lifetime: "workspace"` answers `a scheduled run cannot keep a service running after it ends; use lifetime: "task"` before anything starts. The run's other tools give no second way to that lifetime.
+- The cancelled branch of `apply_surface_attachment_transition` removes the recovered tool and permission owners and ends them through the helper the ordinary cancellation now shares.
+- `append_delivery` puts a reused or already presented message into the ledger at its place in the file's order when the ledger lacks it. Beyond S84's words, accepted: the already-presented path does the same, since a third attempt arrives there.
+- The documents say a run cannot start a command with the workspace lifetime. The Chinese sentence was reworded by the controller to the subject of the sentences around it (the pages call the feature 定期任务, not 定时任务).
+
+The controller's native run at `d0145cf3`, throwaway homes outside `/tmp`: the whole workspace 6,104 run, 6,104 passed, 106 skipped; `tui_pty_contract` 92 of 92; `cargo clippy --workspace --all-targets --locked` exit 0; the TUI library 2,615 passed, 1 failed, 24 ignored. The one, `app::tests::rejected_active_full_access_keeps_the_pending_approval_answerable`, timed out in its first 10-second wait, for the approval, with the machine's load average between 15 and 25 from other programs; alone it passed 5 of 5 in 5 to 8 seconds each. Recorded as a timeout under load; the branch does not touch it. The four validators and their tests, the repository hygiene test, the version check and `cargo fmt --all --check` pass.
