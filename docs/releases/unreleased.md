@@ -14,13 +14,13 @@
 
 ## Fixes
 
-- **`/compact` works again.** In Orca 0.5.25 through 0.5.32, compaction failed when it kept a tool result. After a successful compaction, subsequent messages failed when the provider updated the token count. You can now continue the conversation after compaction.
+- **`/compact` works again.** In Orca 0.5.25 through 0.5.33, compaction failed when it kept a tool result. After a successful compaction, subsequent messages failed when the provider updated the token count. You can now continue the conversation after compaction.
 - **Open a compressed archived conversation with `--resume <id>`.** You can also reopen the same archived conversation more than once.
 
 ## Compatibility
 
 - **`orca exec`, the app server, ACP and the daemon have no recurring tasks.** In the terminal UI, the built-in `schedule` tool replaces any configured external tool named `schedule`.
-- **Orca 0.5.25 through 0.5.32 open a conversation saved with recurring tasks and ignore them.** Its tasks do not run there, and they are still there when a newer version opens it again. Older versions refuse to open it.
+- **Orca 0.5.25 through 0.5.33 open a conversation saved with recurring tasks and ignore them.** Its tasks do not run there, and they are still there when a newer version opens it again. Older versions refuse to open it.
 - **`orca storage` keeps the conversations of runs**, even when their task's conversation has been deleted.
 
 Threads search and the Review actions are in the [v0.5.33 release notes](v0.5.33.md).
