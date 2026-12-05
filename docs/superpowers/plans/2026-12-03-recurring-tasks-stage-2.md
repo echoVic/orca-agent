@@ -1312,3 +1312,24 @@ S79's probes (`task-32-report.md`, "S79") and the controller's own run in a real
 5. On screen: live, the rows stay and the notice is added, as today. Reopened, the rows are those shown before the compaction, kept tool calls with theirs, with no row for the system prompt or the summary. The notice is a receipt of the moment and is not shown again at a reopening or at a later reply.
 6. S77's items 1, 3 and 4 stand, item 4 with a turn that reports usage, in each of the four released versions; in them the notice is not shown again after the turn. Item 5 stands and is now met without touching the reducer.
 7. The release note gains, under a heading for fixes in the house style of `docs/releases/unreleased.md`: `/compact` works again (in 0.5.25 through 0.5.32 it failed when the kept part held a tool result, and otherwise every later message failed); an archived, compressed conversation opens by `--resume <id>`; an archived conversation can be opened more than once. In a commit of its own, `docs: release note for the compaction and archive fixes`, after the fix's commit. The wording is checked against what was proved; a sentence that is not true of the code stops the task.
+
+## Task 12 read; main has moved (2026-12-05)
+
+`0b999eb0` and `b94d7ed9` were read by the controller. As S80 says: a manual compaction writes the context only (`Completed { reason: Automatic }` with the manual status text, then `Idle` in the next batch through the same commit site); the usage update and the limit update write `Idle` over a completed state; the recovery of an interrupted compaction does the same in two batches and settles a stop between them; the reducer is untouched and the rebuild's builder is gone. Accepted beyond S80's words: `/compact` used to answer `RuntimeUnavailable` once any approval had been settled in the session, because settled interactions stay resident; admission now refuses only for interactions that are not settled, their waiters and their recovery owners. The owner's word of 2026-12-05 ("赶紧全都做了吧", after S80 and the push and release were put to them as theirs to decide): S80 stands, and the branch is pushed, merged and released when the gates pass.
+
+One correction: the fixture `tests/fixtures/manual-compaction-before-s80.jsonl.zst` holds nine paths of the machine it was recorded on.
+
+`origin/main` is now `1474d6eb` (v0.5.33, 106 commits past this branch's base `99a7e203`: Threads search, Review actions, agents and tasks in the console's Overview). A trial merge conflicts in five files, one block each: `crates/orca-tui/src/action_dispatcher.rs`, `commands/mod.rs`, `workflow_panel.rs`, `scripts/validate-runtime-surface-contract.mjs`, `docs/releases/unreleased.md`.
+
+### Task 13: Main merged in, and 0.5.33 among the released versions (S81)
+
+**S81.**
+
+1. `origin/main` (`1474d6eb`) is merged into `feat/recurring-tasks` with a merge commit (`Merge main (v0.5.33) into feat/recurring-tasks`); no rebase, no amended commit. Each conflict is resolved so that both sides' behaviour stands; where both cannot, stop and say which.
+2. What main added is checked against this branch's rulings where they meet, with a test where there is none: the console's Overview lists agents and tasks (main) and a run under way as `<task name> · scheduled` (S63, S67), once, and does not list an ended run's conversation (S69); Threads and its search (main) do not offer a run's conversation (S71); `Ctrl+S` in `/schedule` (pause and resume) still works beside main's `Ctrl+S` routing; the validators' pins are those of the merged tree, each moved pin named with the side it came from.
+3. The fixture's paths are made neutral (a placeholder the test fills in), and the test asserts the decoded fixture holds no `/Users/`. Own commit: `test(runtime): neutral paths in the manual compaction fixture`.
+4. 0.5.33 joins the released versions (`/tmp/orca-stage3/rel2/0.5.33/orca`): Task 10's Step 6 (the recurring-task fixture: `healthy`, a turn, the records byte for byte), Task 11's proof (a conversation restored from its compressed state) and Task 12's matrix (the nine compacted conversations, a turn with usage) are run with it; and the two older defects are shown to be in it (`/compact` with a kept tool result; a message after a text-only `/compact` with usage), or not.
+5. The release note says what item 4 proves: `0.5.25 through 0.5.33` in the compatibility line and in the fix's line if 0.5.33 has the defects; main's line at the head of `docs/releases/unreleased.md` is kept or dropped as main's own convention after a release has it. Own commit: `docs: release note names 0.5.33`.
+6. Proof on the merged tree: the three targets, `cargo check --tests -j 4`, formatting, clippy (the count is main's baseline plus this branch's difference; say both numbers), the four validators and their tests, `node scripts/release/verify-version-sync.mjs`, `node scripts/test-repository-hygiene.mjs`.
+
+Report: `task-33-report.md`.
