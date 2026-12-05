@@ -2575,25 +2575,32 @@ impl SessionWriter {
                 } if existing == delivery.id => presented_item = Some((item, surface_seq)),
                 SessionRecord::Message {
                     id: Some(item),
-                    message: StoredMessage::System { content, .. },
-                    ..
+                    turn_id: Some(turn),
+                    message: message @ StoredMessage::System { .. },
                 } => {
-                    let item = item.as_str().to_owned();
-                    if content == *saved_content && existing_item.is_none() {
-                        existing_item = Some(item.clone());
+                    let key = item.as_str().to_owned();
+                    if matches!(&message, StoredMessage::System { content, .. } if content == saved_content)
+                        && existing_item.is_none()
+                    {
+                        existing_item = Some(key.clone());
                     }
-                    by_item.insert(item, content);
+                    by_item.insert(
+                        key,
+                        StoredConversationRecord::identified(item, turn, message),
+                    );
                 }
                 _ => {}
             }
         }
         if let Some((item, surface_seq)) = presented_item {
-            let content = by_item.remove(&item).ok_or_else(|| {
+            let record = by_item.remove(&item).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "delivery's saved system message is missing",
                 )
             })?;
+            let content = stored_message_text(&record.message);
+            self.restore_delivery_ledger_entry(&file, &mut ledger, record)?;
             return Ok(Delivered {
                 item,
                 content,
@@ -2603,7 +2610,11 @@ impl SessionWriter {
 
         let content = saved_content.clone();
         let item = match existing_item {
-            Some(item) => item,
+            Some(item) => {
+                let record = by_item.remove(&item).expect("saved delivery was scanned");
+                self.restore_delivery_ledger_entry(&file, &mut ledger, record)?;
+                item
+            }
             None => {
                 let item = ConversationItemId::new();
                 let record =
@@ -2637,6 +2648,47 @@ impl SessionWriter {
             content,
             surface_seq: delivery.surface_seq,
         })
+    }
+
+    fn restore_delivery_ledger_entry(
+        &self,
+        file: &File,
+        ledger: &mut Vec<StoredConversationRecord>,
+        record: StoredConversationRecord,
+    ) -> io::Result<()> {
+        if ledger.iter().any(|entry| entry.item_id == record.item_id) {
+            return Ok(());
+        }
+        // Find the gap in file order. A later message may have committed while
+        // the delivery was pending and must remain the resume boundary.
+        let mut insert_at = 0;
+        for saved in iter_records(&self.path, HydrateImages::NotToolMessages)? {
+            let id = match saved? {
+                SessionRecord::Message { id, .. } => id,
+                SessionRecord::SemanticEvent { event } => {
+                    let Some(message) = conversation_record_from_semantic_event(&event)? else {
+                        continue;
+                    };
+                    message.item_id
+                }
+                _ => continue,
+            };
+            if id == record.item_id {
+                file.sync_data()?;
+                ledger.insert(insert_at, record);
+                return Ok(());
+            }
+            if ledger
+                .get(insert_at)
+                .is_some_and(|entry| entry.item_id == id)
+            {
+                insert_at += 1;
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "delivery's saved system message is missing",
+        ))
     }
 
     pub(crate) fn append_detached_message(&mut self, message: &Message) -> io::Result<()> {
@@ -4885,6 +4937,100 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retry.surface_seq, None);
+    }
+
+    #[test]
+    fn delivery_writer_restores_the_ledger_after_a_failed_sync() {
+        for (presentation_written, later_message) in [(false, false), (true, false), (false, true)]
+        {
+            let (_dir, path, mut writer) = new_transcript();
+            writer
+                .append_detached_message(&Message::system("earlier".into()))
+                .unwrap();
+            let item = ConversationItemId::new();
+            let turn = TurnId::new();
+            let mut message = StoredMessage::from(&Message::system("saved delivery".into()));
+            if let StoredMessage::System { pinned, .. } = &mut message {
+                *pinned = true;
+            }
+            let record = StoredConversationRecord::identified(item.clone(), turn.clone(), message);
+            // Model the bytes left by a failed sync, bypassing the writer's ledger.
+            write_record(&path, &record.as_session_record()).unwrap();
+            let presentation = PresentedDelivery {
+                id: "alarm-retry".into(),
+                kind: DeliveryKind::Alarm,
+                label: "Alarm due: check CI".into(),
+                body: None,
+                run_session: None,
+                at_ms: 42,
+                item: String::new(),
+                surface_seq: Some(17),
+            };
+            if presentation_written {
+                write_record(
+                    &path,
+                    &SessionRecord::DeliveryPresented {
+                        ignorable: true,
+                        version: 1,
+                        id: presentation.id.clone(),
+                        kind: presentation.kind.as_str().to_owned(),
+                        label: presentation.label.clone(),
+                        run_session: None,
+                        at_ms: presentation.at_ms,
+                        item: item.as_str().to_owned(),
+                        surface_seq: presentation.surface_seq,
+                    },
+                )
+                .unwrap();
+            }
+            if later_message {
+                writer
+                    .append_detached_message(&Message::system("later".into()))
+                    .unwrap();
+            }
+            let prior_boundary = writer.last_committed_message_id().unwrap();
+            assert!(!writer.has_conversation_item(&item));
+            assert_ne!(prior_boundary, item.as_str());
+
+            let initial_count = read_records(&path).unwrap().len();
+            let saved = writer
+                .append_delivery("saved delivery", &presentation)
+                .unwrap();
+            assert_eq!(saved.item, item.as_str());
+            assert_eq!(saved.content, "saved delivery");
+            assert_eq!(saved.surface_seq, Some(17));
+            let expected_boundary = if later_message {
+                &prior_boundary
+            } else {
+                item.as_str()
+            };
+            assert_eq!(
+                writer.last_committed_message_id().as_deref(),
+                Some(expected_boundary)
+            );
+            let ledger = writer.conversation_records();
+            assert_eq!(ledger.len(), 2 + usize::from(later_message));
+            assert_eq!(ledger[1].item_id.as_ref(), Some(&item));
+            assert_eq!(ledger[1].turn_id.as_ref(), Some(&turn));
+            assert!(
+                matches!(&ledger[1].message, StoredMessage::System { content, pinned: true, .. } if content == "saved delivery")
+            );
+            assert_eq!(
+                read_records(&path).unwrap().len(),
+                initial_count + usize::from(!presentation_written)
+            );
+
+            let bytes = fs::read(&path).unwrap();
+            let replay = writer
+                .append_delivery("changed delivery", &presentation)
+                .unwrap();
+            assert_eq!(
+                (replay.item, replay.content, replay.surface_seq),
+                (saved.item, saved.content, saved.surface_seq)
+            );
+            assert_eq!(writer.conversation_records().len(), ledger.len());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
