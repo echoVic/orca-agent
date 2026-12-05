@@ -3583,6 +3583,53 @@ mod scheduled_runs {
             .unwrap()
     }
 
+    #[test]
+    fn scheduled_run_rejects_workspace_lifetime_before_starting_bash() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "workspace lifetime owner")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            attach_interactive_surface(&owner);
+            let agent_id = run_now(&owner, &task);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            let agent = owner.task_registry().get(&agent_id).unwrap();
+            let child = host
+                .handle()
+                .resolve_live_thread(&agent.subagent_child_thread_id.unwrap())
+                .unwrap();
+            request.call(
+                "workspace-service",
+                "bash",
+                json!({"command": "touch workspace-service-started", "lifetime": "workspace"}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            let result = next.last_tool().to_owned();
+            let workspace_task_exists = child
+                .task_registry()
+                .list()
+                .iter()
+                .any(|task| task.lifetime == orca_runtime::tasks::TaskLifetime::Workspace);
+            next.finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Report);
+            host.shutdown().unwrap();
+            assert!(
+                result.contains("a scheduled run cannot keep a service running after it ends")
+                    && result.contains(r#"lifetime: "task""#),
+                "unexpected bash result: {result}"
+            );
+            assert!(!workspace_task_exists);
+            assert!(!cwd.path().join("workspace-service-started").exists());
+        });
+    }
+
     fn schedule_card_follow(
         thread: &RuntimeThreadHandle,
     ) -> orca_runtime::runtime_host::QueueSurfaceFollow {
