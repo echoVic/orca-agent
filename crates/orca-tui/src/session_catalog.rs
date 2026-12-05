@@ -138,6 +138,10 @@ impl SessionCatalog {
         &self.page.sessions
     }
 
+    pub(crate) fn is_scheduled_child(&self, session: &SessionSummary) -> bool {
+        self.scheduled_children.get(&session.path) == Some(&true)
+    }
+
     pub(crate) fn backfill_complete(&self) -> bool {
         self.page.backfill_complete
     }

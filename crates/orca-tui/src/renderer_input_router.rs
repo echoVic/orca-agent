@@ -2614,6 +2614,40 @@ mod tests {
     }
 
     #[test]
+    fn threads_search_offers_an_ordinary_agent_but_not_a_scheduled_run() {
+        let mut fixture = console_threads_fixture();
+        let workspace = fixture.state.workspace_path.clone();
+        let temp = tempfile::tempdir().unwrap();
+        let mut page = paged_sessions(
+            &[
+                ("Digest helper", &workspace),
+                ("Digest scheduled run", &workspace),
+            ],
+            None,
+            true,
+        );
+        for session in &mut page.sessions {
+            session.parent_id = Some("current".into());
+        }
+        let run = &mut page.sessions[1];
+        run.path = temp.path().join("scheduled.jsonl");
+        std::fs::write(
+            &run.path,
+            r#"{"type":"runtime.scheduled_run.marker","ignorable":true,"version":1,"owner_session":"current","task_id":"schedule","run_id":"run","due_at_ms":0}"#,
+        )
+        .unwrap();
+
+        crate::console::actions::start_resume_search(&mut fixture.state, "Digest".into());
+        let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+        threads.search.as_mut().unwrap().catalog = Some(
+            crate::session_catalog::SessionCatalog::from_page(&workspace, page),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Digest helper"), "{frame}");
+        assert!(!frame.contains("Digest scheduled run"), "{frame}");
+    }
+
+    #[test]
     fn center_closes_a_selection_preview_after_opening_a_search_result() {
         let mut fixture = console_threads_fixture();
         route_surface_event(&mut fixture, Event::Paste("other".into()));
@@ -7335,6 +7369,33 @@ mod tests {
     #[test]
     fn recurring_schedule_ctrl_s_reaches_both_layouts() {
         assert_recurring_schedule_shortcut('s');
+    }
+
+    #[test]
+    fn recurring_schedule_ctrl_s_resumes_a_paused_task_in_both_layouts() {
+        use orca_runtime::schedules::{PausedBy, ScheduleStore};
+
+        let store = ScheduleStore::restore(None, None);
+        store.set_clock(std::sync::Arc::new(|| 0));
+        let task = crate::surfaces::schedule::tests::create_task(&store, "Daily digest", 10);
+        store.pause(&task.id, PausedBy::Person).unwrap();
+        for console in [false, true] {
+            let mut fixture = schedule_fixture();
+            draw_surface_fixture(&mut fixture, 160, 40);
+            if fixture.state.console.is_some() != console {
+                fixture.state.toggle_console().unwrap();
+            }
+            fixture.state.alarms = None;
+            fixture.state.schedules = Some(store.view());
+            fixture.state.schedule_now_ms = Some(Box::new(|| Some(0)));
+            let frame = draw_surface_fixture(&mut fixture, 160, 40);
+            assert!(frame.contains("Ctrl+S to resume"), "{frame}");
+            console_key(&mut fixture, 's');
+            assert!(matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::Resume { id })) if id == task.id
+            ));
+        }
     }
 
     #[test]

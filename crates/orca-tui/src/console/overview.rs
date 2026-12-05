@@ -546,7 +546,12 @@ mod tests {
             "/tmp".into(),
         );
         state.console = Some(Default::default());
-        state.replace_workflow_tasks_for_test(vec![ordinary]);
+        let background = serde_json::from_value(serde_json::json!({
+            "id": "workflow", "type": "workflow", "status": "running",
+            "description": "Background job", "createdAtMs": 5, "publicationRevision": 1,
+        }))
+        .unwrap();
+        state.replace_workflow_tasks_for_test(vec![ordinary, background]);
         state.update(crate::protocol::TuiEvent::SchedulesUpdated(Some(
             SchedulesView {
                 live: vec![run],
@@ -576,5 +581,21 @@ mod tests {
         ];
         assert_eq!(overview, expected);
         assert_eq!(workspace, expected);
+        assert!(
+            rows(&state).iter().any(|row| {
+                matches!(row, Row::Task(task) if task.description == "Background job")
+            })
+        );
+
+        state.update(crate::protocol::TuiEvent::SchedulesUpdated(Some(
+            SchedulesView::default(),
+        )));
+        let overview = rows(&state);
+        assert!(overview.iter().any(|row| {
+            matches!(row, Row::LiveAgent(task) if task.description == "Ordinary agent")
+        }));
+        assert!(!overview.iter().any(|row| {
+            matches!(row, Row::LiveAgent(task) if task.description == "Commit digest · scheduled")
+        }));
     }
 }

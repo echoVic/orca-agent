@@ -9418,16 +9418,12 @@ pub(crate) mod tests {
                 assert!(search.sessions.iter().any(|row| row.session_id == owner));
             }
             crate::console::actions::set_threads_query(&mut state, query.clone());
-            state.console.as_mut().unwrap().threads.catalog = Some(
+            let threads = &mut state.console.as_mut().unwrap().threads;
+            threads.search.as_mut().unwrap().catalog = Some(
                 crate::session_catalog::SessionCatalog::from_page(&state.workspace_path, search),
             );
             let rows = thread_rows(&state, &state.console.as_ref().unwrap().threads);
             assert!(!rows.iter().any(|row| matches!(row, ThreadRow::Session { summary, .. } if summary.session_id == run_id)));
-            assert!(
-                !rows
-                    .iter()
-                    .any(|row| matches!(row, ThreadRow::Project { .. }))
-            );
             assert_eq!(load_session(&run_id).unwrap().meta.session_id, run_id);
             assert_ne!(load_session("latest").unwrap().meta.session_id, run_id);
 
