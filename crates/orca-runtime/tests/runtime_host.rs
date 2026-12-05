@@ -3482,7 +3482,7 @@ mod scheduled_runs {
     };
     use super::*;
     use orca_runtime::prompt_queue::{PromptQueueAction, PromptQueueInput};
-    use orca_runtime::runtime_host::{RuntimeThreadHandle, ScheduleControl};
+    use orca_runtime::runtime_host::{RuntimeThreadHandle, RuntimeWake, ScheduleControl};
     use orca_runtime::schedules::{
         Outcome, PausedBy, Rule, RunNowOutcome, RunRecord, ScheduleError, ScheduleStore, Task,
         TaskDraft, TaskMode, TaskState, Unit,
@@ -3492,6 +3492,7 @@ mod scheduled_runs {
     use std::sync::mpsc;
 
     const INTERVAL: i64 = 5 * MINUTE;
+    const SCHEDULE_SEED_PROMPT: &str = "schedule my work";
     // Hosted recorded turns sync tool results and terminal events before proceeding.
     const DURABLE_RUN_WAIT: Duration = Duration::from_secs(30);
 
@@ -3585,7 +3586,7 @@ mod scheduled_runs {
     fn schedule_card_follow(
         thread: &RuntimeThreadHandle,
     ) -> orca_runtime::runtime_host::QueueSurfaceFollow {
-        follow_queued_turn(thread, "schedule my work")
+        follow_queued_turn(thread, SCHEDULE_SEED_PROMPT)
     }
 
     fn follow_queued_turn(
@@ -3672,6 +3673,11 @@ mod scheduled_runs {
     }
 
     fn compact(thread: &RuntimeThreadHandle) {
+        let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+        assert!(
+            queue.items.is_empty() && !queue.paused,
+            "prompt queue must be empty and unpaused before compaction: {queue:?}"
+        );
         let attachment = compact_attachment(thread);
         let MutationReply::Committed { value, .. } = attachment
             .client
@@ -3787,6 +3793,25 @@ mod scheduled_runs {
             };
             let request = provider.next();
             if case == "agent" {
+                match follow.wake {
+                    Some(RuntimeWake::ChildResults) => {
+                        // The provider request keeps the wake active while we
+                        // remove the fallback prompt, leaving just one seed turn.
+                        let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+                        let [pending] = queue.items.as_slice() else {
+                            panic!("expected the fallback prompt behind the agent wake: {queue:?}");
+                        };
+                        assert_eq!(pending.input.text, SCHEDULE_SEED_PROMPT);
+                        thread
+                            .prompt_queue(PromptQueueAction::Delete {
+                                expected_revision: queue.revision,
+                                id: pending.id.clone(),
+                            })
+                            .unwrap();
+                    }
+                    None => assert_eq!(request.last_user(), SCHEDULE_SEED_PROMPT),
+                    Some(RuntimeWake::Alarm) => panic!("unexpected alarm wake in the agent case"),
+                }
                 assert!(
                     request
                         .body()
@@ -3848,6 +3873,17 @@ mod scheduled_runs {
             );
             super::alarm_firing::idle(&thread);
             let before = surface_snapshot(&thread);
+            if case == "agent" {
+                assert_eq!(
+                    before
+                        .items
+                        .iter()
+                        .filter(|item| matches!(item, SurfaceItem::UserMessage { .. }))
+                        .count(),
+                    1,
+                    "the agent result must seed exactly one turn"
+                );
+            }
             for id in &kept {
                 assert!(
                     before.items.iter().any(|item| matches!(item,
