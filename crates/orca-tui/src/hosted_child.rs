@@ -9169,6 +9169,33 @@ pub(crate) mod tests {
         parent.host.shutdown().unwrap();
     }
 
+    fn after_owner_lease_released<T>(
+        mut operation: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        // Thread shutdown acknowledges before the actor drops its owner lease.
+        let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
+        loop {
+            let error = match operation() {
+                Err(error)
+                    if matches!(
+                        error.get_ref().and_then(
+                            |source| source.downcast_ref::<orca_platform::PlatformError>()
+                        ),
+                        Some(orca_platform::PlatformError::LockContended { .. })
+                    ) =>
+                {
+                    error
+                }
+                result => return result,
+            };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(error);
+            }
+            std::thread::sleep(remaining.min(super::Duration::from_millis(10)));
+        }
+    }
+
     #[test]
     fn compressed_main_and_agent_resume_with_their_hosted_rows() {
         use crate::transcript_state::ChatMessage;
@@ -9220,7 +9247,7 @@ pub(crate) mod tests {
                     "{expected:?}"
                 );
                 active.shutdown().unwrap();
-                let archived = archive_session(&id).unwrap();
+                let archived = after_owner_lease_released(|| archive_session(&id)).unwrap();
                 let plain = host
                     .start_thread(config.clone(), "plain archive")
                     .unwrap_or_else(|error| panic!("plain archive {id}: {error}"));
@@ -9229,7 +9256,7 @@ pub(crate) mod tests {
                     format!("{expected:?}")
                 );
                 plain.shutdown().unwrap();
-                let compressed = compress_session(&id).unwrap();
+                let compressed = after_owner_lease_released(|| compress_session(&id)).unwrap();
                 let resumed = host.start_thread(config, "compressed archive");
                 (id, archived, compressed, expected, resumed)
             });
@@ -9293,7 +9320,7 @@ pub(crate) mod tests {
             .unwrap();
         let archived_main_id = archived_main.session_id().unwrap().to_owned();
         archived_main.shutdown().unwrap();
-        archive_session(&archived_main_id).unwrap();
+        after_owner_lease_released(|| archive_session(&archived_main_id)).unwrap();
         let task = crate::surfaces::schedule::tests::create_task(
             &parent.thread.schedules().unwrap(),
             "Recurring catalog digest",
@@ -9454,9 +9481,9 @@ pub(crate) mod tests {
                     assert_eq!(explicit.session_id(), Some(run_id.as_str()));
                     explicit.shutdown().unwrap();
                     if phase == "ended" {
-                        archive_session(&run_id).unwrap();
+                        after_owner_lease_released(|| archive_session(&run_id)).unwrap();
                     } else if phase == "archived" {
-                        compress_session(&run_id).unwrap();
+                        after_owner_lease_released(|| compress_session(&run_id)).unwrap();
                     }
                 }
                 _ => unreachable!("unknown catalog phase"),
