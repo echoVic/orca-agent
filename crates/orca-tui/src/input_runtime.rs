@@ -106,6 +106,11 @@ pub(crate) enum InputControl {
     Resumed,
 }
 
+pub(crate) struct DetachRequest {
+    pub(crate) editor: crate::console::review::EditorCommand,
+    pub(crate) finished: mpsc::Sender<Result<(), String>>,
+}
+
 struct InputEventSender {
     events: mpsc::Sender<crossterm::event::Event>,
     focus_events: Option<mpsc::Sender<crossterm::event::Event>>,
@@ -151,6 +156,7 @@ pub(crate) struct InputRuntime {
     events: mpsc::Receiver<crossterm::event::Event>,
     focus_events: mpsc::Receiver<crossterm::event::Event>,
     controls: mpsc::Receiver<InputControl>,
+    detach: tokio::sync::mpsc::Sender<DetachRequest>,
     stop_tx: Option<watch::Sender<bool>>,
     join: Option<thread::JoinHandle<io::Result<()>>>,
     owner_lease: Option<TerminalOwnerLease>,
@@ -168,6 +174,7 @@ impl InputRuntime {
         let (event_tx, events) = mpsc::bounded(INPUT_CHANNEL_CAPACITY);
         let (focus_tx, focus_events) = mpsc::bounded(FOCUS_CHANNEL_CAPACITY);
         let (control_tx, controls) = mpsc::bounded(1);
+        let (detach, detach_rx) = tokio::sync::mpsc::channel(1);
         let (startup_tx, startup_rx) = mpsc::bounded(STARTUP_CHANNEL_CAPACITY);
         let (stop_tx, stop_rx) = watch::channel(false);
         let join = match thread::Builder::new()
@@ -179,6 +186,7 @@ impl InputRuntime {
                     startup_tx,
                     InputEventSender::with_focus(event_tx, focus_tx),
                     control_tx,
+                    detach_rx,
                     stop_rx,
                     owner_thread,
                     takeover,
@@ -194,6 +202,7 @@ impl InputRuntime {
                 events,
                 focus_events,
                 controls,
+                detach,
                 stop_tx: Some(stop_tx),
                 join: Some(join),
                 owner_lease: Some(owner_lease),
@@ -233,6 +242,10 @@ impl InputRuntime {
         &self.controls
     }
 
+    pub(crate) fn detach(&self) -> &tokio::sync::mpsc::Sender<DetachRequest> {
+        &self.detach
+    }
+
     pub(crate) fn finish(&mut self) -> io::Result<()> {
         if let Some(stop_tx) = self.stop_tx.take() {
             let _ = stop_tx.send(true);
@@ -263,6 +276,7 @@ impl InputRuntime {
             events,
             focus_events,
             controls,
+            detach: tokio::sync::mpsc::channel(1).0,
             stop_tx: Some(stop_tx),
             join: Some(join),
             owner_lease: Some(TerminalOwnerLease),
@@ -283,6 +297,7 @@ fn input_thread(
     startup_tx: mpsc::Sender<StartupMessage>,
     event_tx: InputEventSender,
     control_tx: mpsc::Sender<InputControl>,
+    detach_rx: tokio::sync::mpsc::Receiver<DetachRequest>,
     stop_rx: watch::Receiver<bool>,
     owner_thread: thread::ThreadId,
     takeover: Option<TerminationTakeover>,
@@ -309,6 +324,7 @@ fn input_thread(
             startup_tx,
             event_tx,
             control_tx,
+            Some(detach_rx),
             stop_rx,
             takeover,
         )
@@ -389,6 +405,8 @@ fn keep_terminal_out_of_children() {
 struct QwerttyDriver {
     session: TokioTerminalSession,
     signals: qwertty::SignalStream,
+    #[cfg(windows)]
+    editor_signal: Option<qwertty::Result<qwertty::TerminalSignal>>,
     #[cfg(unix)]
     resizes: qwertty::ResizeStream,
 }
@@ -405,6 +423,8 @@ impl QwerttyDriver {
             Self {
                 session,
                 signals,
+                #[cfg(windows)]
+                editor_signal: None,
                 #[cfg(unix)]
                 resizes,
             },
@@ -432,6 +452,11 @@ trait TerminalDriver: Sized {
     async fn next_activity(&mut self) -> io::Result<TerminalActivity>;
     async fn suspend(&mut self) -> io::Result<()>;
     async fn resume(&mut self) -> io::Result<()>;
+    async fn detach(&mut self, request: DetachRequest) {
+        let _ = request
+            .finished
+            .send(Err("The terminal cannot start an editor.".into()));
+    }
     async fn leave(self) -> io::Result<()>;
 }
 
@@ -503,6 +528,9 @@ impl TerminalDriver for QwerttyDriver {
         }
         #[cfg(windows)]
         {
+            if let Some(signal) = self.editor_signal.take() {
+                return signal.map(terminal_signal_activity).map_err(qwertty_error);
+            }
             tokio::select! {
                 biased;
                 signal = self.signals.next() => {
@@ -523,7 +551,7 @@ impl TerminalDriver for QwerttyDriver {
         // SIGTSTP stops it now, and the listener is back once SIGCONT has
         // continued it.
         #[cfg(unix)]
-        let _stops = DefaultSignalDisposition::take(libc::SIGTSTP)?;
+        let _stops = SignalDisposition::take(libc::SIGTSTP, libc::SIG_DFL)?;
         self.session.suspend().await.map_err(|error| match error {
             // No job-control shell would continue it.
             error @ qwertty::Error::DegenerateProcessGroup { .. } => {
@@ -547,8 +575,64 @@ impl TerminalDriver for QwerttyDriver {
         }
     }
 
+    async fn detach(&mut self, request: DetachRequest) {
+        let DetachRequest { editor, finished } = request;
+        let editor_name = editor.name().to_owned();
+        let result = self
+            .session
+            .run_detached(|| {
+                // The editor shares the terminal's foreground process group. A caught
+                // signal resets on exec, so job-control signals reach the editor
+                // without being queued for Orca.
+                #[cfg(unix)]
+                let _interrupt = SignalDisposition::take(
+                    libc::SIGINT,
+                    editor_signal_noop as *const () as libc::sighandler_t,
+                )
+                .map_err(|error| format!("Could not start {editor_name}: {error}"))?;
+                #[cfg(unix)]
+                let _stop = SignalDisposition::take(
+                    libc::SIGTSTP,
+                    editor_continue_job as *const () as libc::sighandler_t,
+                )
+                .map_err(|error| format!("Could not start {editor_name}: {error}"))?;
+                editor.run()
+            })
+            .await;
+        #[cfg(windows)]
+        {
+            use std::future::Future;
+            use std::task::{Context, Poll, Waker};
+
+            self.editor_signal = editor_signal(|| {
+                let mut next = std::pin::pin!(self.signals.next());
+                match next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(signal) => Some(signal),
+                    Poll::Pending => None,
+                }
+            });
+        }
+        keep_terminal_out_of_children();
+        let result = result
+            .map_err(|error| format!("Could not start {editor_name}: {error}"))
+            .and_then(|result| result);
+        let _ = finished.send(result);
+    }
+
     async fn leave(self) -> io::Result<()> {
         self.session.leave().await.map_err(qwertty_error)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn editor_signal<T>(
+    mut next: impl FnMut() -> Option<Result<qwertty::TerminalSignal, T>>,
+) -> Option<Result<qwertty::TerminalSignal, T>> {
+    loop {
+        match next()? {
+            Ok(qwertty::TerminalSignal::Interrupt) => {}
+            signal => return Some(signal),
+        }
     }
 }
 
@@ -594,24 +678,34 @@ fn terminal_hung_up(_error: &io::Error) -> bool {
     false
 }
 
-/// Gives a signal its default disposition until dropped, then puts back the
-/// one it had.
 #[cfg(unix)]
-struct DefaultSignalDisposition {
+extern "C" fn editor_signal_noop(_: libc::c_int) {}
+
+#[cfg(unix)]
+extern "C" fn editor_continue_job(_: libc::c_int) {
+    // A wrapper can catch the stop while its editor stops. Continue the
+    // foreground group even when waiting on the wrapper cannot see the stop.
+    // SAFETY: kill is signal-safe, and group 0 is Orca's foreground job.
+    unsafe { libc::kill(0, libc::SIGCONT) };
+}
+
+/// Installs a signal disposition until dropped, then restores the previous one.
+#[cfg(unix)]
+struct SignalDisposition {
     signal: libc::c_int,
     previous: libc::sigaction,
 }
 
 #[cfg(unix)]
-impl DefaultSignalDisposition {
-    fn take(signal: libc::c_int) -> io::Result<Self> {
-        // SAFETY: an all-zero sigaction is a valid one with no flags and an
-        // empty mask; SIG_DFL needs no handler.
-        let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
-        default.sa_sigaction = libc::SIG_DFL;
+impl SignalDisposition {
+    fn take(signal: libc::c_int, handler: libc::sighandler_t) -> io::Result<Self> {
+        // SAFETY: zero initializes the flags and empty mask. The handler is a
+        // signal function, or the platform's default disposition constant.
+        let mut disposition: libc::sigaction = unsafe { std::mem::zeroed() };
+        disposition.sa_sigaction = handler;
         let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: both point to sigaction values this function owns.
-        if unsafe { libc::sigaction(signal, &default, &mut previous) } != 0 {
+        if unsafe { libc::sigaction(signal, &disposition, &mut previous) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self { signal, previous })
@@ -619,7 +713,7 @@ impl DefaultSignalDisposition {
 }
 
 #[cfg(unix)]
-impl Drop for DefaultSignalDisposition {
+impl Drop for SignalDisposition {
     fn drop(&mut self) {
         // SAFETY: `previous` is what sigaction gave back for this signal.
         unsafe { libc::sigaction(self.signal, &self.previous, std::ptr::null_mut()) };
@@ -642,6 +736,7 @@ async fn drive_terminal<D: TerminalDriver>(
     startup_tx: mpsc::Sender<StartupMessage>,
     event_tx: impl Into<InputEventSender>,
     control_tx: mpsc::Sender<InputControl>,
+    mut detach_rx: Option<tokio::sync::mpsc::Receiver<DetachRequest>>,
     mut stop_rx: watch::Receiver<bool>,
     takeover: Option<TerminationTakeover>,
 ) -> io::Result<()> {
@@ -706,6 +801,19 @@ async fn drive_terminal<D: TerminalDriver>(
                     Ok(()) if *stop_rx.borrow() => break Ok(()),
                     Ok(()) => {}
                     Err(_) => break Ok(()),
+                }
+            }
+            request = async {
+                match &mut detach_rx {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if !suspended => {
+                if let Some(request) = request {
+                    driver.detach(request).await;
+                    adapter = InputAdapter::default();
+                } else {
+                    detach_rx = None;
                 }
             }
             activity = driver.next_activity() => {
@@ -929,6 +1037,20 @@ async fn send_control_until_stopped(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_interrupts_are_drained_but_console_close_is_delivered() {
+        use qwertty::TerminalSignal::{Interrupt, Terminate};
+
+        let mut queued = [Ok::<_, ()>(Interrupt), Ok(Interrupt), Ok(Terminate)].into_iter();
+        assert!(matches!(
+            super::editor_signal(|| queued.next()),
+            Some(Ok(Terminate))
+        ));
+        assert!(queued.next().is_none());
+        let mut queued = [Ok::<_, ()>(Interrupt)].into_iter();
+        assert!(super::editor_signal(|| queued.next()).is_none());
+    }
+
     use std::collections::VecDeque;
     use std::io;
     use std::sync::atomic::Ordering;
@@ -1137,6 +1259,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 ));
@@ -1184,6 +1307,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 ));
@@ -1243,6 +1367,7 @@ mod tests {
                         startup_tx,
                         event_tx,
                         control_tx,
+                        None,
                         stop_rx,
                         None,
                     ));
@@ -1280,6 +1405,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 ));
@@ -1334,6 +1460,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 ));
@@ -1377,6 +1504,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 )
@@ -1422,6 +1550,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 ));
@@ -1496,6 +1625,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 ));
@@ -1564,6 +1694,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     Some(takeover),
                 ));
@@ -1637,6 +1768,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     Some(takeover),
                 ));
@@ -1699,6 +1831,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     Some(undelivered),
                 ));
@@ -1773,6 +1906,7 @@ mod tests {
                     startup_tx,
                     event_tx,
                     control_tx,
+                    None,
                     stop_rx,
                     None,
                 )

@@ -1,6 +1,6 @@
 {
   "name": "@blade-ai/orca",
-  "version": "0.5.32",
+  "version": "0.5.33",
   "description": "Orca Agent: a DeepSeek-native terminal coding agent.",
   "keywords": [
     "orca",

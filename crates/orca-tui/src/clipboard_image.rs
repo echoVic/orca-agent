@@ -133,12 +133,24 @@ fn pasted_path_tokens(pasted: &str) -> Option<Vec<String>> {
 
 #[cfg(windows)]
 fn pasted_path_tokens(pasted: &str) -> Option<Vec<String>> {
-    use std::os::windows::ffi::OsStrExt as _;
+    split_windows_command_line(std::ffi::OsStr::new(pasted)).map(|arguments| {
+        arguments
+            .into_iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn split_windows_command_line(
+    command_line: &std::ffi::OsStr,
+) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
-    let command_line = std::ffi::OsStr::new(pasted)
+    let command_line = command_line
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
@@ -153,7 +165,7 @@ fn pasted_path_tokens(pasted: &str) -> Option<Vec<String>> {
             let length = (0..)
                 .take_while(|offset| unsafe { *argument.add(*offset) } != 0)
                 .count();
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(argument, length) })
+            std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(argument, length) })
         })
         .collect();
     unsafe {

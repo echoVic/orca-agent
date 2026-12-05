@@ -4,7 +4,7 @@ Run `orca` without a prompt to open the terminal UI. Press `?`, `F1`, or `Ctrl+K
 
 ## Command surfaces
 
-Type `/` to browse commands or type a command and press `Enter`. The slash menu also opens during a turn in main or in a running subagent's conversation. Commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
+Type `/` to browse commands or type a command and press `Enter`. The slash menu also opens during a turn in main or in a running subagent's conversation. With the console hidden, commands such as `/resume` and `/mcp` open a searchable surface in the composer slot. Type to filter, use `↑` / `↓` or `Ctrl+P` / `Ctrl+N` to select, and press `Enter` for the selected action. `Tab` and `Shift+Tab` switch tabs or fields.
 
 In a panel at 100 columns or wider, details appear beside the list. In a narrower panel, press `Space` with an empty search to toggle a preview. In MCP, `Enter` opens the selected server’s details even with a search active. `Esc` closes the form, clears the search, hides a narrow preview, or closes the surface, one step at a time.
 
@@ -22,15 +22,31 @@ Press `Ctrl+T` from the conversation to open the console. Press it again to retu
 
 `Tab` cycles from Threads to the conversation to Overview and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. A command page handles mouse clicks and scrolling until you close it.
 
-Threads groups conversations by project. Click a project header to expand or collapse it. Click a conversation to preview it, then click it again or press `Enter` to switch when the current workspace and conversation allow it. Other-project conversations open as read-only previews. `/resume parser` focuses Threads and selects the first match when the search finishes. Conversations over 32 MiB can still be opened when eligible.
+Threads groups conversations by project. Click a project header to expand or collapse it. Click a conversation to preview it, then click it again or press `Enter` to switch when the current workspace and conversation allow it. Other-project conversations open as read-only previews. To search conversations, press `Ctrl+S` while the console is visible, press `/` while Threads is focused, or click `⌕ Search threads`. An open composer menu keeps focus, and command pages that bind `Ctrl+S` use it for their own action. Type to filter, use `↑` / `↓`, `Ctrl+P` / `Ctrl+N`, or `PgUp` / `PgDn` to preview matches, then press `Enter` to open one. `Esc` closes search and restores the previous selection. `Ctrl+U` clears the query, and `Backspace` on an empty query closes search. `/resume parser` opens the same search with `parser` entered. When the console is hidden, `Ctrl+S` opens Sessions with its search active. Conversations over 32 MiB can still be opened when eligible.
 
 Click `+ New thread` or select it and press `Enter`. While a turn is running, Threads shows a notice beneath the row. Click a shortcut such as Skills or MCP to open it.
 
-Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** lists changed files. Press `r` to refresh or `Enter` on a file to read its diff. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
+Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** shows working-tree changes and Git actions. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
 
-Expand **Subagents** to see the agents for the conversation in the center. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** shows up to five tasks with their status. Open a task to inspect it, or choose **See all** to open the `/tasks` dock.
+In Overview, expand **Subagents** to see the agents for the conversation. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** in Overview shows up to five tasks with their status by default. Choose **See all** to expand the list in place and **Show fewer** to return to five. Open a task to inspect it.
 
-`←` or `Esc` backs out of a Review diff or returns from a detail view to Overview. `Esc` from Overview moves focus to the conversation. In Threads, `Esc` clears search before moving focus. In command pages, it closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
+`←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads search, `Esc` closes search and restores the previous selection. Press it again to move focus to the conversation. In command pages, `Esc` closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
+
+### Review changes
+
+**Staged** shows what will go into the next commit. **Changes** shows unstaged and untracked changes. A partially staged file can appear in both groups.
+
+| Key | Action |
+| --- | --- |
+| `s` | Stage the selected file in **Changes** or unstage it in **Staged**. In a diff, use `↑` and `↓` to select a hunk and `s` to stage or unstage that hunk. |
+| `c` | Open the commit form for staged changes. Type a summary, use `Ctrl+J` to add an optional body, and press `Enter` to commit. |
+| `p` | Review every push URL and confirm the push. Orca never force-pushes. Terminal credential prompts are disabled. A credential helper, or an ssh command you configured yourself, can still wait until you press `Esc` or the push times out. If Review says the push needs credentials, run `git push` once in a terminal, then try again in Review. |
+| `o` | Open the selected file using `$VISUAL` or `$EDITOR`. |
+| `r` | Refresh the file list or the open diff. |
+| `Enter` | Open the selected file's diff. In a diff, insert the selected hunk and its line range into the main conversation's draft for you to edit and send. |
+| `Esc` | Request cancellation of a running push or commit, dismiss the commit form or push confirmation, or go back from a diff to the file list. From the file list, return to Overview. |
+
+You can also use `←` to go back from the diff or file list.
 
 ## First run in a folder
 
@@ -115,7 +131,7 @@ rewinds to before it and the message returns to the input so you can edit it.
 
 ## While Orca works
 
-A running turn shows an activity line above the input:
+A running turn shows an activity line above the input. The queue preview below it also appears in the console.
 
 ~~~text
  ⠼ Running 12s · edit src/auth/token.rs · Esc interrupt
@@ -123,15 +139,15 @@ A running turn shows an activity line above the input:
  ↳ then run the whole test suite
 ~~~
 
-- `Esc` closes an open slash menu first and keeps the draft. With the menu
-  closed, `Esc` (or `Ctrl+G`) interrupts the turn. If the reply already shows
-  text, Orca keeps what it received and adds `(interrupted)`. If the reply reaches
-  the model's output limit, Orca keeps it with `(stopped at the output limit)`.
+- `Esc` first closes an open slash menu or `@` mention popup and keeps the
+  draft. When neither is open, `Esc` interrupts the turn. `Ctrl+G` also interrupts
+  the turn. If the reply already shows text, Orca keeps what it received and
+  adds `(interrupted)`. If the reply reaches the model's output limit, Orca
+  keeps it with `(stopped at the output limit)`.
   You can ask Orca to continue, including after you reopen the session.
 - Before its first model request, a turn waits for any MCP server still
-  connecting, so the model is offered its tools; the activity line says
-  `connecting MCP servers` meanwhile, and `Esc` interrupts the wait with the
-  turn.
+  connecting, so the model is offered its tools. The activity line says
+  `connecting MCP servers` while it waits. `Esc` interrupts the wait and the turn.
 - `Enter` queues your message. Queued messages run in order once the turn
   finishes, and each appears in the conversation as your next message.
   Interrupting pauses the queue; sending a new message resumes it, and
@@ -187,7 +203,7 @@ the original request once to continue. See
 
 ## Background work and the tasks dock
 
-Background turns and agents appear in the tasks dock under the conversation:
+With the console closed, background turns and agents appear in the tasks dock under the conversation.
 
 ~~~text
  ◆ Tasks · 1 active · 1 needs approval
@@ -195,7 +211,9 @@ Background turns and agents appear in the tasks dock under the conversation:
  Enter approve · Esc close
 ~~~
 
-- `/tasks` shows or hides the dock; `Esc` closes it.
+- With the console closed, `/tasks` toggles the dock and `Esc` closes it.
+  In the console, `/tasks` focuses Overview and selects Background tasks,
+  Subagents, or the first row, in that order. It expands the selected section.
 - A turn moved to the background stops at the first tool call that needs an
   answer. Press `Enter` in the dock (with an empty input), or click the row, to
   open that approval. When your current approval mode would run the tool
@@ -223,9 +241,10 @@ Select one and press `Enter`:
 - tasks without a conversation of their own open their transcript. Resumable
   tasks may also offer `r` to resume, `R` to retry, and `/task-follow-up`.
 
-With an empty composer, you can also select a subagent in the dock with
-`Shift+↑` or `Shift+↓`, then press `Enter`. `Esc` closes an open menu or panel
-first. With those closed, it returns from the agent conversation to main
+With the console closed and the composer empty, select a subagent in the dock
+with `Shift+↑` or `Shift+↓`, then press `Enter`. In the console, use Overview
+to select and open an agent. `Esc` closes an open menu or panel first. With
+those closed, it returns from the agent conversation to main
 while the turn keeps running. Press `s` on an in-process subagent in `/agents`
 to stop just that agent. These
 subagents cannot ask for approval, and they stop when the TUI quits.
@@ -244,7 +263,7 @@ how many it paused. When you resume, an overdue alarm wakes the conversation
 after its history appears. If you open it by title at startup, it waits for your
 first message.
 
-The tasks dock shows the next alarm, for example `◷ 14:32 · note · 2 more`.
+The main conversation shows the next alarm above the input, for example `◷ 14:32 · note · 2 more`.
 Open `/schedule` to list alarms, type to search, or use `Ctrl+D` to cancel one
 with confirmation. After 20 alarm wakes in a row without a message from you,
 Orca holds alarms until you send a message or press `Enter` in `/schedule`.
@@ -355,8 +374,9 @@ conversation says so. Until the server answers, `Esc` cancels the prompt:
 the conversation says `MCP prompt /mcp__<server>__<prompt> cancelled`, and
 what the server returns is dropped. The server's own request still runs to
 its end. This `Esc` comes before the ones that clear a draft or take back a
-message, and the draft stays. During a turn, `Esc` closes an open slash menu
-first. With the menu closed, it interrupts the turn and the prompt runs on. The text
+message, and the draft stays. During a turn, `Esc` first closes an open
+slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
+turn and the prompt runs on. The text
 goes out as the server wrote it: an `@path` in it is not a mention, and Orca
 reads no file for it. When the server reports an error, or its answer is
 empty or more than one message can carry (over 1,048,576 characters of
@@ -382,7 +402,7 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 ## Sessions
 
-In conversation view, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
+With the console hidden, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. `Ctrl+S` opens Sessions with its search field active. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one. See [Conversation continuity](session-commands.md) for command-line resume.
 
 ## Model, skills, usage, and goals
 

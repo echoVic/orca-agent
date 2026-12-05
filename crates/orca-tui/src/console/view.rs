@@ -69,12 +69,19 @@ pub(crate) fn render_console(
         if tab == super::DetailsTab::Overview {
             super::overview::render(frame, details, state, theme);
         } else {
+            let status = if tab == super::DetailsTab::Review {
+                state
+                    .review_write
+                    .as_ref()
+                    .and_then(super::review::PendingWrite::status)
+                    .or_else(|| console.review.title_status(state.review_write.is_some()))
+            } else {
+                None
+            };
+            let title =
+                status.map_or_else(|| format!("← Overview · {}", tab.label()), str::to_owned);
             frame.render_widget(
-                chrome::preview_banner(
-                    theme,
-                    &format!("← Overview · {}", tab.label()),
-                    details.width,
-                ),
+                chrome::preview_banner(theme, &title, details.width),
                 Rect {
                     height: 1,
                     ..details
@@ -91,6 +98,7 @@ pub(crate) fn render_console(
                     body,
                     &mut state.console.as_mut().unwrap().review,
                     theme,
+                    state.review_write.is_some(),
                 );
             } else {
                 super::details::render_details(frame, body, state, theme, now, tab);

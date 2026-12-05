@@ -242,7 +242,7 @@ fn adjacent(current: usize, len: usize, key: KeyEvent) -> usize {
     }
 }
 
-fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceCommand> {
+pub(crate) fn handle_form_key(form: &mut SurfaceForm, key: KeyEvent) -> Option<SurfaceCommand> {
     match key.code {
         KeyCode::Enter => return Some(SurfaceCommand::SubmitForm),
         KeyCode::Tab | KeyCode::BackTab if !form.fields.is_empty() => {
@@ -466,6 +466,9 @@ pub(crate) fn handle_confirm_key(
                 state.confirm_body_scroll = 0;
                 match confirm.action {
                     ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, *action),
+                    ConfirmAction::GitPush(target) => {
+                        crate::console::review::push_confirmed(state, target)
+                    }
                     ConfirmAction::RemoveMcp { dir, name } => {
                         surfaces::mcp::remove_confirmed(state, &dir, &name)
                     }

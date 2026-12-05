@@ -67,6 +67,7 @@ impl KeyBinding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GlobalShortcut {
     Cancel,
+    SearchConversations,
     ToggleSideConversation,
     ToggleConsole,
     OpenTranscriptSearch,
@@ -150,6 +151,10 @@ const GLOBAL_BINDINGS: &[(GlobalShortcut, KeyBinding)] = &[
     (
         GlobalShortcut::OpenTranscriptSearch,
         KeyBinding::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+    ),
+    (
+        GlobalShortcut::SearchConversations,
+        KeyBinding::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
     ),
     (
         GlobalShortcut::ToggleSideConversation,
@@ -568,6 +573,11 @@ pub const SHORTCUT_HINTS: &[ShortcutHint] = &[
         scope: ShortcutScope::Global,
         keys: "ctrl+f",
         action: "find in transcript when input is empty",
+    },
+    ShortcutHint {
+        scope: ShortcutScope::Global,
+        keys: "ctrl+s",
+        action: "search conversations",
     },
     ShortcutHint {
         scope: ShortcutScope::Global,
@@ -992,6 +1002,12 @@ mod tests {
                 && hint.keys == "ctrl+f"
                 && hint.has_registered_binding
         }));
+        assert!(shortcut_hints().any(|hint| {
+            hint.scope == ShortcutScope::Global
+                && hint.keys == "ctrl+s"
+                && hint.action == "search conversations"
+                && hint.has_registered_binding
+        }));
     }
 
     #[test]
@@ -1194,7 +1210,12 @@ mod tests {
         }
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+t", ctrl(Char('t')) => ToggleConsole);
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+/", ctrl(Char('/')) => ToggleSideConversation);
+        assert!(
+            global_shortcut(ctrl(Char('s'))).is_some(),
+            "Ctrl+S should have a registered action"
+        );
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+f", ctrl(Char('f')) => OpenTranscriptSearch);
+        bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+s", ctrl(Char('s')) => SearchConversations);
         bindings!(Global, global_shortcut, GlobalShortcut, "? / F1 / ctrl+k", plain(Char('?')) => ToggleShortcuts, plain(F(1)) => ToggleShortcuts, ctrl(Char('k')) => ToggleShortcuts);
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+c", ctrl(Char('c')) => Cancel);
         bindings!(Global, global_shortcut, GlobalShortcut, "ctrl+home/end", ctrl(Home) => ScrollTop, ctrl(End) => ScrollBottom);

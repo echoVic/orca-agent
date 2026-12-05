@@ -244,34 +244,38 @@ fn spawn_with_broker(
     };
     launched
         .map(|launched| (launched.child, launched.process_job, launched.receipt))
-        .map_err(|error| match error {
-            LaunchError::Cwd(error) => error,
-            LaunchError::Spawn(error) => error,
-            LaunchError::EnforcementUnavailable { backend, evidence } => io::Error::new(
-                io::ErrorKind::Unsupported,
-                crate::sandbox::enforcement_unavailable_message(&backend, &evidence),
-            ),
-            LaunchError::EnforcementAdvisory => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "process sandbox would be advisory for this process class",
-            ),
-            LaunchError::UntrustedProcessClass => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "trusted process class requires the explicit user-trusted launcher",
-            ),
-            LaunchError::NetworkTargetsUnsupported => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "target-scoped network capabilities are not supported by the selected backend",
-            ),
-            LaunchError::RemoteBackendUnavailable => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "remote sandbox execution requested but no remote backend is available",
-            ),
-            LaunchError::CapabilityCeilingExceeded => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "process capability exceeds the broker hard ceiling",
-            ),
-        })
+        .map_err(map_launch_error)
+}
+
+fn map_launch_error(error: LaunchError) -> io::Error {
+    match error {
+        LaunchError::Cwd(error) => error,
+        LaunchError::Spawn(error) => error,
+        LaunchError::EnforcementUnavailable { backend, evidence } => io::Error::new(
+            io::ErrorKind::Unsupported,
+            crate::sandbox::enforcement_unavailable_message(&backend, &evidence),
+        ),
+        LaunchError::EnforcementAdvisory => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process sandbox would be advisory for this process class",
+        ),
+        LaunchError::UntrustedProcessClass => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "trusted process class requires the explicit user-trusted launcher",
+        ),
+        LaunchError::NetworkTargetsUnsupported => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "target-scoped network capabilities are not supported by the selected backend",
+        ),
+        LaunchError::RemoteBackendUnavailable => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remote sandbox execution requested but no remote backend is available",
+        ),
+        LaunchError::CapabilityCeilingExceeded => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process capability exceeds the broker hard ceiling",
+        ),
+    }
 }
 
 /// Starts one of Orca's own helper processes (git and the clipboard tools). They never need Orca's credentials, and a repository's git hooks
@@ -291,6 +295,22 @@ pub fn spawn_user_trusted(
         EnforcementState::Advisory,
         "user-trusted-integration",
     )
+}
+
+/// Starts a user-owned helper that must run without the application's terminal.
+pub fn spawn_user_trusted_without_terminal(
+    mut command: Command,
+    request_id: impl Into<String>,
+    cwd: &Path,
+) -> io::Result<(Child, ProcessJob, CapabilityReceipt)> {
+    orca_platform::process::remove_credential_env(&mut command);
+    let broker =
+        ExecutionBroker::with_backend(EnforcementState::Advisory, "user-trusted-integration")
+            .with_profile(orca_core::capability::ExecutionProfile::TrustedHost);
+    let launch = broker
+        .launch_user_trusted_without_terminal(command, request_id, cwd, CapabilitySet::read_only())
+        .map_err(map_launch_error)?;
+    Ok((launch.child, launch.process_job, launch.receipt))
 }
 
 pub fn shell_command(shell: &ShellSpec, script: &str) -> Command {
@@ -472,11 +492,27 @@ pub fn wait_for_background_child_output(
     timeout: Duration,
     max_retained_bytes_per_stream: usize,
 ) -> io::Result<CommandOutput> {
+    wait_for_background_child_output_or_cancel(
+        child,
+        process_job,
+        timeout,
+        max_retained_bytes_per_stream,
+        || false,
+    )
+}
+
+pub fn wait_for_background_child_output_or_cancel(
+    child: Child,
+    process_job: ProcessJob,
+    timeout: Duration,
+    max_retained_bytes_per_stream: usize,
+    should_cancel: impl Fn() -> bool,
+) -> io::Result<CommandOutput> {
     wait_for_child_output_with_limit(
         child,
         process_job,
         Some(timeout),
-        || false,
+        should_cancel,
         max_retained_bytes_per_stream,
         PROCESS_IO_DRAIN_TIMEOUT,
         false,
@@ -739,7 +775,7 @@ fn wait_for_child_and_readers(
                 CommandTermination::Cancelled
             };
             if status.is_none() {
-                terminate_child_tree(child, process_job);
+                stop_child_tree(child, process_job);
                 status = Some(child.wait()?);
             }
             stop_reader_drain(reader_stop, drain_deadline, drain_timeout);
@@ -761,7 +797,7 @@ fn wait_for_child_and_readers(
                 CommandTermination::TimedOut
             };
             if status.is_none() {
-                terminate_child_tree(child, process_job);
+                stop_child_tree(child, process_job);
                 status = Some(child.wait()?);
             }
             stop_reader_drain(reader_stop, drain_deadline, drain_timeout);
@@ -789,10 +825,9 @@ fn try_observe_child_exit(
 ) -> io::Result<Option<ExitStatus>> {
     match child.try_wait() {
         Ok(Some(exit_status)) => {
-            // Retire the process-group lease while the PID still identifies
-            // this operation, then release readers held by escaped descendants.
             let _ = process_job.terminate(1);
-            kill_process_group_by_pid(child);
+            #[cfg(unix)]
+            signal_process_group(process_job.process_group_id(), libc::SIGTERM);
             stop_reader_drain(reader_stop, drain_deadline, drain_timeout);
             Ok(Some(exit_status))
         }
@@ -1405,60 +1440,54 @@ fn child_setup_error<T>(
 
 pub fn terminate_child_tree(child: &mut Child, process_job: &ProcessJob) {
     let _ = process_job.terminate(1);
-    kill_process_group_by_pid(child);
+    #[cfg(unix)]
+    terminate_process_group(child, process_job.process_group_id());
+    let _ = child.kill();
+}
+
+fn stop_child_tree(child: &mut Child, process_job: &ProcessJob) {
+    let _ = process_job.terminate(1);
+    #[cfg(unix)]
+    {
+        let group = process_job.process_group_id();
+        if signal_process_group(group, libc::SIGTERM) {
+            // The leader may exit on TERM while a descendant keeps running.
+            thread::sleep(PROCESS_GROUP_TERM_GRACE);
+            signal_process_group(group, libc::SIGKILL);
+        }
+    }
     let _ = child.kill();
 }
 
 pub fn kill_child_tree(child: &mut Child) {
-    kill_process_group_by_pid(child);
+    #[cfg(unix)]
+    terminate_process_group(child, child.id());
     let _ = child.kill();
 }
 
-fn kill_process_group_by_pid(child: &mut Child) {
-    #[cfg(unix)]
-    kill_process_group(child);
-    #[cfg(not(unix))]
-    let _ = child;
-}
-
-/// How long a stopped process tree may take to exit on SIGTERM before it is
-/// killed outright. Long enough for a shell to forward the signal to its
-/// children and run a trap; short enough that a stop stays responsive.
 #[cfg(unix)]
 const PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_millis(50);
-#[cfg(unix)]
-const PROCESS_GROUP_TERM_POLL: Duration = Duration::from_millis(10);
 
-/// Stops a whole process group, preferring a graceful exit.
-///
-/// SIGTERM first so shells, build tools, and test runners can clean up their
-/// own children, then SIGKILL for anything still alive after the grace period.
-/// The grace period ends early as soon as the process is observed to be gone,
-/// and neither signal can undo side effects a command already produced.
 #[cfg(unix)]
-fn kill_process_group(child: &mut Child) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-
-    const SIGTERM: i32 = 15;
-    const SIGKILL: i32 = 9;
-    let pgid = -(child.id() as i32);
-    let terminated = unsafe { kill(pgid, SIGTERM) } == 0;
-    if !terminated {
+fn terminate_process_group(child: &mut Child, group: u32) {
+    if !signal_process_group(group, libc::SIGTERM) {
         return;
     }
     let deadline = Instant::now() + PROCESS_GROUP_TERM_GRACE;
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(_)) => return,
-            Ok(None) => thread::sleep(PROCESS_GROUP_TERM_POLL),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
             Err(_) => break,
         }
     }
-    unsafe {
-        let _ = kill(pgid, SIGKILL);
-    }
+    signal_process_group(group, libc::SIGKILL);
+}
+
+#[cfg(unix)]
+fn signal_process_group(group: u32, signal: libc::c_int) -> bool {
+    // SAFETY: signal the group established for this child at launch.
+    unsafe { libc::kill(-(group as libc::pid_t), signal) == 0 }
 }
 
 #[cfg(test)]
@@ -1468,6 +1497,85 @@ mod cancellation_tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn ordinary_child_exit_leaves_a_descendant_that_ignores_term_running() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.current_dir(fixture.path()).arg("-c").arg(
+            "sh -c 'trap \"\" TERM; echo $$ > child.pid; exec sleep 10' & while [ ! -s child.pid ]; do sleep 0.01; done",
+        );
+        prepare_non_interactive_command(&mut command);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (child, job) = spawn_test(&mut command).expect("spawn group");
+        let group = child.id();
+        let output =
+            wait_for_background_child_output(child, job, Duration::from_secs(3), 1024).unwrap();
+        let pid = std::fs::read_to_string(fixture.path().join("child.pid")).unwrap();
+        let status = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        force_kill_process_group(group);
+        assert_eq!(output.termination, CommandTermination::Exited);
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            !state.trim().is_empty() && !state.trim_start().starts_with('Z'),
+            "descendant was killed: {state}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadlines_and_cancellation_stop_descendants_after_the_leader_exits() {
+        assert_stopped_group(CommandTermination::TimedOut);
+        assert_stopped_group(CommandTermination::Cancelled);
+    }
+
+    #[cfg(unix)]
+    fn assert_stopped_group(termination: CommandTermination) {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.current_dir(fixture.path()).arg("-c").arg(
+            "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; echo $$ > child.pid; while :; do sleep 1; done' & wait",
+        );
+        prepare_non_interactive_command(&mut command);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (child, job) = spawn_test(&mut command).expect("spawn group");
+        let group = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(fixture.path().join("child.pid"))
+                && !pid.trim().is_empty()
+            {
+                break pid.trim().to_owned();
+            }
+            assert!(Instant::now() < deadline, "child never became ready");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let output = wait_for_background_child_output_or_cancel(
+            child,
+            job,
+            Duration::from_millis(60),
+            1024,
+            || termination == CommandTermination::Cancelled,
+        )
+        .expect("collect stopped group");
+        let status = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        force_kill_process_group(group);
+        assert!(
+            output.termination == termination && output.status.success(),
+            "the leader exits on TERM"
+        );
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim_start().starts_with('Z'),
+            "child still running: {state}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn force_kill_stops_a_registered_process_group() {

@@ -119,7 +119,16 @@ where
         _ => {}
     }
 
-    if crate::console::actions::handle_console_key(state, *key, config, shared_config, action_tx) {
+    if crate::console::actions::handle_console_key(
+        state,
+        *key,
+        config,
+        shared_config,
+        action_tx,
+        |state, text| {
+            crate::runtime_event_actions::append_to_draft(state, text, textarea, vim_state, theme)
+        },
+    ) {
         vim_state.cancel_pending_command();
         return Ok(StatusKeyFlow::Continue);
     }

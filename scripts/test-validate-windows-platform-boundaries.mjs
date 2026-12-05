@@ -438,7 +438,8 @@ const toolProcessSource = readFileSync(
   "utf8",
 );
 for (const marker of [
-  "command.creation_flags(CREATE_SUSPENDED)",
+  "command.creation_flags(CREATE_SUSPENDED | flags)",
+  "Self::spawn_with_lifetime(command, None, true, CREATE_NO_WINDOW)",
   "AssignProcessToJobObject(job.handle, process)",
   "resume_process_threads(child.id())",
   "spawn_named_or_inherited",

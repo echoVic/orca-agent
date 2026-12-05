@@ -593,6 +593,15 @@ fn parse_hunk_coordinates(header: &str) -> ParsedHunkHeader {
     parsed.map_or(ParsedHunkHeader::Malformed, ParsedHunkHeader::Valid)
 }
 
+/// One-based start and line count for each side of the hunk.
+pub(crate) fn hunk_ranges(header: &str) -> Option<[(usize, usize); 2]> {
+    let ParsedHunkHeader::Valid(HunkCoordinates { old, new }) = parse_hunk_coordinates(header)
+    else {
+        return None;
+    };
+    Some([(old.start, old.count), (new.start, new.count)])
+}
+
 fn parse_header_path(header_value: &str) -> Option<String> {
     let path = header_value
         .split_once('\t')
@@ -1217,9 +1226,13 @@ fn parsed_line_count(parsed: &ParsedDiff) -> usize {
             .sum::<usize>()
 }
 
-fn render_raw_diff(raw_diff: &str, theme: &Theme, limit: usize) -> Vec<Line<'static>> {
-    let mut rendered = raw_diff
-        .lines()
+fn render_raw_diff<'a>(
+    mut lines: impl Iterator<Item = &'a str>,
+    theme: &Theme,
+    limit: usize,
+) -> Vec<Line<'static>> {
+    let mut rendered = lines
+        .by_ref()
         .take(limit)
         .map(|line| {
             Line::from(Span::styled(
@@ -1228,7 +1241,7 @@ fn render_raw_diff(raw_diff: &str, theme: &Theme, limit: usize) -> Vec<Line<'sta
             ))
         })
         .collect::<Vec<_>>();
-    if raw_diff.lines().count() > limit {
+    if lines.next().is_some() {
         rendered.push(Line::from(Span::styled(
             TRUNCATION_MARKER,
             Style::default().fg(theme.muted),
@@ -1332,7 +1345,7 @@ fn render_parsed_diff_at(
                     render_hunk_fallback(hunk, entry_budget, theme, gutter_width, None)
                 })
             },
-            |raw_diff| render_raw_diff(raw_diff, theme, limit),
+            |raw_diff| render_raw_diff(raw_diff.lines(), theme, limit),
         );
     }
 
@@ -1404,11 +1417,30 @@ pub(crate) fn render_review_diff(diff: &str, theme: &Theme) -> Vec<Line<'static>
     let (diff, truncated) = diff
         .strip_suffix("\n… diff truncated")
         .map_or((diff, false), |text| (text, true));
-    let mut lines = render_parsed_diff_at(&parse_unified_diff(diff), theme, None, None, usize::MAX);
+    let mut parsed = parse_unified_diff(diff);
+    let mut lines = if let Some(raw_diff) = parsed.raw_fallback.as_deref() {
+        let mut in_prelude = true;
+        let visible = raw_diff.lines().filter(|line| {
+            in_prelude &= !line.starts_with("@@");
+            !in_prelude || review_prelude_line_is_visible(line)
+        });
+        render_raw_diff(visible, theme, usize::MAX)
+    } else {
+        parsed
+            .prelude
+            .retain(|line| review_prelude_line_is_visible(line));
+        render_parsed_diff_at(&parsed, theme, None, None, usize::MAX)
+    };
     if truncated {
         lines.push(Line::styled("… diff truncated", theme.muted_style()));
     }
     lines
+}
+
+pub(crate) fn review_prelude_line_is_visible(line: &str) -> bool {
+    !["diff --git ", "index ", "--- ", "+++ "]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -1444,6 +1476,31 @@ mod tests {
 +fn new() { let value = \"new\"; }
  context();
 ";
+
+    #[test]
+    fn review_diff_shows_file_modes_binary_notices_and_header_like_source_lines() {
+        let theme = Theme::named(ThemeName::Dark);
+        let lines = super::render_review_diff(
+            "diff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000..0123456\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+++ b/source\n",
+            &theme,
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].to_string().trim(), "new file mode 100644");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme.muted));
+        assert!(lines[2].to_string().contains("++ b/source"));
+
+        let lines = super::render_review_diff(
+            "diff --git a/a.bin b/a.bin\ndeleted file mode 100755\nindex 0123456..0000000\nBinary files a/a.bin and /dev/null differ\n",
+            &theme,
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].to_string().trim(), "deleted file mode 100755");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme.muted));
+        assert_eq!(
+            lines[1].to_string().trim(),
+            "Binary files a/a.bin and /dev/null differ"
+        );
+    }
 
     const INLINE_DIFF: &str = "\
 --- a/value.rs

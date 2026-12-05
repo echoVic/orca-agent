@@ -190,8 +190,6 @@ pub(crate) fn render_conversation_stack(
     } else {
         plan_panel_height(state)
     };
-    // Live child work is visible from the conversation view. Keep the stack bounded so
-    // a large fan-out cannot displace the transcript and composer entirely.
     let (activity_lines, activity_targets): (Vec<_>, Vec<_>) = if previewing {
         (vec![], vec![])
     } else {
@@ -4910,15 +4908,18 @@ fn activity_rows(
         }
     }
 
-    if matches!(
-        state.panel_mode,
-        PanelMode::Conversation | PanelMode::Agents
-    ) {
+    // The console Overview lists agents and background tasks.
+    if let Some(focus) = state.agent_dock_focus()
+        && matches!(
+            state.panel_mode,
+            PanelMode::Conversation | PanelMode::Agents
+        )
+    {
         rows.extend(background_task_activity_rows(
             state.agent_display_tasks(),
             theme,
             state.tick,
-            state.agent_dock_focus(),
+            focus,
             state.tasks_dock_visible(),
             state.status == AppStatus::Idle,
             width,
@@ -5305,7 +5306,7 @@ fn background_task_activity_rows(
         }
         lines.push((
             activity_row("  ○ Main [default]".to_string(), theme.text),
-            Some(AgentHitTarget::Main),
+            Some(AgentHitTarget::DockMain),
         ));
 
         for task in dock_rows(&visible_subagents, focus, subagent_cap) {

@@ -608,7 +608,7 @@ pub(crate) fn surface_item_lines(
     chrome::item_lines(theme, selected, marker, &item.title, &item.meta, width)
 }
 
-fn render_form(
+pub(crate) fn render_form(
     frame: &mut Frame,
     area: Rect,
     form: &SurfaceForm,
@@ -728,7 +728,9 @@ fn render_form(
                 inline_value = crate::surfaces::mcp::display_argument_input(value);
                 inline_value.as_str()
             }
-            FormFieldKind::Text { value, .. } => value.as_str(),
+            FormFieldKind::Text { value, .. } => value
+                .split_once('\n')
+                .map_or(value.as_str(), |(first, _)| first),
             FormFieldKind::Choice {
                 options,
                 selected,

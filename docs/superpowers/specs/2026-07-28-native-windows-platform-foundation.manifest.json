@@ -30,6 +30,24 @@
   ],
   "foundation_exceptions": [
     [
+      "review-unix-editor-group-continue",
+      "crates/orca-tui/src/input_runtime.rs",
+      "unix_libc_process",
+      1
+    ],
+    [
+      "review-unix-editor-wait-status",
+      "crates/orca-tui/src/console/review/editor.rs",
+      "unix_std_api",
+      1
+    ],
+    [
+      "review-unix-editor-continue",
+      "crates/orca-tui/src/console/review/editor.rs",
+      "unix_libc_process",
+      1
+    ],
+    [
       "skill-preview-nonblocking-open",
       "crates/orca-tools/src/skills.rs",
       "unix_libc_process",
@@ -172,10 +190,38 @@
       "windows-test-portability"
     ],
     [
+      "git-write-terminal-fixture",
+      "crates/orca-tui/src/git_command.rs",
+      "unix_std_api",
+      2,
+      "windows-test-portability"
+    ],
+    [
+      "git-write-terminal-fixture-session",
+      "crates/orca-tui/src/git_command.rs",
+      "unix_libc_process",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "review-commit-hook-fixture",
+      "crates/orca-tui/src/console/review/actions_tests.rs",
+      "unix_std_api",
+      3,
+      "windows-test-portability"
+    ],
+    [
+      "review-push-askpass-fixture",
+      "crates/orca-tui/src/console/review/push_tests.rs",
+      "unix_std_api",
+      3,
+      "windows-test-portability"
+    ],
+    [
       "console-review-link-fixture",
       "crates/orca-tui/src/console/review/git.rs",
       "unix_std_api",
-      4,
+      5,
       "windows-test-portability"
     ],
     [
@@ -616,7 +662,7 @@
       "process-helper-shells",
       "crates/orca-tools/src/process.rs",
       "unix_shell_spawn",
-      8,
+      10,
       "process-ownership-plan"
     ],
     [
@@ -630,7 +676,7 @@
       "process-helper-unix-libc",
       "crates/orca-tools/src/process.rs",
       "unix_libc_process",
-      6,
+      12,
       "process-ownership-plan"
     ],
     [
@@ -728,7 +774,7 @@
       "tui-pty-contract-signal-libc",
       "tests/tui_pty_contract.rs",
       "unix_libc_process",
-      11,
+      13,
       "windows-test-portability"
     ],
     [
@@ -742,7 +788,7 @@
       "tui-pty-contract-job-control-session",
       "tests/tui_pty_contract.rs",
       "unix_std_api",
-      1,
+      3,
       "windows-test-portability"
     ],
     [

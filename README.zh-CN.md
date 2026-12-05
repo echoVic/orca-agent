@@ -93,13 +93,13 @@ Orca 还提供可选的[共享 ACP 会话](docs/acp-daemon.md)（Unix 上的 `or
 
 - **引用与命令。** `@` 引用文件、skills、插件和 MCP 资源；`$` 插入 skill；`/` 打开命令菜单；`?` 列出全部按键。`Ctrl+V` 粘贴剪贴板里的图片。
 - **查看进展。** 回复以 `●` 标记，思考过程折叠成一行 `⋯ thinking`，每个工具调用的输出显示在 `│` 竖线下方。`Ctrl+O` 展开最近一条折叠的输出，`Ctrl+Shift+O` 全部展开。状态栏显示审批模式、模型和推理强度、上下文剩余比例以及用量。
-- **引导运行中的轮次。** `Esc` 先关闭打开的斜杠命令菜单，菜单关着时可中断轮次。`Enter` 把追加消息排进队列，等下一轮发送；`Ctrl+Enter` 把它直接送进正在运行的轮次（需要支持 kitty 键盘协议的终端）；`Ctrl+B` 把当前轮次放到后台，但有子代理在界面进程内运行时，本轮会留在前台。
+- **引导运行中的轮次。** `Esc` 先关闭打开的斜杠命令菜单或 `@` 引用弹窗。两者都关着时，`Esc` 才会中断当前轮次。`Enter` 把追加消息排进队列，等下一轮发送；`Ctrl+Enter` 把它直接送进正在运行的轮次（需要支持 kitty 键盘协议的终端）；`Ctrl+B` 把当前轮次放到后台，但有子代理在界面进程内运行时，本轮会留在前台。
 - **审批工具调用。** 需要审批的调用会把输入框变成审批面板：允许一次、允许这个调用（同一工具、同一目标以后不再询问）、本会话内允许该工具，或拒绝。`Esc` 表示拒绝；本轮已经执行过 computer 调用后，Esc 会直接停止整轮。窗口面板上，按 `4` 保留窗口并让 Orca 继续。MCP 工具还可以选择总是允许这个工具或它所在的整个服务器，作为规则保存到你的配置里。`Shift+Tab` 依次切换 `suggest` → `auto-edit` → `full-auto` → `plan`；等待审批时则直接打开 Full Access 确认。确认后无需等当前轮次结束就能切到 `full-auto`，再回答一次原来的待审批请求即可继续。下一次工具调用使用新策略，已经准入的工具和已经启动的子代理继续使用原来的策略。模式变更记录在当前会话中，恢复时继续使用；不会修改用户配置中的默认模式。
 - **后台工作。** `/tasks` 显示对话下方的任务 dock，后台轮次、子代理、命令、监控任务和 Workflow child 都在这里。在 `/agents` 中选中进程内子代理，按 `Enter` 打开对话。子代理运行时，按 `Enter` 把消息加入它的队列，按 `Ctrl+Enter` 尝试引导它正在进行的轮次。已结束的对话是只读的。在 `/agents` 中按 `s` 可单独停止运行中的子代理。其他任务可查看记录，并在支持时恢复或重试。你空闲时，Orca 可以带着后台子代理的结果继续对话。`/workflows` 保留 Workflow 运行树。
 - **MCP 服务器。** TUI 一打开，配置里的服务器就在后台开始连接。`/mcp` 显示每个服务器的状态、工具和 prompts，可以重新连接、登录或退出登录；每个 MCP prompt 都是一条斜杠命令：`/mcp__<server>__<prompt>`。
 - **macOS 上的 computer use。** 在 macOS 14 及以上，TUI 主会话可以观察和操作其他应用，用来检查界面、在没有命令行接口的应用里做事，或在你指定的应用里完成工作。应用可授权一次、本会话或保存为规则；在 `full-auto` 之外，你原先开着的窗口另行询问，应用授权不覆盖它们。按 `4` 保留窗口并让 Orca 继续（Esc 可能直接停止整轮）。密码输入单独询问，适用的整个工具规则预先批准时除外。只显示本会话用过的应用的窗口标题。系统权限和前台切换见 [Computer Use](https://orcaagent.dev/docs/#computer-use)。
 - **计划、目标与回顾。** `/plan` 只读调查，最后给出待你批准的计划；`/goal` 设置持久目标；`/recap` 总结当前会话，你离开一段时间再回来时 Orca 也会自动写一份；`/side` 打开侧边对话，适合临时问个问题。
-- **会话。** `/new` 开始新会话。`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Orca 会输出 `orca --resume <SESSION_ID>` 恢复命令。
+- **会话。** `/new` 开始新会话。按 `Ctrl+S` 搜索会话，控制台可见时在 Threads 中搜索，隐藏时在 Sessions 中搜索；如果打开的命令页自己使用 `Ctrl+S`（例如 Goals & workflows 用它停止运行），则由该页处理。在控制台中，`/resume` 也会打开 Threads 搜索。控制台隐藏时，`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Orca 会输出 `orca --resume <SESSION_ID>` 恢复命令。
 
 [终端界面指南](https://orcaagent.dev/docs/#terminal-ui)介绍了屏幕上的各个部分和全部按键。
 

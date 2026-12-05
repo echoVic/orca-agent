@@ -1180,21 +1180,31 @@ fn show_finished_child(
         Some(focus.parent_attachment),
         false,
     );
-    let main_status = control
-        .pending_queue_interactions(focus.parent_thread.thread_id())
-        .iter()
-        .find_map(crate::attachment_routing::side_parent_status_for_event)
-        .unwrap_or_else(|| main_status_for_child(parent));
-    let _ = send_attached_event(
-        root,
-        attachment,
-        TuiEvent::FinishedChildProjection {
-            task_id: focus.task_id.clone(),
-            main_status,
-            projection,
-            closed_queue,
-        },
-    );
+    // Keep parent events ordered with the reset. Main may have finished while
+    // we were loading the child's transcript from the earlier snapshot.
+    {
+        let Ok(_routing) = routing.lock() else {
+            return;
+        };
+        let main_status = control
+            .pending_queue_interactions(focus.parent_thread.thread_id())
+            .iter()
+            .find_map(crate::attachment_routing::side_parent_status_for_event)
+            .unwrap_or_else(|| {
+                let latest = read_parent_snapshot(&focus.parent_thread).ok();
+                main_status_for_child(latest.as_ref().unwrap_or(parent))
+            });
+        let _ = send_attached_event(
+            root,
+            attachment,
+            TuiEvent::FinishedChildProjection {
+                task_id: focus.task_id.clone(),
+                main_status,
+                projection,
+                closed_queue,
+            },
+        );
+    }
     let _ = send_attached_event(root, attachment, conversation.into_event(None));
     let _ = send_attached_event(
         root,
@@ -7716,6 +7726,48 @@ pub(crate) mod tests {
             visit.apply();
             assert_only_checkpoint(&visit.state);
         }
+        parent.shutdown();
+    }
+
+    #[test]
+    fn finished_agent_uses_main_status_when_the_read_only_view_is_published() {
+        let (parent, row) = finished_nested();
+        let mut visit = AgentVisit::new(&parent);
+        visit.open(&row);
+        let mut focus = visit.view.close().unwrap();
+        let marker = ReleaseOnDrop(parent.home.path().join("release-main-before-child-reset"));
+        let prompt = format!("mock_stream_release_marker {}", marker.display());
+        let thread = parent.thread.clone();
+        let config = parent.config.clone();
+        let worker = std::thread::spawn(move || {
+            let (sender, _events) = crossbeam_channel::unbounded();
+            child_turn_status(&thread, config, &prompt, &sender)
+        });
+        let stale = wait_for_surface(&parent.thread, |snapshot| {
+            (super::main_status_for_child(snapshot) == super::SideParentStatus::Running)
+                .then(|| snapshot.clone())
+        });
+        std::fs::write(&*marker, b"").unwrap();
+        worker.join().unwrap();
+        wait_for_surface(&parent.thread, |snapshot| {
+            (super::main_status_for_child(snapshot) == super::SideParentStatus::Idle).then_some(())
+        });
+        let (root, events) = crossbeam_channel::unbounded();
+        let routing = super::Arc::new(super::Mutex::new(super::AttachmentRouting::new(
+            focus.parent_attachment,
+        )));
+        super::show_finished_child(
+            &mut focus,
+            &stale,
+            row.publication_revision.unwrap(),
+            None,
+            &routing,
+            &root,
+            &visit.control,
+        );
+        visit.events = events;
+        visit.apply();
+        assert!(visit.state.main_can_take_action());
         parent.shutdown();
     }
 

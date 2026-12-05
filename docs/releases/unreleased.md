@@ -23,4 +23,4 @@
 - **Orca 0.5.25 through 0.5.32 open a conversation saved with recurring tasks and ignore them.** Its tasks do not run there, and they are still there when a newer version opens it again. Older versions refuse to open it.
 - **`orca storage` keeps the conversations of runs**, even when their task's conversation has been deleted.
 
-The subagent and terminal fixes are in the [v0.5.32 release notes](v0.5.32.md).
+Threads search and the Review actions are in the [v0.5.33 release notes](v0.5.33.md).

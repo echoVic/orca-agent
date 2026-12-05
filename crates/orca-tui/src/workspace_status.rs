@@ -105,12 +105,15 @@ pub(crate) fn discover_git_identity(
     workspace: &Path,
     mut run: impl FnMut(&Path, &[&str]) -> io::Result<GitCommandResult>,
 ) -> Option<GitIdentity> {
-    let symbolic = run(workspace, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    let symbolic = run(workspace, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
     if symbolic.timed_out || symbolic.output_omitted {
         return None;
     }
     if symbolic.success {
-        return valid_single_line(&symbolic).map(GitIdentity::Branch);
+        return valid_single_line(&symbolic)?
+            .strip_prefix("refs/heads/")
+            .filter(|branch| !branch.is_empty())
+            .map(|branch| GitIdentity::Branch(branch.to_owned()));
     }
     if symbolic.exit_code != Some(1) {
         return None;
@@ -126,7 +129,9 @@ fn valid_single_line(output: &GitCommandResult) -> Option<String> {
     if !output.success || output.timed_out || output.output_omitted {
         return None;
     }
-    let value = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let value = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
@@ -259,12 +264,14 @@ mod tests {
         let identity = discover_git_identity(Path::new("/workspace"), |cwd, args| {
             calls.push((cwd.to_path_buf(), args.join(" ")));
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
+                cancelled: false,
                 output_omitted: false,
                 stdout_omitted: false,
-                stdout: "feature/footer\n".as_bytes().to_vec(),
+                stdout: "refs/heads/feature/footer\n".as_bytes().to_vec(),
             })
         });
 
@@ -276,7 +283,7 @@ mod tests {
             calls,
             vec![(
                 PathBuf::from("/workspace"),
-                "symbolic-ref --quiet --short HEAD".to_string(),
+                "symbolic-ref --quiet HEAD".to_string(),
             )]
         );
     }
@@ -288,18 +295,22 @@ mod tests {
             calls.push(args.join(" "));
             if args[0] == "symbolic-ref" {
                 Ok(GitCommandResult {
+                    stderr: Vec::new(),
                     success: false,
                     exit_code: Some(1),
                     timed_out: false,
+                    cancelled: false,
                     output_omitted: false,
                     stdout_omitted: false,
                     stdout: Vec::new(),
                 })
             } else {
                 Ok(GitCommandResult {
+                    stderr: Vec::new(),
                     success: true,
                     exit_code: Some(0),
                     timed_out: false,
+                    cancelled: false,
                     output_omitted: false,
                     stdout_omitted: false,
                     stdout: "5bbb60aa\n".as_bytes().to_vec(),
@@ -313,10 +324,7 @@ mod tests {
         );
         assert_eq!(
             calls,
-            [
-                "symbolic-ref --quiet --short HEAD",
-                "rev-parse --short=8 HEAD",
-            ]
+            ["symbolic-ref --quiet HEAD", "rev-parse --short=8 HEAD",]
         );
     }
 
@@ -326,9 +334,11 @@ mod tests {
         let identity = discover_git_identity(Path::new("/workspace"), |_, args| {
             calls.push(args.join(" "));
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: false,
                 exit_code: Some(128),
                 timed_out: false,
+                cancelled: false,
                 output_omitted: false,
                 stdout_omitted: false,
                 stdout: Vec::new(),
@@ -336,7 +346,7 @@ mod tests {
         });
 
         assert_eq!(identity, None);
-        assert_eq!(calls, ["symbolic-ref --quiet --short HEAD"]);
+        assert_eq!(calls, ["symbolic-ref --quiet HEAD"]);
     }
 
     #[test]
@@ -344,25 +354,31 @@ mod tests {
         let cases = [
             Err(io::Error::new(io::ErrorKind::NotFound, "git missing")),
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: true,
+                cancelled: false,
                 output_omitted: false,
                 stdout_omitted: false,
                 stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
+                cancelled: false,
                 output_omitted: true,
                 stdout_omitted: true,
                 stdout: "main".as_bytes().to_vec(),
             }),
             Ok(GitCommandResult {
+                stderr: Vec::new(),
                 success: true,
                 exit_code: Some(0),
                 timed_out: false,
+                cancelled: false,
                 output_omitted: false,
                 stdout_omitted: false,
                 stdout: "main\ninjected".as_bytes().to_vec(),
@@ -387,9 +403,11 @@ mod tests {
             let identity = discover_git_identity(Path::new("/workspace"), |_, _| {
                 call += 1;
                 Ok(GitCommandResult {
+                    stderr: Vec::new(),
                     success: call == 2,
                     exit_code: Some(if call == 2 { 0 } else { 1 }),
                     timed_out: false,
+                    cancelled: false,
                     output_omitted: false,
                     stdout_omitted: false,
                     stdout: if call == 2 {
@@ -454,6 +472,19 @@ mod tests {
             GitIdentity::Detached(ref commit)
                 if commit.len() == 8 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
         ));
+    }
+
+    #[test]
+    fn snapshot_preserves_trailing_unicode_whitespace_in_the_branch_name() {
+        if !git_available() {
+            return;
+        }
+        let repo = committed_repo();
+        git(repo.path(), &["checkout", "-qb", "footer-test\u{a0}"]);
+        assert_eq!(
+            snapshot(repo.path()).git,
+            Some(GitIdentity::Branch("footer-test\u{a0}".into()))
+        );
     }
 
     #[test]

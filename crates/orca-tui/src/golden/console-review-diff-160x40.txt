@@ -1,15 +1,20 @@
 tmp · git:review-demo · +1 −1                                                        Idle · deepseek-flash · $0.13 · cache 25% · ctx 25% · Off-peak · half price
 Threads                           │ ›  Read the todo tests and suggest a regression case.                       │← Overview · Review
   + New thread                    │                                                                             │src/parser.rs
-⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │    diff --git a/src/parser.rs b/src/parser.rs
-  ▾ /tmp                          │    │ def test_complete():                                                   │    --- a/src/parser.rs
-  ● Release triage                │    │     assert complete(todo).done                                         │    +++ b/src/parser.rs
-  auto                            │                                                                             │⋮ ⋮
-  Goals & workflows               │ ●  Completing a finished todo should keep it done.                          │1   - old parser
-  Skills                          │                                                                             │  1 + new parser
+⌕ Search threads                  │    ✓ read  tests/test_todo.py                                               │› ⋮ ⋮
+  ▾ /tmp                          │    │ def test_complete():                                                   │1   - old parser
+  ● Release triage                │    │     assert complete(todo).done                                         │  1 + new parser
+  auto                            │                                                                             │
+  Goals & workflows               │ ●  Completing a finished todo should keep it done.                          │
+  Skills                          │                                                                             │
   MCP                             │                                                                             │
   Settings                        │                                                                             │
   Usage                           │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
+                                  │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │
@@ -28,13 +33,8 @@ Threads                           │ ›  Read the todo tests and suggest a reg
                                   ││  ✓ Read the todo tests                                                    ││
                                   ││  → Add a regression case                                                  ││
                                   │╰───────────────────────────────────────────────────────────────────────────╯│
-                                  │                                                                             │
-                                  │ ● Agents 1 active · /agents view                                            │
-                                  │   ○ Main [default]                                                          │
-                                  │   ⠋ Review the test case · running                                          │
-                                  │     waiting for activity, turn 1, not started                               │
                                   │─────────────────────────────────────────────────────────────────────────────│
                                   │ › Add the regression case and check that it passes when the todo is already │
-                                  │   complete.                                                                 │
-                                  │─────────────────────────────────────────────────────────────────────────────│
-                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │PgUp/PgDn to scroll · Esc to return
+                                  │   complete.                                                                 │s to stage hunk · Enter to comment
+                                  │─────────────────────────────────────────────────────────────────────────────│PgUp/PgDn to scroll · Esc to return
+                                  │deepseek-flash · max · ⇧Tab auto-edit · local                                │o to open in editor · r to refresh

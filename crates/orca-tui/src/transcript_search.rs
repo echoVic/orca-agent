@@ -48,7 +48,7 @@ impl SearchQuery {
 /// character's length ("İ" grows, "ẞ" shrinks), so the lowercased text's
 /// offsets are not `text`'s. A match that starts or ends inside one
 /// character's lowercase form has no range in `text` and is skipped.
-pub(crate) fn case_insensitive_ranges(text: &str, needle: &str) -> Vec<Range<usize>> {
+fn case_insensitive_ranges(text: &str, needle: &str) -> Vec<Range<usize>> {
     let mut folded = String::new();
     let mut boundaries = Vec::with_capacity(text.chars().count() + 1);
     for (original_offset, character) in text.char_indices() {

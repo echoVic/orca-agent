@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://orcaagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.5.32";
+export const releaseVersion = "v0.5.33";
 
 export const releases = [
+  {
+    version: "v0.5.33",
+    date: "2026-12-04",
+    title: "Search Threads and run Git actions from Review",
+    body: "Press Ctrl+S to search conversations in the console. Review lets you stage or unstage files and hunks, commit staged changes, and confirm a push. Open a file in your editor or quote a hunk in the main conversation's draft.",
+    url: "https://github.com/echoVic/orca-agent/releases/tag/v0.5.33",
+  },
   {
     version: "v0.5.32",
     date: "2026-12-03",
