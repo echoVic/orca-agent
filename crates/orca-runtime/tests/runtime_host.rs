@@ -3951,6 +3951,89 @@ mod scheduled_runs {
         manual_compaction_case("agent");
     }
 
+    fn materialize_legacy_compaction_fixture(fixture: &str, workspace: &std::path::Path) -> String {
+        use serde::{Deserialize, Serialize};
+        use serde_json::value::RawValue;
+        use sha2::{Digest, Sha256};
+
+        #[derive(Deserialize)]
+        struct PreparedBatch<'a> {
+            #[serde(borrow)]
+            batch: &'a RawValue,
+        }
+
+        #[derive(Deserialize)]
+        struct Batch<'a> {
+            batch_digest: [u8; 32],
+            event_count: u32,
+            #[serde(borrow)]
+            commit_class: &'a RawValue,
+            #[serde(borrow)]
+            events: Vec<Event<'a>>,
+        }
+
+        #[derive(Deserialize, Serialize)]
+        struct Event<'a> {
+            #[serde(skip_deserializing)]
+            version: u8,
+            #[serde(borrow)]
+            scope: &'a RawValue,
+            #[serde(borrow)]
+            event: &'a RawValue,
+        }
+
+        #[derive(Serialize)]
+        struct BatchDigest<'a> {
+            version: u8,
+            event_digests: Vec<[u8; 32]>,
+            event_count: u32,
+            commit_class: &'a RawValue,
+        }
+
+        let placeholder = "S80_FIXTURE_WORKSPACE";
+        let workspace = serde_json::to_string(workspace).unwrap();
+        let workspace = &workspace[1..workspace.len() - 1];
+        let mut materialized = fixture.replace(placeholder, workspace);
+        // Three prepared batches contain paths. These fixture events use the V1
+        // canonical JSON directly, so keep the recorded key order when rehashing.
+        let mut rehashed = 0;
+        for line in fixture.lines().filter(|line| {
+            line.starts_with(r#"{"type":"runtime.surface_commit.prepared","#)
+                && line.contains(placeholder)
+        }) {
+            let line = line.replace(placeholder, workspace);
+            let record: PreparedBatch<'_> = serde_json::from_str(&line).unwrap();
+            let batch: Batch<'_> = serde_json::from_str(record.batch.get()).unwrap();
+            let event_digests = batch
+                .events
+                .into_iter()
+                .map(|event| {
+                    let canonical = Event {
+                        version: 1,
+                        ..event
+                    };
+                    Sha256::digest(serde_json::to_vec(&canonical).unwrap()).into()
+                })
+                .collect();
+            let canonical = BatchDigest {
+                version: 1,
+                event_digests,
+                event_count: batch.event_count,
+                commit_class: batch.commit_class,
+            };
+            let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&canonical).unwrap()).into();
+            let old = serde_json::to_string(&batch.batch_digest).unwrap();
+            let new = serde_json::to_string(&digest).unwrap();
+            // The prepared record has both a header and an embedded batch.
+            // The matching committed record carries the same digest.
+            assert_eq!(materialized.matches(&old).count(), 3);
+            materialized = materialized.replace(&old, &new);
+            rehashed += 1;
+        }
+        assert_eq!(rehashed, 3);
+        materialized
+    }
+
     #[test]
     fn s80_legacy_completed_manual_can_take_usage_and_compact_again() {
         with_orca_home(|home| {
@@ -3961,14 +4044,12 @@ mod scheduled_runs {
             )
             .unwrap();
             let fixture = String::from_utf8(fixture).unwrap();
+            assert!(!fixture.contains("/Users/"));
             let meta: serde_json::Value =
                 serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
             let id = meta["session_id"].as_str().unwrap().to_owned();
             let cwd = tempfile::tempdir().unwrap();
-            let fixture = fixture.replace(
-                "\"S80_FIXTURE_WORKSPACE\"",
-                &serde_json::to_string(cwd.path()).unwrap(),
-            );
+            let fixture = materialize_legacy_compaction_fixture(&fixture, cwd.path());
             let sessions = home.join("sessions");
             fs::create_dir_all(&sessions).unwrap();
             fs::write(sessions.join(format!("{id}.jsonl")), fixture).unwrap();
