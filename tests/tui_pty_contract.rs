@@ -4818,7 +4818,7 @@ fn tui_schedule_lists_and_cancels_an_alarm() {
         &process,
         &mut output,
         |screen| {
-            screen.contains("No alarms are pending.")
+            screen.contains("Nothing is scheduled.")
                 && !screen.contains("a1 ·")
                 && !screen.contains("◷")
         },
