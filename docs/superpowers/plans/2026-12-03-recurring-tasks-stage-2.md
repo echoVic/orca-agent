@@ -1415,3 +1415,27 @@ Task 16 (`6200e84b`, `86f17db7`, `8ffc36d1`, `c6be908f`, `d0145cf3`), read by th
 - The documents say a run cannot start a command with the workspace lifetime. The Chinese sentence was reworded by the controller to the subject of the sentences around it (the pages call the feature 定期任务, not 定时任务).
 
 The controller's native run at `d0145cf3`, throwaway homes outside `/tmp`: the whole workspace 6,104 run, 6,104 passed, 106 skipped; `tui_pty_contract` 92 of 92; `cargo clippy --workspace --all-targets --locked` exit 0; the TUI library 2,615 passed, 1 failed, 24 ignored. The one, `app::tests::rejected_active_full_access_keeps_the_pending_approval_answerable`, timed out in its first 10-second wait, for the approval, with the machine's load average between 15 and 25 from other programs; alone it passed 5 of 5 in 5 to 8 seconds each. Recorded as a timeout under load; the branch does not touch it. The four validators and their tests, the repository hygiene test, the version check and `cargo fmt --all --check` pass.
+
+## The pull request's second CI run (2026-12-05)
+
+At `13fb8ba0`: `macos-tui-e2e`, `native-arm64` and `native-x64` passed. `linux-full` failed twice, at different tests.
+
+- Attempt 1, the PTY gate, `tui_saved_mcp_server_changes_only_the_next_conversations_offered_tools` (main's test, `2a96b1bc`; it passed in the first CI run and in two native runs the same day): after `/new` the typed `/mcp` reached the composer as `cp` and was sent as a message (the screen shows `› cp` and `Renamed conversation to cp.`). The controller's reading, not shown by a run: the test types as soon as the composer is drawn, and the start of the new conversation then clears what was typed. The branch does not touch `/new`. Rerun.
+- Attempt 2, the TUI library gate, two of this branch's tests: `hosted_child::tests::compressed_main_and_agent_resume_with_their_hosted_rows` (`069ff801`) and `hosted_child::tests::recurring_run_conversations_stay_out_of_tui_lists_and_latest` (`4c6bfcbb`), both at `archive_session(..).unwrap()` right after a thread's `shutdown().unwrap()`, both with `LockContended` on the conversation's `surface-owner.lock`. The controller's reading: `RuntimeThreadHandle::shutdown` returns on the actor's `Complete` answer, and the actor's owner lease is released when the actor is dropped, after the answer; `archive_session` and `compress_session` take the lease with `try_acquire` (`retention.rs::acquire_idle_owner`, main's code) and fail at once. The window is main's; a person cannot archive within it, a test can, and a slow runner made both tests meet it in one run. Not a known intermittent, so not rerun again.
+
+The automatic reviewer's comment on `86f17db7` (`runtime_normal_tool.rs`): a run's `bash` with the task lifetime that yields keeps running after the run ends. With S23 an ended run's thread is kept until the same task's next run starts, the task is deleted, or the conversation is left, so at most one ended run per task holds such commands, as an ordinary kept agent does. Not verified by a run. Not changed in v0.5.34; whether a run's end stops the commands it started is stage 3's.
+
+Noted, not changed: a thread's `shutdown` answers before its owner lease is free. Releasing the lease before the answer is right only if nothing is written after the answer, which was not examined.
+
+The tag cannot be made on 2026-12-05 (CST) any more: the release's date moves to 2026-12-06.
+
+### Task 17: The tests of the second CI run, and the release's date (S85)
+
+**S85.** No product code. Three commits, in this order.
+
+1. `test(tui): archive once the closed conversation's owner lease is free`. First the reading above is shown or refuted by a run that fails every time (a hold in the working tree only, not committed, between the actor's answer and the release of the lease; or whatever shows the order). If the cause is another one, stop and say so. Then the two tests archive and compress through a helper that waits for the lease: it retries only on `LockContended`, for a bounded time, and fails with the last error after it. The other tests of `crates/orca-tui/src` and `crates/orca-runtime/tests` that archive, compress or apply retention right after a `shutdown()` of the same conversation are read for the same order and given the helper, or named with why they do not need it.
+2. `test(tui): type /mcp once the new conversation has started`. If reading the code confirms the controller's reading of attempt 1 (what `/new` clears and when, relative to what the test waits for), the test waits for `Started a new conversation.` before it types; the other places of `tests/tui_pty_contract.rs` that type right after `/new` are read for the same. If the reading is not confirmed, this commit is left out and the report says what the code shows.
+3. `release: date v0.5.34 on 2026-12-06`. `site/src/shared.ts` (the entry's date) and `site/public/sitemap.xml` (the three `lastmod` values); any other place the release commit `853a9fce` dated 2026-12-05. The release note has no date.
+4. Proof: the failing run of item 1 and the same passing after; the two tests 20 times each (`--test-threads 2`); `cargo test -p orca-tui --lib` whole and `cargo test --test tui_pty_contract` whole, by the controller where the sandbox cannot; `npm --prefix site run build` and `check:seo`; `node scripts/release/verify-version-sync.mjs`; `node scripts/test-repository-hygiene.mjs`; `cargo fmt --all --check`; `git diff --check`.
+
+Report: `task-37-report.md`.
