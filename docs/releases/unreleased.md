@@ -12,6 +12,11 @@
 - **A task pauses itself after failed runs.** By default, after three failed runs in a row; the dock says so, and `/schedule` resumes it. By default a run is stopped after 30 minutes.
 - **New runs start only while their conversation is open in the terminal UI.** When you reopen the conversation, each active task makes up at most one missed run. Leaving the conversation, by `/new`, `/fork`, opening another one or quitting, stops its runs under way.
 
+## Fixes
+
+- **`/compact` works again.** In Orca 0.5.25 through 0.5.32, compaction failed when it kept a tool result. After a successful compaction, subsequent messages failed when the provider updated the token count. You can now continue the conversation after compaction.
+- **Open a compressed archived conversation with `--resume <id>`.** You can also reopen the same archived conversation more than once.
+
 ## Compatibility
 
 - **`orca exec`, the app server, ACP and the daemon have no recurring tasks.** In the terminal UI, the built-in `schedule` tool replaces any configured external tool named `schedule`.
