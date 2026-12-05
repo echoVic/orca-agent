@@ -293,6 +293,7 @@ its shell commands have no network access. A `full-auto` run has full access,
 which the card calls out. Each run starts a fresh agent with the task's prompt
 and without inheriting the main conversation's history. The agent cannot ask
 for input or approval. An operation that needs approval ends the run as failed.
+A run cannot start a command with `lifetime: "workspace"`.
 When there is a report, it appears as a note in the main conversation. The main
 agent reads it with its next request, and the note itself starts no turn.
 
