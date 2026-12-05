@@ -1306,6 +1306,15 @@ pub fn run() -> i32 {
                             candidate.path.display()
                         );
                     }
+                    for path in &report.skipped {
+                        if !report
+                            .candidates
+                            .iter()
+                            .any(|candidate| &candidate.path == path)
+                        {
+                            println!("skipped: {}", path.display());
+                        }
+                    }
                     if !report.kept_scheduled_runs.is_empty() {
                         println!(
                             "Kept {} conversations of recurring tasks' runs.",

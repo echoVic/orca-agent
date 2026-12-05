@@ -272,13 +272,21 @@ pub fn retain_sessions(
     }
     let mut bytes_before = 0u64;
     let mut candidates = Vec::new();
+    let mut skipped = Vec::new();
     let mut kept_scheduled_runs = Vec::new();
     for path in pending {
         let bytes = pending_bytes(&path);
         bytes_before = bytes_before.saturating_add(bytes);
-        if has_scheduled_run_marker(&pending_path(&path))? {
-            kept_scheduled_runs.push(path);
-            continue;
+        match has_scheduled_run_marker(&pending_path(&path)) {
+            Ok(false) => {}
+            Ok(true) => {
+                kept_scheduled_runs.push(path);
+                continue;
+            }
+            Err(_) => {
+                skipped.push(path);
+                continue;
+            }
         }
         candidates.push(SessionRetentionCandidate {
             modified_at: fs::metadata(pending_path(&path))?.modified()?.into(),
@@ -316,9 +324,16 @@ pub fn retain_sessions(
                 .max_bytes
                 .is_some_and(|limit| projected_bytes > limit)
         {
-            if has_scheduled_run_marker(&entry.path)? {
-                kept_scheduled_runs.push(entry.path);
-                continue;
+            match has_scheduled_run_marker(&entry.path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    kept_scheduled_runs.push(entry.path);
+                    continue;
+                }
+                Err(_) => {
+                    skipped.push(entry.path);
+                    continue;
+                }
             }
             projected_bytes = projected_bytes.saturating_sub(entry.bytes);
             candidates.push(entry);
@@ -330,7 +345,7 @@ pub fn retain_sessions(
         quota_satisfied: false,
         candidates,
         deleted: Vec::new(),
-        skipped: Vec::new(),
+        skipped,
         kept_scheduled_runs,
         applied: apply,
     };
@@ -359,12 +374,18 @@ pub fn retain_sessions(
             }
             // Pending deletions previously only needed an existence check. Inspect the file
             // again under both locks in case another cleanup replaced it after selection.
-            if resuming
-                && has_scheduled_run_marker(&pending_path(&candidate.path))
-                    .map_err(|error| retention_error(&report, &candidate.path, true, error))?
-            {
-                report.kept_scheduled_runs.push(candidate.path.clone());
-                continue;
+            if resuming {
+                match has_scheduled_run_marker(&pending_path(&candidate.path)) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        report.kept_scheduled_runs.push(candidate.path.clone());
+                        continue;
+                    }
+                    Err(_) => {
+                        report.skipped.push(candidate.path.clone());
+                        continue;
+                    }
+                }
             }
             if let Err(error) = finish_delete(&candidate.path) {
                 let removed = !candidate.path.exists();
@@ -406,6 +427,47 @@ mod tests {
             ).unwrap();
         }
         writer.session_id().unwrap()
+    }
+
+    #[test]
+    fn retention_skips_unreadable_archived_and_pending_transcripts() {
+        for pending in [false, true] {
+            crate::history::with_redirected_orca_home("unreadable-retention", |home| {
+                let store = JsonlThreadStore::new();
+                let age = SessionRetentionPolicy {
+                    older_than_days: Some(0),
+                    max_bytes: None,
+                };
+                let healthy = store.archive_session(&saved_session(home, false)).unwrap();
+                let marked = store.archive_session(&saved_session(home, true)).unwrap();
+                let damaged_id = saved_session(home, false);
+                store.archive_session(&damaged_id).unwrap();
+                let damaged = store.compress_session(&damaged_id).unwrap();
+                let damaged_file = if pending {
+                    let path = pending_path(&damaged);
+                    fs::rename(&damaged, &path).unwrap();
+                    path
+                } else {
+                    damaged.clone()
+                };
+                fs::write(&damaged_file, b"invalid zstd frame").unwrap();
+
+                let dry_run = retain_sessions(&age, false).unwrap();
+                assert_eq!(dry_run.skipped, [damaged.clone()]);
+                assert_eq!(dry_run.kept_scheduled_runs, [marked.clone()]);
+                assert_eq!(dry_run.candidates.len(), 1);
+                assert_eq!(dry_run.candidates[0].path, healthy);
+
+                let applied = retain_sessions(&age, true).unwrap();
+                assert_eq!(applied.deleted, [healthy.clone()]);
+                assert_eq!(applied.skipped, dry_run.skipped);
+                assert_eq!(applied.kept_scheduled_runs, dry_run.kept_scheduled_runs);
+                assert_eq!(applied.bytes_after, dry_run.bytes_after);
+                assert!(!healthy.exists());
+                assert!(marked.exists());
+                assert_eq!(fs::read(&damaged_file).unwrap(), b"invalid zstd frame");
+            });
+        }
     }
 
     #[test]
