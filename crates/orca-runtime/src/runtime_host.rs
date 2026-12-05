@@ -6138,6 +6138,7 @@ struct SurfaceActorTestProbe {
     pending_workflow_completion: bool,
     pending_admission_repair: bool,
     exact_interaction_selector: Option<surface::InteractionSelector>,
+    cold_recovery_tool_approval_owner: bool,
     resident_interaction_count: usize,
     secret_bearing_interaction_count: usize,
     pending_capability_loss: Option<PendingCapabilityLossTestProbe>,
@@ -21299,6 +21300,12 @@ impl ThreadActor {
                         &self.resident_surface,
                         &operation_id,
                     ),
+                    cold_recovery_tool_approval_owner: self
+                        .resident_surface
+                        .interactions
+                        .cold_recovery_owners
+                        .values()
+                        .any(|owner| owner.operation_id() == &operation_id),
                     resident_interaction_count: self.resident_surface.interactions.len(),
                     secret_bearing_interaction_count: self
                         .resident_surface
@@ -22813,6 +22820,12 @@ impl ThreadActor {
                         &self.resident_surface,
                         &operation_id,
                     ),
+                    cold_recovery_tool_approval_owner: self
+                        .resident_surface
+                        .interactions
+                        .cold_recovery_owners
+                        .values()
+                        .any(|owner| owner.operation_id() == &operation_id),
                     resident_interaction_count: self.resident_surface.interactions.len(),
                     secret_bearing_interaction_count: self
                         .resident_surface
@@ -48890,6 +48903,135 @@ mod tests {
             })
         ));
         host.shutdown().expect("shutdown cost-budget Goal runtime");
+    }
+
+    #[test]
+    fn recovered_tool_approval_releases_owner_when_its_surface_detaches() {
+        const SEED: &str = "ORCA_TEST_RECOVERED_APPROVAL_DETACH_SEED";
+        if let Some(cwd) = std::env::var_os(SEED) {
+            let cwd = PathBuf::from(cwd);
+            let executor = test_support::FakeComputerExecutor::new(
+                orca_computer_use::fake::FakeDesktop::with_textedit(),
+            );
+            let host = RuntimeHost::start_with_executor(Arc::new(executor)).unwrap();
+            let mut config = surface_test_config(cwd.clone(), HistoryMode::Record);
+            config.approval_mode = ApprovalMode::AutoEdit;
+            config.computer_use.interactive = true;
+            let thread = host
+                .start_thread(config, "seed recovered approval")
+                .unwrap();
+            let handle = thread.surface();
+            let attachment = fresh_surface_goal_approval_attachment(&handle);
+            let mut subscription = handle.claim_subscription(&attachment.subscription).unwrap();
+            admit_surface_turn(
+                &handle,
+                &attachment,
+                r#"computer {"action":"observe","app":"TextEdit"}"#,
+            );
+            let interaction = collect_requested_surface_interaction(&mut subscription);
+            assert!(
+                interaction
+                    .recovery_disposition
+                    .restartable_tool_approval_capsule()
+                    .unwrap()
+                    .is_some()
+            );
+            std::fs::write(cwd.join("session-id"), thread.thread_id()).unwrap();
+            std::process::exit(0);
+        }
+
+        crate::history::with_redirected_orca_home("recovered-approval-detach", |home| {
+            let cwd = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("runtime_host::tests::recovered_tool_approval_releases_owner_when_its_surface_detaches")
+                .arg("--test-threads=2")
+                .env(SEED, cwd.path())
+                .env("ORCA_HOME", home)
+                .status()
+                .unwrap();
+            assert!(status.success(), "seed pending tool approval");
+            let session_id = std::fs::read_to_string(cwd.path().join("session-id")).unwrap();
+            let mut config =
+                surface_test_config(cwd.path().to_owned(), HistoryMode::Resume(session_id));
+            config.approval_mode = ApprovalMode::AutoEdit;
+            config.computer_use.interactive = true;
+            let host = RuntimeHost::start().unwrap();
+            let thread = host
+                .start_thread(config, "recover pending tool approval")
+                .unwrap();
+            let handle = thread.surface();
+            let responder = fresh_surface_goal_approval_attachment(&handle);
+            let interaction = responder
+                .baseline
+                .snapshot
+                .interactions
+                .iter()
+                .find(|view| {
+                    view.kind == surface::SurfaceInteractionKind::ToolApproval
+                        && matches!(
+                            view.lifecycle,
+                            surface::SurfaceInteractionLifecycle::Requested
+                        )
+                })
+                .expect("pending recovered tool approval");
+            let operation_id = interaction.fence.operation_id.clone();
+            assert!(
+                thread
+                    .surface_actor_probe_for_test(operation_id.clone())
+                    .unwrap()
+                    .cold_recovery_tool_approval_owner
+            );
+            // A by-ID answer assigns the recovered route before validating the answer kind.
+            let route_only = responder
+                .client
+                .respond_interaction_by_id(
+                    surface_request_id(),
+                    interaction.interaction_id.clone(),
+                    surface::SurfaceClientInteractionAnswer::UserInput {
+                        decision: surface::SurfaceUserInputDecision::Cancel,
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                route_only,
+                surface::MutationReply::Uncommitted { .. }
+            ));
+            detach_surface_attachment(&handle, &responder);
+
+            let observer = fresh_surface_attachment(&handle);
+            let snapshot = &observer.baseline.snapshot;
+            assert!(
+                snapshot.interactions.iter().any(|view| {
+                    view.interaction_id == interaction.interaction_id
+                        && matches!(
+                            view.lifecycle,
+                            surface::SurfaceInteractionLifecycle::Cancelled {
+                                reason: surface::InteractionCancelReason::CapabilityUnavailable,
+                            }
+                        )
+                }),
+                "detach must cancel the recovered interaction"
+            );
+            let owner_remains = thread
+                .surface_actor_probe_for_test(operation_id.clone())
+                .unwrap()
+                .cold_recovery_tool_approval_owner;
+            let terminal = snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == operation_id && operation.terminal.is_some()
+            });
+            let compact = observer
+                .client
+                .manual_compact(surface_request_id(), snapshot.context.revision);
+            let compact_error = compact.as_ref().err();
+            assert!(
+                !owner_remains
+                    && terminal
+                    && matches!(compact, Ok(surface::MutationReply::Committed { .. })),
+                "after detach: owner remains={owner_remains}, operation terminal={terminal}, compact error={compact_error:?}"
+            );
+            host.shutdown().unwrap();
+        });
     }
 
     #[test]
